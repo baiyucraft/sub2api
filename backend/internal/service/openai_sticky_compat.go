@@ -14,6 +14,17 @@ import (
 )
 
 type openAILegacySessionHashContextKey struct{}
+type openAIEncryptedContentRetryKey struct{}
+
+// WithOpenAIEncryptedContentRetry defers sticky updates while testing an alternate account.
+func WithOpenAIEncryptedContentRetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIEncryptedContentRetryKey{}, true)
+}
+
+func openAIEncryptedContentRetry(ctx context.Context) bool {
+	retry, _ := ctx.Value(openAIEncryptedContentRetryKey{}).(bool)
+	return retry
+}
 
 var openAILegacySessionHashKey = openAILegacySessionHashContextKey{}
 
@@ -152,7 +163,7 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 }
 
 func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string, accountID int64, ttl time.Duration) error {
-	if cacheGuardTentativeSelection(ctx) {
+	if cacheGuardTentativeSelection(ctx) || openAIEncryptedContentRetry(ctx) {
 		return nil
 	}
 	if s == nil || s.cache == nil || accountID <= 0 {
@@ -182,7 +193,7 @@ func (s *OpenAIGatewayService) setStickySessionAccountID(ctx context.Context, gr
 }
 
 func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, groupID *int64, sessionHash string, ttl time.Duration) error {
-	if s == nil || s.cache == nil {
+	if s == nil || s.cache == nil || openAIEncryptedContentRetry(ctx) {
 		return nil
 	}
 	primaryKey := s.openAISessionCacheKey(sessionHash)
@@ -203,7 +214,7 @@ func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, grou
 }
 
 func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context, groupID *int64, sessionHash string) error {
-	if cacheGuardTentativeSelection(ctx) {
+	if cacheGuardTentativeSelection(ctx) || openAIEncryptedContentRetry(ctx) {
 		return nil
 	}
 	if s == nil || s.cache == nil {
@@ -224,4 +235,34 @@ func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context,
 		_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), legacyKey)
 	}
 	return err
+}
+
+// RebindStickySessionAfterEncryptedContentRetry records a successful alternate
+// without overwriting a binding already moved by another request.
+func (s *OpenAIGatewayService) RebindStickySessionAfterEncryptedContentRetry(ctx context.Context, groupID *int64, sessionHash string, failedAccountID, nextAccountID int64) error {
+	if s == nil || s.cache == nil {
+		return nil
+	}
+	cache, ok := s.cache.(interface {
+		RebindSessionAccountIDIfMatch(context.Context, int64, string, int64, int64, time.Duration) (bool, error)
+	})
+	primaryKey := s.openAISessionCacheKey(sessionHash)
+	if !ok || primaryKey == "" || failedAccountID <= 0 || nextAccountID <= 0 || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+		return nil
+	}
+	ttl := s.openAIStickyBindingTTL()
+	updated, err := cache.RebindSessionAccountIDIfMatch(ctx, derefGroupID(groupID), primaryKey, failedAccountID, nextAccountID, ttl)
+	if err != nil {
+		return err
+	}
+	if updated && s.openAISessionHashDualWriteOldEnabled() {
+		if legacyKey := s.openAILegacySessionCacheKey(ctx, sessionHash); legacyKey != "" {
+			legacyUpdated, legacyErr := cache.RebindSessionAccountIDIfMatch(ctx, derefGroupID(groupID), legacyKey, failedAccountID, nextAccountID, s.openAIStickyLegacyTTL(ttl))
+			if legacyUpdated {
+				openAIStickyLegacyDualWriteTotal.Add(1)
+			}
+			return legacyErr
+		}
+	}
+	return nil
 }

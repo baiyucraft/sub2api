@@ -261,14 +261,17 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	failedMessage := ""
 	clientOutputStarted := false
 	codexFailureTerminal := account != nil && account.IsOpenAIOAuthLike()
+	codexHTTPResponses := isCodexHTTPResponsesStream(c, account)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamEarlyErr error
+	var invalidEncryptedError *UpstreamFailoverError
 	terminalFailurePending := false
 	failureDelivered := false
 	suppressCurrentEvent := false
 	var bareErrorPayload []byte
 	bareErrorAccountSideEffectsPending := false
 	pendingSSEEventType := ""
+	pendingErrorEventLine := ""
 	eventInProgress := false
 	eventStartsClientOutput := false
 	eventStartsTTFTOutput := false
@@ -418,6 +421,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		flushPending("Client disconnected during final flush, returning collected usage")
 		freezeUpstreamCacheGuardCompletion(ctx, usage.CacheUsageEvidence,
 			cacheTerminalSucceeded && !sawFailedEvent, !clientDisconnected && pendingBytes() == 0)
+		if invalidEncryptedError != nil {
+			invalidEncryptedError.StreamFailedFrame.Delivered = failureDelivered && !clientDisconnected
+			return resultWithUsage(), invalidEncryptedError
+		}
 		if !sawTerminalEvent {
 			if openAIStreamClientOutputStarted(c, clientOutputStarted) && !clientDisconnected {
 				s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
@@ -524,6 +531,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
 			eventType = strings.TrimSpace(eventType)
+			if codexHTTPResponses && !codexFailureTerminal && eventType == "error" {
+				pendingErrorEventLine = line
+				return
+			}
 			suppressCurrentEvent = codexFailureTerminal && (eventType == "error" || (sawBareError && !sawResponseFailed && eventType != "response.failed"))
 			if forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
@@ -536,6 +547,18 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			invalidEncryptedContent := codexHTTPResponses && (eventType == "error" || eventType == "response.failed") &&
+				isOpenAIStreamInvalidEncryptedContent(dataBytes, eventType)
+			if pendingErrorEventLine != "" {
+				if !invalidEncryptedContent && !clientDisconnected && !failureDelivered {
+					if _, err := writePendingString(pendingErrorEventLine + "\n"); err != nil {
+						handlePendingWriteError(err)
+					} else {
+						eventInProgress = true
+					}
+				}
+				pendingErrorEventLine = ""
+			}
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true
@@ -586,6 +609,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			cyberHit := false
 			if eventType == "response.failed" || eventType == "error" {
+				// A Codex API-key upstream may use the same error/failed pair as OAuth.
+				if eventType == "error" && invalidEncryptedContent {
+					codexFailureTerminal = true
+				}
 				if codexFailureTerminal && eventType == "error" {
 					sawBareError = true
 					bareErrorPayload = append(bareErrorPayload[:0], dataBytes...)
@@ -614,6 +641,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				if invalidEncryptedContent && !cyberHit && eventType == "response.failed" {
+					invalidEncryptedError = s.newOpenAIInvalidEncryptedContentError(c, account, false, upstreamRequestID, dataBytes, failedMessage, outputStarted)
+					if !outputStarted {
+						sawFailedEvent = true
+						streamEarlyErr = invalidEncryptedError
+						return
+					}
+				}
 				if !outputStarted && !cyberHit {
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						sawFailedEvent = true
@@ -621,7 +656,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						return
 					}
 				}
-				if outputStarted && !cyberHit {
+				if outputStarted && !cyberHit && !invalidEncryptedContent {
 					if codexFailureTerminal && eventType == "error" {
 						// OpenAI commonly follows a bare error with response.failed.
 						// Defer account health updates so the pair is applied once.
@@ -639,7 +674,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 				if !outputStarted {
 					shouldFailover := false
-					if !cyberHit {
+					if !cyberHit && !invalidEncryptedContent {
 						if eventType == "error" {
 							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
 						} else {
@@ -910,7 +945,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Terminal 事件完整写出后直接结束，不等上游 EOF（见下方异步循环同款说明）。
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
-			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
+			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError || invalidEncryptedError != nil) {
 				return finalizeStream()
 			}
 		}
@@ -1005,13 +1040,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// 靠 keepalive 维持，白白拉长尾延迟。usage 已在 terminal 事件中解析。
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
-			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError) {
+			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError || invalidEncryptedError != nil) {
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
 
 		case <-intervalCh:
 			if failureDelivered {
+				if invalidEncryptedError != nil {
+					return finalizeStream()
+				}
 				return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 			}
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
@@ -2039,6 +2077,9 @@ func buildOpenAIResponseFailedSSE(responseID, model string, createdAt int64, sou
 	code := strings.TrimSpace(gjson.GetBytes(source, "error.code").String())
 	if code == "" {
 		code = strings.TrimSpace(gjson.GetBytes(source, "response.error.code").String())
+	}
+	if code == "" && isOpenAIStreamInvalidEncryptedContent(source, "error") {
+		code = string(OpenAIInvalidEncryptedContentReason)
 	}
 	if code == "" {
 		code = "upstream_error"

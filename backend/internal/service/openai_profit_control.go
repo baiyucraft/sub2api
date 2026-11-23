@@ -391,7 +391,7 @@ func (s *OpenAIGatewayService) bindOpenAIStickySessionDuringSelection(ctx contex
 // was terminally admitted, so a temporarily ineligible account otherwise remains
 // sticky and becomes eligible again automatically after its rate recovers.
 func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
-	if sessionHash == "" || accountID <= 0 {
+	if sessionHash == "" || accountID <= 0 || openAIEncryptedContentRetry(ctx) {
 		return nil
 	}
 	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {

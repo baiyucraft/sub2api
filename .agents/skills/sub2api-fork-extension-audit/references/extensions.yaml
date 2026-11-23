@@ -3576,6 +3576,40 @@
       ]
     },
     {
+      "id": "openai-codex-encrypted-content-failover",
+      "title": "Codex Desktop 加密工具输出失败时切换上游",
+      "description": "Codex Desktop 的 HTTP Responses 遇到上游 SSE 加密内容错误时，在输出前至多尝试一个同组替代账号。",
+      "ownership": "fork",
+      "risk_level": "high",
+      "paths": [
+        "backend/internal/handler/openai_gateway_handler.go",
+        "backend/internal/handler/openai_responses_invalid_encrypted_content_test.go",
+        "backend/internal/repository/gateway_cache.go",
+        "backend/internal/repository/gateway_cache_session_account_test.go",
+        "backend/internal/service/gateway_service.go",
+        "backend/internal/service/openai_gateway_response_handling.go",
+        "backend/internal/service/openai_gateway_passthrough.go",
+        "backend/internal/service/openai_invalid_encrypted_content_test.go",
+        "backend/internal/service/openai_gateway_scheduling.go",
+        "backend/internal/service/openai_profit_control.go",
+        "backend/internal/service/openai_sticky_compat.go"
+      ],
+      "symbols": ["Responses", "OpenAIInvalidEncryptedContentReason", "isCodexHTTPResponsesStream", "isOpenAIStreamInvalidEncryptedContent", "RebindStickySessionAfterEncryptedContentRetry"],
+      "api_routes": ["/v1/responses"],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": [
+        "backend/internal/handler/openai_responses_invalid_encrypted_content_test.go",
+        "backend/internal/repository/gateway_cache_session_account_test.go",
+        "backend/internal/service/openai_invalid_encrypted_content_test.go"
+      ],
+      "invariants": [
+        "只有使用官方 Codex 客户端标识的常规 HTTP Responses 收到上游 SSE response.failed 且错误码为 invalid_encrypted_content 时启用。",
+        "仅在请求未取消、无 previous_response_id 且客户端可见输出前至多尝试一个同组替代账号。无合格替代账号或替代账号报告同一错误时保留错误码，未提交响应头时返回 HTTP 400。已输出的流保留原终态。",
+        "替代请求沿用原始密文，成功后才有条件地重绑会话，并保留并发请求写入的其他绑定。失败账号的排除范围限于本次重试。"
+      ]
+    },
+    {
       "id": "gpt62-codex-compatibility",
       "title": "GPT-6.2 分组推理限制与目录兼容",
       "description": "采用上游 GPT-6.2 目录、档位与计价；保留分组策略、现有元数据优先级和 fork 缓存计费扩展。",

@@ -879,6 +879,9 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 	if e == nil || e.PluginAdmissionRejected {
 		return false
 	}
+	if e.Reason == OpenAIInvalidEncryptedContentReason {
+		return false
+	}
 	if IsOpenAIImagePermissionFailover(e) {
 		return false
 	}

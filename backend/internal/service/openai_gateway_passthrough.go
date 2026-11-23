@@ -1614,9 +1614,49 @@ func applyOpenAIStreamFailedErrorPassthroughRule(
 // failover, kept so an exhausted failover can still apply the error
 // passthrough rules that would have matched the frame.
 type OpenAIStreamFailedFrame struct {
-	Platform string
-	Payload  []byte
-	Message  string
+	Platform  string
+	Payload   []byte
+	Message   string
+	Delivered bool
+}
+
+// OpenAIInvalidEncryptedContentReason identifies a request whose upstream could
+// not continue its encrypted conversation state.
+const OpenAIInvalidEncryptedContentReason GatewayFailureReason = "invalid_encrypted_content"
+
+func isCodexHTTPResponsesStream(c *gin.Context, account *Account) bool {
+	return account != nil && account.IsOpenAI() &&
+		GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
+		c.Request != nil && c.Request.Method == http.MethodPost && c.Request.URL != nil &&
+		strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") &&
+		!IsOpenAINativeCompactionV2(c) &&
+		openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
+}
+
+func isOpenAIStreamInvalidEncryptedContent(payload []byte, eventType string) bool {
+	code := openAIStreamFailedEventErrorCode(payload)
+	if code == "" && eventType == "error" {
+		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "code").String()))
+	}
+	return code == string(OpenAIInvalidEncryptedContentReason) && gjson.ValidBytes(payload)
+}
+
+func (s *OpenAIGatewayService) newOpenAIInvalidEncryptedContentError(c *gin.Context, account *Account, passthrough bool, upstreamRequestID string, payload []byte, message string, outputStarted bool) *UpstreamFailoverError {
+	act := NextAccountRetry
+	if outputStarted {
+		act = NextAccountStop
+	}
+	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "stream_failed", payload, message)
+	return &UpstreamFailoverError{
+		StatusCode:        http.StatusBadGateway,
+		Stage:             GatewayFailureStageInference,
+		Scope:             GatewayFailureScopeRequest,
+		Reason:            OpenAIInvalidEncryptedContentReason,
+		NextAccountAction: act,
+		ClientStatusCode:  http.StatusBadRequest,
+		ClientMessage:     message,
+		StreamFailedFrame: &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: payload, Message: message},
+	}
 }
 
 // ApplyOpenAIStreamFailedFrameRule applies the error passthrough rules to the
@@ -1996,9 +2036,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	failedMessage := ""
 	clientOutputStarted := false
 	codexFailureTerminal := account != nil && account.Platform == PlatformOpenAI
+	codexHTTPResponses := isCodexHTTPResponsesStream(c, account)
 	failureDelivered := false
 	suppressCurrentEvent := false
 	responseFailedPending := false
+	var invalidEncryptedError *UpstreamFailoverError
 	var bareErrorPayload []byte
 	bareErrorAccountSideEffectsPending := false
 	// Passthrough leaves upstream events untouched; the tracker only learns the
@@ -2203,12 +2245,19 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				invalidEncryptedContent := codexHTTPResponses && !cyberHit && isOpenAIStreamInvalidEncryptedContent(dataBytes, eventType)
+				if invalidEncryptedContent && eventType == "response.failed" {
+					invalidEncryptedError = s.newOpenAIInvalidEncryptedContentError(c, account, true, upstreamRequestID, dataBytes, failedMessage, outputStarted)
+					if !outputStarted {
+						return resultWithUsage(), invalidEncryptedError
+					}
+				}
 				if !outputStarted && !cyberHit {
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						return resultWithUsage(), compactErr
 					}
 				}
-				if outputStarted && !cyberHit {
+				if outputStarted && !cyberHit && !invalidEncryptedContent {
 					if codexFailureTerminal && eventType == "error" {
 						// Wait for the authoritative response.failed before mutating
 						// account health; EOF synthesis applies the pending effect.
@@ -2225,7 +2274,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 				if !outputStarted {
 					shouldFailover := false
-					if !cyberHit {
+					if !cyberHit && !invalidEncryptedContent {
 						if eventType == "error" {
 							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
 						} else {
@@ -2358,11 +2407,15 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		// 空等期间只能靠 keepalive 维持，白白拉长尾延迟。usage 已在 terminal 事件中解析。
 		// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 		// 必须继续读取，不适用提前结束。
-		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError) {
+		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError || invalidEncryptedError != nil) {
 			break
 		}
 	}
 	ensureResponseFailedTerminal()
+	if invalidEncryptedError != nil {
+		invalidEncryptedError.StreamFailedFrame.Delivered = failureDelivered && !clientDisconnected
+		return resultWithUsage(), invalidEncryptedError
+	}
 	if err := documentScanner.Err(); err != nil {
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)

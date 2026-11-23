@@ -706,6 +706,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var passthroughFailoverState openAIPassthroughFailoverState
 	var pendingFixedRetry *openAIFixedAccountRetry
 	upstreamAttempts := make(openAIUpstreamAttemptBudget)
+	var encryptedContentFailedAccountID int64
 	abandonFixedRetry := func(retry *openAIFixedAccountRetry) bool {
 		lastFailoverErr = retry.failure
 		service.RecordOpenAIImageFailover(c.Request.Context(), lastFailoverErr)
@@ -773,6 +774,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
+			if encryptedContentFailedAccountID != 0 {
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted || c.Writer.Written())
+				return
+			}
 			if h.handleOpenAIImageSelectionExhausted(c, c.Request.Context(), lastFailoverErr, streamStarted) {
 				return
 			}
@@ -812,6 +817,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		if selection == nil || selection.Account == nil {
+			if encryptedContentFailedAccountID != 0 {
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted || c.Writer.Written())
+				return
+			}
 			if h.handleOpenAIImageSelectionExhausted(c, c.Request.Context(), lastFailoverErr, streamStarted) {
 				return
 			}
@@ -867,6 +876,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		if encryptedContentFailedAccountID != 0 && (slotResult == openAISlotAcquireCapacityFull || slotResult == openAISlotAcquireProfitVetoed) {
+			h.handleFailoverExhausted(c, lastFailoverErr, streamStarted || c.Writer.Written())
+			return
+		}
 		if fixedRetry != nil && (slotResult == openAISlotAcquireCapacityFull || slotResult == openAISlotAcquireProfitVetoed) {
 			if abandonFixedRetry(fixedRetry) {
 				continue
@@ -889,6 +902,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			continue
 		}
 		if slotResult != openAISlotAcquireOK {
+			if encryptedContentFailedAccountID != 0 {
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted || c.Writer.Written())
+			}
 			return
 		}
 		account = selection.Account
@@ -900,6 +916,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		if allowed, _, _ := h.acquireOpenAIAccountRPM(c, account, accountReleaseFunc, failedAccountIDs, reqLog); !allowed {
+			if encryptedContentFailedAccountID != 0 {
+				h.handleFailoverExhausted(c, lastFailoverErr, streamStarted || c.Writer.Written())
+				return
+			}
 			if fixedRetry != nil && !abandonFixedRetry(fixedRetry) {
 				return
 			}
@@ -1029,6 +1049,29 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				if errors.As(err, &failoverErr) {
 					upstreamAttempts.recordFailure(account.ID, failoverErr)
 					bindUpstreamFailoverAccount(c, account, failoverErr)
+					if failoverErr.Reason == service.OpenAIInvalidEncryptedContentReason {
+						canRetryEncryptedContent := failoverErr.NextAccountAction == service.NextAccountRetry &&
+							encryptedContentFailedAccountID == 0 &&
+							previousResponseID == "" &&
+							switchCount < maxAccountSwitches &&
+							openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr)
+						if !canRetryEncryptedContent {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted || c.Writer.Written())
+							return
+						}
+						encryptedContentFailedAccountID = account.ID
+						failedAccountIDs[account.ID] = struct{}{}
+						lastFailoverErr = failoverErr
+						c.Request = c.Request.WithContext(service.WithOpenAIEncryptedContentRetry(c.Request.Context()))
+						switchCount++
+						h.gatewayService.RecordOpenAIAccountSwitch()
+						service.ReportMonitorSwitchCount(c.Request.Context(), switchCount)
+						reqLog.Warn("openai.encrypted_content_failover_switching",
+							zap.Int64("account_id", account.ID),
+							zap.Int("switch_count", switchCount),
+						)
+						continue
+					}
 					if failoverClientGone(c) {
 						reqLog.Info("openai.failover_aborted_client_disconnected",
 							zap.Int64("account_id", account.ID),
@@ -1051,7 +1094,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
-					if !failoverErr.ShouldRetryNextAccount() {
+					if encryptedContentFailedAccountID != 0 || !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
@@ -1149,6 +1192,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		if result != nil {
+			if encryptedContentFailedAccountID != 0 && err == nil && !result.ClientDisconnect &&
+				openAIForwardSucceededForScheduling(result) && !failoverClientGone(c) {
+				if bindErr := h.gatewayService.RebindStickySessionAfterEncryptedContentRetry(
+					c.Request.Context(), apiKey.GroupID, sessionHash, encryptedContentFailedAccountID, account.ID,
+				); bindErr != nil {
+					reqLog.Warn("openai.encrypted_content_sticky_rebind_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+				}
+			}
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == service.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
@@ -4499,6 +4550,21 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	logOpenAIImageFailurePolicy(c.Request.Context(), failoverErr)
 	if failoverErr == nil {
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
+		return
+	}
+	if failoverErr.Reason == service.OpenAIInvalidEncryptedContentReason {
+		if failoverErr.StreamFailedFrame != nil && failoverErr.StreamFailedFrame.Delivered {
+			return
+		}
+		status := failoverErr.ClientStatusCode
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		message := strings.TrimSpace(failoverErr.ClientMessage)
+		if message == "" {
+			message = "The current session state cannot be continued. Please start a new conversation and try again."
+		}
+		h.handleStreamingAwareErrorWithCode(c, status, "invalid_request_error", string(service.OpenAIInvalidEncryptedContentReason), message, streamStarted, false)
 		return
 	}
 	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)

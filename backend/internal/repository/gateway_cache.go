@@ -110,6 +110,21 @@ func (c *gatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, s
 	return c.rdb.Set(ctx, key, accountID, ttl).Err()
 }
 
+var rebindSessionAccountIfMatchScript = redis.NewScript(`
+local bound = redis.call('GET', KEYS[1])
+if not bound or bound == ARGV[1] then
+  redis.call('PSETEX', KEYS[1], ARGV[3], ARGV[2])
+  return 1
+end
+return 0
+`)
+
+func (c *gatewayCache) RebindSessionAccountIDIfMatch(ctx context.Context, groupID int64, sessionHash string, expectedAccountID, nextAccountID int64, ttl time.Duration) (bool, error) {
+	result, err := rebindSessionAccountIfMatchScript.Run(ctx, c.rdb,
+		[]string{buildSessionKey(groupID, sessionHash)}, expectedAccountID, nextAccountID, ttl.Milliseconds()).Int64()
+	return result == 1, err
+}
+
 func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) error {
 	key := buildSessionKey(groupID, sessionHash)
 	return c.rdb.Expire(ctx, key, ttl).Err()
