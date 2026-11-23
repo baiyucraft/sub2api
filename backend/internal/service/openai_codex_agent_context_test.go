@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -103,7 +104,6 @@ func TestOpenAIGatewayService_ForwardsCodexAgentContextNatively(t *testing.T) {
 		native  bool
 	}{
 		{name: "oauth", account: newOpenAIOAuthNamespaceTestAccount, path: "/v1/responses", native: true},
-		{name: "api key", account: newOpenAIRejectedFieldTestAccount, path: "/v1/responses", native: true},
 		// The compact endpoint's schema has no input[].namespace.
 		{name: "oauth compact", account: newOpenAIOAuthNamespaceTestAccount, path: "/v1/responses/compact"},
 	} {
@@ -139,4 +139,165 @@ func TestOpenAIGatewayService_ForwardsCodexAgentContextNatively(t *testing.T) {
 			require.Equal(t, "open the second tab", gjson.GetBytes(forwarded, `input.#(role=="user")#.content.0.text|1`).String())
 		})
 	}
+}
+
+const codexAgentContextAsTextRequest = `{"model":"gpt-5.4","stream":false,"instructions":"test","input":[
+	{"type":"message","role":"user","content":[{"type":"input_text","text":"before"}]},
+	{"type":"compaction","id":"cmp_history","encrypted_content":"opaque-history"},
+	{"type":"function_call_output","id":"fco_goal","namespace":"agent","name":"goal_objective","output":"Finish the review"},
+	{"type":"function_call","name":"lookup","call_id":"call_1","arguments":"{}"},
+	{"type":"function_call_output","call_id":"call_1","output":"done"},
+	{"type":"function_call_output","id":"fco_terminal","namespace":"agent","name":"terminal_info","call_id":"","output":"terminal context"},
+	{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+]}`
+
+const codexAgentContextRequiresCallID = `{"error":{"type":"invalid_request_error","message":"function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2"}}`
+
+type codexAgentContextStrictUpstream struct{ httpUpstreamRecorder }
+
+func (u *codexAgentContextStrictUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	_, err := u.httpUpstreamRecorder.Do(req, proxyURL, accountID, accountConcurrency)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range gjson.GetBytes(u.lastBody, "input").Array() {
+		if item.Get("type").String() == "function_call_output" && item.Get("call_id").String() == "" {
+			return newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, codexAgentContextRequiresCallID), nil
+		}
+	}
+	if gjson.GetBytes(u.lastBody, "stream").Bool() {
+		resp := newOpenAIRejectedFieldTestResponse(http.StatusOK, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+		resp.Header.Set("Content-Type", "text/event-stream")
+		return resp, nil
+	}
+	return newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse), nil
+}
+
+func TestOpenAIGatewayService_ForwardsAPIKeyCodexAgentContextAsText(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		path        string
+		passthrough bool
+	}{
+		{name: "ordinary", path: "/v1/responses"},
+		{name: "passthrough", path: "/responses", passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(codexAgentContextAsTextRequest)
+			upstream := &codexAgentContextStrictUpstream{}
+			svc := newOpenAIRejectedFieldTestService(&upstream.httpUpstreamRecorder)
+			svc.httpUpstream = upstream
+			account := newOpenAIRejectedFieldTestAccount()
+			account.Extra["openai_passthrough"] = tc.passthrough
+			c := newOpenAIRejectedFieldTestContext(body)
+			c.Request.URL.Path = tc.path
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.Len(t, upstream.bodies, 1)
+			input := gjson.GetBytes(upstream.lastBody, "input").Array()
+			original := gjson.GetBytes(body, "input").Array()
+			require.Len(t, input, 7)
+			for _, index := range []int{0, 1, 3, 4, 6} {
+				require.JSONEq(t, original[index].Raw, input[index].Raw)
+			}
+			require.JSONEq(t, `{"type":"message","role":"user","content":[
+				{"type":"input_text","text":"<external_goal_objective>Finish the review</external_goal_objective>"}
+			]}`, input[2].Raw)
+			require.JSONEq(t, `{"type":"message","role":"user","content":[
+				{"type":"input_text","text":"<external_terminal_info>terminal context</external_terminal_info>"}
+			]}`, input[5].Raw)
+		})
+	}
+}
+
+func TestOpenAIGatewayService_ForwardsAPIKeyCompactContextNatively(t *testing.T) {
+	body := []byte(codexAgentContextAsTextRequest)
+	upstream := &httpUpstreamRecorder{resp: newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse)}
+	c := newOpenAIRejectedFieldTestContext(body)
+	c.Request.URL.Path = "/v1/responses/compact"
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+
+	_, err := newOpenAIRejectedFieldTestService(upstream).Forward(context.Background(), c, newOpenAIRejectedFieldTestAccount(), body)
+	require.NoError(t, err)
+	require.Len(t, upstream.bodies, 1)
+	item := gjson.GetBytes(upstream.lastBody, `input.#(name=="goal_objective")`)
+	require.Equal(t, "function_call_output", item.Get("type").String())
+	require.Equal(t, "Finish the review", item.Get("output").String())
+	require.NotContains(t, string(upstream.lastBody), "<external_goal_objective>")
+}
+
+func TestOpenAIGatewayService_ForwardsAPIKeyWebSocketContextNatively(t *testing.T) {
+	body := []byte(codexAgentContextAsTextRequest)
+	c := newOpenAIRejectedFieldTestContext(body)
+	SetOpenAIClientTransport(c, OpenAIClientTransportWS)
+	upstream := &httpUpstreamRecorder{}
+	svc := newOpenAIRejectedFieldTestService(upstream)
+	svc.cfg.Gateway.OpenAIWS.Enabled = true
+	svc.cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+	svc.cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	svc.cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+	svc.openaiWSResolver = NewOpenAIWSProtocolResolver(svc.cfg)
+	svc.openaiWSPool = newOpenAIWSConnPool(svc.cfg)
+	t.Cleanup(svc.openaiWSPool.Close)
+	conn := &openAIWSCaptureConn{events: [][]byte{
+		[]byte(`{"type":"response.completed","response":{"id":"resp_1","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}`),
+	}}
+	svc.openaiWSPool.setClientDialerForTest(&openAIWSCaptureDialer{conn: conn})
+	account := newOpenAIRejectedFieldTestAccount()
+	account.Extra["responses_websockets_v2_enabled"] = true
+
+	_, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.Empty(t, upstream.requests)
+	require.NotNil(t, conn.lastWrite)
+	item := gjson.Get(requestToJSONString(conn.lastWrite), `input.#(name=="goal_objective")`)
+	require.Equal(t, "function_call_output", item.Get("type").String())
+	require.Equal(t, "agent", item.Get("namespace").String())
+	require.False(t, item.Get("call_id").Exists())
+}
+
+func TestProxyOpenAIWSHTTPBridgeTurn_ForwardsAPIKeyCodexAgentContextAsText(t *testing.T) {
+	payload := []byte(codexAgentContextAsTextRequest)
+	c := newOpenAIRejectedFieldTestContext(payload)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	SetOpenAIClientTransport(c, OpenAIClientTransportWS)
+	upstream := &codexAgentContextStrictUpstream{}
+	svc := newOpenAIRejectedFieldTestService(&upstream.httpUpstreamRecorder)
+	svc.httpUpstream = upstream
+
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+		context.Background(), c, newOpenAIRejectedFieldTestAccount(), "test-token", payload, len(payload),
+		"gpt-5.4", "", "", "", "", 1, func([]byte) error { return nil },
+	)
+	require.NoError(t, err)
+	require.Equal(t, "resp_1", result.RequestID)
+	require.Len(t, upstream.bodies, 1)
+	require.Equal(t, http.MethodPost, upstream.lastReq.Method)
+	require.Equal(t, "<external_goal_objective>Finish the review</external_goal_objective>", gjson.GetBytes(upstream.lastBody, "input.2.content.0.text").String())
+}
+
+func TestOpenAIGatewayService_CodexAgentContextAsTextIgnoresMalformedItems(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","stream":false,"input":[
+		{"type":"function_call_output","namespace":"agent","name":"invalid-name","output":"context"},
+		{"type":"function_call_output","namespace":"agent","name":"browser_tabs","call_id":null,"output":"context"},
+		{"type":"function_call_output","namespace":"agent","name":"terminal_info","output":"context"}
+	]}`)
+	upstream := &httpUpstreamRecorder{resp: newOpenAIRejectedFieldTestResponse(http.StatusOK, namespaceForwardOKResponse)}
+	account := newOpenAIRejectedFieldTestAccount()
+	c := newOpenAIRejectedFieldTestContext(body)
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+
+	_, err := newOpenAIRejectedFieldTestService(upstream).Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.bodies, 1)
+	input := gjson.GetBytes(upstream.lastBody, "input").Array()
+	require.Len(t, input, 3)
+	require.Equal(t, "function_call_output", input[0].Get("type").String())
+	require.Equal(t, "invalid-name", input[0].Get("name").String())
+	require.Equal(t, "function_call_output", input[1].Get("type").String())
+	require.Equal(t, "null", input[1].Get("call_id").Raw)
+	require.Equal(t, "message", input[2].Get("type").String())
+	require.Equal(t, "<external_terminal_info>context</external_terminal_info>", input[2].Get("content.0.text").String())
 }

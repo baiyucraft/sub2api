@@ -131,6 +131,54 @@ func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body m
 	}
 }
 
+// normalizeOpenAIAPIKeyCodexAgentContext uses Codex's external-text format
+// for standalone context sent to an API key account over HTTP Responses.
+func normalizeOpenAIAPIKeyCodexAgentContext(c *gin.Context, account *Account, body []byte) ([]byte, error) {
+	if account == nil || !account.IsOpenAIApiKey() || c == nil || c.Request == nil || c.Request.URL == nil ||
+		!strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+		return body, nil
+	}
+	root := parseRawJSONView(body)
+	input := root.Get("input")
+	if !input.IsArray() || !input.Get(`#(namespace=="agent")`).Exists() {
+		return body, nil
+	}
+	if !gjson.ValidBytes(body) || !utf8.Valid(body) || hasDuplicateJSONObjectKeys(root) {
+		return body, nil
+	}
+	items := make([]string, 0)
+	changed := false
+	var encodeErr error
+	input.ForEach(func(_, item gjson.Result) bool {
+		if !apicompat.IsCodexAgentContextOutput(item) {
+			items = append(items, item.Raw)
+			return true
+		}
+		encoded, err := marshalOpenAIUpstreamJSON(map[string]any{
+			"type": "message",
+			"role": "user",
+			"content": []apicompat.ResponsesContentPart{{
+				Type: "input_text",
+				Text: apicompat.CodexAgentContextText(item.Get("name").Str, item.Get("output").Str),
+			}},
+		})
+		if err != nil {
+			encodeErr = err
+			return false
+		}
+		items = append(items, string(encoded))
+		changed = true
+		return true
+	})
+	if encodeErr != nil {
+		return nil, fmt.Errorf("encode Codex standalone context: %w", encodeErr)
+	}
+	if !changed {
+		return body, nil
+	}
+	return replaceOpenAIRawInput(body, input, items), nil
+}
+
 // normalizeDeepSeekResponsesRequestBody 适配无状态 CN Responses 端点：
 // 强制 store=false 并清除 previous_response_id（DeepSeek / Kimi 官方
 // Responses 均不支持服务端状态存储，携带这些字段会被拒绝）。

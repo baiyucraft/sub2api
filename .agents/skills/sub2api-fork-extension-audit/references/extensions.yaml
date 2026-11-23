@@ -3523,10 +3523,33 @@
       "invariants": [
         "仅 function_call_output、agent 命名空间、合规名称、字符串 output 且 call_id 缺失或为空白字符串的独立上下文可跳过 HTTP/WS 工具配对校验。",
         "真实工具输出沿用原配对校验，独立上下文的 id 不得派生为 call_id。",
-        "OpenAI OAuth 或 API Key 的兼容 Responses 路径保留命名空间和正文，Compact 省略命名空间和 ID，Chat Completions 与 Anthropic 转换在原位置投影为带外部上下文标签的文本。",
+        "#9019 引入时，OpenAI OAuth 或 API Key 的兼容 Responses 路径保留命名空间和正文；后续 API Key HTTP 出站兼容见 openai-codex-agent-context-as-text。Compact 省略命名空间和 ID，Chat Completions 与 Anthropic 转换在原位置投影为带外部上下文标签的文本。",
         "Grok、DeepSeek、Kimi 的原生 Responses 适配和映射到官方 DeepSeek 主机的链路采用外部上下文文本，工具结果继续配对。",
         "HTTP automation/delegation 引导扫描允许同帧合法 agent 上下文，各自原有引导校验继续生效。",
         "后续上游合并按 #9019 固定提交复核协议覆盖及 fork 的混合上下文回归。"
+      ]
+    },
+    {
+      "id": "openai-codex-agent-context-as-text",
+      "title": "OpenAI API Key 的 Codex 上下文文本兼容",
+      "description": "为 OpenAI API Key 常规 HTTP Responses 出站自动转换 Codex 独立上下文，兼容拒绝原生条目的上游。",
+      "ownership": "fork",
+      "risk_level": "high",
+      "paths": [
+        "backend/internal/service/openai_gateway_forward.go",
+        "backend/internal/service/openai_gateway_passthrough.go",
+        "backend/internal/service/openai_gateway_request_body.go",
+        "backend/internal/service/openai_codex_agent_context_test.go"
+      ],
+      "symbols": ["normalizeOpenAIAPIKeyCodexAgentContext", "IsCodexAgentContextOutput", "CodexAgentContextText"],
+      "api_routes": ["/v1/responses"],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": ["backend/internal/service/openai_codex_agent_context_test.go"],
+      "invariants": [
+        "所有 OpenAI API Key 账号的常规 HTTP Responses 出站自动转换，覆盖标准转发、透传及 WebSocket 入站后经 HTTP 转发的请求。OAuth、原生 WebSocket 出站和 Compact 走各自的处理路径。",
+        "合法独立上下文按原顺序转为带 <external_{name}> 包装的 Responses 用户输入文本，保留原始正文。",
+        "真正的工具调用及输出继续按 call_id 配对，其余输入按现有路径处理。"
       ]
     },
     {
