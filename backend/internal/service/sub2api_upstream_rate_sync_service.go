@@ -163,21 +163,25 @@ func sub2APIJWTExpiresAt(token string) *time.Time {
 type sub2APIKeyListData struct {
 	Items    []sub2APIUpstreamKey `json:"items"`
 	Total    *int64               `json:"total"`
-	Page     int                  `json:"page"`
-	PageSize int                  `json:"page_size"`
-	Pages    int                  `json:"pages"`
+	Page     *int                 `json:"page"`
+	PageSize *int                 `json:"page_size"`
+	Pages    *int                 `json:"pages"`
 }
 
 type sub2APIUpstreamKey struct {
-	ID          int64  `json:"id"`
-	Key         string `json:"key"`
-	Name        string `json:"name"`
-	Status      string `json:"status"`
-	Description string `json:"description"`
-	Desc        string `json:"desc"`
-	Remark      string `json:"remark"`
-	GroupID     *int64 `json:"group_id"`
-	Group       *struct {
+	ID           int64      `json:"id"`
+	Key          string     `json:"key"`
+	KeyPrefix    string     `json:"key_prefix"`
+	KeyMasked    string     `json:"key_masked"`
+	KeyRotatedAt *time.Time `json:"key_rotated_at"`
+	Name         string     `json:"name"`
+	Status       string     `json:"status"`
+	Description  string     `json:"description"`
+	Desc         string     `json:"desc"`
+	Remark       string     `json:"remark"`
+	GroupID      *int64     `json:"group_id"`
+	GroupIDs     []int64    `json:"group_ids"`
+	Group        *struct {
 		ID             int64    `json:"id"`
 		Name           string   `json:"name"`
 		Platform       string   `json:"platform"`
@@ -612,6 +616,15 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 			continue
 		}
 		key := strings.TrimSpace(upstreamKey.Key)
+		var keyHash string
+		if isMaskedUpstreamKey(key) {
+			key = ""
+		}
+		if key != "" {
+			keyHash = HashUpstreamKey(key)
+		}
+		remotePrefix, remoteMasked := sub2APIRemoteKeyDisplay(upstreamKey)
+		kedayaMetadata := remotePrefix != "" || remoteMasked != "" || upstreamKey.KeyRotatedAt != nil || len(upstreamKey.GroupIDs) > 0
 		var sourceRate *float64
 		if rate, rateErr := resolveSub2APIKeyRate(upstreamKey, session.groupRates); rateErr == nil {
 			sourceRate = &rate
@@ -619,7 +632,7 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 		name := normalizeUpstreamDisplayName(upstreamKey.Name, 100)
 		groupID := effectiveSub2APIGroupID(upstreamKey)
 		groupName := ""
-		platform := PlatformOpenAI
+		platform := ""
 		var groupInfo *sub2APIGroupRateInfo
 		if groupID != nil && session.groupRates != nil {
 			if info, ok := session.groupRates[*groupID]; ok {
@@ -634,7 +647,7 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 			if groupName == "" {
 				groupName = normalizeUpstreamDisplayName(upstreamKey.Group.Name, 100)
 			}
-			if platform == PlatformOpenAI && strings.TrimSpace(upstreamKey.Group.Platform) != "" {
+			if (platform == "" || platform == PlatformOpenAI) && strings.TrimSpace(upstreamKey.Group.Platform) != "" {
 				platform = strings.TrimSpace(upstreamKey.Group.Platform)
 			}
 			if upstreamKey.Group.RateMultiplier != nil {
@@ -649,6 +662,9 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 					groupInfo.DefaultMultiplier = &defaultRate
 				}
 			}
+		}
+		if platform == "" && !kedayaMetadata {
+			platform = PlatformOpenAI
 		}
 		extra := map[string]any{}
 		description := strings.TrimSpace(upstreamKey.Description)
@@ -684,7 +700,7 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 		platformValue := strings.ToLower(strings.TrimSpace(platform))
 		var platformPtr *string
 		var detectedPlatformPtr *string
-		detectionStatus := UpstreamKeyPlatformDetectionDetected
+		detectionStatus := UpstreamKeyPlatformDetectionLegacy
 		platformEvidence := map[string]any{}
 		if platformValue != "" {
 			detectedPlatform := platformValue
@@ -700,6 +716,7 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 			} else {
 				platformPtr = &platformValue
 				detectedPlatformPtr = &detectedPlatform
+				detectionStatus = UpstreamKeyPlatformDetectionDetected
 			}
 		}
 		if len(platformEvidence) > 0 {
@@ -709,8 +726,12 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 			UpstreamConfigID:        cfg.ID,
 			Name:                    name,
 			Key:                     key,
-			KeyHash:                 HashUpstreamKey(key),
+			KeyHash:                 keyHash,
 			RemoteKeyID:             &upstreamKey.ID,
+			RemoteKeyPrefix:         remotePrefix,
+			RemoteKeyMasked:         remoteMasked,
+			RemoteKeyRotatedAt:      upstreamKey.KeyRotatedAt,
+			RemoteGroupIDs:          upstreamKey.GroupIDs,
 			UpstreamGroupID:         groupID,
 			UpstreamGroupName:       groupName,
 			Platform:                platformPtr,
@@ -756,18 +777,14 @@ type sub2APIBillingResponse struct {
 // fetchSub2APIKeyBillingRates probes the forwarding endpoint with each Key. It
 // reads only the resolved base multiplier; peak fields do not participate in
 // the fork's normalized actual multiplier.
-func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context.Context, target sub2APISyncTarget, keys []UpstreamKey) (map[int64]float64, []string) {
+func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context.Context, target sub2APISyncTarget, keys []UpstreamKey) (map[int64]float64, []string, int) {
 	rates := make(map[int64]float64)
 	if len(keys) == 0 {
-		return rates, nil
+		return rates, nil, 0
 	}
 	client, err := sub2APIHTTPClient(target.proxyURL)
 	if err != nil {
-		return rates, []string{"billing probe client unavailable; retained group rates"}
-	}
-	endpoint, err := buildSub2APIURL(target.billingRootURL, sub2APIBillingPath)
-	if err != nil {
-		return rates, []string{"billing probe endpoint invalid; retained group rates"}
+		return rates, []string{"billing probe client unavailable; retained group rates"}, 0
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, sub2APIBillingStageTimeout)
 	defer cancel()
@@ -777,6 +794,7 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context
 		rate        float64
 		ok          bool
 		unsupported bool
+		status      int
 		warning     string
 	}
 	sem := make(chan struct{}, sub2APIBillingConcurrency)
@@ -785,10 +803,20 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context
 	for i := range keys {
 		upstreamKey := keys[i]
 		key := strings.TrimSpace(upstreamKey.Key)
-		if upstreamKey.RemoteKeyID == nil || *upstreamKey.RemoteKeyID <= 0 || key == "" || isMaskedUpstreamKey(key) {
+		if upstreamKey.RemoteKeyID == nil || *upstreamKey.RemoteKeyID <= 0 || key == "" || isMaskedUpstreamKey(key) ||
+			upstreamKey.CredentialStatus == UpstreamKeyCredentialStatusRotationRequired {
 			continue
 		}
 		remoteKeyID := *upstreamKey.RemoteKeyID
+		rootURL := target.billingRootURL
+		if upstreamKey.BaseURL != nil && strings.TrimSpace(*upstreamKey.BaseURL) != "" {
+			rootURL = *upstreamKey.BaseURL
+		}
+		endpoint, endpointErr := buildSub2APIURL(rootURL, sub2APIBillingPath)
+		if endpointErr != nil {
+			results <- probeResult{keyID: remoteKeyID, warning: "billing probe endpoint invalid; retained group rate"}
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -814,7 +842,7 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context
 				return
 			}
 			if status < 200 || status >= 300 {
-				results <- probeResult{keyID: remoteKeyID, warning: fmt.Sprintf("billing probe returned status %d; retained group rate", status)}
+				results <- probeResult{keyID: remoteKeyID, status: status, warning: fmt.Sprintf("billing probe returned status %d; retained group rate", status)}
 				return
 			}
 			if payload.ResolvedRateMultiplier == nil {
@@ -833,14 +861,18 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context
 	close(results)
 
 	warnings := make([]string, 0)
+	unauthorizedCount := 0
 	for result := range results {
+		if result.status == http.StatusUnauthorized {
+			unauthorizedCount++
+		}
 		if result.ok {
 			rates[result.keyID] = result.rate
 		} else if !result.unsupported && result.warning != "" {
 			warnings = append(warnings, fmt.Sprintf("key %d: %s", result.keyID, result.warning))
 		}
 	}
-	return rates, warnings
+	return rates, warnings, unauthorizedCount
 }
 
 func sanitizeStandaloneSub2APIError(err error, credentials map[string]any) string {
@@ -1011,6 +1043,7 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeysFromPath(ctx context.Co
 	out := make([]sub2APIUpstreamKey, 0)
 	seenIDs := make(map[int64]struct{})
 	var expectedTotal int64 = -1
+	var expectedPages, expectedPageSize int
 	for page := 1; page <= sub2APIMaxKeyListPages; page++ {
 		endpoint, err := buildSub2APIURL(rootURL, path)
 		if err != nil {
@@ -1025,9 +1058,16 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeysFromPath(ctx context.Co
 		q.Set("page_size", fmt.Sprintf("%d", sub2APIKeysPageSize))
 		u.RawQuery = q.Encode()
 
-		var payload sub2APIEnvelope[sub2APIKeyListData]
+		var payload struct {
+			Code   *int               `json:"code"`
+			Reason string             `json:"reason"`
+			Data   sub2APIKeyListData `json:"data"`
+		}
 		status, err := s.doJSON(ctx, client, http.MethodGet, u.String(), token, nil, &payload)
 		if err != nil {
+			if status >= 200 && status < 300 {
+				return nil, fmt.Errorf("api key list response has an invalid JSON shape")
+			}
 			return nil, fmt.Errorf("list api keys failed: %w", err)
 		}
 		if status == http.StatusNotFound {
@@ -1044,14 +1084,58 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeysFromPath(ctx context.Co
 			}
 			return nil, fmt.Errorf("list api keys returned status %d", status)
 		}
-		if payload.Code != 0 {
-			return nil, fmt.Errorf("list api keys failed: code %d%s", payload.Code, safeEnvelopeReason(payload.Reason))
+		if payload.Code == nil {
+			return nil, fmt.Errorf("api key list response omitted code")
 		}
-		if payload.Data.Total != nil && *payload.Data.Total >= 0 {
+		if *payload.Code != 0 {
+			return nil, fmt.Errorf("list api keys failed: code %d%s", *payload.Code, safeEnvelopeReason(payload.Reason))
+		}
+		if payload.Data.Items == nil {
+			return nil, fmt.Errorf("api key list response omitted items array")
+		}
+		if payload.Data.Total == nil && payload.Data.Pages == nil {
+			return nil, fmt.Errorf("api key list response omitted total and page count")
+		}
+		if payload.Data.Total != nil {
+			if *payload.Data.Total < 0 {
+				return nil, fmt.Errorf("api key list returned invalid total")
+			}
 			if expectedTotal >= 0 && *payload.Data.Total != expectedTotal {
 				return nil, fmt.Errorf("api key list total changed across pages")
 			}
 			expectedTotal = *payload.Data.Total
+		}
+		if payload.Data.Page != nil && *payload.Data.Page != page {
+			return nil, fmt.Errorf("api key list returned wrong page")
+		}
+		if payload.Data.Pages != nil {
+			pages := *payload.Data.Pages
+			if pages < page {
+				return nil, fmt.Errorf("api key list returned invalid page count")
+			}
+			if expectedPages > 0 && pages != expectedPages {
+				return nil, fmt.Errorf("api key list page count changed across pages")
+			}
+			expectedPages = pages
+		}
+		if payload.Data.PageSize != nil {
+			pageSize := *payload.Data.PageSize
+			if pageSize <= 0 || len(payload.Data.Items) > pageSize {
+				return nil, fmt.Errorf("api key list returned invalid page size")
+			}
+			if expectedPageSize > 0 && pageSize != expectedPageSize {
+				return nil, fmt.Errorf("api key list page size changed across pages")
+			}
+			expectedPageSize = pageSize
+		}
+		if expectedTotal >= 0 && expectedPages > 0 && expectedPageSize > 0 {
+			pagesFromTotal := int64(1)
+			if expectedTotal > 0 {
+				pagesFromTotal += (expectedTotal - 1) / int64(expectedPageSize)
+			}
+			if int64(expectedPages) != pagesFromTotal {
+				return nil, fmt.Errorf("api key list total conflicts with page count")
+			}
 		}
 		newIDs := 0
 		for _, item := range payload.Data.Items {
@@ -1068,28 +1152,32 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeysFromPath(ctx context.Co
 		if len(payload.Data.Items) > 0 && newIDs == 0 {
 			return nil, fmt.Errorf("api key list pagination made no progress")
 		}
+		if newIDs != len(payload.Data.Items) {
+			return nil, fmt.Errorf("api key list repeats a key id")
+		}
 		if expectedTotal >= 0 && int64(len(out)) >= expectedTotal {
 			if int64(len(out)) != expectedTotal {
 				return nil, fmt.Errorf("api key list unique count exceeds total")
 			}
+			if expectedPages > page {
+				return nil, fmt.Errorf("api key list total conflicts with page count")
+			}
 			return out, nil
 		}
-
-		pages := payload.Data.Pages
-		if pages > 0 {
-			if page >= pages {
-				if expectedTotal >= 0 && int64(len(out)) != expectedTotal {
-					return nil, fmt.Errorf("api key list incomplete: got %d of %d", len(out), expectedTotal)
-				}
-				return out, nil
-			}
-			continue
-		}
-		if len(payload.Data.Items) < sub2APIKeysPageSize {
-			if expectedTotal >= 0 && int64(len(out)) != expectedTotal {
+		if expectedPages == page {
+			if expectedTotal >= 0 {
 				return nil, fmt.Errorf("api key list incomplete: got %d of %d", len(out), expectedTotal)
 			}
+			if len(payload.Data.Items) == 0 && page > 1 {
+				return nil, fmt.Errorf("api key list returned an empty last page")
+			}
 			return out, nil
+		}
+		if len(payload.Data.Items) == 0 {
+			return nil, fmt.Errorf("api key list contains an empty page before the end")
+		}
+		if expectedPageSize > 0 && len(payload.Data.Items) < expectedPageSize {
+			return nil, fmt.Errorf("api key list contains a short page before the end")
 		}
 	}
 	return nil, fmt.Errorf("api key list exceeded max pages")
@@ -1678,13 +1766,46 @@ func resolveSub2APIEffectiveRate(apiKey string, session *sub2APIUserLoginSession
 }
 
 func effectiveSub2APIGroupID(key sub2APIUpstreamKey) *int64 {
-	if key.GroupID != nil {
+	if key.GroupID != nil && *key.GroupID > 0 {
 		return key.GroupID
 	}
 	if key.Group != nil && key.Group.ID > 0 {
 		return &key.Group.ID
 	}
+	if len(key.GroupIDs) > 0 && key.GroupIDs[0] > 0 {
+		return &key.GroupIDs[0]
+	}
 	return nil
+}
+
+func sub2APIRemoteKeyDisplay(key sub2APIUpstreamKey) (prefix, masked string) {
+	// Kedaya exposes an eight-byte prefix and a four-character mask. Legacy
+	// masked rows may also carry a four-byte suffix.
+	const prefixLength, suffixLength = 8, 4
+	prefix = strings.TrimSpace(key.KeyPrefix)
+	if len(prefix) != prefixLength || !sub2APIKeyDisplayFragment(prefix) {
+		prefix = ""
+	}
+	left, right, ok := strings.Cut(strings.TrimSpace(key.KeyMasked), "****")
+	if !ok || len(left) != prefixLength || !sub2APIKeyDisplayFragment(left) || (len(right) != 0 && len(right) != suffixLength) || !sub2APIKeyDisplayFragment(right) {
+		return prefix, ""
+	}
+	if prefix == "" {
+		prefix = left
+	}
+	if prefix == left {
+		masked = left + "****" + right
+	}
+	return prefix, masked
+}
+
+func sub2APIKeyDisplayFragment(value string) bool {
+	for _, char := range value {
+		if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') && (char < '0' || char > '9') && char != '-' && char != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Sub2APIUpstreamRateSyncService) recordSyncError(ctx context.Context, account *Account, err error) error {

@@ -76,6 +76,55 @@ func TestSanitizeUpstreamKeyHidesLCodexImageCapabilitySnapshot(t *testing.T) {
 	require.NotContains(t, string(encoded), service.LCodexImageCapabilitySnapshotExtraKey)
 }
 
+func TestSanitizeUpstreamKeyCredentialObservation(t *testing.T) {
+	const completeKey = "sk-12345-long-private-credential"
+	key := &service.UpstreamKey{
+		Key:              completeKey,
+		RemoteKeyMasked:  "sk-12345****",
+		CredentialStatus: "bound",
+		Extra: map[string]any{
+			"sub2api_credential_observation": map[string]any{"secret": completeKey},
+			"sub2api_pending_credentials":    []string{completeKey},
+		},
+	}
+	got := sanitizeUpstreamKey(key)
+	require.Equal(t, "bound", got["credential_status"])
+	require.Equal(t, "sk-12345****", got["key_masked"])
+	require.Empty(t, got["extra"])
+	encoded, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), completeKey)
+
+	key.RemoteKeyMasked = completeKey
+	require.NotContains(t, sanitizeUpstreamKey(key), "key_masked")
+}
+
+func TestUpstreamSyncRunDTORecoversCredentialAndModelCounts(t *testing.T) {
+	result := upstreamSyncRunDTO(service.UpstreamSyncRun{
+		ID: 42,
+		Results: []service.UpstreamSyncRecord{
+			{
+				Provider: service.UpstreamProviderSub2API,
+				Warnings: []string{
+					"sub2api credentials missing: 2",
+					"sub2api credentials rotated: 3",
+					"sub2api billing authentication failures: 17",
+					"sub2api model sync failures: 16",
+				},
+			},
+			{Provider: service.UpstreamProviderNewAPI, Warnings: []string{"sub2api credentials missing: 3"}},
+		},
+	})
+	encoded, err := json.Marshal(result)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"id":42`)
+	require.Contains(t, string(encoded), `"credential_missing_count":2`)
+	require.Contains(t, string(encoded), `"credential_rotated_count":3`)
+	require.Contains(t, string(encoded), `"billing_auth_failed_count":17`)
+	require.Contains(t, string(encoded), `"model_sync_failed":16`)
+	require.NotContains(t, string(encoded), `"credential_missing_count":3`)
+}
+
 func TestUpstreamCredentialsStatusLCodexDoesNotExposeSecrets(t *testing.T) {
 	got := upstreamCredentialsStatus(map[string]any{
 		service.AccountCredentialLCodexLoginIdentifier: "user@example.com",

@@ -147,6 +147,11 @@ type UpstreamKey struct {
 	Key                     string
 	KeyHash                 string
 	RemoteKeyID             *int64
+	RemoteKeyPrefix         string     `json:"-"`
+	RemoteKeyMasked         string     `json:"-"`
+	RemoteKeyRotatedAt      *time.Time `json:"-"`
+	RemoteGroupIDs          []int64    `json:"-"`
+	CredentialStatus        string     `json:"-"`
 	UpstreamGroupID         *int64
 	UpstreamGroupName       string
 	BaseURL                 *string
@@ -317,6 +322,9 @@ type UpstreamConfigSyncResult struct {
 	KeyCount                int      `json:"key_count"`
 	FallbackKeyCount        int      `json:"fallback_key_count,omitempty"`
 	UnresolvedKeyCount      int      `json:"unresolved_key_count,omitempty"`
+	CredentialMissingCount  int      `json:"credential_missing_count,omitempty"`
+	CredentialRotatedCount  int      `json:"credential_rotated_count,omitempty"`
+	BillingAuthFailedCount  int      `json:"billing_auth_failed_count,omitempty"`
 	UpdatedAccountCount     int      `json:"updated_account_count"`
 	MissingKeyCount         int      `json:"missing_key_count,omitempty"`
 	StaleKeyCount           int      `json:"stale_key_count,omitempty"`
@@ -400,15 +408,18 @@ type upstreamAccountNameBackfillRepository interface {
 }
 
 type upstreamProviderSnapshot struct {
-	Keys               []UpstreamKey
-	KeysComplete       bool
-	RefreshedTokens    *sub2APIRefreshData
-	ExtraUpdates       map[string]any
-	Partial            bool
-	Warnings           []string
-	FallbackKeyCount   int
-	UnresolvedKeyCount int
-	DiscoveredAPIURL   *string
+	Keys                   []UpstreamKey
+	KeysComplete           bool
+	RefreshedTokens        *sub2APIRefreshData
+	ExtraUpdates           map[string]any
+	Partial                bool
+	Warnings               []string
+	FallbackKeyCount       int
+	UnresolvedKeyCount     int
+	CredentialMissingCount int
+	CredentialRotatedCount int
+	BillingAuthFailedCount int
+	DiscoveredAPIURL       *string
 }
 
 type upstreamProviderAdapter interface {
@@ -883,6 +894,7 @@ func (s *UpstreamConfigService) Create(ctx context.Context, config *UpstreamConf
 			config.SchedulingEnabled = &enabled
 		}
 		pruneUpstreamProviderCredentials(config.Credentials, config.Provider, config.AuthMode)
+		delete(config.Extra, Sub2APIPendingCredentialsExtraKey)
 		if err := applyUpstreamSchedulerConcurrencyOverride(config); err != nil {
 			return nil, err
 		}
@@ -1143,7 +1155,7 @@ func (s *UpstreamConfigService) ListKeys(ctx context.Context, upstreamConfigID i
 		return nil, err
 	}
 	hydrateUpstreamKeysImagePricing(keys, config)
-	return keys, nil
+	return listUpstreamKeyCredentials(config, keys), nil
 }
 
 func (s *UpstreamConfigService) GetKeyByID(ctx context.Context, keyID int64) (*UpstreamKey, error) {
@@ -2466,6 +2478,9 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 	result.Warnings = append(result.Warnings, snapshot.Warnings...)
 	result.FallbackKeyCount = snapshot.FallbackKeyCount
 	result.UnresolvedKeyCount = snapshot.UnresolvedKeyCount
+	result.CredentialMissingCount = snapshot.CredentialMissingCount
+	result.CredentialRotatedCount = snapshot.CredentialRotatedCount
+	result.BillingAuthFailedCount = snapshot.BillingAuthFailedCount
 	for i := range keys {
 		if keys[i].SourceRateMultiplier != nil {
 			actualRate, rateErr := NormalizeUpstreamActualRate(*keys[i].SourceRateMultiplier, cfg.RechargeRate)
@@ -2520,6 +2535,9 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 		if modelStats.Failed > 0 {
 			result.Status = UpstreamSyncStatusPartial
 			result.Warnings = append(result.Warnings, "some upstream account model lists could not be refreshed")
+			if cfg.Provider == UpstreamProviderSub2API {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("sub2api model sync failures: %d", modelStats.Failed))
+			}
 		}
 		return localKeys, result, nil
 	}
@@ -2572,6 +2590,9 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 	if modelStats.Failed > 0 {
 		result.Status = UpstreamSyncStatusPartial
 		result.Warnings = append(result.Warnings, "some upstream account model lists could not be refreshed")
+		if cfg.Provider == UpstreamProviderSub2API {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("sub2api model sync failures: %d", modelStats.Failed))
+		}
 	}
 	return localKeys, result, nil
 }
@@ -2724,7 +2745,11 @@ func applySub2APIBillingRates(ctx context.Context, cfg *UpstreamConfig, proxyURL
 		return
 	}
 	billingTarget := sub2APISyncTarget{billingRootURL: cfg.EffectiveAPIURL(), proxyURL: proxyURL}
-	billingRates, billingWarnings := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(ctx, billingTarget, snapshot.Keys)
+	billingRates, billingWarnings, unauthorized := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(ctx, billingTarget, snapshot.Keys)
+	snapshot.BillingAuthFailedCount = unauthorized
+	if unauthorized > 0 {
+		snapshot.Warnings = append(snapshot.Warnings, fmt.Sprintf("sub2api billing authentication failures: %d", unauthorized))
+	}
 	for i := range snapshot.Keys {
 		if snapshot.Keys[i].RemoteKeyID == nil {
 			continue
@@ -2844,12 +2869,18 @@ func (s *UpstreamConfigService) preserveOrDropNewAPIMissingRates(ctx context.Con
 }
 
 func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, cfg *UpstreamConfig, snapshot *upstreamProviderSnapshot) {
-	if s == nil || cfg == nil || snapshot == nil || len(snapshot.Keys) == 0 {
+	if s == nil || cfg == nil || snapshot == nil {
+		return
+	}
+	if len(snapshot.Keys) == 0 {
+		if cfg.Provider == UpstreamProviderSub2API {
+			resolveSub2APICredentials(cfg, snapshot, nil)
+		}
 		return
 	}
 	remoteKeyIDs := make([]int64, 0, len(snapshot.Keys))
 	for _, key := range snapshot.Keys {
-		if (strings.TrimSpace(key.Key) == "" || isMaskedUpstreamKey(key.Key)) && key.RemoteKeyID != nil {
+		if key.RemoteKeyID != nil && (cfg.Provider == UpstreamProviderSub2API || strings.TrimSpace(key.Key) == "" || isMaskedUpstreamKey(key.Key)) {
 			remoteKeyIDs = append(remoteKeyIDs, *key.RemoteKeyID)
 		}
 	}
@@ -2866,6 +2897,10 @@ func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, c
 		snapshot.Partial = true
 		snapshot.KeysComplete = false
 		snapshot.Warnings = append(snapshot.Warnings, "failed to load local keys for masked-key fallback")
+		return
+	}
+	if cfg.Provider == UpstreamProviderSub2API {
+		resolveSub2APICredentials(cfg, snapshot, existing)
 		return
 	}
 	byRemoteID := make(map[int64]UpstreamKey, len(existing))

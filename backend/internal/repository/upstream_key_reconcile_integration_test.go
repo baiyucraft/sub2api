@@ -332,6 +332,12 @@ func TestApplySyncSnapshotDoesNotCountMissingKeysForIncompleteSnapshot(t *testin
 }
 
 func TestApplySyncSnapshotArchivesSyncManagedAccountAndRestoresSameIdentity(t *testing.T) {
+	t.Run("still bound", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, false) })
+	t.Run("requires binding", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, true) })
+}
+
+func testRestoreSyncManagedAccountIdentity(t *testing.T, rotated bool) {
+	t.Helper()
 	ctx := context.Background()
 	client := testEntClient(t)
 	repo := &upstreamConfigRepository{client: client}
@@ -442,11 +448,32 @@ func TestApplySyncSnapshotArchivesSyncManagedAccountAndRestoresSameIdentity(t *t
 
 	restoreAt := now.Add(40 * time.Minute)
 	incoming[0].LastSeenAt = &restoreAt
-	restoredKeys, reconciled, _, err := repo.ApplySyncSnapshot(ctx, config.ID, 0, incoming, nil, restoreAt, true)
+	if rotated {
+		incoming[0].Extra = map[string]any{service.Sub2APICredentialObservationExtraKey: map[string]any{
+			"status": service.UpstreamKeyCredentialStatusRotationRequired,
+		}}
+	}
+	restoredKeys, reconciled, _, err := repo.ApplySyncSnapshot(ctx, config.ID, 0, incoming, nil, restoreAt, !rotated)
 	require.NoError(t, err)
 	require.Len(t, restoredKeys, 1)
 	require.Equal(t, keyID, restoredKeys[0].ID)
-	require.Equal(t, 1, reconciled.RestoredAccountCount)
+	if rotated {
+		require.Zero(t, reconciled.RestoredAccountCount)
+		_, err := client.Account.Get(ctx, account.ID)
+		require.True(t, dbent.IsNotFound(err))
+		credentialConfig, err := repo.GetByID(ctx, config.ID)
+		require.NoError(t, err)
+		rebound := restoredKeys[0]
+		rebound.Key = "sk-lifecycle-rebound"
+		rebound.KeyHash = service.HashUpstreamKey(rebound.Key)
+		rebound.Extra[service.Sub2APICredentialObservationExtraKey] = map[string]any{
+			"status": service.UpstreamKeyCredentialStatusBound,
+		}
+		require.NoError(t, repo.BindSub2APIKeyCredential(ctx, credentialConfig, &rebound, nil))
+		require.Equal(t, keyID, rebound.ID)
+	} else {
+		require.Equal(t, 1, reconciled.RestoredAccountCount)
+	}
 	restoredAccount, err := client.Account.Get(ctx, account.ID)
 	require.NoError(t, err)
 	require.Nil(t, restoredAccount.DeletedAt)

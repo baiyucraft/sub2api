@@ -189,6 +189,40 @@ func TestOllamaCloudUsageSessionRouteOmitsAuditBody(t *testing.T) {
 	require.NotContains(t, logs[0].RequestBody, "audit-canary")
 }
 
+func TestUpstreamKeyCredentialAuditOmitsSecretAndKeepsIDs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repository := &auditCaptureRepository{}
+	auditService := service.NewAuditLogService(repository, nil)
+	auditService.Start()
+
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
+	router.PUT("/api/v1/admin/upstream-configs/:id/keys/credential", func(c *gin.Context) {
+		var body struct {
+			RemoteKeyID int64 `json:"remote_key_id"`
+		}
+		require.NoError(t, c.ShouldBindJSON(&body))
+		SetAuditExtra(c, map[string]any{"upstream_config_id": int64(7), "upstream_remote_key_id": body.RemoteKeyID})
+		c.Status(http.StatusOK)
+	})
+	request := httptest.NewRequest(http.MethodPut, "/api/v1/admin/upstream-configs/7/keys/credential",
+		bytes.NewBufferString(`{"remote_key_id":18,"key":"audit-canary-upstream-secret"}`))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	auditService.Stop()
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	repository.mu.Lock()
+	logs := append([]*service.AuditLog(nil), repository.logs...)
+	repository.mu.Unlock()
+	require.Len(t, logs, 1)
+	require.Equal(t, "admin.upstream_configs.key_credential.bind", logs[0].Action)
+	require.Equal(t, "<credential-bearing body omitted>", logs[0].RequestBody)
+	require.EqualValues(t, 7, logs[0].Extra["upstream_config_id"])
+	require.EqualValues(t, 18, logs[0].Extra["upstream_remote_key_id"])
+}
+
 // MCP OAuth 是机器凭证：只读工具同样可以批量读取邮箱等数据，必须全部入审计并带上 grant。
 func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
 	gin.SetMode(gin.TestMode)

@@ -50,7 +50,7 @@ func RegisterAdminRoutes(
 		registerAccountRoutes(admin, h, stepUpAuth)
 
 		// 上游配置
-		registerUpstreamConfigRoutes(admin, h)
+		registerUpstreamConfigRoutes(admin, h, stepUpAuth)
 
 		// 上游管理（账号 scope + 健康/TTFT facade）
 		registerUpstreamManagementRoutes(admin, h)
@@ -496,7 +496,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 	}
 }
 
-func registerUpstreamConfigRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+func registerUpstreamConfigRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
 	admin.GET("/upstream-dashboard", h.Admin.UpstreamConfig.Dashboard)
 	admin.GET("/upstream-dashboard/:id", h.Admin.UpstreamConfig.DashboardDetail)
 	admin.GET("/upstream-settings", h.Admin.UpstreamConfig.GetSettings)
@@ -523,6 +523,7 @@ func registerUpstreamConfigRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		upstreams.POST("/:id/sync-keys", h.Admin.UpstreamConfig.SyncKeys)
 		upstreams.GET("/:id/balance-history", h.Admin.UpstreamConfig.ListBalanceHistory)
 		upstreams.GET("/:id/keys", h.Admin.UpstreamConfig.ListKeys)
+		upstreams.PUT("/:id/keys/credential", gin.HandlerFunc(stepUpAuth), middleware.RequestBodyLimit(4<<10), h.Admin.UpstreamConfig.BindKeyCredential)
 		upstreams.GET("/:id/keys/rate-trend-keys", h.Admin.UpstreamConfig.KeyRateTrendKeys)
 		upstreams.GET("/:id/keys/:keyID/rate-trend", h.Admin.UpstreamConfig.KeyRateTrend)
 		upstreams.PUT("/:id/keys/:keyID/platform", h.Admin.UpstreamConfig.UpdateKeyPlatform)

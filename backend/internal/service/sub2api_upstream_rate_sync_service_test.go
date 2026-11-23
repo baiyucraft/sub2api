@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -533,10 +534,96 @@ func TestFetchSub2APIKeysRejectsIncompleteAndRepeatingPages(t *testing.T) {
 		},
 		{
 			name: "repeating page makes no progress",
-			payload: func(string) string {
-				return `{"code":0,"data":{"items":[{"id":1,"key":"sk-one"}],"total":2,"page":1,"page_size":100,"pages":2}}`
+			payload: func(page string) string {
+				return fmt.Sprintf(`{"code":0,"data":{"items":[{"id":1,"key":"sk-one"}],"total":2,"page":%s,"page_size":1,"pages":2}}`, page)
 			},
 			wantErr: "no progress",
+		},
+		{
+			name: "success code missing",
+			payload: func(string) string {
+				return `{"data":{"items":[],"total":0}}`
+			},
+			wantErr: "omitted code",
+		},
+		{
+			name: "items absent",
+			payload: func(string) string {
+				return `{"code":0,"data":{"keys":[]}}`
+			},
+			wantErr: "omitted items array",
+		},
+		{
+			name: "items null",
+			payload: func(string) string {
+				return `{"code":0,"data":{"items":null}}`
+			},
+			wantErr: "omitted items array",
+		},
+		{
+			name: "total conflicts with pages",
+			payload: func(string) string {
+				return `{"code":0,"data":{"items":[],"total":0,"page":1,"page_size":100,"pages":2}}`
+			},
+			wantErr: "conflicts with page count",
+		},
+		{
+			name: "empty items without total or page count",
+			payload: func(string) string {
+				return `{"code":0,"data":{"items":[],"page":1,"page_size":100}}`
+			},
+			wantErr: "omitted total and page count",
+		},
+		{
+			name: "subsequent page omits total and page count",
+			payload: func(page string) string {
+				if page == "1" {
+					return `{"code":0,"data":{"items":[{"id":1}],"total":2,"pages":2}}`
+				}
+				return `{"code":0,"data":{"items":[{"id":2}]}}`
+			},
+			wantErr: "omitted total and page count",
+		},
+		{
+			name: "page count shrinks at apparent end",
+			payload: func(page string) string {
+				if page == "1" {
+					return `{"code":0,"data":{"items":[{"id":1}],"pages":3}}`
+				}
+				return `{"code":0,"data":{"items":[{"id":2}],"pages":2}}`
+			},
+			wantErr: "page count changed across pages",
+		},
+		{
+			name: "page size changes",
+			payload: func(page string) string {
+				if page == "1" {
+					return `{"code":0,"data":{"items":[{"id":1}],"pages":2,"page_size":1}}`
+				}
+				return `{"code":0,"data":{"items":[{"id":2}],"pages":2,"page_size":2}}`
+			},
+			wantErr: "page size changed across pages",
+		},
+		{
+			name: "negative total",
+			payload: func(string) string {
+				return `{"code":0,"data":{"items":[],"total":-1,"pages":1}}`
+			},
+			wantErr: "invalid total",
+		},
+		{
+			name: "zero page count",
+			payload: func(string) string {
+				return `{"code":0,"data":{"items":[],"total":0,"pages":0}}`
+			},
+			wantErr: "invalid page count",
+		},
+		{
+			name: "non-final page is short",
+			payload: func(string) string {
+				return `{"code":0,"data":{"items":[{"id":1}],"pages":2,"page_size":2}}`
+			},
+			wantErr: "short page before the end",
 		},
 	}
 
@@ -554,6 +641,90 @@ func TestFetchSub2APIKeysRejectsIncompleteAndRepeatingPages(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestFetchSub2APIKeysAcceptsCompletePagination(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		metadata string
+	}{
+		{name: "total and page count", metadata: `"total":2,"pages":2,"page_size":1`},
+		{name: "legacy total", metadata: `"total":2`},
+		{name: "legacy page count", metadata: `"pages":2`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				page := r.URL.Query().Get("page")
+				if page != "1" && page != "2" {
+					http.Error(w, "unexpected page", http.StatusBadRequest)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"code":0,"data":{"items":[{"id":%s}],"page":%s,%s}}`, page, page, tt.metadata)
+			}))
+			defer server.Close()
+
+			svc := &Sub2APIUpstreamRateSyncService{}
+			keys, complete, err := svc.fetchSub2APIKeys(context.Background(), server.Client(), server.URL, "jwt")
+			require.NoError(t, err)
+			require.True(t, complete)
+			require.Len(t, keys, 2)
+			require.Equal(t, int64(1), keys[0].ID)
+			require.Equal(t, int64(2), keys[1].ID)
+		})
+	}
+}
+
+func TestSyncSub2APIUpstreamSnapshotReadsKedayaKeyMetadata(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/keys":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"items":[
+				{"id":21,"name":"rotated","key_prefix":"sk-12345","key_masked":"sk-12345****","key_rotated_at":"2026-11-23T09:00:00Z","group_ids":[6,7]},
+				{"id":22,"name":"other","key":"sk-plain","key_masked":"sk-plain","key_prefix":"sk-plain-is-not-a-prefix","group_id":8},
+				{"id":23,"name":"no group metadata","key_masked":"sk-87654****"}
+			],"total":3,"page":1,"page_size":100,"pages":1}}`))
+		case "/api/v1/groups/available":
+			_, _ = w.Write([]byte(`{"code":0,"data":[
+				{"id":6,"name":"primary","platform":"anthropic","rate_multiplier":0.3},
+				{"id":7,"name":"secondary","platform":"openai","rate_multiplier":0.05},
+				{"id":8,"name":"legacy","platform":"openai","rate_multiplier":0.4}
+			]}`))
+		case "/api/v1/groups/rates":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"6":0.2}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := &UpstreamConfig{
+		ID: 1, Name: "Kedaya", Provider: UpstreamProviderSub2API, SiteURL: server.URL,
+		AuthMode:    UpstreamAuthModeManualJWT,
+		Credentials: map[string]any{AccountCredentialSub2APIAccessToken: "jwt-upstream"},
+	}
+
+	snapshot, err := syncSub2APIUpstreamSnapshot(context.Background(), cfg, "", false)
+
+	require.NoError(t, err)
+	require.True(t, snapshot.KeysComplete)
+	require.Len(t, snapshot.Keys, 3)
+	rotated := snapshot.Keys[0]
+	require.Empty(t, rotated.Key)
+	require.Empty(t, rotated.KeyHash)
+	require.Equal(t, "sk-12345", rotated.RemoteKeyPrefix)
+	require.Equal(t, "sk-12345****", rotated.RemoteKeyMasked)
+	require.NotNil(t, rotated.RemoteKeyRotatedAt)
+	require.Equal(t, time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC), *rotated.RemoteKeyRotatedAt)
+	require.Equal(t, []int64{6, 7}, rotated.RemoteGroupIDs)
+	require.Equal(t, int64(6), *rotated.UpstreamGroupID)
+	require.Equal(t, "primary", rotated.UpstreamGroupName)
+	require.Equal(t, PlatformAnthropic, *rotated.Platform)
+	require.Equal(t, 0.2, *rotated.SourceRateMultiplier)
+	require.Equal(t, "sk-plain", snapshot.Keys[1].Key)
+	require.Empty(t, snapshot.Keys[1].RemoteKeyMasked)
+	require.Empty(t, snapshot.Keys[1].RemoteKeyPrefix)
+	require.Nil(t, snapshot.Keys[2].Platform)
+	require.Equal(t, UpstreamKeyPlatformDetectionLegacy, snapshot.Keys[2].PlatformDetectionStatus)
 }
 
 func TestSub2APIUpstreamRateSync_DuplicateKeyFails(t *testing.T) {
@@ -848,9 +1019,10 @@ func TestSub2APIKeyBillingProbeConcurrencyIsBounded(t *testing.T) {
 		remoteID := int64(i + 1)
 		keys[i] = UpstreamKey{RemoteKeyID: &remoteID, Key: fmt.Sprintf("sk-%d", i+1)}
 	}
-	rates, warnings := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(context.Background(), sub2APISyncTarget{billingRootURL: server.URL}, keys)
+	rates, warnings, unauthorized := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(context.Background(), sub2APISyncTarget{billingRootURL: server.URL}, keys)
 	require.Len(t, rates, len(keys))
 	require.Empty(t, warnings)
+	require.Zero(t, unauthorized)
 	require.LessOrEqual(t, peak, sub2APIBillingConcurrency)
 }
 
@@ -864,10 +1036,37 @@ func TestSub2APIKeyBillingProbeUsesRecoveredKey(t *testing.T) {
 	remoteID := int64(42)
 	keys := []UpstreamKey{{RemoteKeyID: &remoteID, Key: "sk-recovered"}}
 
-	rates, warnings := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(context.Background(), sub2APISyncTarget{billingRootURL: server.URL}, keys)
+	rates, warnings, unauthorized := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(context.Background(), sub2APISyncTarget{billingRootURL: server.URL}, keys)
 
 	require.Empty(t, warnings)
+	require.Zero(t, unauthorized)
 	require.Equal(t, 0.4, rates[remoteID])
+}
+
+func TestSub2APIKeyBillingProbeUsesPerKeyEndpointAndCountsUnauthorized(t *testing.T) {
+	defaultServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer sk-default", r.Header.Get("Authorization"))
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	}))
+	defer defaultServer.Close()
+	overrideServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/sub2api/billing", r.URL.Path)
+		assert.Equal(t, "Bearer sk-override", r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"resolved_rate_multiplier":0.65}`))
+	}))
+	defer overrideServer.Close()
+	overrideURL := overrideServer.URL + "/v1"
+	keys := []UpstreamKey{
+		{RemoteKeyID: ptrSub2APITestInt64(1), Key: "sk-default"},
+		{RemoteKeyID: ptrSub2APITestInt64(2), Key: "sk-override", BaseURL: &overrideURL},
+		{RemoteKeyID: ptrSub2APITestInt64(3), Key: "sk-rotated", CredentialStatus: UpstreamKeyCredentialStatusRotationRequired},
+	}
+
+	rates, warnings, unauthorized := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(context.Background(), sub2APISyncTarget{billingRootURL: defaultServer.URL}, keys)
+
+	require.Equal(t, map[int64]float64{2: 0.65}, rates)
+	require.Equal(t, []string{"key 1: billing probe returned status 401; retained group rate"}, warnings)
+	require.Equal(t, 1, unauthorized)
 }
 
 func TestSub2APIKeyBillingProbeBudgetDoesNotCancelParentSync(t *testing.T) {
@@ -887,10 +1086,11 @@ func TestSub2APIKeyBillingProbeBudgetDoesNotCancelParentSync(t *testing.T) {
 	defer cancel()
 	startedAt := time.Now()
 
-	rates, warnings := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(parentCtx, sub2APISyncTarget{billingRootURL: server.URL}, keys)
+	rates, warnings, unauthorized := (&Sub2APIUpstreamRateSyncService{}).fetchSub2APIKeyBillingRates(parentCtx, sub2APISyncTarget{billingRootURL: server.URL}, keys)
 
 	require.Empty(t, rates)
 	require.NotEmpty(t, warnings)
+	require.Zero(t, unauthorized)
 	require.Less(t, time.Since(startedAt), 500*time.Millisecond)
 	require.NoError(t, parentCtx.Err())
 }

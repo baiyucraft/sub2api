@@ -406,13 +406,25 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 			return err
 		}
 
+		previousService := upstreamConfigEntityToService(previous)
+		authChanged := service.UpstreamAuthCredentialFingerprint(previousService) != service.UpstreamAuthCredentialFingerprint(config)
+		extra := copyJSONMap(config.Extra)
+		delete(extra, service.Sub2APIPendingCredentialsExtraKey)
+		if config.Provider == service.UpstreamProviderSub2API && !authChanged {
+			if pending := previous.Extra[service.Sub2APIPendingCredentialsExtraKey]; pending != nil {
+				if extra == nil {
+					extra = map[string]any{}
+				}
+				extra[service.Sub2APIPendingCredentialsExtraKey] = pending
+			}
+		}
 		builder := client.UpstreamConfig.UpdateOneID(config.ID).
 			SetName(config.Name).
 			SetProvider(config.Provider).
 			SetSiteURL(config.SiteURL).
 			SetAuthMode(config.AuthMode).
 			SetCredentials(normalizeJSONMap(config.Credentials)).
-			SetExtra(normalizeJSONMap(config.Extra)).
+			SetExtra(normalizeJSONMap(extra)).
 			SetRechargeRate(config.RechargeRate).
 			SetStatus(config.Status)
 		if config.SchedulingEnabled != nil {
@@ -442,8 +454,7 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 		// encrypted session in the same transaction as the config update. This
 		// also covers callers that use the repository directly instead of the
 		// service-layer update path.
-		previousService := upstreamConfigEntityToService(previous)
-		if service.UpstreamAuthCredentialFingerprint(previousService) != service.UpstreamAuthCredentialFingerprint(config) {
+		if authChanged {
 			if _, err := client.UpstreamAuthSession.Delete().
 				Where(dbupstreamauthsession.UpstreamConfigIDEQ(config.ID)).
 				Exec(txCtx); err != nil {
@@ -1263,14 +1274,37 @@ func (r *upstreamConfigRepository) UpdateKeyBaseURL(ctx context.Context, configI
 }
 
 func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, configID, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
+	return r.applySyncSnapshot(ctx, configID, runID, keys, extraUpdates, checkedAt, complete, nil)
+}
+
+func (r *upstreamConfigRepository) BindSub2APIKeyCredential(ctx context.Context, config *service.UpstreamConfig, key *service.UpstreamKey, extraUpdates map[string]any) error {
+	keys := []service.UpstreamKey{*key}
+	localKeys, _, _, err := r.applySyncSnapshot(ctx, config.ID, 0, keys, extraUpdates, time.Now().UTC(), false, config)
+	if err != nil {
+		return err
+	}
+	for i := range localKeys {
+		if localKeys[i].ID == keys[0].ID {
+			key.ID = keys[0].ID
+			key.BaseURL, key.Platform, key.PlatformSource = localKeys[i].BaseURL, localKeys[i].Platform, localKeys[i].PlatformSource
+			key.RateMultiplier = localKeys[i].RateMultiplier
+			key.CreatedAt, key.UpdatedAt = localKeys[i].CreatedAt, localKeys[i].UpdatedAt
+			break
+		}
+	}
+	return nil
+}
+
+func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, configID, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool, credentialConfig *service.UpstreamConfig) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
 	var (
-		localKeys            []service.UpstreamKey
-		reconciled           service.UpstreamKeyReconcileResult
-		updated              int
-		archivedHealthKeyIDs []int64
-		restoredHealthKeyIDs []int64
+		localKeys                   []service.UpstreamKey
+		reconciled                  service.UpstreamKeyReconcileResult
+		updated                     int
+		archivedHealthKeyIDs        []int64
+		restoredHealthKeyIDs        []int64
+		credentialChangedAccountIDs []int64
 	)
-	err := r.withTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
+	committed, err := r.withCommittedTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
 		config, err := client.UpstreamConfig.Query().
 			Where(dbupstreamconfig.IDEQ(configID)).
 			ForUpdate().
@@ -1280,6 +1314,14 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 				return service.ErrUpstreamConfigNotFound
 			}
 			return err
+		}
+		if credentialConfig != nil && (config.Provider != service.UpstreamProviderSub2API ||
+			config.SiteURL != credentialConfig.SiteURL ||
+			stringPointerValue(config.APIURL) != stringPointerValue(credentialConfig.APIURL) ||
+			!sameOptionalInt64(config.ProxyID, credentialConfig.ProxyID) ||
+			config.RechargeRate != credentialConfig.RechargeRate ||
+			service.UpstreamAuthCredentialFingerprint(upstreamConfigEntityToService(config)) != service.UpstreamAuthCredentialFingerprint(credentialConfig)) {
+			return infraerrors.Conflict("UPSTREAM_KEY_CREDENTIAL_NOT_OBSERVED", "upstream configuration changed; reload before binding its key")
 		}
 		// Keep lock order stable across sync and manual platform updates.
 		lockedKeys, err := client.UpstreamKey.Query().
@@ -1348,6 +1390,13 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 			if queryErr != nil {
 				return queryErr
 			}
+			if credentialConfig != nil {
+				if existing == nil && keys[i].ID != 0 || existing != nil && (keys[i].ID != existing.ID ||
+					!sameOptionalInt64(keys[i].RemoteKeyID, existing.RemoteKeyID) ||
+					stringPointerValue(keys[i].BaseURL) != stringPointerValue(existing.BaseURL)) {
+					return infraerrors.Conflict("UPSTREAM_KEY_CREDENTIAL_NOT_OBSERVED", "upstream key changed; reload before binding its credential")
+				}
+			}
 			if existing == nil {
 				mergeNewUpstreamKeyPlatform(&keys[i])
 				if err := createUpstreamKey(txCtx, client, &keys[i]); err != nil {
@@ -1363,6 +1412,14 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 			wasMissing := existing.DeletedAt != nil || existing.MissingCount > 0 || existing.Status == service.UpstreamKeyStatusStale
 			keys[i].ID = existing.ID
 			keys[i].BaseURL = existing.BaseURL
+			needsBinding := service.UpstreamKeyCredentialNeedsBinding(keys[i].Extra)
+			previouslyNeededBinding := service.UpstreamKeyCredentialNeedsBinding(existing.Extra)
+			if needsBinding != previouslyNeededBinding ||
+				(credentialConfig != nil && keys[i].KeyHash != existing.KeyHash) {
+				for _, account := range accountsByKeyID[existing.ID] {
+					credentialChangedAccountIDs = append(credentialChangedAccountIDs, account.ID)
+				}
+			}
 			platformChangedAccountIDs, err := mergeSyncedUpstreamKeyPlatform(txCtx, client, configID, runID, &keys[i], existing, accountsByKeyID[existing.ID], checkedAt)
 			if err != nil {
 				return err
@@ -1383,7 +1440,8 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 					return err
 				}
 			}
-			if keys[i].Status == service.StatusActive && (wasMissing || existing.Status != service.StatusActive) {
+			if keys[i].Status == service.StatusActive && !needsBinding &&
+				(wasMissing || existing.Status != service.StatusActive || previouslyNeededBinding) {
 				if len(accountsByKeyID[existing.ID]) == 0 {
 					restoredAccount, groupIDs, err := restoreSyncManagedAccountArchivedForMissingKey(txCtx, client, existing.ID)
 					if err != nil {
@@ -1452,6 +1510,9 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 			if key == nil || key.UpstreamConfigID != configID {
 				continue
 			}
+			if credentialConfig != nil && key.ID != keys[0].ID {
+				continue
+			}
 			changed, err := syncUpstreamAccount(txCtx, client, account, config, key, extraUpdates, checkedAt)
 			if err != nil {
 				return err
@@ -1478,6 +1539,15 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 				mergedExtra[key] = value
 			}
 		}
+		allChangedIDs := append(changedIDs, reconciledAccountIDs...)
+		allChangedIDs = uniqueSortedInt64s(append(allChangedIDs, credentialChangedAccountIDs...))
+		if credentialConfig != nil {
+			if err := client.UpstreamConfig.UpdateOneID(configID).SetExtra(mergedExtra).Exec(txCtx); err != nil {
+				return err
+			}
+			updated = len(allChangedIDs)
+			return enqueueUpstreamAccountChanges(txCtx, client, allChangedIDs, reconciledGroupIDs)
+		}
 		if config.LastError != nil && strings.TrimSpace(*config.LastError) != "" {
 			event := client.UpstreamEvent.Create().SetUpstreamConfigID(configID).SetEventType("sync_recovered").SetSeverity("info").SetSource("sync").SetMessage("Upstream synchronization recovered").SetOccurredAt(checkedAt)
 			if runID > 0 {
@@ -1495,8 +1565,6 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 			Save(txCtx); err != nil {
 			return err
 		}
-		allChangedIDs := append(changedIDs, reconciledAccountIDs...)
-		allChangedIDs = uniqueSortedInt64s(allChangedIDs)
 		if err := enqueueUpstreamAccountChanges(txCtx, client, allChangedIDs, reconciledGroupIDs); err != nil {
 			return err
 		}
@@ -1505,6 +1573,15 @@ func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, config
 	})
 	if err != nil {
 		return nil, service.UpstreamKeyReconcileResult{}, 0, err
+	}
+	if committed && r.schedulerCache != nil && len(credentialChangedAccountIDs) > 0 {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		for _, accountID := range uniqueSortedInt64s(credentialChangedAccountIDs) {
+			if err := r.schedulerCache.DeleteAccount(cleanupCtx, accountID); err != nil {
+				logger.LegacyPrintf("repository.upstream_config", "[Scheduler] credential snapshot cleanup failed: id=%d err=%v", accountID, err)
+			}
+		}
 	}
 	for _, keyID := range uniqueSortedInt64s(archivedHealthKeyIDs) {
 		service.GlobalUpstreamHealthRegistry().Forget(keyID)

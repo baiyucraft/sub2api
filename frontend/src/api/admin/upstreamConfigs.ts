@@ -69,6 +69,8 @@ export interface UpstreamKey {
   upstream_config_id: number
   name: string
   key_status?: UpstreamKeyStatus
+  key_masked?: string
+  credential_status?: 'bound' | 'missing' | 'rotation_required'
   remote_key_id?: number | null
   upstream_group_id?: number | null
   upstream_group_name?: string
@@ -182,6 +184,9 @@ export interface UpstreamSyncResult {
   retryable?: boolean
   fallback_key_count?: number
   unresolved_key_count?: number
+  credential_missing_count?: number
+  credential_rotated_count?: number
+  billing_auth_failed_count?: number
   warnings?: string[]
   duration_ms?: number
 }
@@ -208,6 +213,10 @@ export interface UpstreamSyncRecord {
   persisted_key_count: number
   fallback_key_count: number
   unresolved_key_count: number
+  credential_missing_count?: number
+  credential_rotated_count?: number
+  billing_auth_failed_count?: number
+  model_sync_failed?: number
   updated_account_count: number
   warnings?: string[]
   duration_ms: number
@@ -627,6 +636,14 @@ export async function updateKeyBaseURL(id: number, keyId: number, payload: Updat
   return data
 }
 
+export async function bindKeyCredential(id: number, remoteKeyId: number, key: string, signal?: AbortSignal): Promise<UpstreamKey> {
+  const { data } = await apiClient.put<UpstreamKey>(`/admin/upstream-configs/${id}/keys/credential`, {
+    remote_key_id: remoteKeyId,
+    key
+  }, { signal })
+  return data
+}
+
 export default {
   list,
   getById,
@@ -652,5 +669,6 @@ export default {
   listKeys,
   removeKey,
   updateKeyPlatform,
-  updateKeyBaseURL
+  updateKeyBaseURL,
+  bindKeyCredential
 }

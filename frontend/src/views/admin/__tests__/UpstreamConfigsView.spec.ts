@@ -11,7 +11,7 @@ const {
   getSettingsMock, updateSettingsMock, listSyncRunsMock, getSyncRunMock, listEventsMock,
   listIncidentsMock, listBalanceHistoryMock, getUsageTrendMock, proxiesMock, showErrorMock, showSuccessMock,
   listKeyRateTrendKeysMock, getKeyRateTrendMock, listKeysMock, updateKeyPlatformMock, updateKeyBaseURLMock, updateSchedulingMock, groupsMock,
-  routeState
+  bindKeyCredentialMock, routeState
 } = vi.hoisted(() => ({
   listMock: vi.fn(),
   getByIdMock: vi.fn(),
@@ -34,6 +34,7 @@ const {
   listKeysMock: vi.fn(),
   updateKeyPlatformMock: vi.fn(),
   updateKeyBaseURLMock: vi.fn(),
+  bindKeyCredentialMock: vi.fn(),
   updateSchedulingMock: vi.fn(),
   groupsMock: vi.fn(),
   routeState: { query: {} as Record<string, string> },
@@ -65,6 +66,7 @@ vi.mock('@/api/admin/upstreamConfigs', () => ({
     listKeys: listKeysMock,
     updateKeyPlatform: updateKeyPlatformMock,
     updateKeyBaseURL: updateKeyBaseURLMock,
+    bindKeyCredential: bindKeyCredentialMock,
     updateScheduling: updateSchedulingMock
   }
 }))
@@ -141,7 +143,7 @@ const DataTableStub = defineComponent({
       <div data-test="upstream-concurrency-header">
         <slot name="header-upstream_concurrency" :column="columns.find((column) => column.key === 'upstream_concurrency')" />
       </div>
-      <div v-for="row in data" :key="row.id" data-test="row">
+      <div v-for="row in data" :key="typeof rowKey === 'function' ? rowKey(row) : row.id" data-test="row">
         <slot v-if="columns.find((column) => column.key === 'id')" name="cell-id" :row="row" :value="row.id">{{ row.id }}</slot>
         <slot name="cell-name" :row="row" :value="row.name" />
         <slot v-if="columns.find((column) => column.key === 'provider')" name="cell-provider" :row="row" :value="row.provider" />
@@ -355,6 +357,7 @@ describe('UpstreamConfigsView', () => {
     listKeysMock.mockReset()
     updateKeyPlatformMock.mockReset()
     updateKeyBaseURLMock.mockReset()
+    bindKeyCredentialMock.mockReset()
     updateSchedulingMock.mockReset()
     groupsMock.mockReset()
     proxiesMock.mockReset()
@@ -1725,6 +1728,49 @@ describe('UpstreamConfigsView', () => {
     })
     expect(wrapper.find('[data-test="key-base-url-input"]').exists()).toBe(false)
     expect(showSuccessMock).toHaveBeenCalledWith('admin.upstreamConfigs.keyPlatforms.updated')
+  })
+
+  it('binds a missing credential by remote ID and keeps other unresolved keys visible', async () => {
+    const missingKey = {
+      id: 0,
+      upstream_config_id: 10,
+      remote_key_id: 100,
+      name: 'New upstream key',
+      key_masked: 'sk-abc***',
+      credential_status: 'missing',
+      platform: 'openai',
+      status: 'active',
+      created_at: '',
+      updated_at: ''
+    }
+    listKeysMock.mockResolvedValueOnce([
+      missingKey,
+      { ...missingKey, remote_key_id: 200, name: 'Second upstream key' }
+    ])
+    bindKeyCredentialMock.mockResolvedValueOnce({
+      ...missingKey,
+      id: 21,
+      credential_status: 'bound'
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="row-key-management"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="key-management-platform-tab"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.findAll('[data-test="key-credential-status"]')).toHaveLength(2)
+
+    await wrapper.get('[data-test="key-credential-bind-100"]').trigger('click')
+    const input = wrapper.get('[data-test="key-credential-input"]')
+    expect(input.attributes('type')).toBe('password')
+    await input.setValue('sk-abc-test-only')
+    await wrapper.get('[data-test="key-credential-form"]').trigger('submit')
+    await flushPromises()
+
+    expect(bindKeyCredentialMock).toHaveBeenCalledWith(10, 100, 'sk-abc-test-only', expect.anything())
+    expect(wrapper.find('[data-test="key-credential-input"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="key-credential-status"]')).toHaveLength(1)
+    expect(wrapper.get('[data-test="key-credential-bind-200"]').exists()).toBe(true)
+    expect(showSuccessMock).toHaveBeenCalledWith('admin.upstreamConfigs.keyManagement.credentials.saved')
   })
 
   it('confirms Base URL clearing in-app without using window.confirm', async () => {

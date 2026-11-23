@@ -212,6 +212,24 @@ export default {
     keyManagement: {
       title: 'Key 管理',
       description: '集中查看上游 Key 的路由归属和生图最终成本。生图成本仅用于成本分析，不参与账号调度。',
+      credentials: {
+        title: '绑定上游 Key 凭据',
+        remoteId: '远端 #{id}',
+        label: '完整 API Key',
+        hint: '在上游控制台确认此远端 Key，复制完整密钥后粘贴到这里。保存前会验证鉴权与计费信息。',
+        pendingCount: '{count} 把 Key 待补绑',
+        missing: '缺少凭据',
+        rotation_required: '已轮换，待补绑',
+        bind: '补绑凭据',
+        replace: '更新凭据',
+        saved: '上游 Key 凭据已保存',
+        failed: '保存上游 Key 凭据失败，请重试',
+        rejected: '此 Key 与上游记录不符，或当前转发地址拒绝了鉴权。请核对密钥和地址。',
+        rateUnavailable: '当前缺少此 Key 的有效倍率，无法绑定账号。',
+        notObserved: '最新同步列表中没有此条目。请同步并刷新 Key 列表后重试。',
+        invalid: '请输入完整且有效的 API Key。',
+        verificationFailed: '未能通过当前转发地址验证此 Key。请检查地址和上游连接。'
+      },
       tabs: {
         imagePricing: '生图成本 {count}',
         platforms: '平台归属'
@@ -417,6 +435,10 @@ export default {
       loadMore: '加载更多',
       syncRunSummary: '共 {total} 个上游：成功 {success}，部分成功 {partial}，失败 {failed}',
       syncRecordSummary: '远端 Key {remote}，已保存 {persisted}，更新账号 {accounts}',
+      credentialMissing: '缺少凭据 {count}',
+      credentialRotated: '轮换待补绑 {count}',
+      billingAuthFailures: '计费接口鉴权失败 {count}',
+      modelSyncFailures: '模型目录同步失败 {count}',
       incidentMetric: '当前值 {value}，阈值 {threshold}',
       legacyAttributed: '其中 {count} 个请求来自旧版归因数据。',
       status: {

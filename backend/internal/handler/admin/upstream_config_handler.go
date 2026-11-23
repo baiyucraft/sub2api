@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/gin-gonic/gin"
@@ -63,6 +66,24 @@ type updateUpstreamKeyBaseURLRequest struct {
 	BaseURL           *string   `json:"base_url"`
 	ClearBaseURL      bool      `json:"clear_base_url"`
 	ExpectedUpdatedAt time.Time `json:"expected_updated_at" binding:"required"`
+}
+
+type bindUpstreamKeyCredentialRequest struct {
+	RemoteKeyID int64  `json:"remote_key_id" binding:"required,gt=0"`
+	Key         string `json:"key" binding:"required,max=512"`
+}
+
+type upstreamSyncRunResponse struct {
+	service.UpstreamSyncRun
+	Results []upstreamSyncRecordResponse `json:"results,omitempty"`
+}
+
+type upstreamSyncRecordResponse struct {
+	service.UpstreamSyncRecord
+	CredentialMissingCount int `json:"credential_missing_count,omitempty"`
+	CredentialRotatedCount int `json:"credential_rotated_count,omitempty"`
+	BillingAuthFailedCount int `json:"billing_auth_failed_count,omitempty"`
+	ModelSyncFailedCount   int `json:"model_sync_failed,omitempty"`
 }
 
 type upstreamConfigDeleteRequest struct {
@@ -342,7 +363,11 @@ func (h *UpstreamConfigHandler) ListSyncRuns(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Paginated(c, items, total, page, pageSize)
+	runs := make([]upstreamSyncRunResponse, 0, len(items))
+	for _, item := range items {
+		runs = append(runs, upstreamSyncRunDTO(item))
+	}
+	response.Paginated(c, runs, total, page, pageSize)
 }
 
 func (h *UpstreamConfigHandler) GetSyncRun(c *gin.Context) {
@@ -355,7 +380,34 @@ func (h *UpstreamConfigHandler) GetSyncRun(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, item)
+	response.Success(c, upstreamSyncRunDTO(*item))
+}
+
+func upstreamSyncRunDTO(run service.UpstreamSyncRun) upstreamSyncRunResponse {
+	out := upstreamSyncRunResponse{UpstreamSyncRun: run}
+	for _, record := range run.Results {
+		result := upstreamSyncRecordResponse{UpstreamSyncRecord: record}
+		if record.Provider == service.UpstreamProviderSub2API {
+			result.CredentialMissingCount = syncRecordWarningCount(record.Warnings, "sub2api credentials missing: ")
+			result.CredentialRotatedCount = syncRecordWarningCount(record.Warnings, "sub2api credentials rotated: ")
+			result.BillingAuthFailedCount = syncRecordWarningCount(record.Warnings, "sub2api billing authentication failures: ")
+			result.ModelSyncFailedCount = syncRecordWarningCount(record.Warnings, "sub2api model sync failures: ")
+		}
+		out.Results = append(out.Results, result)
+	}
+	return out
+}
+
+func syncRecordWarningCount(warnings []string, prefix string) int {
+	for _, warning := range warnings {
+		rawCount, ok := strings.CutPrefix(warning, prefix)
+		if ok {
+			if count, err := strconv.Atoi(rawCount); err == nil && count > 0 {
+				return count
+			}
+		}
+	}
+	return 0
 }
 
 func (h *UpstreamConfigHandler) ListEvents(c *gin.Context) {
@@ -524,6 +576,30 @@ func (h *UpstreamConfigHandler) UpdateKeyBaseURL(c *gin.Context) {
 	response.Success(c, sanitizeUpstreamKey(key))
 }
 
+func (h *UpstreamConfigHandler) BindKeyCredential(c *gin.Context) {
+	configID, ok := parseUpstreamIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req bindUpstreamKeyCredentialRequest
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Key) == "" {
+		response.ErrorWithDetails(c, http.StatusBadRequest, "A remote key ID and API key are required", "INVALID_UPSTREAM_KEY_CREDENTIAL", nil)
+		return
+	}
+	middleware.SetAuditExtra(c, map[string]any{"upstream_config_id": configID, "upstream_remote_key_id": req.RemoteKeyID})
+	key, err := h.service.BindSub2APIKeyCredential(c.Request.Context(), configID, req.RemoteKeyID, strings.TrimSpace(req.Key))
+	if err != nil {
+		statusCode, status := infraerrors.ToHTTP(err)
+		if statusCode >= 500 {
+			response.ErrorWithDetails(c, statusCode, "Could not bind the upstream API key", status.Reason, nil)
+			return
+		}
+		response.ErrorWithDetails(c, statusCode, logredact.RedactText(strings.ReplaceAll(status.Message, strings.TrimSpace(req.Key), "[REDACTED]")), status.Reason, nil)
+		return
+	}
+	response.Success(c, sanitizeUpstreamKey(key))
+}
+
 func sanitizeUpstreamSyncResults(results []service.UpstreamConfigSyncResult) []gin.H {
 	out := make([]gin.H, 0, len(results))
 	for i := range results {
@@ -539,7 +615,9 @@ func sanitizeUpstreamSyncResult(result service.UpstreamConfigSyncResult) gin.H {
 		"stage": result.Stage, "error_code": result.ErrorCode, "retryable": result.Retryable,
 		"key_count": result.KeyCount, "fallback_key_count": result.FallbackKeyCount,
 		"unresolved_key_count": result.UnresolvedKeyCount, "updated_account_count": result.UpdatedAccountCount,
-		"archived_account_count": result.ArchivedAccountCount, "restored_account_count": result.RestoredAccountCount,
+		"credential_missing_count": result.CredentialMissingCount, "credential_rotated_count": result.CredentialRotatedCount,
+		"billing_auth_failed_count": result.BillingAuthFailedCount,
+		"archived_account_count":    result.ArchivedAccountCount, "restored_account_count": result.RestoredAccountCount,
 		"model_sync_attempted": result.ModelSyncAttemptedCount, "model_sync_succeeded": result.ModelSyncSucceededCount,
 		"model_sync_failed": result.ModelSyncFailedCount, "model_sync_skipped": result.ModelSyncSkippedCount,
 		"warnings": result.Warnings, "duration_ms": result.DurationMS,
@@ -770,6 +848,12 @@ func sanitizeUpstreamKey(key *service.UpstreamKey) gin.H {
 	if key.ImagePricing != nil {
 		out["image_pricing"] = sanitizeUpstreamKeyImagePricing(key.ImagePricing)
 	}
+	if key.CredentialStatus != "" {
+		out["credential_status"] = key.CredentialStatus
+	}
+	if prefix, mask, ok := strings.Cut(key.RemoteKeyMasked, "****"); ok && len(prefix) <= 8 && len(mask) <= 4 && key.RemoteKeyMasked != key.Key {
+		out["key_masked"] = key.RemoteKeyMasked
+	}
 	return out
 }
 
@@ -795,8 +879,9 @@ func redactedUpstreamExtra(extra map[string]any) map[string]any {
 	}
 	filtered := make(map[string]any, len(extra))
 	for key, value := range extra {
-		// Retired raw image permissions stay internal when reading history.
-		if key == service.Sub2APIImagePricingSnapshotExtraKey || key == service.LCodexImageCapabilitySnapshotExtraKey {
+		switch key {
+		case service.Sub2APIImagePricingSnapshotExtraKey, service.LCodexImageCapabilitySnapshotExtraKey,
+			"sub2api_credential_observation", "sub2api_pending_credentials":
 			continue
 		}
 		filtered[key] = value

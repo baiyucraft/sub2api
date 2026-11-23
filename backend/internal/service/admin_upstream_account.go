@@ -243,7 +243,8 @@ func (s *adminServiceImpl) normalizeUpstreamAccountUpdate(ctx context.Context, a
 }
 
 func upstreamKeyIsActive(key *UpstreamKey) bool {
-	return key != nil && (strings.TrimSpace(key.Status) == "" || key.Status == StatusActive)
+	return key != nil && (strings.TrimSpace(key.Status) == "" || key.Status == StatusActive) &&
+		!UpstreamKeyCredentialNeedsBinding(key.Extra)
 }
 
 func clearUpstreamAccountBinding(account *Account, input *UpdateAccountInput) {

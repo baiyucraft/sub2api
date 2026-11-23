@@ -392,10 +392,9 @@ func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*servi
 	return out, nil
 }
 
-// ListUpstreamSchedulingEnabledAccountIDs performs the authoritative parent
-// upstream gate check for scheduler cache reads. Callers pass accounts that a
-// cached snapshot still considers upstream-bound, so a removed binding also
-// fails closed until the account metadata is refreshed.
+// ListUpstreamSchedulingEnabledAccountIDs checks the current upstream config
+// and Key credential for scheduler cache reads. A removed config binding fails
+// closed until the account metadata is refreshed.
 func (r *accountRepository) ListUpstreamSchedulingEnabledAccountIDs(ctx context.Context, ids []int64) ([]int64, error) {
 	ids = uniquePositiveInt64s(ids)
 	if len(ids) == 0 {
@@ -416,6 +415,10 @@ func (r *accountRepository) ListUpstreamSchedulingEnabledAccountIDs(ctx context.
 					dbupstreamconfig.DeletedAtIsNil(),
 					dbupstreamconfig.SchedulingEnabledEQ(true),
 				),
+				dbaccount.Not(dbaccount.HasUpstreamKeyWith(func(s *entsql.Selector) {
+					s.Where(sqljson.ValueEQ(dbupstreamkey.FieldExtra, service.UpstreamKeyCredentialStatusRotationRequired,
+						sqljson.Path(service.Sub2APICredentialObservationExtraKey, "status")))
+				})),
 			).
 			IDs(ctx)
 		if err != nil {
@@ -4422,7 +4425,13 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 						out.UpstreamLongContext = service.DeriveUpstreamLongContextForAccount(key, cfg)
 					}
 				}
-				out.Credentials["api_key"] = key.Key
+				if service.UpstreamKeyCredentialNeedsBinding(key.Extra) {
+					enabled := false
+					out.UpstreamSchedulingEnabled = &enabled
+					delete(out.Credentials, "api_key")
+				} else {
+					out.Credentials["api_key"] = key.Key
+				}
 				if key.BaseURL != nil && strings.TrimSpace(*key.BaseURL) != "" {
 					out.Credentials["base_url"] = strings.TrimSpace(*key.BaseURL)
 				}

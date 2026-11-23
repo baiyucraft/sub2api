@@ -211,6 +211,24 @@ export default {
     },
     keyManagement: {
       title: 'Key Management',
+      credentials: {
+        title: 'Bind Upstream API Key',
+        remoteId: 'Remote #{id}',
+        label: 'Complete API Key',
+        hint: 'Confirm this key in the upstream console and paste its complete value here. Authentication and billing information are checked before saving.',
+        pendingCount: '{count} keys need credentials',
+        missing: 'Missing credential',
+        rotation_required: 'Rotated, rebind required',
+        bind: 'Bind credential',
+        replace: 'Update credential',
+        saved: 'Upstream key credential saved',
+        failed: 'Could not save the upstream key credential. Try again.',
+        rejected: 'The key does not match the upstream record or the current API endpoint rejected it. Check the key and endpoint.',
+        rateUnavailable: 'This key has no valid rate multiplier for account binding.',
+        notObserved: 'This key is missing from the latest sync. Sync and refresh the list before retrying.',
+        invalid: 'Enter a complete and valid API key.',
+        verificationFailed: 'Could not verify this key at the current API endpoint. Check the endpoint and upstream connection.'
+      },
       description: 'Review upstream key routing assignments and final image-generation cost. Image cost is informational and does not affect scheduling.',
       tabs: {
         imagePricing: 'Image Cost {count}',
@@ -417,6 +435,10 @@ export default {
       loadMore: 'Load More',
       syncRunSummary: '{total} upstreams: {success} succeeded, {partial} partial, {failed} failed',
       syncRecordSummary: 'Remote keys {remote}, persisted {persisted}, accounts updated {accounts}',
+      credentialMissing: 'Missing credentials {count}',
+      credentialRotated: 'Rotated credentials to rebind {count}',
+      billingAuthFailures: 'Billing authentication failures {count}',
+      modelSyncFailures: 'Model directory sync failures {count}',
       incidentMetric: 'Current {value}, threshold {threshold}',
       legacyAttributed: '{count} request(s) use legacy attribution data.',
       status: {

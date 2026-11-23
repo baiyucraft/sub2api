@@ -854,8 +854,8 @@
       :show="keyPlatformsDialogOpen"
       :title="t('admin.upstreamConfigs.keyManagement.title')"
       width="extra-wide"
-      :close-on-escape="!keyPlatformSaving"
-      :show-close-button="!keyPlatformSaving"
+      :close-on-escape="!keyPlatformSaving && !keyCredentialDialogKey && !keyCredentialSaving"
+      :show-close-button="!keyPlatformSaving && !keyCredentialSaving"
       @close="closeKeyPlatformsDialog"
     >
       <div class="space-y-4" data-test="key-management-dialog">
@@ -872,7 +872,7 @@
             type="button"
             class="btn btn-secondary flex-none px-3"
             data-test="refresh-key-platforms"
-            :disabled="keyPlatformsLoading || keyPlatformSaving"
+            :disabled="keyPlatformsLoading || keyPlatformSaving || keyCredentialSaving"
             :title="t('common.refresh')"
             @click="loadKeyPlatforms"
           >
@@ -904,6 +904,11 @@
             >
               <Icon name="key" size="sm" />
               {{ t('admin.upstreamConfigs.keyManagement.tabs.platforms') }}
+              <span
+                v-if="pendingCredentialCount"
+                class="rounded bg-amber-100 px-1.5 text-xs tabular-nums text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
+                :aria-label="t('admin.upstreamConfigs.keyManagement.credentials.pendingCount', { count: pendingCredentialCount })"
+              >{{ pendingCredentialCount }}</span>
             </button>
           </div>
 
@@ -932,7 +937,7 @@
           :columns="keyPlatformColumns"
           :data="keyPlatformKeys"
           :loading="keyPlatformsLoading"
-          row-key="id"
+          :row-key="keyManagementRowKey"
           :estimate-row-height="72"
         >
           <template #cell-key="{ row }">
@@ -941,7 +946,25 @@
                 {{ row.name || t('admin.upstreamConfigs.keyPlatforms.unnamedKey') }}
               </div>
               <div class="mt-1 font-mono text-xs text-gray-500 dark:text-dark-400">
-                #{{ row.id }}<span v-if="row.key_status?.suffix"> · ••••{{ row.key_status.suffix }}</span>
+                <span v-if="row.id > 0">#{{ row.id }}</span>
+                <span v-else>{{ t('admin.upstreamConfigs.keyManagement.credentials.remoteId', { id: row.remote_key_id }) }}</span>
+                <span v-if="row.key_masked"> · {{ row.key_masked }}</span>
+                <span v-else-if="row.key_status?.suffix"> · ••••{{ row.key_status.suffix }}</span>
+              </div>
+              <div v-if="row.credential_status" class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                <span
+                  v-if="row.credential_status !== 'bound'"
+                  class="rounded bg-amber-50 px-1.5 py-0.5 text-amber-800 dark:bg-amber-900/30 dark:text-amber-200"
+                  data-test="key-credential-status"
+                >{{ t(`admin.upstreamConfigs.keyManagement.credentials.${row.credential_status}`) }}</span>
+                <button
+                  v-if="row.remote_key_id && keyPlatformsConfig?.provider === 'sub2api'"
+                  type="button"
+                  class="font-medium text-primary-700 hover:underline disabled:opacity-50 dark:text-primary-300"
+                  :data-test="`key-credential-bind-${row.remote_key_id}`"
+                  :disabled="keyCredentialSaving || keyPlatformSaving || keyBaseUrlSaving"
+                  @click="openKeyCredentialDialog(row)"
+                >{{ t(row.credential_status === 'bound' ? 'admin.upstreamConfigs.keyManagement.credentials.replace' : 'admin.upstreamConfigs.keyManagement.credentials.bind') }}</button>
               </div>
             </div>
           </template>
@@ -1013,7 +1036,7 @@
                 :model-value="keyPlatformSelection(row)"
                 :options="keyPlatformOptions"
                 :placeholder="t('admin.upstreamConfigs.keyPlatforms.unassignedPlatform')"
-                :disabled="isKeyPlatformUpdating(row.id)"
+                :disabled="row.id <= 0 || isKeyPlatformUpdating(row.id)"
                 :data-test="`key-platform-select-${row.id}`"
                 @change="handleKeyPlatformChange(row, $event)"
               >
@@ -1065,7 +1088,7 @@
           </template>
 
           <template #cell-base_url="{ row }">
-            <div class="min-w-[180px] text-xs">
+            <div v-if="row.id > 0" class="min-w-[180px] text-xs">
               <div class="truncate text-gray-700 dark:text-gray-300" :title="row.base_url || ''">{{ row.base_url || t('admin.upstreamConfigs.keyPlatforms.inheritBaseUrl') }}</div>
               <button type="button" class="mt-1 text-primary-600 hover:underline" @click="editKeyBaseURL(row)">{{ row.base_url ? t('common.edit') : t('common.set') }}</button>
               <button v-if="row.base_url" type="button" class="ml-2 text-red-600 hover:underline" @click="clearKeyBaseURL(row)">{{ t('common.clear') }}</button>
@@ -1087,7 +1110,7 @@
           :columns="imagePricingColumns"
           :data="filteredImagePricingKeys"
           :loading="keyPlatformsLoading"
-          row-key="id"
+          :row-key="keyManagementRowKey"
           :estimate-row-height="76"
           data-test="image-pricing-table"
         >
@@ -1154,7 +1177,7 @@
           <button
             type="button"
             class="btn btn-secondary"
-            :disabled="keyPlatformSaving"
+            :disabled="keyPlatformSaving || keyCredentialSaving"
             @click="closeKeyPlatformsDialog"
           >
             {{ t('common.close') }}
@@ -1162,6 +1185,56 @@
         </div>
       </template>
     </BaseDialog>
+
+    <BaseDialog
+      :show="keyCredentialDialogKey !== null"
+      :title="t('admin.upstreamConfigs.keyManagement.credentials.title')"
+      width="normal"
+      :close-on-escape="!keyCredentialSaving"
+      :show-close-button="!keyCredentialSaving"
+      @close="closeKeyCredentialDialog"
+    >
+      <form id="upstream-key-credential-form" class="space-y-3" data-test="key-credential-form" @submit.prevent="saveKeyCredential">
+        <p class="text-sm font-medium text-gray-900 dark:text-gray-100">
+          {{ keyCredentialDialogKey?.name || t('admin.upstreamConfigs.keyPlatforms.unnamedKey') }}
+          <span class="ml-1 text-xs font-normal text-gray-500 dark:text-dark-400">{{ t('admin.upstreamConfigs.keyManagement.credentials.remoteId', { id: keyCredentialDialogKey?.remote_key_id }) }}</span>
+        </p>
+        <div>
+          <label class="input-label" for="upstream-key-credential-input">
+            {{ t('admin.upstreamConfigs.keyManagement.credentials.label') }}
+          </label>
+          <input
+            id="upstream-key-credential-input"
+            v-model="keyCredentialValue"
+            class="input mt-1 font-mono text-sm"
+            data-test="key-credential-input"
+            type="password"
+            autocomplete="new-password"
+            :spellcheck="false"
+            :disabled="keyCredentialSaving"
+            aria-describedby="upstream-key-credential-hint"
+            required
+          />
+          <p id="upstream-key-credential-hint" class="mt-2 text-xs leading-5 text-gray-500 dark:text-dark-400">
+            {{ t('admin.upstreamConfigs.keyManagement.credentials.hint') }}
+          </p>
+        </div>
+      </form>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <button type="button" class="btn btn-secondary" :disabled="keyCredentialSaving" @click="closeKeyCredentialDialog">
+            {{ t('common.cancel') }}
+          </button>
+          <button type="submit" form="upstream-key-credential-form" class="btn btn-primary" :disabled="keyCredentialSaving || !keyCredentialValue.trim()">
+            <Icon v-if="keyCredentialSaving" name="refresh" size="sm" class="mr-2 animate-spin" />
+            {{ keyCredentialSaving ? t('admin.upstreamConfigs.actions.saving') : t('common.save') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
+    <Teleport to="body">
+      <TotpStepUpDialog :controller="keyCredentialStepUp" @keydown.tab.stop />
+    </Teleport>
 
     <BaseDialog
       :show="keyBaseUrlDialogOpen"
@@ -1332,6 +1405,12 @@
                 accounts: record.updated_account_count
               }) }}
             </div>
+            <p v-if="syncCredentialSummary(record)" class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+              {{ syncCredentialSummary(record) }}
+            </p>
+            <p v-if="record.model_sync_failed" class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+              {{ t('admin.upstreamConfigs.operations.modelSyncFailures', { count: record.model_sync_failed }) }}
+            </p>
           </div>
           <div v-if="!(selectedSyncRun.results || []).length" class="drawer-state">{{ t('admin.upstreamConfigs.operations.emptySyncResults') }}</div>
         </div>
@@ -1581,6 +1660,7 @@ import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import PlatformBadge from '@/components/common/PlatformBadge.vue'
@@ -1591,6 +1671,7 @@ import UpstreamCostTrendChart from './upstream/UpstreamCostTrendChart.vue'
 import UpstreamKeyRateTrendPanel from './upstream/UpstreamKeyRateTrendPanel.vue'
 import type { Column } from '@/components/common/types'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import { isStepUpBlocked, isStepUpCancelled, stepUpBlockReason, useStepUp } from '@/composables/useStepUp'
 import { adminAPI } from '@/api/admin'
 import upstreamAPI, {
   type UpstreamAuthMode,
@@ -1703,6 +1784,11 @@ const keyBaseUrlDialogOpen = ref(false)
 const keyBaseUrlEditingKey = ref<UpstreamKey | null>(null)
 const keyBaseUrlValue = ref('')
 const keyBaseUrlSaving = ref(false)
+const keyCredentialDialogKey = ref<UpstreamKey | null>(null)
+const keyCredentialValue = ref('')
+const keyCredentialSaving = ref(false)
+const keyCredentialStepUp = useStepUp()
+const keyCredentialAbort = new AbortController()
 const pendingKeyBaseUrlClear = ref<UpstreamKey | null>(null)
 const updatingKeyPlatformIds = ref<Set<number>>(new Set())
 const keyPlatformSelections = reactive<Record<number, UpstreamKeyPlatform | null>>({})
@@ -1891,6 +1977,19 @@ const imagePricingFilterOptions = computed<SelectOption[]>(() => [
 const imagePricingKeyCount = computed(() =>
   keyPlatformKeys.value.filter((key) => key.image_pricing?.supported).length
 )
+
+const pendingCredentialCount = computed(() =>
+  keyPlatformKeys.value.filter((key) => key.credential_status === 'missing' || key.credential_status === 'rotation_required').length
+)
+
+const keyCredentialErrorLabels: Record<string, string> = {
+  INVALID_UPSTREAM_KEY_CREDENTIAL: 'invalid',
+  UPSTREAM_KEY_CREDENTIAL_REJECTED: 'rejected',
+  UPSTREAM_KEY_CREDENTIAL_RATE_UNAVAILABLE: 'rateUnavailable',
+  UPSTREAM_KEY_CREDENTIAL_NOT_OBSERVED: 'notObserved',
+  UPSTREAM_KEY_CREDENTIAL_INVALID: 'invalid',
+  UPSTREAM_KEY_CREDENTIAL_VERIFY_FAILED: 'verificationFailed'
+}
 
 const filteredImagePricingKeys = computed(() => {
   const query = keyManagementSearch.value.toLocaleLowerCase()
@@ -2121,6 +2220,8 @@ function groupTypeLabel(isExclusive: unknown) {
 onUnmounted(() => {
   if (searchTimeout) clearTimeout(searchTimeout)
   document.removeEventListener('click', handleClickOutside)
+  keyCredentialStepUp.onCancel()
+  keyCredentialAbort.abort()
 })
 
 function handleClickOutside(event: MouseEvent) {
@@ -2491,7 +2592,10 @@ async function syncAfterSave(id: number) {
     const keys = res.key_count ?? res.keys?.length ?? 0
     const accounts = res.updated_account_count ?? 0
     if (res.result?.status === 'partial') {
-      appStore.showError(t('admin.upstreamConfigs.messages.savedAndSyncedPartial', { keys, accounts }))
+      appStore.showError([
+        t('admin.upstreamConfigs.messages.savedAndSyncedPartial', { keys, accounts }),
+        syncCredentialSummary(res.result)
+      ].filter(Boolean).join(' · '))
     } else {
       appStore.showSuccess(t('admin.upstreamConfigs.messages.savedAndSynced', { keys, accounts }))
     }
@@ -2521,7 +2625,10 @@ async function handleSync(item: UpstreamConfig) {
     const res = await upstreamAPI.syncKeys(item.id)
     const count = res.keys?.length || 0
     if (res.result?.status === 'partial') {
-      appStore.showError(t('admin.upstreamConfigs.messages.syncPartial', { count }))
+      appStore.showError([
+        t('admin.upstreamConfigs.messages.syncPartial', { count }),
+        syncCredentialSummary(res.result)
+      ].filter(Boolean).join(' · '))
     } else {
       appStore.showSuccess(t('admin.upstreamConfigs.messages.syncSuccess', { count }))
     }
@@ -2531,6 +2638,18 @@ async function handleSync(item: UpstreamConfig) {
   } finally {
     busyAction.value = null
   }
+}
+
+function syncCredentialSummary(result: Pick<UpstreamSyncResult, 'credential_missing_count' | 'credential_rotated_count' | 'billing_auth_failed_count'>): string {
+  const items = [
+    { count: result.credential_missing_count, label: 'credentialMissing' },
+    { count: result.credential_rotated_count, label: 'credentialRotated' },
+    { count: result.billing_auth_failed_count, label: 'billingAuthFailures' }
+  ]
+  return items
+    .filter(({ count }) => count)
+    .map(({ count, label }) => t(`admin.upstreamConfigs.operations.${label}`, { count }))
+    .join(' · ')
 }
 
 async function handleSyncAll() {
@@ -2651,6 +2770,9 @@ async function openKeyPlatforms(item: UpstreamConfig) {
   imagePricingFilter.value = 'supported'
   keyPlatformsDialogOpen.value = true
   await loadKeyPlatforms()
+  if (keyPlatformsConfig.value?.id === item.id && pendingCredentialCount.value) {
+    keyManagementTab.value = 'platforms'
+  }
 }
 
 async function loadKeyPlatforms() {
@@ -2674,7 +2796,8 @@ async function loadKeyPlatforms() {
 }
 
 function closeKeyPlatformsDialog() {
-  if (keyPlatformSaving.value || keyBaseUrlSaving.value) return
+  if (keyPlatformSaving.value || keyBaseUrlSaving.value || keyCredentialSaving.value) return
+  closeKeyCredentialDialog()
   closeKeyBaseURLDialog()
   pendingKeyBaseUrlClear.value = null
   keyPlatformsRequestGeneration += 1
@@ -2686,6 +2809,57 @@ function closeKeyPlatformsDialog() {
   imagePricingFilter.value = 'supported'
   pendingKeyPlatformConflict.value = null
   resetKeyPlatformSelections([])
+}
+
+function keyManagementRowKey(key: UpstreamKey): string | number {
+  return key.id > 0 ? key.id : 'remote-' + key.remote_key_id
+}
+
+function openKeyCredentialDialog(key: UpstreamKey) {
+  if (keyCredentialSaving.value || keyPlatformsConfig.value?.provider !== 'sub2api' || !key.remote_key_id) return
+  keyCredentialValue.value = ''
+  keyCredentialDialogKey.value = key
+}
+
+function closeKeyCredentialDialog() {
+  if (keyCredentialSaving.value) return
+  keyCredentialDialogKey.value = null
+  keyCredentialValue.value = ''
+}
+
+async function saveKeyCredential() {
+  const config = keyPlatformsConfig.value
+  const remoteKeyId = keyCredentialDialogKey.value?.remote_key_id
+  let credential = keyCredentialValue.value.trim()
+  if (!config || !remoteKeyId || !credential || keyCredentialSaving.value) return
+
+  keyCredentialValue.value = ''
+  keyCredentialSaving.value = true
+  try {
+    const updated = await keyCredentialStepUp.run(() =>
+      upstreamAPI.bindKeyCredential(config.id, remoteKeyId, credential, keyCredentialAbort.signal)
+    )
+    if (keyCredentialAbort.signal.aborted) return
+    keyCredentialDialogKey.value = null
+    const index = keyPlatformKeys.value.findIndex((key) => key.remote_key_id === remoteKeyId)
+    if (index >= 0) keyPlatformKeys.value.splice(index, 1, updated)
+    keyPlatformSelections[updated.id] = normalizeKeyPlatform(updated.platform)
+    appStore.showSuccess(t('admin.upstreamConfigs.keyManagement.credentials.saved'))
+  } catch (error: unknown) {
+    if (isStepUpCancelled(error) || keyCredentialAbort.signal.aborted) return
+    if (isStepUpBlocked(error)) {
+      appStore.showError(t(stepUpBlockReason(error) === 'STEP_UP_ADMIN_API_KEY_FORBIDDEN'
+        ? 'stepUp.adminApiKeyForbidden'
+        : 'stepUp.notEnabled'))
+      return
+    }
+    const code = extractApiErrorCode(error)
+    const label = (code && keyCredentialErrorLabels[code]) || 'failed'
+    appStore.showError(t(`admin.upstreamConfigs.keyManagement.credentials.${label}`))
+  } finally {
+    credential = ''
+    keyCredentialSaving.value = false
+  }
 }
 
 function editKeyBaseURL(key: UpstreamKey) {
@@ -3187,6 +3361,10 @@ function syncRunFromBatch(runId: number, results: UpstreamSyncResult[]): Upstrea
       persisted_key_count: item.key_count,
       fallback_key_count: item.fallback_key_count || 0,
       unresolved_key_count: item.unresolved_key_count || 0,
+      credential_missing_count: item.credential_missing_count,
+      credential_rotated_count: item.credential_rotated_count,
+      billing_auth_failed_count: item.billing_auth_failed_count,
+      model_sync_failed: item.model_sync_failed,
       updated_account_count: item.updated_account_count,
       warnings: item.warnings,
       duration_ms: item.duration_ms || 0,

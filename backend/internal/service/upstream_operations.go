@@ -457,17 +457,19 @@ func (s *UpstreamConfigService) persistSyncResult(ctx context.Context, startedAt
 		}
 	}
 	return repo.RecordSyncResult(ctx, &UpstreamSyncRecord{
-		RunID:               result.RunID,
-		ConfigID:            result.ConfigID,
-		ConfigName:          result.Name,
-		Provider:            result.Provider,
-		Status:              status,
-		Stage:               result.Stage,
-		ErrorCode:           result.ErrorCode,
-		HTTPStatus:          result.HTTPStatus,
-		SafeMessage:         result.Error,
-		Retryable:           result.Retryable,
-		RemoteKeyCount:      result.KeyCount + result.UnresolvedKeyCount,
+		RunID:       result.RunID,
+		ConfigID:    result.ConfigID,
+		ConfigName:  result.Name,
+		Provider:    result.Provider,
+		Status:      status,
+		Stage:       result.Stage,
+		ErrorCode:   result.ErrorCode,
+		HTTPStatus:  result.HTTPStatus,
+		SafeMessage: result.Error,
+		Retryable:   result.Retryable,
+		// Rotated credentials preserve their existing key row, so they are
+		// included in both the persisted and unresolved counts.
+		RemoteKeyCount:      result.KeyCount + result.UnresolvedKeyCount - result.CredentialRotatedCount,
 		PersistedKeyCount:   result.KeyCount,
 		FallbackKeyCount:    result.FallbackKeyCount,
 		UnresolvedKeyCount:  result.UnresolvedKeyCount,
