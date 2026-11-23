@@ -69,6 +69,7 @@ export default {
     },
     providers: {
       sub2api: 'sub2api',
+      kedaya: 'Kedaya',
       newapi: 'newapi',
       other: 'Other'
     },
@@ -320,6 +321,8 @@ export default {
       accessToken: 'Access Token',
       refreshToken: 'Refresh Token',
       keepPasswordPlaceholder: 'Leave blank to keep saved password',
+      kedayaPasswordHint: 'Enter your Kedaya login password to recover eligible upstream keys automatically.',
+      kedayaConversionHint: 'Saving converts this configuration to Kedaya and keeps its linked keys and accounts.',
       keepAccessTokenPlaceholder: 'Leave blank to keep saved JWT',
       keepRefreshTokenPlaceholder: 'Leave blank to keep saved refresh token',
       keepUserIdPlaceholder: 'Leave blank to keep saved user ID',
@@ -347,6 +350,9 @@ export default {
       saveFailed: 'Failed to save upstream config',
       newapiUsernameRequired: 'NewAPI upstream requires a login username',
       newapiPasswordRequired: 'NewAPI upstream requires a login password',
+      kedayaPasswordRequired: 'Kedaya requires a login password',
+      kedayaEmailRequired: 'Kedaya email login requires an email address',
+      kedayaTokenRequired: 'Kedaya JWT mode requires an access token or a refresh token',
       newapiUserIdRequired: 'NewAPI Cookie or Access Token mode requires a user ID',
       newapiCookieRequired: 'NewAPI Cookie mode requires a cookie',
       newapiAccessTokenRequired: 'NewAPI Access Token mode requires a token',

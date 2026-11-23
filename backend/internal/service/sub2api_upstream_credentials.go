@@ -91,7 +91,7 @@ func setSub2APICredentialObservation(key *UpstreamKey, observation sub2APICreden
 }
 
 func listUpstreamKeyCredentials(config *UpstreamConfig, keys []UpstreamKey) []UpstreamKey {
-	if config == nil || config.Provider != UpstreamProviderSub2API {
+	if config == nil || !IsSub2APIUpstreamProvider(config.Provider) {
 		return keys
 	}
 	known := make(map[int64]bool, len(keys))
@@ -252,7 +252,7 @@ func (s *UpstreamConfigService) bindSub2APICredentialLocked(ctx context.Context,
 	var key *UpstreamKey
 	var observation sub2APICredentialObservation
 	pending := readSub2APIPendingCredentials(config)
-	if config.Provider == UpstreamProviderSub2API {
+	if IsSub2APIUpstreamProvider(config.Provider) {
 		for i := range keys {
 			if keys[i].RemoteKeyID != nil && *keys[i].RemoteKeyID == remoteID {
 				candidate := readSub2APICredentialObservation(keys[i].Extra)

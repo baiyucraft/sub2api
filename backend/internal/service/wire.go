@@ -498,6 +498,7 @@ func ProvideUpstreamConfigService(
 	balanceNotifyService *BalanceNotifyService,
 ) *UpstreamConfigService {
 	service := NewUpstreamConfigService(repo, proxyRepo, accountRepo)
+	service.kedayaSecretEncryptor = secretEncryptor
 	service.SetUpstreamBalanceNotifier(balanceNotifyService)
 	var locker upstreamAuthSessionLock
 	if candidate, ok := repo.(upstreamAuthSessionLock); ok {

@@ -1,7 +1,7 @@
 import { apiClient } from '../client'
 import type { PaginatedResponse, UpstreamConfidenceSummary } from '@/types'
 
-export type UpstreamProvider = 'sub2api' | 'newapi' | 'other'
+export type UpstreamProvider = 'sub2api' | 'kedaya' | 'newapi' | 'other'
 export type UpstreamAuthMode = 'user_login' | 'manual_jwt' | 'cookie' | 'access_token'
 export type UpstreamTrendRange = '1h' | '24h' | '7d' | '15d' | '30d'
 export type UpstreamKeyPlatform =
@@ -17,6 +17,7 @@ export type UpstreamKeyPlatform =
 export interface UpstreamCredentialsStatus {
   has_login_email?: boolean
   has_login_password?: boolean
+  has_kedaya_password?: boolean
   has_access_token?: boolean
   has_refresh_token?: boolean
   has_newapi_login_username?: boolean
@@ -157,6 +158,7 @@ export interface UpstreamConfigPayload {
   balance_to_cny_rate?: number | null
   status?: string
   credentials?: Record<string, string>
+  kedaya_password?: string
   extra?: Record<string, unknown>
   scheduler_concurrency_override?: number | null
   clear_scheduler_concurrency_override?: boolean

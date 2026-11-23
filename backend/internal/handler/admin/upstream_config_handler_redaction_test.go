@@ -15,6 +15,22 @@ func TestKeySuffixNeverReturnsShortSecret(t *testing.T) {
 	require.Equal(t, "456789", keySuffix("sk-123456789"))
 }
 
+func TestKedayaPasswordIsWriteOnly(t *testing.T) {
+	const plaintext = "kedaya-plaintext-fixture"
+	const ciphertext = "kedaya-ciphertext-fixture"
+	var request upstreamConfigRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"provider":"kedaya","kedaya_password":"`+plaintext+`"}`), &request))
+	config := upstreamConfigFromRequest(request)
+	require.Equal(t, plaintext, config.KedayaPassword)
+	config.Credentials = map[string]any{"kedaya_password_ciphertext": ciphertext}
+	response := sanitizeUpstreamConfig(config)
+	require.Equal(t, true, response["credentials_status"].(gin.H)["has_kedaya_password"])
+	encoded, err := json.Marshal(response)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), plaintext)
+	require.NotContains(t, string(encoded), ciphertext)
+}
+
 func TestSanitizeUpstreamKeyIncludesMissingState(t *testing.T) {
 	missingSince := time.Date(2026, 7, 12, 10, 30, 0, 0, time.UTC)
 	rate := 0.42

@@ -4385,7 +4385,7 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 				if out.Extra == nil {
 					out.Extra = map[string]any{}
 				}
-				out.Extra[service.AccountUpstreamProviderKey] = cfg.Provider
+				out.Extra[service.AccountUpstreamProviderKey] = service.UpstreamAccountProtocolProvider(cfg.Provider)
 				out.Extra[service.AccountSub2APIRateSyncAdapterKey] = cfg.AuthMode
 				enabled = true
 				if cfg.SchedulingEnabled != nil {

@@ -591,7 +591,7 @@ func normalizeProviderBalanceExtra(cfg *UpstreamConfig, updates map[string]any) 
 	}
 	updates["recharge_rate"] = rechargeRate
 	updates["balance_formula_version"] = 2
-	if cfg.Provider == UpstreamProviderSub2API {
+	if IsSub2APIUpstreamProvider(cfg.Provider) {
 		balance, balanceOK := finiteAnyFloat(updates["sub2api_balance"])
 		total, totalOK := finiteAnyFloat(updates["sub2api_total_recharged"])
 		if balanceOK {
@@ -690,7 +690,7 @@ func upstreamCostToCNYRate(cfg *UpstreamConfig, extra map[string]any) (float64, 
 	if rate, ok := finiteAnyFloat(extra["currency_to_cny_rate"]); ok && rate > 0 {
 		return rate, true
 	}
-	if cfg != nil && cfg.Provider == UpstreamProviderSub2API {
+	if cfg != nil && IsSub2APIUpstreamProvider(cfg.Provider) {
 		return 1, true
 	}
 	if cfg != nil && cfg.BalanceToCNYRate != nil && *cfg.BalanceToCNYRate > 0 {

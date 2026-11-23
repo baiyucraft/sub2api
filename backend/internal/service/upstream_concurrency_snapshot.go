@@ -47,7 +47,7 @@ func upstreamConcurrencySnapshotUpdates(cfg *UpstreamConfig, provider string, ra
 	snapshot["observed_at"] = now
 
 	switch provider {
-	case UpstreamProviderSub2API:
+	case UpstreamProviderSub2API, UpstreamProviderKedaya:
 		persistedValue := strconv.FormatInt(value, 10)
 		snapshot["raw_value"] = persistedValue
 		if value == 0 {
@@ -133,7 +133,7 @@ func staleUpstreamConcurrencySnapshot(cfg *UpstreamConfig, provider, now string)
 	if !ok || previous == nil {
 		return snapshot
 	}
-	if upstreamString(previous["provider"]) != provider {
+	if UpstreamAccountProtocolProvider(upstreamString(previous["provider"])) != UpstreamAccountProtocolProvider(provider) {
 		return snapshot
 	}
 	semantics := upstreamString(previous["semantics"])

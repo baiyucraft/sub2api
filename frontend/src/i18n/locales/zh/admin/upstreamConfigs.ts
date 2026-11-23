@@ -69,6 +69,7 @@ export default {
     },
     providers: {
       sub2api: 'sub2api',
+      kedaya: '可达鸭',
       newapi: 'newapi',
       other: '其他'
     },
@@ -320,6 +321,8 @@ export default {
       accessToken: 'Access Token',
       refreshToken: 'Refresh Token',
       keepPasswordPlaceholder: '留空保留旧密码',
+      kedayaPasswordHint: '填写可达鸭账号的登录密码，用于自动恢复符合条件的上游 Key。',
+      kedayaConversionHint: '保存后将此配置原地转换为可达鸭渠道，继续使用已有 Key 和账号关联。',
       keepAccessTokenPlaceholder: '留空保留旧 JWT',
       keepRefreshTokenPlaceholder: '留空保留旧 refresh token',
       keepUserIdPlaceholder: '留空保留旧用户 ID',
@@ -347,6 +350,9 @@ export default {
       saveFailed: '保存上游配置失败',
       newapiUsernameRequired: 'NewAPI 上游必须填写登录账号',
       newapiPasswordRequired: 'NewAPI 上游必须填写登录密码',
+      kedayaPasswordRequired: '可达鸭渠道必须填写登录密码',
+      kedayaEmailRequired: '可达鸭邮箱登录模式必须填写登录邮箱',
+      kedayaTokenRequired: '可达鸭 JWT 模式至少需要一个 JWT 或 Refresh Token',
       newapiUserIdRequired: 'NewAPI Cookie 或 Access Token 模式必须填写用户 ID',
       newapiCookieRequired: 'NewAPI Cookie 模式必须填写 Cookie',
       newapiAccessTokenRequired: 'NewAPI Access Token 模式必须填写 Token',

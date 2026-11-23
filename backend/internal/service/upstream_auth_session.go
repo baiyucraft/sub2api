@@ -544,7 +544,17 @@ func UpstreamAuthCredentialFingerprint(cfg *UpstreamConfig) string {
 		AccountCredentialNewAPIUserID, AccountCredentialLCodexLoginIdentifier,
 		AccountCredentialLCodexLoginPassword,
 	}
-	material := []string{strings.TrimSpace(cfg.Provider), strings.TrimSpace(cfg.AuthMode), strings.TrimSpace(cfg.SiteURL), cfg.EffectiveAPIURL()}
+	provider := strings.TrimSpace(cfg.Provider)
+	mode := strings.TrimSpace(cfg.AuthMode)
+	if provider == UpstreamProviderKedaya && mode == UpstreamAuthModeManualJWT {
+		// Switching an existing channel to Kedaya keeps the same rotating JWT
+		// session when its upstream endpoint and authentication stay the same.
+		provider = UpstreamProviderSub2API
+	}
+	if provider == UpstreamProviderKedaya && mode == UpstreamAuthModeUserLogin {
+		keys = append(keys, kedayaPasswordCiphertextCredential)
+	}
+	material := []string{provider, mode, strings.TrimSpace(cfg.SiteURL), cfg.EffectiveAPIURL()}
 	for _, key := range keys {
 		material = append(material, key+"="+strings.TrimSpace(stringCredential(cfg.Credentials, key)))
 	}

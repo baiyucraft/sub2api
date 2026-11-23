@@ -126,7 +126,7 @@ func upstreamDashboardURL(config *UpstreamConfig) string {
 		return ""
 	}
 	provider := strings.ToLower(strings.TrimSpace(config.Provider))
-	if provider != UpstreamProviderSub2API && provider != UpstreamProviderNewAPI {
+	if !IsSub2APIUpstreamProvider(provider) && provider != UpstreamProviderNewAPI {
 		return ""
 	}
 	parsed, err := url.Parse(siteURL)

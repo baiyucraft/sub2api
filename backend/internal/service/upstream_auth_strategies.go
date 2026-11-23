@@ -41,6 +41,16 @@ func upstreamAuthStrategyFor(cfg *UpstreamConfig, svc *UpstreamConfigService) Up
 		return newAPIAuthStrategy{adapter: newAPIUpstreamProviderAdapter{}}
 	case UpstreamProviderSub2API:
 		return sub2APIAuthStrategy{service: &Sub2APIUpstreamRateSyncService{upstreamConfigRepo: svc.repo}}
+	case UpstreamProviderKedaya:
+		strategy := sub2APIAuthStrategy{
+			service:        &Sub2APIUpstreamRateSyncService{upstreamConfigRepo: svc.repo},
+			kedayaPassword: svc.kedayaPassword,
+		}
+		// Preserve the bearer session when an existing channel changes provider.
+		if cfg.AuthMode != UpstreamAuthModeManualJWT {
+			strategy.sessionProvider = UpstreamProviderKedaya
+		}
+		return strategy
 	default:
 		return nil
 	}
@@ -251,7 +261,20 @@ type sub2APIAuthValue struct {
 	RefreshToken string
 }
 type sub2APIAuthStrategy struct {
-	service *Sub2APIUpstreamRateSyncService
+	service         *Sub2APIUpstreamRateSyncService
+	kedayaPassword  func(*UpstreamConfig) (string, error)
+	sessionProvider string
+}
+
+func (s sub2APIAuthStrategy) provider() string {
+	if s.sessionProvider != "" {
+		return s.sessionProvider
+	}
+	return UpstreamProviderSub2API
+}
+
+func (s sub2APIAuthStrategy) DurableAuthLifecycle() bool {
+	return s.kedayaPassword != nil
 }
 
 func (s sub2APIAuthStrategy) Fingerprint(cfg *UpstreamConfig) string {
@@ -268,7 +291,7 @@ func (s sub2APIAuthStrategy) Seed(ctx context.Context, cfg *UpstreamConfig, prox
 	if err != nil {
 		return nil, err
 	}
-	client, err := sub2APIHTTPClient(target.proxyURL)
+	client, err := target.managementClient()
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +306,10 @@ func (s sub2APIAuthStrategy) Seed(ctx context.Context, cfg *UpstreamConfig, prox
 	}
 	if target.accessToken == "" {
 		return nil, errors.New("sub2api access token unavailable")
+	}
+	if target.kedaya {
+		// The session manager must checkpoint rotated tokens before listing keys.
+		return &UpstreamAuthHandle{Value: sub2APIAuthValue{AccessToken: target.accessToken, RefreshToken: target.refreshToken}, ExpiresAt: target.tokenExpiresAt, Refreshed: refreshedTokens != nil}, nil
 	}
 	session, err := s.service.fetchSessionWithToken(ctx, client, target.rootURL, target.accessToken)
 	if errors.Is(err, errSub2APIAccessTokenMayBeStale) && target.refreshToken != "" && refreshedTokens == nil {
@@ -300,15 +327,14 @@ func (s sub2APIAuthStrategy) Seed(ctx context.Context, cfg *UpstreamConfig, prox
 	return &UpstreamAuthHandle{Value: sub2APIAuthValue{Session: session, AccessToken: target.accessToken, RefreshToken: target.refreshToken}, ExpiresAt: target.tokenExpiresAt, Refreshed: refreshedTokens != nil}, nil
 }
 func (s sub2APIAuthStrategy) target(ctx context.Context, cfg *UpstreamConfig, proxy string) (sub2APISyncTarget, error) {
-	account := Account{ID: cfg.ID, Name: cfg.Name, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": cfg.SiteURL, "api_key": "sync-only"}, Extra: map[string]any{AccountUpstreamProviderKey: cfg.Provider, AccountSub2APIRateSyncAdapterKey: cfg.AuthMode}, ProxyID: cfg.ProxyID}
-	for k, v := range cfg.Credentials {
-		account.Credentials[k] = v
+	account := newSub2APIConfigSyncAccount(cfg)
+	if s.kedayaPassword != nil {
+		return newSub2APISyncTarget(account, proxy)
 	}
-	account.Credentials[SettingKeyUpstreamSub2APINotInCNConfirmed] = cfg.Sub2APINotInCNConfirmed
 	return s.service.newSub2APISyncTarget(ctx, account, proxy)
 }
 func (s sub2APIAuthStrategy) Restore(ctx context.Context, cfg *UpstreamConfig, proxy string, secret *UpstreamAuthSessionSecret) (*UpstreamAuthHandle, error) {
-	if secret == nil || secret.Provider != UpstreamProviderSub2API {
+	if secret == nil || secret.Provider != s.provider() {
 		return nil, errors.New("invalid sub2api session secret")
 	}
 	token, _ := secret.Data["access_token"].(string)
@@ -320,13 +346,22 @@ func (s sub2APIAuthStrategy) Restore(ctx context.Context, cfg *UpstreamConfig, p
 	// Prefer non-empty persisted tokens, but do not let an older partial session
 	// erase a usable token that is still present in the current configuration.
 	if persisted := strings.TrimSpace(token); persisted != "" {
+		if target.kedaya && persisted != target.accessToken {
+			target.tokenExpiresAt = sub2APIJWTExpiresAt(persisted)
+		}
 		target.accessToken = persisted
 	}
 	if persisted := strings.TrimSpace(refresh); persisted != "" {
 		target.refreshToken = persisted
 	}
 	token, refresh = target.accessToken, target.refreshToken
-	client, err := sub2APIHTTPClient(target.proxyURL)
+	if target.kedaya {
+		if token == "" && refresh == "" {
+			return nil, errSub2APIAccessTokenMayBeStale
+		}
+		return &UpstreamAuthHandle{Value: sub2APIAuthValue{AccessToken: token, RefreshToken: refresh}, ExpiresAt: target.tokenExpiresAt, Authenticated: true}, nil
+	}
+	client, err := target.managementClient()
 	if err != nil {
 		return nil, err
 	}
@@ -354,13 +389,25 @@ func (s sub2APIAuthStrategy) Login(ctx context.Context, cfg *UpstreamConfig, pro
 	if err != nil {
 		return nil, err
 	}
-	client, err := sub2APIHTTPClient(target.proxyURL)
+	if target.kedaya {
+		if !s.CanLogin(cfg) || s.kedayaPassword == nil {
+			return nil, errors.New("kedaya password login unavailable in this authentication mode")
+		}
+		target.password, err = s.kedayaPassword(cfg)
+		if err != nil || target.password == "" {
+			return nil, errors.New("kedaya channel password unavailable")
+		}
+	}
+	client, err := target.managementClient()
 	if err != nil {
 		return nil, err
 	}
 	loginData, err := s.service.loginSub2APIUserTokens(ctx, client, target)
 	if err != nil {
 		return nil, err
+	}
+	if target.kedaya {
+		return &UpstreamAuthHandle{Value: sub2APIAuthValue{AccessToken: loginData.AccessToken, RefreshToken: loginData.RefreshToken}, ExpiresAt: loginData.ExpiresAt, Authenticated: true}, nil
 	}
 	session, err := s.service.fetchSessionWithToken(ctx, client, target.rootURL, loginData.AccessToken)
 	if err != nil {
@@ -385,13 +432,16 @@ func (s sub2APIAuthStrategy) Refresh(ctx context.Context, cfg *UpstreamConfig, p
 	// handle. Pass that token into the refresh request target explicitly.
 	target.accessToken = strings.TrimSpace(value.AccessToken)
 	target.refreshToken = strings.TrimSpace(value.RefreshToken)
-	client, err := sub2APIHTTPClient(target.proxyURL)
+	client, err := target.managementClient()
 	if err != nil {
 		return nil, err
 	}
 	refreshed, err := s.service.refreshSub2APIToken(ctx, client, target)
 	if err != nil {
 		return nil, err
+	}
+	if target.kedaya {
+		return &UpstreamAuthHandle{Value: sub2APIAuthValue{AccessToken: refreshed.AccessToken, RefreshToken: refreshed.RefreshToken}, ExpiresAt: refreshed.ExpiresAt, Refreshed: true}, nil
 	}
 	session, err := s.service.fetchSessionWithToken(ctx, client, target.rootURL, refreshed.AccessToken)
 	if err != nil {
@@ -404,7 +454,7 @@ func (s sub2APIAuthStrategy) Serialize(handle *UpstreamAuthHandle) (*UpstreamAut
 	if !ok {
 		return nil, errors.New("invalid sub2api auth handle")
 	}
-	return &UpstreamAuthSessionSecret{Provider: UpstreamProviderSub2API, Data: map[string]any{"access_token": value.AccessToken, "refresh_token": value.RefreshToken}}, nil
+	return &UpstreamAuthSessionSecret{Provider: s.provider(), Data: map[string]any{"access_token": value.AccessToken, "refresh_token": value.RefreshToken}}, nil
 }
 func (s sub2APIAuthStrategy) ClassifyAuthError(err error) UpstreamAuthErrorCategory {
 	return classifyHTTPAuthError(err)

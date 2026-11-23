@@ -3,7 +3,7 @@ import { buildUpstreamRechargeURL } from '../upstreamRecharge'
 
 describe('upstream recharge destinations', () => {
   it.each([
-    ['sub2api', '/purchase'], ['newapi', '/console/topup'], ['other', ''], ['unknown', '']
+    ['sub2api', '/purchase'], ['kedaya', '/purchase'], ['newapi', '/console/topup'], ['other', ''], ['unknown', '']
   ])('resolves the %s website destination', (provider, path) => {
     expect(buildUpstreamRechargeURL({ provider, site_url: ' https://upstream.example/saved/path/?token=synthetic#dashboard ' })).toBe(`https://upstream.example/saved/path${path || '/'}`)
   })

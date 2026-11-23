@@ -410,7 +410,7 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 		authChanged := service.UpstreamAuthCredentialFingerprint(previousService) != service.UpstreamAuthCredentialFingerprint(config)
 		extra := copyJSONMap(config.Extra)
 		delete(extra, service.Sub2APIPendingCredentialsExtraKey)
-		if config.Provider == service.UpstreamProviderSub2API && !authChanged {
+		if service.IsSub2APIUpstreamProvider(config.Provider) && !authChanged {
 			if pending := previous.Extra[service.Sub2APIPendingCredentialsExtraKey]; pending != nil {
 				if extra == nil {
 					extra = map[string]any{}
@@ -1319,14 +1319,18 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 			}
 			return err
 		}
-		if credentialConfig != nil && (config.Provider != service.UpstreamProviderSub2API ||
-			config.SiteURL != credentialConfig.SiteURL ||
-			(!manualBinding && config.Status != credentialConfig.Status) ||
-			stringPointerValue(config.APIURL) != stringPointerValue(credentialConfig.APIURL) ||
-			!sameOptionalInt64(config.ProxyID, credentialConfig.ProxyID) ||
-			config.RechargeRate != credentialConfig.RechargeRate ||
-			service.UpstreamAuthCredentialFingerprint(upstreamConfigEntityToService(config)) != service.UpstreamAuthCredentialFingerprint(credentialConfig)) {
-			return infraerrors.Conflict("UPSTREAM_KEY_CREDENTIAL_NOT_OBSERVED", "upstream configuration changed; reload before binding its key")
+		if credentialConfig != nil {
+			current := upstreamConfigEntityToService(config)
+			if !service.IsSub2APIUpstreamProvider(current.Provider) || current.Provider != credentialConfig.Provider ||
+				current.SiteURL != credentialConfig.SiteURL ||
+				(!manualBinding && current.Status != credentialConfig.Status) ||
+				stringPointerValue(current.APIURL) != stringPointerValue(credentialConfig.APIURL) ||
+				!sameOptionalInt64(current.ProxyID, credentialConfig.ProxyID) ||
+				current.RechargeRate != credentialConfig.RechargeRate ||
+				!service.SameKedayaPassword(current, credentialConfig) ||
+				service.UpstreamAuthCredentialFingerprint(current) != service.UpstreamAuthCredentialFingerprint(credentialConfig) {
+				return infraerrors.Conflict("UPSTREAM_KEY_CREDENTIAL_NOT_OBSERVED", "upstream configuration changed; reload before binding its key")
+			}
 		}
 		// Keep lock order stable across sync and manual platform updates.
 		lockedKeys, err := client.UpstreamKey.Query().
@@ -1950,7 +1954,7 @@ func legacySyncManagedAccountSignature(account *dbent.Account, config *dbent.Ups
 	}
 	provider, _ := account.Extra[service.AccountUpstreamProviderKey].(string)
 	authMode, _ := account.Extra[service.AccountSub2APIRateSyncAdapterKey].(string)
-	if !strings.EqualFold(strings.TrimSpace(provider), strings.TrimSpace(config.Provider)) || authMode != config.AuthMode {
+	if !strings.EqualFold(strings.TrimSpace(provider), strings.TrimSpace(service.UpstreamAccountProtocolProvider(config.Provider))) || authMode != config.AuthMode {
 		return false
 	}
 	name, err := service.BuildUpstreamAccountName(config.Name, key.Name)
@@ -2156,10 +2160,25 @@ func (r *upstreamConfigRepository) SaveRefreshedTokensIfCurrent(ctx context.Cont
 		if err != nil {
 			return err
 		}
-		if service.UpstreamAuthCredentialFingerprint(upstreamConfigEntityToService(current)) != service.UpstreamAuthCredentialFingerprint(config) {
+		previousFingerprint := service.UpstreamAuthCredentialFingerprint(config)
+		updated := upstreamConfigEntityToService(current)
+		if updated.Provider != config.Provider || service.UpstreamAuthCredentialFingerprint(updated) != previousFingerprint {
 			return infraerrors.Conflict("UPSTREAM_CONFIG_AUTH_CHANGED", "upstream authentication changed during refresh")
 		}
-		return r.SaveRefreshedTokens(txCtx, config.ID, accessToken, refreshToken, expiresAt)
+		if err := r.SaveRefreshedTokens(txCtx, config.ID, accessToken, refreshToken, expiresAt); err != nil {
+			return err
+		}
+		if updated.Provider == service.UpstreamProviderKedaya && updated.AuthMode == service.UpstreamAuthModeManualJWT {
+			updated.Credentials[service.AccountCredentialSub2APIAccessToken] = accessToken
+			updated.Credentials[service.AccountCredentialSub2APIRefreshToken] = refreshToken
+			// The session manager persisted the refreshed session before the
+			// configured tokens were updated. Keep its fingerprint in step.
+			_, err = client.UpstreamAuthSession.Update().
+				Where(dbupstreamauthsession.UpstreamConfigIDEQ(config.ID), dbupstreamauthsession.CredentialFingerprintEQ(previousFingerprint)).
+				SetCredentialFingerprint(service.UpstreamAuthCredentialFingerprint(updated)).
+				Save(txCtx)
+		}
+		return err
 	})
 }
 
@@ -2428,7 +2447,7 @@ func upstreamRateSyncExtra(config *dbent.UpstreamConfig, key *dbent.UpstreamKey,
 	extra := map[string]any{
 		"upstream_rate_sync_last_success_at": checkedAtText,
 		"upstream_rate_sync_last_error":      "",
-		"upstream_provider":                  config.Provider,
+		service.AccountUpstreamProviderKey:   service.UpstreamAccountProtocolProvider(config.Provider),
 		"upstream_platform":                  key.Platform,
 	}
 	if key.UpstreamGroupID != nil {
@@ -2441,7 +2460,7 @@ func upstreamRateSyncExtra(config *dbent.UpstreamConfig, key *dbent.UpstreamKey,
 		extra["upstream_cost_currency"] = "CNY"
 		extra["upstream_cost_to_cny_rate"] = rate
 	}
-	if config.Provider == service.UpstreamProviderSub2API {
+	if service.IsSub2APIUpstreamProvider(config.Provider) {
 		extra["sub2api_rate_sync_last_success_at"] = checkedAtText
 		extra["sub2api_rate_sync_last_error"] = ""
 		extra["sub2api_upstream_platform"] = key.Platform

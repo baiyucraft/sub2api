@@ -36,6 +36,35 @@ func TestUpstreamAuthFingerprintRetiredProviderRemovalPreservesActiveSessions(t 
 	}
 }
 
+func TestUpstreamAuthFingerprintKedayaConversionAndPasswordChanges(t *testing.T) {
+	legacy := &UpstreamConfig{
+		Provider: UpstreamProviderSub2API,
+		AuthMode: UpstreamAuthModeManualJWT,
+		SiteURL:  "https://kedaya.ai",
+		Credentials: map[string]any{
+			AccountCredentialSub2APIRefreshToken: "legacy-refresh",
+		},
+	}
+	kedaya := *legacy
+	kedaya.Provider = UpstreamProviderKedaya
+	kedaya.Credentials = mergePreservingUpstreamSecrets(legacy.Credentials, map[string]any{kedayaPasswordCiphertextCredential: "first-ciphertext"})
+	legacyFingerprint := UpstreamAuthCredentialFingerprint(legacy)
+	require.Equal(t, legacyFingerprint, UpstreamAuthCredentialFingerprint(&kedaya))
+	kedaya.Credentials[kedayaPasswordCiphertextCredential] = "second-ciphertext"
+	require.Equal(t, legacyFingerprint, UpstreamAuthCredentialFingerprint(&kedaya))
+	kedaya.Credentials[AccountCredentialSub2APIRefreshToken] = "replacement-refresh"
+	require.NotEqual(t, legacyFingerprint, UpstreamAuthCredentialFingerprint(&kedaya))
+
+	kedaya.AuthMode = UpstreamAuthModeUserLogin
+	kedaya.Credentials = map[string]any{
+		AccountCredentialSub2APILoginEmail: "fixture@example.com",
+		kedayaPasswordCiphertextCredential: "first-ciphertext",
+	}
+	passwordFingerprint := UpstreamAuthCredentialFingerprint(&kedaya)
+	kedaya.Credentials[kedayaPasswordCiphertextCredential] = "second-ciphertext"
+	require.NotEqual(t, passwordFingerprint, UpstreamAuthCredentialFingerprint(&kedaya))
+}
+
 type authSessionRepoFake struct {
 	mu        sync.Mutex
 	record    *UpstreamAuthSessionRecord

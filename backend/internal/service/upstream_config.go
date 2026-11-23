@@ -30,6 +30,7 @@ import (
 
 const (
 	UpstreamProviderSub2API = AccountUpstreamProviderSub2API
+	UpstreamProviderKedaya  = "kedaya"
 	UpstreamProviderNewAPI  = AccountUpstreamProviderNewAPI
 	UpstreamProviderOther   = AccountUpstreamProviderOther
 
@@ -44,7 +45,10 @@ var (
 	ErrUpstreamKeyNotFound    = infraerrors.NotFound("UPSTREAM_KEY_NOT_FOUND", "upstream key not found")
 )
 
-var errUpstreamHealthEvidencePersistFailed = infraerrors.InternalServer("UPSTREAM_HEALTH_EVIDENCE_PERSIST_FAILED", "failed to save upstream health evidence")
+var (
+	errUpstreamHealthEvidencePersistFailed = infraerrors.InternalServer("UPSTREAM_HEALTH_EVIDENCE_PERSIST_FAILED", "failed to save upstream health evidence")
+	errKedayaManagedAuthUnavailable        = infraerrors.ServiceUnavailable("KEDAYA_AUTH_SESSION_UNAVAILABLE", "Kedaya login requires managed authentication")
+)
 
 const (
 	upstreamProbeTempUnschedReasonPrefix = "upstream_probe:"
@@ -76,6 +80,7 @@ type UpstreamConfig struct {
 	Sub2APINotInCNConfirmed           bool
 	AuthMode                          string
 	Credentials                       map[string]any
+	KedayaPassword                    string `json:"-"`
 	Extra                             map[string]any
 	SchedulerConcurrencyOverride      *int
 	ClearSchedulerConcurrencyOverride bool
@@ -303,6 +308,7 @@ type UpstreamConfigService struct {
 	healthPersistedAt          sync.Map
 	healthProbeSF              singleflight.Group
 	authSessionManager         UpstreamAuthSessionManager
+	kedayaSecretEncryptor      SecretEncryptor
 	upstreamBalanceNotifier    UpstreamBalanceNotifier
 }
 
@@ -854,7 +860,7 @@ func (s *UpstreamConfigService) readUpstreamSettings(ctx context.Context) (*Upst
 }
 
 func (s *UpstreamConfigService) applySub2APIComplianceSettings(ctx context.Context, cfg *UpstreamConfig, settings *UpstreamSettings) error {
-	if cfg == nil || cfg.Provider != UpstreamProviderSub2API || cfg.AuthMode != UpstreamAuthModeUserLogin {
+	if cfg == nil || !IsSub2APIUpstreamProvider(cfg.Provider) || cfg.AuthMode != UpstreamAuthModeUserLogin {
 		return nil
 	}
 	if settings == nil {
@@ -906,6 +912,9 @@ func (s *UpstreamConfigService) Create(ctx context.Context, config *UpstreamConf
 			config.SchedulingEnabled = &enabled
 		}
 		pruneUpstreamProviderCredentials(config.Credentials, config.Provider, config.AuthMode)
+		if err := s.prepareKedayaCredentials(config, nil); err != nil {
+			return nil, err
+		}
 		delete(config.Extra, Sub2APIPendingCredentialsExtraKey)
 		if err := applyUpstreamSchedulerConcurrencyOverride(config); err != nil {
 			return nil, err
@@ -928,10 +937,23 @@ func (s *UpstreamConfigService) Update(ctx context.Context, id int64, patch *Ups
 	if current == nil {
 		return nil, ErrUpstreamConfigNotFound
 	}
+	var updated *UpstreamConfig
+	converting := normalizeUpstreamProvider(patch.Provider) == UpstreamProviderKedaya
+	err = s.withLatestKedayaConfig(ctx, current, converting, func(lockCtx context.Context, current *UpstreamConfig) error {
+		var err error
+		updated, err = s.updateUpstreamConfig(lockCtx, current, patch)
+		return err
+	})
+	return updated, err
+}
+
+func (s *UpstreamConfigService) updateUpstreamConfig(ctx context.Context, current, patch *UpstreamConfig) (*UpstreamConfig, error) {
+	id := current.ID
 	if err := validateRetiredUpstreamProvider(upstreamFirstNonEmpty(patch.Provider, current.Provider)); err != nil {
 		return nil, err
 	}
-	previousAuthFingerprint := UpstreamAuthCredentialFingerprint(current)
+	previous := *current
+	previousAuthFingerprint := UpstreamAuthCredentialFingerprint(&previous)
 	current.Name = upstreamFirstNonEmpty(patch.Name, current.Name)
 	current.Provider = normalizeUpstreamProvider(upstreamFirstNonEmpty(patch.Provider, current.Provider))
 	current.SiteURL = upstreamFirstNonEmpty(patch.SiteURL, current.SiteURL)
@@ -970,7 +992,11 @@ func (s *UpstreamConfigService) Update(ctx context.Context, id int64, patch *Ups
 		}
 	}
 	current.Credentials = mergePreservingUpstreamSecrets(current.Credentials, patch.Credentials)
+	current.KedayaPassword = patch.KedayaPassword
 	pruneUpstreamProviderCredentials(current.Credentials, current.Provider, current.AuthMode)
+	if err := s.prepareKedayaCredentials(current, &previous); err != nil {
+		return nil, err
+	}
 	previousOverride := extraValue(current.Extra, UpstreamSchedulerConcurrencyOverrideKey)
 	if patch.Extra != nil {
 		current.Extra = patch.Extra
@@ -1030,11 +1056,17 @@ func (s *UpstreamConfigService) SetSchedulingEnabled(ctx context.Context, id int
 	if current == nil {
 		return nil, ErrUpstreamConfigNotFound
 	}
-	current.SchedulingEnabled = &enabled
-	if err := s.repo.Update(ctx, current); err != nil {
-		return nil, err
-	}
-	return s.GetByID(ctx, id)
+	var updated *UpstreamConfig
+	err = s.withLatestKedayaConfig(ctx, current, false, func(lockCtx context.Context, current *UpstreamConfig) error {
+		current.SchedulingEnabled = &enabled
+		if err := s.repo.Update(lockCtx, current); err != nil {
+			return err
+		}
+		var err error
+		updated, err = s.GetByID(lockCtx, id)
+		return err
+	})
+	return updated, err
 }
 
 // pruneUpstreamProviderCredentials removes credentials that no longer belong to
@@ -1044,7 +1076,7 @@ func pruneUpstreamProviderCredentials(credentials map[string]any, provider, auth
 	if credentials == nil {
 		return
 	}
-	if provider != UpstreamProviderSub2API {
+	if !IsSub2APIUpstreamProvider(provider) {
 		for _, key := range []string{
 			AccountCredentialSub2APILoginEmail,
 			AccountCredentialSub2APILoginPassword,
@@ -1072,7 +1104,7 @@ func pruneUpstreamProviderCredentials(credentials map[string]any, provider, auth
 	// both keys even when cleaning an old config that still names LCodex.
 	delete(credentials, AccountCredentialLCodexLoginIdentifier)
 	delete(credentials, AccountCredentialLCodexLoginPassword)
-	if provider == UpstreamProviderSub2API {
+	if IsSub2APIUpstreamProvider(provider) {
 		pruneSub2APIAuthenticationCredentials(credentials, authMode)
 	}
 }
@@ -2112,7 +2144,7 @@ func (s *UpstreamConfigService) UpdateKeyPlatform(ctx context.Context, upstreamC
 	if err != nil {
 		return nil, err
 	}
-	if config != nil && config.Provider == UpstreamProviderSub2API {
+	if config != nil && IsSub2APIUpstreamProvider(config.Provider) {
 		key.ImagePricing = deriveUpstreamKeyImagePricing(key, config)
 	}
 	return key, nil
@@ -2144,12 +2176,20 @@ func (s *UpstreamConfigService) Test(ctx context.Context, id int64) error {
 	if cfg == nil {
 		return ErrUpstreamConfigNotFound
 	}
+	return s.withLatestKedayaConfig(ctx, cfg, false, s.testUpstreamConfig)
+}
+
+func (s *UpstreamConfigService) testUpstreamConfig(ctx context.Context, cfg *UpstreamConfig) error {
+	id := cfg.ID
 	if err := s.applySub2APIComplianceSettings(ctx, cfg, nil); err != nil {
 		return err
 	}
 	adapter, ok := upstreamProviderAdapterFor(cfg.Provider)
 	if !ok {
 		return upstreamProviderUnsupportedError(cfg.Provider)
+	}
+	if cfg.Provider == UpstreamProviderKedaya && cfg.AuthMode == UpstreamAuthModeUserLogin && s.authSessionManager == nil {
+		return errKedayaManagedAuthUnavailable
 	}
 	proxyURL, err := s.resolveUpstreamConfigProxyURL(ctx, cfg)
 	if err != nil {
@@ -2166,9 +2206,10 @@ func (s *UpstreamConfigService) Test(ctx context.Context, id int64) error {
 				snapshot, err = adapter.SyncSnapshot(withUpstreamAuthHandle(operationCtx, handle), cfg, proxyURL, false)
 				return err
 			})
-			if authHandle != nil && cfg.Provider == UpstreamProviderSub2API && authHandle.Refreshed {
+			if authHandle != nil && IsSub2APIUpstreamProvider(cfg.Provider) && authHandle.Refreshed &&
+				(cfg.Provider != UpstreamProviderKedaya || snapshot == nil || snapshot.RefreshedTokens == nil) {
 				if value, ok := authHandle.Value.(sub2APIAuthValue); ok {
-					if saveErr := s.repo.SaveRefreshedTokens(ctx, cfg.ID, value.AccessToken, value.RefreshToken, authHandle.ExpiresAt); saveErr != nil {
+					if saveErr := s.saveTestRefreshedTokens(ctx, cfg, value.AccessToken, value.RefreshToken, authHandle.ExpiresAt); saveErr != nil {
 						err = saveErr
 					}
 				}
@@ -2176,13 +2217,13 @@ func (s *UpstreamConfigService) Test(ctx context.Context, id int64) error {
 		} else {
 			err = adapter.Test(ctx, cfg, proxyURL)
 		}
-	} else if cfg.Provider == UpstreamProviderSub2API {
+	} else if IsSub2APIUpstreamProvider(cfg.Provider) {
 		snapshot, err = adapter.SyncSnapshot(ctx, cfg, proxyURL, false)
 	} else {
 		err = adapter.Test(ctx, cfg, proxyURL)
 	}
 	if snapshot != nil && snapshot.RefreshedTokens != nil {
-		if saveErr := s.repo.SaveRefreshedTokens(ctx, cfg.ID, snapshot.RefreshedTokens.AccessToken, snapshot.RefreshedTokens.RefreshToken, snapshot.RefreshedTokens.ExpiresAt); saveErr != nil {
+		if saveErr := s.saveTestRefreshedTokens(ctx, cfg, snapshot.RefreshedTokens.AccessToken, snapshot.RefreshedTokens.RefreshToken, snapshot.RefreshedTokens.ExpiresAt); saveErr != nil {
 			err = saveErr
 		}
 	}
@@ -2194,6 +2235,13 @@ func (s *UpstreamConfigService) Test(ctx context.Context, id int64) error {
 	return s.repo.RecordCheckResult(ctx, id, true, "")
 }
 
+func (s *UpstreamConfigService) saveTestRefreshedTokens(ctx context.Context, cfg *UpstreamConfig, accessToken, refreshToken string, expiresAt *time.Time) error {
+	if cfg.Provider == UpstreamProviderKedaya {
+		return s.saveSyncRefreshedTokens(ctx, cfg, accessToken, refreshToken, expiresAt)
+	}
+	return s.repo.SaveRefreshedTokens(ctx, cfg.ID, accessToken, refreshToken, expiresAt)
+}
+
 func (s *UpstreamConfigService) SyncKeys(ctx context.Context, id int64) ([]UpstreamKey, UpstreamConfigSyncResult, error) {
 	cfg, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -2203,7 +2251,7 @@ func (s *UpstreamConfigService) SyncKeys(ctx context.Context, id int64) ([]Upstr
 		return nil, UpstreamConfigSyncResult{}, ErrUpstreamConfigNotFound
 	}
 	settings, err := s.readUpstreamSettings(ctx)
-	if err != nil && cfg.Provider == UpstreamProviderSub2API && cfg.AuthMode == UpstreamAuthModeUserLogin {
+	if err != nil && IsSub2APIUpstreamProvider(cfg.Provider) && cfg.AuthMode == UpstreamAuthModeUserLogin {
 		return nil, UpstreamConfigSyncResult{}, err
 	}
 	runID, err := s.beginSyncRun(ctx, UpstreamSyncTriggerManualSingle, 1)
@@ -2233,17 +2281,17 @@ func (s *UpstreamConfigService) SyncKeys(ctx context.Context, id int64) ([]Upstr
 }
 
 func (s *UpstreamConfigService) SyncActiveSub2APIConfigs(ctx context.Context) []UpstreamConfigSyncResult {
-	results, err := s.syncActiveUpstreamConfigs(ctx, []string{UpstreamProviderSub2API}, UpstreamSyncTriggerScheduled)
+	results, err := s.syncActiveUpstreamConfigs(ctx, []string{UpstreamProviderSub2API, UpstreamProviderKedaya}, UpstreamSyncTriggerScheduled)
 	return scheduledSyncResults(results, err)
 }
 
 func (s *UpstreamConfigService) SyncActiveUpstreamConfigs(ctx context.Context) []UpstreamConfigSyncResult {
-	results, err := s.syncActiveUpstreamConfigs(ctx, []string{UpstreamProviderSub2API, UpstreamProviderNewAPI}, UpstreamSyncTriggerScheduled)
+	results, err := s.syncActiveUpstreamConfigs(ctx, []string{UpstreamProviderSub2API, UpstreamProviderKedaya, UpstreamProviderNewAPI}, UpstreamSyncTriggerScheduled)
 	return scheduledSyncResults(results, err)
 }
 
 func (s *UpstreamConfigService) SyncActiveUpstreamConfigsManual(ctx context.Context) (int64, []UpstreamConfigSyncResult, error) {
-	results, err := s.syncActiveUpstreamConfigs(ctx, []string{UpstreamProviderSub2API, UpstreamProviderNewAPI}, UpstreamSyncTriggerManualBatch)
+	results, err := s.syncActiveUpstreamConfigs(ctx, []string{UpstreamProviderSub2API, UpstreamProviderKedaya, UpstreamProviderNewAPI}, UpstreamSyncTriggerManualBatch)
 	var runID int64
 	if len(results) > 0 {
 		runID = results[0].RunID
@@ -2267,7 +2315,7 @@ func (s *UpstreamConfigService) syncActiveUpstreamConfigs(ctx context.Context, p
 		startedAt := time.Now().UTC()
 		var err error
 		var result UpstreamConfigSyncResult
-		if settingsErr != nil && cfg.Provider == UpstreamProviderSub2API && cfg.AuthMode == UpstreamAuthModeUserLogin {
+		if settingsErr != nil && IsSub2APIUpstreamProvider(cfg.Provider) && cfg.AuthMode == UpstreamAuthModeUserLogin {
 			err = settingsErr
 			result = UpstreamConfigSyncResult{RunID: runID, ConfigID: cfg.ID, Name: cfg.Name, Provider: cfg.Provider, Status: UpstreamSyncStatusFailed}
 		} else {
@@ -2403,6 +2451,10 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 		result.Error = err.Error()
 		return nil, result, err
 	}
+	if cfg.Provider == UpstreamProviderKedaya && cfg.AuthMode == UpstreamAuthModeUserLogin && s.authSessionManager == nil {
+		result.Error = errKedayaManagedAuthUnavailable.Error()
+		return nil, result, errKedayaManagedAuthUnavailable
+	}
 	proxyURL, err := s.resolveUpstreamConfigProxyURL(ctx, cfg)
 	if err != nil {
 		_ = s.repo.RecordCheckResult(ctx, cfg.ID, false, adapter.SanitizeError(err, cfg.Credentials))
@@ -2425,7 +2477,8 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 	} else {
 		snapshot, err = adapter.SyncSnapshot(ctx, cfg, proxyURL, true)
 	}
-	if authHandle != nil && cfg.Provider == UpstreamProviderSub2API {
+	if authHandle != nil && IsSub2APIUpstreamProvider(cfg.Provider) &&
+		(cfg.Provider != UpstreamProviderKedaya || snapshot == nil || snapshot.RefreshedTokens == nil) {
 		if value, ok := authHandle.Value.(sub2APIAuthValue); ok && authHandle.Refreshed {
 			if saveErr := s.saveSyncRefreshedTokens(ctx, cfg, value.AccessToken, value.RefreshToken, authHandle.ExpiresAt); saveErr != nil {
 				result.Error = adapter.SanitizeError(saveErr, cfg.Credentials)
@@ -2473,7 +2526,7 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 			result.Error = adapter.SanitizeError(err, cfg.Credentials)
 			return nil, result, err
 		}
-	} else if cfg.Provider == UpstreamProviderSub2API {
+	} else if IsSub2APIUpstreamProvider(cfg.Provider) {
 		applySub2APIBillingRates(ctx, cfg, proxyURL, snapshot)
 		if err := s.preserveMissingProviderRates(ctx, cfg, snapshot); err != nil {
 			result.Error = adapter.SanitizeError(err, cfg.Credentials)
@@ -2553,8 +2606,8 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 		if modelStats.Failed > 0 {
 			result.Status = UpstreamSyncStatusPartial
 			result.Warnings = append(result.Warnings, "some upstream account model lists could not be refreshed")
-			if cfg.Provider == UpstreamProviderSub2API {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("sub2api model sync failures: %d", modelStats.Failed))
+			if IsSub2APIUpstreamProvider(cfg.Provider) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("%s model sync failures: %d", cfg.Provider, modelStats.Failed))
 			}
 		}
 		return localKeys, result, nil
@@ -2608,8 +2661,8 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 	if modelStats.Failed > 0 {
 		result.Status = UpstreamSyncStatusPartial
 		result.Warnings = append(result.Warnings, "some upstream account model lists could not be refreshed")
-		if cfg.Provider == UpstreamProviderSub2API {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("sub2api model sync failures: %d", modelStats.Failed))
+		if IsSub2APIUpstreamProvider(cfg.Provider) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%s model sync failures: %d", cfg.Provider, modelStats.Failed))
 		}
 	}
 	return localKeys, result, nil
@@ -2648,7 +2701,7 @@ func (s *UpstreamConfigService) reconcileUpstreamAccounts(ctx context.Context, c
 		concurrency := normalizeAccountConcurrency(platform, AccountTypeAPIKey, defaultUpstreamAccountConcurrency)
 		priority := Sub2APIUpstreamPriority(*key.RateMultiplier)
 		configID, keyID, rate := cfg.ID, key.ID, *key.RateMultiplier
-		accountExtra := map[string]any{AccountUpstreamProviderKey: cfg.Provider, AccountSub2APIRateSyncAdapterKey: cfg.AuthMode}
+		accountExtra := map[string]any{AccountUpstreamProviderKey: UpstreamAccountProtocolProvider(cfg.Provider), AccountSub2APIRateSyncAdapterKey: cfg.AuthMode}
 		copyUpstreamModelSyncSourceMetadata(accountExtra, key.Extra)
 		if description, ok := upstreamKeyDescription(key.Extra); ok {
 			accountExtra[AccountUpstreamKeyDescriptionExtraKey] = description
@@ -2891,14 +2944,14 @@ func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, c
 		return
 	}
 	if len(snapshot.Keys) == 0 {
-		if cfg.Provider == UpstreamProviderSub2API {
+		if IsSub2APIUpstreamProvider(cfg.Provider) {
 			resolveSub2APICredentials(cfg, snapshot, nil)
 		}
 		return
 	}
 	remoteKeyIDs := make([]int64, 0, len(snapshot.Keys))
 	for _, key := range snapshot.Keys {
-		if key.RemoteKeyID != nil && (cfg.Provider == UpstreamProviderSub2API || strings.TrimSpace(key.Key) == "" || isMaskedUpstreamKey(key.Key)) {
+		if key.RemoteKeyID != nil && (IsSub2APIUpstreamProvider(cfg.Provider) || strings.TrimSpace(key.Key) == "" || isMaskedUpstreamKey(key.Key)) {
 			remoteKeyIDs = append(remoteKeyIDs, *key.RemoteKeyID)
 		}
 	}
@@ -2917,7 +2970,7 @@ func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, c
 		snapshot.Warnings = append(snapshot.Warnings, "failed to load local keys for masked-key fallback")
 		return
 	}
-	if cfg.Provider == UpstreamProviderSub2API {
+	if IsSub2APIUpstreamProvider(cfg.Provider) {
 		s.recoverKedayaSealedKeys(ctx, cfg, proxyURL, snapshot, existing)
 		resolveSub2APICredentials(cfg, snapshot, existing)
 		return
@@ -2964,7 +3017,7 @@ func sub2APIProfileExtraUpdates(cfg *UpstreamConfig, profile *sub2APIProfile, pr
 			"sub2api_balance_last_error":    sanitizeStandaloneSub2APIError(profileErr, cfg.Credentials),
 			"sub2api_balance_last_error_at": now,
 		}
-		concurrencyUpdates, warning := upstreamConcurrencySnapshotUpdates(cfg, UpstreamProviderSub2API, nil, profileErr)
+		concurrencyUpdates, warning := upstreamConcurrencySnapshotUpdates(cfg, cfg.Provider, nil, profileErr)
 		for key, value := range concurrencyUpdates {
 			updates[key] = value
 		}
@@ -2979,7 +3032,7 @@ func sub2APIProfileExtraUpdates(cfg *UpstreamConfig, profile *sub2APIProfile, pr
 		"sub2api_balance_last_error":    "",
 		"sub2api_balance_last_error_at": "",
 	})
-	concurrencyUpdates, warning := upstreamConcurrencySnapshotUpdates(cfg, UpstreamProviderSub2API, profile.Concurrency, nil)
+	concurrencyUpdates, warning := upstreamConcurrencySnapshotUpdates(cfg, cfg.Provider, profile.Concurrency, nil)
 	for key, value := range concurrencyUpdates {
 		updates[key] = value
 	}
@@ -2994,6 +3047,33 @@ func (s *UpstreamConfigService) lockUpstreamConfigSync(id int64) func() {
 	mu := actual.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
+}
+
+func (s *UpstreamConfigService) withLatestKedayaConfig(ctx context.Context, cfg *UpstreamConfig, converting bool, fn func(context.Context, *UpstreamConfig) error) error {
+	// Password edits, channel conversions, and connection tests share the
+	// synchronization lock so that they preserve the latest rotating JWT.
+	if !converting && (!IsSub2APIUpstreamProvider(cfg.Provider) || !isKedayaKeySealOrigin(cfg.SiteURL)) {
+		return fn(ctx, cfg)
+	}
+	id := cfg.ID
+	unlock := s.lockUpstreamConfigSync(id)
+	defer unlock()
+	run := func(lockCtx context.Context) error {
+		latest, err := s.repo.GetByID(lockCtx, id)
+		if err != nil {
+			return err
+		}
+		if latest == nil {
+			return ErrUpstreamConfigNotFound
+		}
+		return fn(lockCtx, latest)
+	}
+	if locker, ok := s.repo.(upstreamConfigSyncLockRepository); ok {
+		return locker.WithUpstreamConfigSyncLock(ctx, id, func(lockCtx context.Context) error {
+			return run(withUpstreamConfigSyncLockHeld(lockCtx))
+		})
+	}
+	return run(ctx)
 }
 
 func (s *UpstreamConfigService) listActiveUpstreamConfigs(ctx context.Context, providers []string) ([]UpstreamConfig, error) {
@@ -3058,7 +3138,7 @@ func (s *UpstreamConfigService) syncBoundAccountRates(ctx context.Context, cfg *
 		extra := map[string]any{
 			"upstream_rate_sync_last_success_at": now,
 			"upstream_rate_sync_last_error":      "",
-			"upstream_provider":                  cfg.Provider,
+			AccountUpstreamProviderKey:           UpstreamAccountProtocolProvider(cfg.Provider),
 			"upstream_platform":                  key.Platform,
 		}
 		if key.UpstreamGroupID != nil {
@@ -3067,7 +3147,7 @@ func (s *UpstreamConfigService) syncBoundAccountRates(ctx context.Context, cfg *
 		if strings.TrimSpace(key.UpstreamGroupName) != "" {
 			extra["upstream_group_name"] = key.UpstreamGroupName
 		}
-		if cfg.Provider == UpstreamProviderSub2API {
+		if IsSub2APIUpstreamProvider(cfg.Provider) {
 			extra["sub2api_rate_sync_last_success_at"] = now
 			extra["sub2api_rate_sync_last_error"] = ""
 			extra["sub2api_upstream_platform"] = key.Platform
@@ -3191,16 +3271,13 @@ func normalizeAndValidateUpstreamConfig(config *UpstreamConfig, requireSecrets b
 	if adapter, ok := upstreamProviderAdapterFor(config.Provider); ok {
 		return adapter.ValidateConfig(config, requireSecrets)
 	}
-	if config.Provider != UpstreamProviderSub2API && config.Provider != UpstreamProviderNewAPI {
-		return nil
-	}
 	return nil
 }
 
 func validateUpstreamProviderAuthMode(provider, authMode string) error {
 	valid := false
 	switch provider {
-	case UpstreamProviderSub2API:
+	case UpstreamProviderSub2API, UpstreamProviderKedaya:
 		valid = authMode == UpstreamAuthModeUserLogin || authMode == UpstreamAuthModeManualJWT
 	case UpstreamProviderNewAPI:
 		valid = authMode == UpstreamAuthModeUserLogin || authMode == UpstreamAuthModeCookie || authMode == UpstreamAuthModeAccessToken
@@ -3295,6 +3372,8 @@ func normalizeUpstreamProvider(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case UpstreamProviderSub2API:
 		return UpstreamProviderSub2API
+	case UpstreamProviderKedaya:
+		return UpstreamProviderKedaya
 	case UpstreamProviderNewAPI:
 		return UpstreamProviderNewAPI
 	default:
@@ -3315,9 +3394,27 @@ func normalizeUpstreamAuthMode(mode string) string {
 	}
 }
 
+func IsSub2APIUpstreamProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case UpstreamProviderSub2API, UpstreamProviderKedaya:
+		return true
+	default:
+		return false
+	}
+}
+
+// UpstreamAccountProtocolProvider maps a channel type to the protocol used by
+// its derived accounts and their existing rate sync metadata.
+func UpstreamAccountProtocolProvider(provider string) string {
+	if IsSub2APIUpstreamProvider(provider) {
+		return UpstreamProviderSub2API
+	}
+	return provider
+}
+
 func upstreamProviderAdapterFor(provider string) (upstreamProviderAdapter, bool) {
 	switch normalizeUpstreamProvider(provider) {
-	case UpstreamProviderSub2API:
+	case UpstreamProviderSub2API, UpstreamProviderKedaya:
 		return sub2APIUpstreamProviderAdapter{}, true
 	case UpstreamProviderNewAPI:
 		return newAPIUpstreamProviderAdapter{}, true
@@ -3357,7 +3454,7 @@ func (sub2APIUpstreamProviderAdapter) ValidateConfig(config *UpstreamConfig, req
 	if strings.TrimSpace(stringCredential(config.Credentials, AccountCredentialSub2APILoginEmail)) == "" {
 		return infraerrors.BadRequest("UPSTREAM_LOGIN_EMAIL_REQUIRED", "sub2api login email is required")
 	}
-	if requireSecrets && strings.TrimSpace(stringCredential(config.Credentials, AccountCredentialSub2APILoginPassword)) == "" {
+	if config.Provider != UpstreamProviderKedaya && requireSecrets && strings.TrimSpace(stringCredential(config.Credentials, AccountCredentialSub2APILoginPassword)) == "" {
 		return infraerrors.BadRequest("UPSTREAM_LOGIN_PASSWORD_REQUIRED", "sub2api login password is required")
 	}
 	return nil

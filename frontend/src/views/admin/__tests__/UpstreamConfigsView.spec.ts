@@ -1083,9 +1083,9 @@ describe('UpstreamConfigsView', () => {
 
     const dialog = wrapper.get('[data-test="base-dialog"]')
     expect(wrapper.get('[data-test="filters"] select').findAll('option').map((option) => option.attributes('value')))
-      .toEqual(['', 'sub2api', 'newapi', 'other'])
+      .toEqual(['', 'sub2api', 'kedaya', 'newapi', 'other'])
     expect(dialog.find('select').findAll('option').map((option) => option.attributes('value')))
-      .toEqual(['sub2api', 'newapi', 'other'])
+      .toEqual(['sub2api', 'kedaya', 'newapi', 'other'])
     expect(dialog.findAll('button[data-test^="upstream-auth-mode-"]').map((button) => button.attributes('data-test')))
       .toEqual(['upstream-auth-mode-user_login', 'upstream-auth-mode-manual_jwt'])
     await dialog.get('[data-test="upstream-name-input"]').setValue('New Upstream')
@@ -1149,6 +1149,93 @@ describe('UpstreamConfigsView', () => {
       }
     }))
     expect(syncKeysMock).toHaveBeenCalledWith(12)
+  })
+
+  it('defaults a new Kedaya channel to JWT and submits its single password outside credentials', async () => {
+    createMock.mockResolvedValueOnce(upstreamConfig({ id: 13, provider: 'kedaya' }))
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.get('button.btn-primary').trigger('click')
+    const dialog = wrapper.get('[data-test="base-dialog"]')
+    await dialog.get('[data-test="upstream-provider-input"] select').setValue('kedaya')
+    const siteInput = dialog.get<HTMLInputElement>('[data-test="upstream-site-url-input"]')
+    expect(siteInput.element.readOnly).toBe(true)
+    expect(siteInput.element.value).toBe('https://kedaya.ai')
+    expect(dialog.find('[data-test="upstream-email-input"]').exists()).toBe(false)
+    expect(dialog.findAll('input[type="password"]')).toHaveLength(1)
+    await dialog.get('[data-test="upstream-name-input"]').setValue('Kedaya')
+    await dialog.get('[data-test="upstream-api-url-input"]').setValue('https://forwarding.example/v1')
+    await dialog.get('[data-test="upstream-refresh-token-input"]').setValue('test-refresh-token')
+    await dialog.get('[data-test="upstream-kedaya-password-input"]').setValue('test-kedaya-password')
+    await wrapper.get('form#upstream-config-form').trigger('submit')
+    await flushPromises()
+
+    expect(createMock).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'kedaya',
+      site_url: 'https://kedaya.ai',
+      api_url: 'https://forwarding.example/v1',
+      auth_mode: 'manual_jwt',
+      kedaya_password: 'test-kedaya-password',
+      credentials: { sub2api_refresh_token: 'test-refresh-token' }
+    }))
+    expect(syncKeysMock).toHaveBeenCalledWith(13)
+  })
+
+  it('keeps an existing Kedaya email login and omits a blank saved password', async () => {
+    const config = upstreamConfig({
+      provider: 'kedaya',
+      site_url: 'https://kedaya.ai',
+      auth_mode: 'user_login',
+      credentials_status: { has_login_email: true, has_kedaya_password: true }
+    })
+    mockList([config])
+    updateMock.mockResolvedValueOnce(config)
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.get('[data-test="edit-upstream"]').trigger('click')
+    const dialog = wrapper.get('[data-test="base-dialog"]')
+    const password = dialog.get<HTMLInputElement>('[data-test="upstream-kedaya-password-input"]')
+    expect(password.element.value).toBe('')
+    expect(password.attributes('placeholder')).toBe('admin.upstreamConfigs.fields.keepPasswordPlaceholder')
+    expect(dialog.find('[data-test="upstream-email-input"]').exists()).toBe(true)
+    await wrapper.get('form#upstream-config-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledWith(10, expect.objectContaining({
+      provider: 'kedaya', auth_mode: 'user_login', credentials: {}
+    }))
+    expect(updateMock.mock.calls[0][1]).not.toHaveProperty('kedaya_password')
+  })
+
+  it('converts an official Sub2API channel in place using its saved email', async () => {
+    mockList([upstreamConfig({
+      site_url: 'https://kedaya.ai/',
+      api_url: 'https://forwarding.example/v1',
+      auth_mode: 'user_login',
+      credentials_status: { has_login_email: true, has_login_password: true }
+    })])
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.get('[data-test="edit-upstream"]').trigger('click')
+    const dialog = wrapper.get('[data-test="base-dialog"]')
+    await dialog.get('[data-test="upstream-provider-input"] select').setValue('kedaya')
+    const password = dialog.get<HTMLInputElement>('[data-test="upstream-kedaya-password-input"]')
+    expect(password.element.required).toBe(true)
+    await password.setValue('test-kedaya-password')
+    await wrapper.get('form#upstream-config-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateMock).toHaveBeenCalledWith(10, expect.objectContaining({
+      provider: 'kedaya',
+      site_url: 'https://kedaya.ai',
+      api_url: 'https://forwarding.example/v1',
+      auth_mode: 'user_login',
+      kedaya_password: 'test-kedaya-password',
+      credentials: {}
+    }))
   })
 
   it('clears an existing API URL while preserving the site URL', async () => {
@@ -1237,9 +1324,9 @@ describe('UpstreamConfigsView', () => {
 
     const dialog = wrapper.get('[data-test="base-dialog"]')
     expect(wrapper.get('[data-test="filters"] select').findAll('option').map((option) => option.attributes('value')))
-      .toEqual(['', 'sub2api', 'newapi', 'other'])
+      .toEqual(['', 'sub2api', 'kedaya', 'newapi', 'other'])
     expect(dialog.find('select').findAll('option').map((option) => option.attributes('value')))
-      .toEqual(['sub2api', 'newapi', 'other'])
+      .toEqual(['sub2api', 'kedaya', 'newapi', 'other'])
     expect(dialog.findAll('button[data-test^="upstream-auth-mode-"]').map((button) => button.attributes('data-test')))
       .toEqual(['upstream-auth-mode-user_login', 'upstream-auth-mode-manual_jwt'])
     await dialog.get('[data-test="upstream-name-input"]').setValue('New Upstream')

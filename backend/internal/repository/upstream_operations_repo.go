@@ -415,7 +415,7 @@ func recalculateLegacyBalanceExtra(extra map[string]any, provider string, rechar
 
 	var balance, used, total float64
 	var balanceOK, usedOK, totalOK bool
-	if provider == service.UpstreamProviderSub2API {
+	if service.IsSub2APIUpstreamProvider(provider) {
 		balance, balanceOK = numberFromMap(extra, "sub2api_balance")
 		total, totalOK = numberFromMap(extra, "sub2api_total_recharged")
 		if balanceOK && totalOK {
@@ -504,7 +504,7 @@ func persistUpstreamBalanceState(ctx context.Context, client *dbent.Client, conf
 	if value, ok := integerFromMap(updates, "balance_formula_version"); ok {
 		builder.SetBalanceFormulaVersion(value)
 	}
-	if config.Provider == service.UpstreamProviderSub2API {
+	if service.IsSub2APIUpstreamProvider(config.Provider) {
 		if value, ok := numberFromMap(updates, "sub2api_balance"); ok {
 			builder.SetBalanceRaw(value)
 		}

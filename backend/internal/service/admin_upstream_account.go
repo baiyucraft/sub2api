@@ -149,7 +149,7 @@ func (s *adminServiceImpl) normalizeUpstreamAccountInput(ctx context.Context, in
 	if input.Extra == nil {
 		input.Extra = map[string]any{}
 	}
-	input.Extra[AccountUpstreamProviderKey] = cfg.Provider
+	input.Extra[AccountUpstreamProviderKey] = UpstreamAccountProtocolProvider(cfg.Provider)
 	input.Extra[AccountSub2APIRateSyncAdapterKey] = cfg.AuthMode
 	actualRate := *key.RateMultiplier
 	priority := Sub2APIUpstreamPriority(actualRate)
@@ -230,10 +230,10 @@ func (s *adminServiceImpl) normalizeUpstreamAccountUpdate(ctx context.Context, a
 		if account.Extra == nil {
 			account.Extra = map[string]any{}
 		}
-		account.Extra[AccountUpstreamProviderKey] = cfg.Provider
+		account.Extra[AccountUpstreamProviderKey] = UpstreamAccountProtocolProvider(cfg.Provider)
 		account.Extra[AccountSub2APIRateSyncAdapterKey] = cfg.AuthMode
 	} else {
-		input.Extra[AccountUpstreamProviderKey] = cfg.Provider
+		input.Extra[AccountUpstreamProviderKey] = UpstreamAccountProtocolProvider(cfg.Provider)
 		input.Extra[AccountSub2APIRateSyncAdapterKey] = cfg.AuthMode
 	}
 	account.ProxyID = nil

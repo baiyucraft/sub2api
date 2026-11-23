@@ -34,6 +34,7 @@ type upstreamConfigRequest struct {
 	ClearAPIURL                       bool           `json:"clear_api_url"`
 	AuthMode                          string         `json:"auth_mode"`
 	Credentials                       map[string]any `json:"credentials"`
+	KedayaPassword                    string         `json:"kedaya_password"`
 	Extra                             map[string]any `json:"extra"`
 	SchedulerConcurrencyOverride      *int           `json:"scheduler_concurrency_override"`
 	ClearSchedulerConcurrencyOverride bool           `json:"clear_scheduler_concurrency_override"`
@@ -387,7 +388,7 @@ func upstreamSyncRunDTO(run service.UpstreamSyncRun) upstreamSyncRunResponse {
 	out := upstreamSyncRunResponse{UpstreamSyncRun: run}
 	for _, record := range run.Results {
 		result := upstreamSyncRecordResponse{UpstreamSyncRecord: record}
-		if record.Provider == service.UpstreamProviderSub2API {
+	if service.IsSub2APIUpstreamProvider(record.Provider) {
 			result.CredentialMissingCount = syncRecordWarningCount(record.Warnings, "sub2api credentials missing: ")
 			result.CredentialRotatedCount = syncRecordWarningCount(record.Warnings, "sub2api credentials rotated: ")
 			result.BillingAuthFailedCount = syncRecordWarningCount(record.Warnings, "sub2api billing authentication failures: ")
@@ -643,6 +644,7 @@ func upstreamConfigFromRequest(req upstreamConfigRequest) *service.UpstreamConfi
 		ClearAPIURL:                       req.ClearAPIURL,
 		AuthMode:                          req.AuthMode,
 		Credentials:                       req.Credentials,
+		KedayaPassword:                    req.KedayaPassword,
 		Extra:                             req.Extra,
 		SchedulerConcurrencyOverride:      req.SchedulerConcurrencyOverride,
 		ClearSchedulerConcurrencyOverride: req.ClearSchedulerConcurrencyOverride,
@@ -708,7 +710,7 @@ func sanitizeUpstreamConfigWithThreshold(config *service.UpstreamConfig, thresho
 		"site_url":              config.SiteURL,
 		"api_url":               config.APIURL,
 		"auth_mode":             config.AuthMode,
-		"credentials_status":    upstreamCredentialsStatus(config.Credentials),
+		"credentials_status":    upstreamConfigCredentialsStatus(config),
 		"auth_session":          config.AuthSession,
 		"extra":                 redactedUpstreamExtra(config.Extra),
 		"scheduler_concurrency": resolvedConcurrency,
@@ -887,6 +889,14 @@ func redactedUpstreamExtra(extra map[string]any) map[string]any {
 		filtered[key] = value
 	}
 	return logredact.RedactMap(filtered, "api_key", "jwt", "token", "key", "secret", "authorization", "bearer", "cookie", "session")
+}
+
+func upstreamConfigCredentialsStatus(config *service.UpstreamConfig) gin.H {
+	status := upstreamCredentialsStatus(config.Credentials)
+	if config.Provider == service.UpstreamProviderKedaya {
+		status["has_kedaya_password"] = config.KedayaPasswordConfigured()
+	}
+	return status
 }
 
 func upstreamCredentialsStatus(credentials map[string]any) gin.H {

@@ -422,11 +422,15 @@
             </label>
             <label class="space-y-1">
               <span class="input-label">{{ t('admin.upstreamConfigs.fields.provider') }}</span>
-              <Select v-model="form.provider" :options="providerEditOptions" />
+              <Select :model-value="form.provider" :options="providerEditOptions" data-test="upstream-provider-input" @update:model-value="changeProvider" />
+              <span v-if="form.provider === 'kedaya' && editing?.provider === 'sub2api'" class="block text-xs text-gray-500 dark:text-dark-400">
+                {{ t('admin.upstreamConfigs.fields.kedayaConversionHint') }}
+              </span>
             </label>
             <label class="space-y-1 md:col-span-2">
               <span class="input-label">{{ t('admin.upstreamConfigs.fields.siteUrl') }}</span>
-              <input v-model.trim="form.site_url" class="input font-mono text-sm" data-test="upstream-site-url-input" required placeholder="https://example.com" />
+              <input v-if="form.provider === 'kedaya'" :value="KEDAYA_SITE_URL" class="input font-mono text-sm" data-test="upstream-site-url-input" readonly />
+              <input v-else v-model.trim="form.site_url" class="input font-mono text-sm" data-test="upstream-site-url-input" required placeholder="https://example.com" />
             </label>
             <label class="space-y-1 md:col-span-2">
               <span class="input-label">{{ t('admin.upstreamConfigs.fields.apiUrl') }}</span>
@@ -560,7 +564,7 @@
               </div>
             </div>
 
-          <template v-if="form.provider === 'sub2api' && form.auth_mode === 'user_login'">
+          <template v-if="isSub2APIProvider(form.provider) && form.auth_mode === 'user_login'">
             <label class="space-y-1">
               <span class="input-label">{{ t('admin.upstreamConfigs.fields.loginEmail') }}</span>
               <input
@@ -569,10 +573,10 @@
                 data-test="upstream-email-input"
                 type="email"
                 autocomplete="username"
-                :required="!editing"
+                :required="form.provider === 'kedaya' ? !kedayaLoginStatus.has_login_email : !editing"
               />
             </label>
-            <label class="space-y-1">
+            <label v-if="form.provider === 'sub2api'" class="space-y-1">
               <span class="input-label">{{ t('admin.upstreamConfigs.fields.loginPassword') }}</span>
               <input
                 v-model="form.password"
@@ -660,7 +664,7 @@
             </label>
           </template>
 
-          <template v-if="form.provider === 'sub2api' && form.auth_mode === 'manual_jwt'">
+          <template v-if="isSub2APIProvider(form.provider) && form.auth_mode === 'manual_jwt'">
             <div class="md:col-span-2 flex flex-wrap items-center justify-between gap-2 border-l-2 border-blue-500 bg-blue-50 px-3 py-2.5 text-xs text-blue-800 dark:bg-blue-900/20 dark:text-blue-200">
               <span class="inline-flex items-center gap-2">
                 <Icon name="key" size="sm" />
@@ -681,8 +685,9 @@
               <textarea
                 v-model.trim="form.access_token"
                 class="input min-h-[92px] font-mono text-xs"
-                :required="!editing && !form.refresh_token"
-                :placeholder="editing ? t('admin.upstreamConfigs.fields.keepAccessTokenPlaceholder') : ''"
+                data-test="upstream-access-token-input"
+                :required="(form.provider === 'kedaya' ? !kedayaHasSavedJWT : !editing) && !form.refresh_token"
+                :placeholder="(form.provider === 'kedaya' ? kedayaLoginStatus.has_access_token : editing) ? t('admin.upstreamConfigs.fields.keepAccessTokenPlaceholder') : ''"
               ></textarea>
             </label>
             <label class="space-y-1 md:col-span-2">
@@ -690,11 +695,27 @@
               <textarea
                 v-model.trim="form.refresh_token"
                 class="input min-h-[92px] font-mono text-xs"
-                :required="!editing && !form.access_token"
-                :placeholder="editing ? t('admin.upstreamConfigs.fields.keepRefreshTokenPlaceholder') : ''"
+                data-test="upstream-refresh-token-input"
+                :required="(form.provider === 'kedaya' ? !kedayaHasSavedJWT : !editing) && !form.access_token"
+                :placeholder="(form.provider === 'kedaya' ? kedayaLoginStatus.has_refresh_token : editing) ? t('admin.upstreamConfigs.fields.keepRefreshTokenPlaceholder') : ''"
               ></textarea>
             </label>
           </template>
+          <label v-if="form.provider === 'kedaya'" class="space-y-1 md:col-span-2">
+            <span class="input-label">{{ t('admin.upstreamConfigs.fields.loginPassword') }}</span>
+            <input
+              v-model="form.kedaya_password"
+              class="input"
+              data-test="upstream-kedaya-password-input"
+              type="password"
+              autocomplete="new-password"
+              :required="!kedayaLoginStatus.has_kedaya_password"
+              :placeholder="kedayaLoginStatus.has_kedaya_password ? t('admin.upstreamConfigs.fields.keepPasswordPlaceholder') : ''"
+            />
+            <span class="block text-xs text-gray-500 dark:text-dark-400">
+              {{ t('admin.upstreamConfigs.fields.kedayaPasswordHint') }}
+            </span>
+          </label>
           </div>
 
           <div v-if="form.provider !== 'other'" class="flex gap-2 border-l-2 border-amber-500 bg-amber-50 px-3 py-2.5 text-xs text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
@@ -958,7 +979,7 @@
                   data-test="key-credential-status"
                 >{{ t(`admin.upstreamConfigs.keyManagement.credentials.${row.credential_status}`) }}</span>
                 <button
-                  v-if="row.remote_key_id && keyPlatformsConfig?.provider === 'sub2api'"
+                  v-if="row.remote_key_id && isSub2APIProvider(keyPlatformsConfig?.provider)"
                   type="button"
                   class="font-medium text-primary-700 hover:underline disabled:opacity-50 dark:text-primary-300"
                   :data-test="`key-credential-bind-${row.remote_key_id}`"
@@ -1489,7 +1510,7 @@
               <div v-if="snapshot.provider === 'newapi' && snapshot.used_cny != null" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
                 {{ t('admin.upstreamConfigs.balance.totalUsed', { amount: formatCNY(snapshot.used_cny) }) }}
               </div>
-              <div v-else-if="snapshot.provider === 'sub2api' && snapshot.total_recharged_cny != null" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
+              <div v-else-if="isSub2APIProvider(snapshot.provider) && snapshot.total_recharged_cny != null" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
                 {{ t('admin.upstreamConfigs.balance.totalRecharged', { amount: formatCNY(snapshot.total_recharged_cny) }) }}
               </div>
             </div>
@@ -1905,6 +1926,8 @@ const initialSortState = readPersistedSortState()
 const sortColumn = ref<UpstreamConfigSortColumn>(initialSortState.key)
 const sortOrder = ref<UpstreamConfigSortOrder>(initialSortState.order)
 
+const KEDAYA_SITE_URL = 'https://kedaya.ai'
+
 const form = reactive({
   name: '',
   provider: 'sub2api' as UpstreamProvider,
@@ -1915,6 +1938,7 @@ const form = reactive({
   email: '',
   username: '',
   password: '',
+  kedaya_password: '',
   cookie: '',
   newapi_access_token: '',
   newapi_user_id: '',
@@ -2132,18 +2156,22 @@ if (typeof window !== 'undefined') {
   ensureVisibleSortColumn(false)
 }
 
+const upstreamProviders: UpstreamProvider[] = ['sub2api', 'kedaya', 'newapi', 'other']
+const providerOptions = computed<SelectOption[]>(() => upstreamProviders.map((value) => ({ value, label: providerLabel(value) })))
 const providerFilterOptions = computed<SelectOption[]>(() => [
   { value: '', label: t('admin.upstreamConfigs.filters.allProviders') },
-  { value: 'sub2api', label: providerLabel('sub2api') },
-  { value: 'newapi', label: providerLabel('newapi') },
-  { value: 'other', label: providerLabel('other') }
+  ...providerOptions.value
 ])
-
-const providerEditOptions = computed<SelectOption[]>(() => [
-  { value: 'sub2api', label: providerLabel('sub2api') },
-  { value: 'newapi', label: providerLabel('newapi') },
-  { value: 'other', label: providerLabel('other') }
-])
+const canConvertToKedaya = computed(() => editing.value?.provider === 'sub2api'
+  && editing.value.site_url.trim().replace(/\/+$/, '') === KEDAYA_SITE_URL)
+const providerEditOptions = computed(() => providerOptions.value.filter(({ value }) =>
+  !editing.value || value === editing.value.provider ||
+  (editing.value.provider !== 'kedaya' && (value !== 'kedaya' || canConvertToKedaya.value))
+))
+const kedayaLoginStatus = computed(() =>
+  editing.value?.provider === 'kedaya' || canConvertToKedaya.value ? editing.value?.credentials_status || {} : {}
+)
+const kedayaHasSavedJWT = computed(() => Boolean(kedayaLoginStatus.value.has_access_token || kedayaLoginStatus.value.has_refresh_token))
 
 const authModeOptions = computed<SelectOption[]>(() => {
   return form.provider === 'newapi' ? [
@@ -2164,6 +2192,15 @@ watch(() => form.provider, (value) => {
     form.auth_mode = 'user_login'
   }
 })
+
+function changeProvider(value: string | number | boolean | null) {
+  if (value === form.provider || !providerEditOptions.value.some((option) => option.value === value)) return
+  form.provider = value as UpstreamProvider
+  form.kedaya_password = ''
+  if (value === 'kedaya') {
+    form.auth_mode = editing.value?.auth_mode === 'user_login' ? 'user_login' : 'manual_jwt'
+  }
+}
 
 const operationConfigOptions = computed<SelectOption[]>(() =>
   operationConfigs.value.map((item) => ({ value: item.id, label: item.name }))
@@ -2342,6 +2379,7 @@ function resetForm() {
     email: '',
     username: '',
     password: '',
+    kedaya_password: '',
     cookie: '',
     newapi_access_token: '',
     newapi_user_id: '',
@@ -2372,6 +2410,7 @@ function openEdit(item: UpstreamConfig) {
     email: '',
     username: '',
     password: '',
+    kedaya_password: '',
     cookie: '',
     newapi_access_token: '',
     newapi_user_id: '',
@@ -2387,6 +2426,7 @@ function openEdit(item: UpstreamConfig) {
 
 function handleDialogClose() {
   if (saving.value) return
+  form.kedaya_password = ''
   dialogOpen.value = false
 }
 
@@ -2415,7 +2455,7 @@ function openUpstreamLogin() {
 
 function buildUpstreamLoginURL(): string | null {
   try {
-    const url = new URL(form.site_url.trim())
+    const url = new URL(form.provider === 'kedaya' ? KEDAYA_SITE_URL : form.site_url.trim())
     if (!['http:', 'https:'].includes(url.protocol)) return null
     url.pathname = '/login'
     url.search = ''
@@ -2436,7 +2476,7 @@ function openUpstreamDashboard(item: UpstreamConfig) {
 }
 
 function canOpenUpstreamDashboard(item: UpstreamConfig): boolean {
-  return ['sub2api', 'newapi'].includes(item.provider) && Boolean(buildUpstreamDashboardURL(item))
+  return item.provider !== 'other' && Boolean(buildUpstreamDashboardURL(item))
 }
 
 function buildUpstreamDashboardURL(item: UpstreamConfig): string | null {
@@ -2491,11 +2531,11 @@ async function saveConfig() {
   saving.value = true
   try {
     const credentials: Record<string, string> = {}
-    if (form.provider === 'sub2api' && form.auth_mode === 'user_login') {
+    if (isSub2APIProvider(form.provider) && form.auth_mode === 'user_login') {
       if (form.email) credentials.sub2api_login_email = form.email
-      if (form.password) credentials.sub2api_login_password = form.password
+      if (form.provider === 'sub2api' && form.password) credentials.sub2api_login_password = form.password
     }
-    if (form.provider === 'sub2api' && form.auth_mode === 'manual_jwt') {
+    if (isSub2APIProvider(form.provider) && form.auth_mode === 'manual_jwt') {
       if (form.access_token) credentials.sub2api_access_token = form.access_token
       if (form.refresh_token) credentials.sub2api_refresh_token = form.refresh_token
     }
@@ -2515,7 +2555,7 @@ async function saveConfig() {
     const payload = {
       name: form.name,
       provider: form.provider,
-      site_url: form.site_url,
+      site_url: form.provider === 'kedaya' ? KEDAYA_SITE_URL : form.site_url,
       api_url: form.api_url.trim() || null,
       clear_api_url: Boolean(editing.value && !form.api_url.trim()),
       auth_mode: form.provider === 'other' ? 'user_login' : form.auth_mode,
@@ -2528,7 +2568,8 @@ async function saveConfig() {
         ? form.scheduler_concurrency_override
         : undefined,
       clear_scheduler_concurrency_override: form.concurrency_mode === 'auto',
-      credentials
+      credentials,
+      ...(form.provider === 'kedaya' && form.kedaya_password ? { kedaya_password: form.kedaya_password } : {})
     }
 
     let savedConfig
@@ -2538,8 +2579,9 @@ async function saveConfig() {
       savedConfig = await upstreamAPI.create(payload)
     }
     operationConfigsLoaded.value = false
+    form.kedaya_password = ''
     dialogOpen.value = false
-    if (['sub2api', 'newapi'].includes(savedConfig?.provider || '')) {
+    if (savedConfig && (isSub2APIProvider(savedConfig.provider) || savedConfig.provider === 'newapi')) {
       await syncAfterSave(savedConfig.id)
     } else {
       appStore.showSuccess(editing.value
@@ -2570,6 +2612,12 @@ function validateFormBeforeSave(): string {
     return t('admin.upstreamConfigs.messages.schedulerConcurrencyInvalid')
   }
   const status = editing.value?.credentials_status || {}
+  if (form.provider === 'kedaya') {
+    if (!form.kedaya_password && !kedayaLoginStatus.value.has_kedaya_password) return t('admin.upstreamConfigs.messages.kedayaPasswordRequired')
+    if (form.auth_mode === 'user_login' && !form.email && !kedayaLoginStatus.value.has_login_email) return t('admin.upstreamConfigs.messages.kedayaEmailRequired')
+    if (form.auth_mode === 'manual_jwt' && !form.access_token && !form.refresh_token && !kedayaHasSavedJWT.value) return t('admin.upstreamConfigs.messages.kedayaTokenRequired')
+    return ''
+  }
   if (form.provider !== 'newapi') return ''
   if (form.auth_mode === 'cookie') {
     if (!form.newapi_user_id && !status.has_newapi_user_id) return t('admin.upstreamConfigs.messages.newapiUserIdRequired')
@@ -2816,7 +2864,7 @@ function keyManagementRowKey(key: UpstreamKey): string | number {
 }
 
 function openKeyCredentialDialog(key: UpstreamKey) {
-  if (keyCredentialSaving.value || keyPlatformsConfig.value?.provider !== 'sub2api' || !key.remote_key_id) return
+  if (keyCredentialSaving.value || !isSub2APIProvider(keyPlatformsConfig.value?.provider) || !key.remote_key_id) return
   keyCredentialValue.value = ''
   keyCredentialDialogKey.value = key
 }
@@ -3660,6 +3708,8 @@ function providerLabel(value: UpstreamProvider | string): string {
   switch (value) {
     case 'sub2api':
       return t('admin.upstreamConfigs.providers.sub2api')
+    case 'kedaya':
+      return t('admin.upstreamConfigs.providers.kedaya')
     case 'newapi':
       return t('admin.upstreamConfigs.providers.newapi')
     default:
@@ -3677,6 +3727,7 @@ function authModeLabel(value: UpstreamAuthMode | string): string {
 function providerBadgeClass(value: UpstreamProvider | string): string {
   switch (value) {
     case 'sub2api':
+    case 'kedaya':
       return 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-900/20 dark:text-emerald-300 dark:ring-emerald-800'
     case 'newapi':
       return 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 dark:bg-blue-900/20 dark:text-blue-300 dark:ring-blue-800'
@@ -3708,17 +3759,26 @@ function credentialLines(item: UpstreamConfig) {
   if (item.auth_mode === 'manual_jwt') {
     return [
       { label: t('admin.upstreamConfigs.credentialStatus.accessToken', { status: credentialStatusLabel(!!status.has_access_token) }), ok: !!status.has_access_token },
-      { label: t('admin.upstreamConfigs.credentialStatus.refreshToken', { status: credentialStatusLabel(!!status.has_refresh_token) }), ok: !!status.has_refresh_token }
+      { label: t('admin.upstreamConfigs.credentialStatus.refreshToken', { status: credentialStatusLabel(!!status.has_refresh_token) }), ok: !!status.has_refresh_token },
+      ...(item.provider === 'kedaya' ? [passwordCredentialLine(!!status.has_kedaya_password)] : [])
     ]
   }
   return [
     { label: t('admin.upstreamConfigs.credentialStatus.email', { status: credentialStatusLabel(!!status.has_login_email) }), ok: !!status.has_login_email },
-    { label: t('admin.upstreamConfigs.credentialStatus.password', { status: credentialStatusLabel(!!status.has_login_password) }), ok: !!status.has_login_password }
+    passwordCredentialLine(item.provider === 'kedaya' ? !!status.has_kedaya_password : !!status.has_login_password)
   ]
 }
 
+function passwordCredentialLine(ok: boolean) {
+  return { label: t('admin.upstreamConfigs.credentialStatus.password', { status: credentialStatusLabel(ok) }), ok }
+}
+
+function isSub2APIProvider(value: string | null | undefined): boolean {
+  return value === 'sub2api' || value === 'kedaya'
+}
+
 function supportsImagePricingProvider(value: UpstreamProvider | string | null | undefined): boolean {
-  return value === 'sub2api'
+  return isSub2APIProvider(value)
 }
 
 function credentialStatusLabel(ok: boolean) {
@@ -3726,7 +3786,7 @@ function credentialStatusLabel(ok: boolean) {
 }
 
 function upstreamBalanceCNY(item: UpstreamConfig): number | null {
-  if (item.provider === 'sub2api') {
+  if (isSub2APIProvider(item.provider)) {
     return finiteNumberFromExtra(item.extra?.balance_cny)
       ?? finiteNumberFromExtra(item.extra?.sub2api_balance)
   }
@@ -3737,7 +3797,7 @@ function upstreamBalanceCNY(item: UpstreamConfig): number | null {
 }
 
 function upstreamTotalAmountCNY(item: UpstreamConfig): number | null {
-  if (item.provider === 'sub2api') {
+  if (isSub2APIProvider(item.provider)) {
     return finiteNumberFromExtra(item.extra?.total_recharged_cny)
       ?? finiteNumberFromExtra(item.extra?.sub2api_total_recharged)
   }

@@ -10,6 +10,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestKedayaRecoveryUsesConfiguredPasswordForBothOperations(t *testing.T) {
+	t.Setenv("KEDAYA_KEY_REVEAL_PASSWORD_FILE", "missing-legacy-password-file")
+	service := &UpstreamConfigService{kedayaSecretEncryptor: authSessionEncryptorFake{}}
+	cfg := &UpstreamConfig{
+		Provider: UpstreamProviderKedaya, SiteURL: kedayaKeySealOrigin,
+		AuthMode: UpstreamAuthModeManualJWT, KedayaPassword: kedayaFixturePassword,
+	}
+	require.NoError(t, service.prepareKedayaCredentials(cfg, nil))
+	seal, reveal, err := service.kedayaRecoveryPasswords(cfg, "")
+	require.NoError(t, err)
+	require.Equal(t, kedayaFixturePassword, seal)
+	require.Equal(t, seal, reveal)
+}
+
 func TestKedayaRecoveryVerifiesRotationBeforeBinding(t *testing.T) {
 	const remoteID int64 = 19
 	const prefix = "sk-Synth"

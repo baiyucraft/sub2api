@@ -184,12 +184,7 @@ func kedayaKeyHTTPClient(client *http.Client, rootURL, token string, remoteID in
 	if remoteID <= 0 || client == nil {
 		return nil, errKedayaKeySealFetch
 	}
-	safeClient := *client
-	safeClient.Jar = nil
-	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	return &safeClient, nil
+	return upstreamClientWithoutRedirects(client), nil
 }
 
 type kedayaKeyResponse[T any] struct {

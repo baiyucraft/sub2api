@@ -14,10 +14,16 @@ import (
 )
 
 func (s *UpstreamConfigService) recoverKedayaSealedKeys(ctx context.Context, cfg *UpstreamConfig, proxyURL string, snapshot *upstreamProviderSnapshot, existing []UpstreamKey) {
-	channelID, _ := strconv.ParseInt(os.Getenv("KEDAYA_KEY_SEAL_CHANNEL_ID"), 10, 64)
-	path := os.Getenv("KEDAYA_KEY_SEAL_PASSWORD_FILE")
-	if channelID <= 0 || cfg.ID != channelID || path == "" || !isKedayaKeySealOrigin(cfg.SiteURL) || !snapshot.KeysComplete {
+	if !isKedayaKeySealOrigin(cfg.SiteURL) || !snapshot.KeysComplete {
 		return
+	}
+	legacyPasswordPath := ""
+	if cfg.Provider != UpstreamProviderKedaya {
+		channelID, _ := strconv.ParseInt(os.Getenv("KEDAYA_KEY_SEAL_CHANNEL_ID"), 10, 64)
+		legacyPasswordPath = os.Getenv("KEDAYA_KEY_SEAL_PASSWORD_FILE")
+		if channelID <= 0 || cfg.ID != channelID || legacyPasswordPath == "" {
+			return
+		}
 	}
 	if _, ok := s.repo.(upstreamSealedCredentialSyncRepository); !ok {
 		return
@@ -47,18 +53,10 @@ func (s *UpstreamConfigService) recoverKedayaSealedKeys(ctx context.Context, cfg
 	if len(candidates) == 0 {
 		return
 	}
-	password, err := readKedayaSealPassword(path)
+	password, verificationPassword, err := s.kedayaRecoveryPasswords(cfg, legacyPasswordPath)
 	if err != nil {
-		snapshot.Warnings = append(snapshot.Warnings, "kedaya sealed key recovery: password file unavailable or invalid")
+		snapshot.Warnings = append(snapshot.Warnings, "kedaya sealed key recovery: "+err.Error())
 		return
-	}
-	verificationPassword := password
-	if path := os.Getenv("KEDAYA_KEY_REVEAL_PASSWORD_FILE"); path != "" {
-		verificationPassword, err = readKedayaSealPassword(path)
-		if err != nil {
-			snapshot.Warnings = append(snapshot.Warnings, "kedaya sealed key recovery: verification password file unavailable or invalid")
-			return
-		}
 	}
 	client, err := sub2APIHTTPClient(proxyURL)
 	if err != nil {
@@ -66,6 +64,28 @@ func (s *UpstreamConfigService) recoverKedayaSealedKeys(ctx context.Context, cfg
 		return
 	}
 	s.recoverKedayaKeyCandidates(ctx, client, cfg, snapshot, previous, candidates, password, verificationPassword)
+}
+
+func (s *UpstreamConfigService) kedayaRecoveryPasswords(cfg *UpstreamConfig, legacyPasswordPath string) (string, string, error) {
+	if cfg.Provider == UpstreamProviderKedaya {
+		password, err := s.kedayaPassword(cfg)
+		if err != nil || password == "" {
+			return "", "", errors.New("channel password unavailable")
+		}
+		return password, password, nil
+	}
+	password, err := readKedayaSealPassword(legacyPasswordPath)
+	if err != nil {
+		return "", "", errors.New("password file unavailable or invalid")
+	}
+	verificationPassword := password
+	if path := os.Getenv("KEDAYA_KEY_REVEAL_PASSWORD_FILE"); path != "" {
+		verificationPassword, err = readKedayaSealPassword(path)
+		if err != nil {
+			return "", "", errors.New("verification password file unavailable or invalid")
+		}
+	}
+	return password, verificationPassword, nil
 }
 
 func (s *UpstreamConfigService) recoverKedayaKeyCandidates(ctx context.Context, client *http.Client, cfg *UpstreamConfig, snapshot *upstreamProviderSnapshot, previous map[int64]UpstreamKey, candidates []int, password, verificationPassword string) {
@@ -195,6 +215,9 @@ type upstreamRefreshedTokenCASRepository interface {
 }
 
 func (s *UpstreamConfigService) saveSyncRefreshedTokens(ctx context.Context, cfg *UpstreamConfig, accessToken, refreshToken string, expiresAt *time.Time) error {
+	if cfg.Provider == UpstreamProviderKedaya && cfg.AuthMode == UpstreamAuthModeUserLogin {
+		return nil // The auth session manager owns tokens for password login.
+	}
 	if repo, ok := s.repo.(upstreamRefreshedTokenCASRepository); ok && isKedayaKeySealOrigin(cfg.SiteURL) {
 		if err := repo.SaveRefreshedTokensIfCurrent(ctx, cfg, accessToken, refreshToken, expiresAt); err != nil {
 			return err

@@ -430,7 +430,7 @@ func multiplyImagePrice(price *float64, rate float64) *float64 {
 }
 
 func hydrateUpstreamConfigImagePricing(config *UpstreamConfig) {
-	if config == nil || !strings.EqualFold(strings.TrimSpace(config.Provider), UpstreamProviderSub2API) {
+	if config == nil || !IsSub2APIUpstreamProvider(config.Provider) {
 		return
 	}
 	for _, key := range config.Keys {
@@ -441,7 +441,7 @@ func hydrateUpstreamConfigImagePricing(config *UpstreamConfig) {
 }
 
 func hydrateUpstreamKeysImagePricing(keys []UpstreamKey, config *UpstreamConfig) {
-	if config == nil || !strings.EqualFold(strings.TrimSpace(config.Provider), UpstreamProviderSub2API) {
+	if config == nil || !IsSub2APIUpstreamProvider(config.Provider) {
 		return
 	}
 	for i := range keys {

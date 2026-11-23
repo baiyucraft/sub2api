@@ -236,6 +236,7 @@ type sub2APISyncTarget struct {
 	account          Account
 	rootURL          string
 	billingRootURL   string
+	kedaya           bool
 	adapter          string
 	email            string
 	password         string
@@ -365,6 +366,16 @@ func newSub2APISyncTarget(account Account, proxyURL string) (sub2APISyncTarget, 
 	accessToken := strings.TrimSpace(account.GetCredential(AccountCredentialSub2APIAccessToken))
 	refreshToken := strings.TrimSpace(account.GetCredential(AccountCredentialSub2APIRefreshToken))
 	tokenExpiresAt := account.GetCredentialAsTime(AccountCredentialSub2APITokenExpiresAt)
+	kedaya := account.UpstreamProvider() == UpstreamProviderKedaya
+	if kedaya {
+		if !isKedayaKeySealOrigin(baseURL) {
+			return sub2APISyncTarget{}, fmt.Errorf("kedaya management endpoint must be %s", kedayaKeySealOrigin)
+		}
+		password = ""
+		if jwtExpiry := sub2APIJWTExpiresAt(accessToken); jwtExpiry != nil {
+			tokenExpiresAt = jwtExpiry
+		}
+	}
 	if baseURL == "" {
 		return sub2APISyncTarget{}, fmt.Errorf("missing base_url")
 	}
@@ -388,7 +399,7 @@ func newSub2APISyncTarget(account Account, proxyURL string) (sub2APISyncTarget, 
 		if email == "" {
 			return sub2APISyncTarget{}, fmt.Errorf("missing sub2api login email")
 		}
-		if password == "" {
+		if password == "" && !kedaya {
 			return sub2APISyncTarget{}, fmt.Errorf("missing sub2api login password")
 		}
 	}
@@ -396,6 +407,7 @@ func newSub2APISyncTarget(account Account, proxyURL string) (sub2APISyncTarget, 
 		account:          account,
 		rootURL:          rootURL,
 		billingRootURL:   rootURL,
+		kedaya:           kedaya,
 		adapter:          adapter,
 		email:            email,
 		password:         password,
@@ -407,6 +419,30 @@ func newSub2APISyncTarget(account Account, proxyURL string) (sub2APISyncTarget, 
 		proxyID:          account.ProxyID,
 		proxyURL:         normalizedProxyURL,
 	}, nil
+}
+
+func newSub2APIConfigSyncAccount(cfg *UpstreamConfig) Account {
+	account := Account{
+		ID:          cfg.ID,
+		Name:        cfg.Name,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"base_url": cfg.SiteURL, "api_key": "sync-only"},
+		Extra: map[string]any{
+			AccountUpstreamProviderKey:       cfg.Provider,
+			AccountSub2APIRateSyncAdapterKey: cfg.AuthMode,
+		},
+		ProxyID: cfg.ProxyID,
+	}
+	for k, v := range cfg.Credentials {
+		account.Credentials[k] = v
+	}
+	if cfg.Provider == UpstreamProviderKedaya {
+		// Channel credential fields must never override Kedaya's management origin.
+		account.Credentials["base_url"] = cfg.SiteURL
+	}
+	account.Credentials[SettingKeyUpstreamSub2APINotInCNConfirmed] = cfg.Sub2APINotInCNConfirmed
+	return account
 }
 
 func upstreamCredentialBool(value any) bool {
@@ -455,7 +491,7 @@ func (s *Sub2APIUpstreamRateSyncService) newSub2APISyncTarget(ctx context.Contex
 	if cfg == nil || key == nil || key.UpstreamConfigID != cfg.ID {
 		return sub2APISyncTarget{}, fmt.Errorf("invalid upstream binding")
 	}
-	if cfg.Provider == UpstreamProviderSub2API && cfg.AuthMode == UpstreamAuthModeUserLogin {
+	if IsSub2APIUpstreamProvider(cfg.Provider) && cfg.AuthMode == UpstreamAuthModeUserLogin {
 		reader, ok := s.upstreamConfigRepo.(UpstreamSettingsReader)
 		if !ok {
 			return sub2APISyncTarget{}, fmt.Errorf("upstream compliance settings are unavailable")
@@ -489,7 +525,7 @@ func (s *Sub2APIUpstreamRateSyncService) newSub2APISyncTarget(ctx context.Contex
 }
 
 func (s *Sub2APIUpstreamRateSyncService) fetchUserLoginSession(ctx context.Context, target sub2APISyncTarget) (*sub2APIUserLoginSession, *sub2APIRefreshData, error) {
-	client, err := sub2APIHTTPClient(target.proxyURL)
+	client, err := target.managementClient()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -565,22 +601,7 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 	if cfg == nil {
 		return nil, fmt.Errorf("missing upstream config")
 	}
-	account := Account{
-		ID:          cfg.ID,
-		Name:        cfg.Name,
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeAPIKey,
-		Credentials: map[string]any{"base_url": cfg.SiteURL, "api_key": "sync-only"},
-		Extra: map[string]any{
-			AccountUpstreamProviderKey:       cfg.Provider,
-			AccountSub2APIRateSyncAdapterKey: cfg.AuthMode,
-		},
-		ProxyID: cfg.ProxyID,
-	}
-	for k, v := range cfg.Credentials {
-		account.Credentials[k] = v
-	}
-	account.Credentials[SettingKeyUpstreamSub2APINotInCNConfirmed] = cfg.Sub2APINotInCNConfirmed
+	account := newSub2APIConfigSyncAccount(cfg)
 	target, err := newSub2APISyncTarget(account, proxyURL)
 	if err != nil {
 		return nil, err
@@ -595,12 +616,24 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 	var refreshed *sub2APIRefreshData
 	if handle, ok := upstreamAuthHandleFromContext(ctx); ok {
 		value, valueOK := handle.Value.(sub2APIAuthValue)
-		if !valueOK || value.Session == nil {
+		if !valueOK {
 			return nil, fmt.Errorf("invalid sub2api auth session handle")
 		}
 		session = value.Session
 		if handle.Refreshed {
 			refreshed = &sub2APIRefreshData{AccessToken: value.AccessToken, RefreshToken: value.RefreshToken, ExpiresAt: handle.ExpiresAt}
+		}
+		if target.kedaya {
+			if strings.TrimSpace(value.AccessToken) == "" {
+				return nil, errSub2APIAccessTokenMayBeStale
+			}
+			var client *http.Client
+			client, err = target.managementClient()
+			if err == nil {
+				session, err = svc.fetchSessionWithToken(ctx, client, target.rootURL, value.AccessToken)
+			}
+		} else if session == nil {
+			return nil, fmt.Errorf("invalid sub2api auth session handle")
 		}
 	} else {
 		session, refreshed, err = svc.fetchUserLoginSession(ctx, target)
@@ -756,7 +789,7 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 	snapshot.Keys = out
 	snapshot.KeysComplete = session.keysComplete
 	if includeProfile {
-		client, clientErr := sub2APIHTTPClient(target.proxyURL)
+		client, clientErr := target.managementClient()
 		if clientErr != nil {
 			snapshot.ProfileErr = clientErr
 		} else {
@@ -940,6 +973,9 @@ func (s *Sub2APIUpstreamRateSyncService) loginSub2APIUser(ctx context.Context, c
 // loginSub2APIUserTokens preserves the refresh token (including rotated
 // tokens returned by the login endpoint) for the shared auth-session layer.
 func (s *Sub2APIUpstreamRateSyncService) loginSub2APIUserTokens(ctx context.Context, client *http.Client, target sub2APISyncTarget) (*sub2APIRefreshData, error) {
+	if target.kedaya && target.password == "" {
+		return nil, errors.New("kedaya channel password unavailable")
+	}
 	endpoint, err := buildSub2APIURL(target.rootURL, sub2APILoginPath)
 	if err != nil {
 		return nil, err
@@ -960,6 +996,9 @@ func (s *Sub2APIUpstreamRateSyncService) loginSub2APIUserTokens(ctx context.Cont
 		return nil, fmt.Errorf("login returned status %d", status)
 	}
 	if payload.Code != 0 {
+		if target.kedaya {
+			return nil, fmt.Errorf("login failed: code %d", payload.Code)
+		}
 		return nil, fmt.Errorf("login failed: code %d%s", payload.Code, safeEnvelopeReason(payload.Reason))
 	}
 	if payload.Data.requires2FA() {
@@ -996,6 +1035,9 @@ func (s *Sub2APIUpstreamRateSyncService) refreshSub2APIToken(ctx context.Context
 		return nil, fmt.Errorf("refresh returned status %d", status)
 	}
 	if payload.Code != 0 {
+		if target.kedaya {
+			return nil, fmt.Errorf("refresh failed: code %d", payload.Code)
+		}
 		return nil, fmt.Errorf("refresh failed: code %d%s", payload.Code, safeEnvelopeReason(payload.Reason))
 	}
 	payload.Data.normalize(target.refreshToken)
@@ -1923,6 +1965,26 @@ func sub2APIHTTPClient(proxyURL string) (*http.Client, error) {
 		ProxyURL: proxyURL,
 		Timeout:  10 * time.Second,
 	})
+}
+
+func (t sub2APISyncTarget) managementClient() (*http.Client, error) {
+	client, err := sub2APIHTTPClient(t.proxyURL)
+	if err != nil || !t.kedaya {
+		return client, err
+	}
+	if !isKedayaKeySealOrigin(t.rootURL) {
+		return nil, fmt.Errorf("kedaya management endpoint must be %s", kedayaKeySealOrigin)
+	}
+	return upstreamClientWithoutRedirects(client), nil
+}
+
+func upstreamClientWithoutRedirects(client *http.Client) *http.Client {
+	safeClient := *client
+	safeClient.Jar = nil
+	safeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &safeClient
 }
 
 func (s *Sub2APIUpstreamRateSyncService) resolveAccountProxyURL(ctx context.Context, account Account) (string, error) {
