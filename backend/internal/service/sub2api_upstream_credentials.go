@@ -133,6 +133,12 @@ func resolveSub2APICredentials(config *UpstreamConfig, snapshot *upstreamProvide
 		}
 		key.BaseURL = old.BaseURL
 		if key.Key != "" && !isMaskedUpstreamKey(key.Key) {
+			if key.RecoveredFromSeal {
+				setSub2APICredentialObservation(&key, sub2APICredentialObservation{
+					Status: UpstreamKeyCredentialStatusBound, Prefix: key.RemoteKeyPrefix, Masked: key.RemoteKeyMasked,
+					RotatedAt: key.RemoteKeyRotatedAt, BoundRotation: key.RemoteKeyRotatedAt, GroupIDs: key.RemoteGroupIDs,
+				})
+			}
 			keys = append(keys, key)
 			continue
 		}
@@ -322,7 +328,6 @@ func (s *UpstreamConfigService) bindSub2APICredentialLocked(ctx context.Context,
 
 func (s *UpstreamConfigService) verifySub2APIBoundCredential(ctx context.Context, config *UpstreamConfig, key *UpstreamKey, secret string) (*float64, error) {
 	verifyFailed := infraerrors.New(http.StatusBadGateway, "UPSTREAM_KEY_CREDENTIAL_VERIFY_FAILED", "could not verify the upstream key")
-	rejected := infraerrors.BadRequest("UPSTREAM_KEY_CREDENTIAL_REJECTED", "credential was rejected by the upstream API")
 	proxyURL, err := s.resolveUpstreamConfigProxyURL(ctx, config)
 	if err != nil {
 		return nil, verifyFailed
@@ -331,12 +336,22 @@ func (s *UpstreamConfigService) verifySub2APIBoundCredential(ctx context.Context
 	if err != nil {
 		return nil, verifyFailed
 	}
-	verificationClient := *client
-	verificationClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return verifySub2APICredentialAt(ctx, client, sub2APICredentialForwardingURL(config, key), secret)
+}
+
+func sub2APICredentialForwardingURL(config *UpstreamConfig, key *UpstreamKey) string {
 	baseURL := config.EffectiveAPIURL()
 	if key.BaseURL != nil && *key.BaseURL != "" {
 		baseURL = *key.BaseURL
 	}
+	return baseURL
+}
+
+func verifySub2APICredentialAt(ctx context.Context, client *http.Client, baseURL, secret string) (*float64, error) {
+	verifyFailed := infraerrors.New(http.StatusBadGateway, "UPSTREAM_KEY_CREDENTIAL_VERIFY_FAILED", "could not verify the upstream key")
+	rejected := infraerrors.BadRequest("UPSTREAM_KEY_CREDENTIAL_REJECTED", "credential was rejected by the upstream API")
+	verificationClient := *client
+	verificationClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	endpoint, err := buildSub2APIURL(baseURL, sub2APIBillingPath)
 	if err != nil {
 		return nil, verifyFailed

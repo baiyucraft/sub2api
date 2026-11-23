@@ -497,15 +497,18 @@ func TestLoadUpstreamSyncDefaultsToEnabled(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.True(t, cfg.UpstreamSync.AutoEnabled)
+	require.Equal(t, 600, cfg.UpstreamSync.IntervalSeconds)
 }
 
 func TestLoadUpstreamSyncCanBeDisabledFromEnv(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	t.Setenv("UPSTREAM_SYNC_AUTO_ENABLED", "false")
+	t.Setenv("UPSTREAM_SYNC_INTERVAL_SECONDS", "90")
 
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.False(t, cfg.UpstreamSync.AutoEnabled)
+	require.Equal(t, 90, cfg.UpstreamSync.IntervalSeconds)
 }
 
 func TestNormalizeRunMode(t *testing.T) {

@@ -183,7 +183,8 @@ type PluginConfig struct {
 // UpstreamSyncConfig controls background upstream synchronization. Manual admin
 // synchronization remains available when AutoEnabled is false.
 type UpstreamSyncConfig struct {
-	AutoEnabled bool `mapstructure:"auto_enabled" yaml:"auto_enabled"`
+	AutoEnabled     bool `mapstructure:"auto_enabled" yaml:"auto_enabled"`
+	IntervalSeconds int  `mapstructure:"interval_seconds" yaml:"interval_seconds"`
 }
 
 type LogConfig struct {
@@ -2144,6 +2145,7 @@ func configureConfigSource(setConfigFile, addConfigPath func(string)) {
 
 func setDefaults() {
 	viper.SetDefault("upstream_sync.auto_enabled", true)
+	viper.SetDefault("upstream_sync.interval_seconds", 600)
 	viper.SetDefault("run_mode", RunModeStandard)
 	viper.SetDefault("gateway.min_output_tokens", 128)
 	viper.SetDefault("simple_mode.auto_create_default_groups", true)

@@ -150,6 +150,10 @@ type UpstreamKey struct {
 	RemoteKeyPrefix         string     `json:"-"`
 	RemoteKeyMasked         string     `json:"-"`
 	RemoteKeyRotatedAt      *time.Time `json:"-"`
+	RemoteHasSealedSecret   bool       `json:"-"`
+	RemoteSealAuthFactor    string     `json:"-"`
+	RecoveredFromSeal       bool       `json:"-"`
+	PreviousCredentialHash  string     `json:"-"`
 	RemoteGroupIDs          []int64    `json:"-"`
 	CredentialStatus        string     `json:"-"`
 	UpstreamGroupID         *int64
@@ -293,6 +297,7 @@ type UpstreamConfigService struct {
 	openAIScheduleReporter     any
 	settingService             *SettingService
 	healthProbeIntervalSeconds atomic.Int64
+	kedayaRecoveryOffset       atomic.Uint64
 	syncLocks                  sync.Map
 	healthLocks                sync.Map
 	healthPersistedAt          sync.Map
@@ -420,6 +425,13 @@ type upstreamProviderSnapshot struct {
 	CredentialRotatedCount int
 	BillingAuthFailedCount int
 	DiscoveredAPIURL       *string
+	sealAccessToken        string
+	sealedRecoveryConfig   *UpstreamConfig
+}
+
+type upstreamSealedCredentialSyncRepository interface {
+	upstreamConfigAtomicSyncRepository
+	ApplySealedCredentialSyncSnapshot(ctx context.Context, config *UpstreamConfig, runID int64, keys []UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool) ([]UpstreamKey, UpstreamKeyReconcileResult, int, error)
 }
 
 type upstreamProviderAdapter interface {
@@ -2415,14 +2427,14 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 	}
 	if authHandle != nil && cfg.Provider == UpstreamProviderSub2API {
 		if value, ok := authHandle.Value.(sub2APIAuthValue); ok && authHandle.Refreshed {
-			if saveErr := s.repo.SaveRefreshedTokens(ctx, cfg.ID, value.AccessToken, value.RefreshToken, authHandle.ExpiresAt); saveErr != nil {
+			if saveErr := s.saveSyncRefreshedTokens(ctx, cfg, value.AccessToken, value.RefreshToken, authHandle.ExpiresAt); saveErr != nil {
 				result.Error = adapter.SanitizeError(saveErr, cfg.Credentials)
 				return nil, result, saveErr
 			}
 		}
 	}
 	if snapshot != nil && snapshot.RefreshedTokens != nil {
-		if saveErr := s.repo.SaveRefreshedTokens(ctx, cfg.ID, snapshot.RefreshedTokens.AccessToken, snapshot.RefreshedTokens.RefreshToken, snapshot.RefreshedTokens.ExpiresAt); saveErr != nil {
+		if saveErr := s.saveSyncRefreshedTokens(ctx, cfg, snapshot.RefreshedTokens.AccessToken, snapshot.RefreshedTokens.RefreshToken, snapshot.RefreshedTokens.ExpiresAt); saveErr != nil {
 			result.Error = adapter.SanitizeError(saveErr, cfg.Credentials)
 			return nil, result, saveErr
 		}
@@ -2455,7 +2467,7 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 			}
 		}
 	}
-	s.resolveMaskedSnapshotKeys(ctx, cfg, snapshot)
+	s.resolveMaskedSnapshotKeys(ctx, cfg, proxyURL, snapshot)
 	if cfg.Provider == UpstreamProviderNewAPI {
 		if err := s.preserveOrDropNewAPIMissingRates(ctx, cfg, snapshot); err != nil {
 			result.Error = adapter.SanitizeError(err, cfg.Credentials)
@@ -2500,7 +2512,13 @@ func (s *UpstreamConfigService) syncProviderConfigLocked(ctx context.Context, cf
 	result.KeyCount = len(keys)
 	if atomicRepo, ok := s.repo.(upstreamConfigAtomicSyncRepository); ok {
 		complete := snapshot.KeysComplete && snapshot.UnresolvedKeyCount == 0
-		localKeys, reconciled, updated, applyErr := atomicRepo.ApplySyncSnapshot(ctx, cfg.ID, runID, keys, snapshot.ExtraUpdates, time.Now().UTC(), complete)
+		apply := atomicRepo.ApplySyncSnapshot
+		if expected := snapshot.sealedRecoveryConfig; expected != nil {
+			apply = func(ctx context.Context, _ int64, runID int64, keys []UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool) ([]UpstreamKey, UpstreamKeyReconcileResult, int, error) {
+				return s.repo.(upstreamSealedCredentialSyncRepository).ApplySealedCredentialSyncSnapshot(ctx, expected, runID, keys, extraUpdates, checkedAt, complete)
+			}
+		}
+		localKeys, reconciled, updated, applyErr := apply(ctx, cfg.ID, runID, keys, snapshot.ExtraUpdates, time.Now().UTC(), complete)
 		if applyErr != nil {
 			result.Error = adapter.SanitizeError(applyErr, cfg.Credentials)
 			result.Stage, result.ErrorCode, result.Retryable = classifyUpstreamSyncFailure(applyErr, "persist")
@@ -2868,7 +2886,7 @@ func (s *UpstreamConfigService) preserveOrDropNewAPIMissingRates(ctx context.Con
 	return nil
 }
 
-func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, cfg *UpstreamConfig, snapshot *upstreamProviderSnapshot) {
+func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, cfg *UpstreamConfig, proxyURL string, snapshot *upstreamProviderSnapshot) {
 	if s == nil || cfg == nil || snapshot == nil {
 		return
 	}
@@ -2900,6 +2918,7 @@ func (s *UpstreamConfigService) resolveMaskedSnapshotKeys(ctx context.Context, c
 		return
 	}
 	if cfg.Provider == UpstreamProviderSub2API {
+		s.recoverKedayaSealedKeys(ctx, cfg, proxyURL, snapshot, existing)
 		resolveSub2APICredentials(cfg, snapshot, existing)
 		return
 	}
@@ -3359,6 +3378,7 @@ func (sub2APIUpstreamProviderAdapter) SyncSnapshot(ctx context.Context, cfg *Ups
 		UnresolvedKeyCount: snapshot.UnresolvedKeyCount,
 		RefreshedTokens:    snapshot.RefreshedTokens,
 		Warnings:           append([]string(nil), snapshot.Warnings...),
+		sealAccessToken:    snapshot.sealAccessToken,
 	}
 	if err == nil && includeProfile {
 		var warning string

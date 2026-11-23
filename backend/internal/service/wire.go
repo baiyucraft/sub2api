@@ -645,7 +645,12 @@ func ProvideAccountExpiryService(accountRepo AccountRepository) *AccountExpirySe
 }
 
 func ProvideSub2APIUpstreamRateSyncService(accountRepo AccountRepository, upstreamConfigRepo UpstreamConfigRepository, proxyRepo ProxyRepository, upstreamConfigSvc *UpstreamConfigService, cfg *config.Config) *Sub2APIUpstreamRateSyncService {
-	svc := NewSub2APIUpstreamRateSyncService(accountRepo, proxyRepo, 10*time.Minute)
+	interval := 10 * time.Minute
+	if cfg != nil && cfg.UpstreamSync.IntervalSeconds > 0 {
+		// Keep the polling cadence within upstream verification rate limits.
+		interval = time.Duration(max(60, min(cfg.UpstreamSync.IntervalSeconds, 86400))) * time.Second
+	}
+	svc := NewSub2APIUpstreamRateSyncService(accountRepo, proxyRepo, interval)
 	svc.SetUpstreamConfigRepository(upstreamConfigRepo)
 	svc.SetUpstreamConfigService(upstreamConfigSvc)
 	if cfg != nil {

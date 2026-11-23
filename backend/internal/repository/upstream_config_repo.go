@@ -1274,12 +1274,16 @@ func (r *upstreamConfigRepository) UpdateKeyBaseURL(ctx context.Context, configI
 }
 
 func (r *upstreamConfigRepository) ApplySyncSnapshot(ctx context.Context, configID, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
-	return r.applySyncSnapshot(ctx, configID, runID, keys, extraUpdates, checkedAt, complete, nil)
+	return r.applySyncSnapshot(ctx, configID, runID, keys, extraUpdates, checkedAt, complete, nil, false)
+}
+
+func (r *upstreamConfigRepository) ApplySealedCredentialSyncSnapshot(ctx context.Context, config *service.UpstreamConfig, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
+	return r.applySyncSnapshot(ctx, config.ID, runID, keys, extraUpdates, checkedAt, complete, config, false)
 }
 
 func (r *upstreamConfigRepository) BindSub2APIKeyCredential(ctx context.Context, config *service.UpstreamConfig, key *service.UpstreamKey, extraUpdates map[string]any) error {
 	keys := []service.UpstreamKey{*key}
-	localKeys, _, _, err := r.applySyncSnapshot(ctx, config.ID, 0, keys, extraUpdates, time.Now().UTC(), false, config)
+	localKeys, _, _, err := r.applySyncSnapshot(ctx, config.ID, 0, keys, extraUpdates, time.Now().UTC(), false, config, true)
 	if err != nil {
 		return err
 	}
@@ -1295,7 +1299,7 @@ func (r *upstreamConfigRepository) BindSub2APIKeyCredential(ctx context.Context,
 	return nil
 }
 
-func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, configID, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool, credentialConfig *service.UpstreamConfig) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
+func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, configID, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool, credentialConfig *service.UpstreamConfig, manualBinding bool) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
 	var (
 		localKeys                   []service.UpstreamKey
 		reconciled                  service.UpstreamKeyReconcileResult
@@ -1317,6 +1321,7 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 		}
 		if credentialConfig != nil && (config.Provider != service.UpstreamProviderSub2API ||
 			config.SiteURL != credentialConfig.SiteURL ||
+			(!manualBinding && config.Status != credentialConfig.Status) ||
 			stringPointerValue(config.APIURL) != stringPointerValue(credentialConfig.APIURL) ||
 			!sameOptionalInt64(config.ProxyID, credentialConfig.ProxyID) ||
 			config.RechargeRate != credentialConfig.RechargeRate ||
@@ -1390,10 +1395,11 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 			if queryErr != nil {
 				return queryErr
 			}
-			if credentialConfig != nil {
+			if manualBinding || keys[i].RecoveredFromSeal {
 				if existing == nil && keys[i].ID != 0 || existing != nil && (keys[i].ID != existing.ID ||
 					!sameOptionalInt64(keys[i].RemoteKeyID, existing.RemoteKeyID) ||
-					stringPointerValue(keys[i].BaseURL) != stringPointerValue(existing.BaseURL)) {
+					stringPointerValue(keys[i].BaseURL) != stringPointerValue(existing.BaseURL) ||
+					(keys[i].RecoveredFromSeal && keys[i].PreviousCredentialHash != existing.KeyHash)) {
 					return infraerrors.Conflict("UPSTREAM_KEY_CREDENTIAL_NOT_OBSERVED", "upstream key changed; reload before binding its credential")
 				}
 			}
@@ -1415,7 +1421,7 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 			needsBinding := service.UpstreamKeyCredentialNeedsBinding(keys[i].Extra)
 			previouslyNeededBinding := service.UpstreamKeyCredentialNeedsBinding(existing.Extra)
 			if needsBinding != previouslyNeededBinding ||
-				(credentialConfig != nil && keys[i].KeyHash != existing.KeyHash) {
+				((manualBinding || keys[i].RecoveredFromSeal) && keys[i].KeyHash != existing.KeyHash) {
 				for _, account := range accountsByKeyID[existing.ID] {
 					credentialChangedAccountIDs = append(credentialChangedAccountIDs, account.ID)
 				}
@@ -1510,7 +1516,7 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 			if key == nil || key.UpstreamConfigID != configID {
 				continue
 			}
-			if credentialConfig != nil && key.ID != keys[0].ID {
+			if manualBinding && key.ID != keys[0].ID {
 				continue
 			}
 			changed, err := syncUpstreamAccount(txCtx, client, account, config, key, extraUpdates, checkedAt)
@@ -1541,7 +1547,7 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 		}
 		allChangedIDs := append(changedIDs, reconciledAccountIDs...)
 		allChangedIDs = uniqueSortedInt64s(append(allChangedIDs, credentialChangedAccountIDs...))
-		if credentialConfig != nil {
+		if manualBinding {
 			if err := client.UpstreamConfig.UpdateOneID(configID).SetExtra(mergedExtra).Exec(txCtx); err != nil {
 				return err
 			}
@@ -2138,6 +2144,22 @@ func (r *upstreamConfigRepository) RecordCheckResult(ctx context.Context, id int
 			return client.UpstreamEvent.Create().SetUpstreamConfigID(id).SetEventType("sync_recovered").SetSeverity("info").SetSource("sync").SetMessage("Upstream synchronization recovered").SetOccurredAt(now).Exec(txCtx)
 		}
 		return nil
+	})
+}
+
+func (r *upstreamConfigRepository) SaveRefreshedTokensIfCurrent(ctx context.Context, config *service.UpstreamConfig, accessToken, refreshToken string, expiresAt *time.Time) error {
+	return r.withTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
+		current, err := client.UpstreamConfig.Query().Where(dbupstreamconfig.IDEQ(config.ID)).ForUpdate().Only(txCtx)
+		if dbent.IsNotFound(err) {
+			return service.ErrUpstreamConfigNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if service.UpstreamAuthCredentialFingerprint(upstreamConfigEntityToService(current)) != service.UpstreamAuthCredentialFingerprint(config) {
+			return infraerrors.Conflict("UPSTREAM_CONFIG_AUTH_CHANGED", "upstream authentication changed during refresh")
+		}
+		return r.SaveRefreshedTokens(txCtx, config.ID, accessToken, refreshToken, expiresAt)
 	})
 }
 

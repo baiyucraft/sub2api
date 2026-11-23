@@ -332,11 +332,12 @@ func TestApplySyncSnapshotDoesNotCountMissingKeysForIncompleteSnapshot(t *testin
 }
 
 func TestApplySyncSnapshotArchivesSyncManagedAccountAndRestoresSameIdentity(t *testing.T) {
-	t.Run("still bound", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, false) })
-	t.Run("requires binding", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, true) })
+	t.Run("still bound", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, false, false) })
+	t.Run("requires manual binding", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, true, false) })
+	t.Run("recovers sealed key", func(t *testing.T) { testRestoreSyncManagedAccountIdentity(t, true, true) })
 }
 
-func testRestoreSyncManagedAccountIdentity(t *testing.T, rotated bool) {
+func testRestoreSyncManagedAccountIdentity(t *testing.T, rotated, sealed bool) {
 	t.Helper()
 	ctx := context.Background()
 	client := testEntClient(t)
@@ -469,7 +470,23 @@ func testRestoreSyncManagedAccountIdentity(t *testing.T, rotated bool) {
 		rebound.Extra[service.Sub2APICredentialObservationExtraKey] = map[string]any{
 			"status": service.UpstreamKeyCredentialStatusBound,
 		}
-		require.NoError(t, repo.BindSub2APIKeyCredential(ctx, credentialConfig, &rebound, nil))
+		if sealed {
+			rebound.RecoveredFromSeal = true
+			rebound.PreviousCredentialHash = "wrong-generation"
+			verifiedAt := restoreAt.Add(time.Minute)
+			_, _, _, err = repo.ApplySealedCredentialSyncSnapshot(ctx, credentialConfig, 0, []service.UpstreamKey{rebound}, nil, verifiedAt, true)
+			require.ErrorContains(t, err, "upstream key changed")
+			rebound.PreviousCredentialHash = restoredKeys[0].KeyHash
+			bound, _, _, err := repo.ApplySealedCredentialSyncSnapshot(ctx, credentialConfig, 0, []service.UpstreamKey{rebound}, nil, verifiedAt, true)
+			require.NoError(t, err)
+			require.Equal(t, rebound.KeyHash, bound[0].KeyHash)
+			updatedConfig, err := repo.GetByID(ctx, config.ID)
+			require.NoError(t, err)
+			require.NotNil(t, updatedConfig.LastSuccessAt)
+			require.True(t, updatedConfig.LastSuccessAt.Equal(verifiedAt))
+		} else {
+			require.NoError(t, repo.BindSub2APIKeyCredential(ctx, credentialConfig, &rebound, nil))
+		}
 		require.Equal(t, keyID, rebound.ID)
 	} else {
 		require.Equal(t, 1, reconciled.RestoredAccountCount)

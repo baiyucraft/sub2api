@@ -169,19 +169,21 @@ type sub2APIKeyListData struct {
 }
 
 type sub2APIUpstreamKey struct {
-	ID           int64      `json:"id"`
-	Key          string     `json:"key"`
-	KeyPrefix    string     `json:"key_prefix"`
-	KeyMasked    string     `json:"key_masked"`
-	KeyRotatedAt *time.Time `json:"key_rotated_at"`
-	Name         string     `json:"name"`
-	Status       string     `json:"status"`
-	Description  string     `json:"description"`
-	Desc         string     `json:"desc"`
-	Remark       string     `json:"remark"`
-	GroupID      *int64     `json:"group_id"`
-	GroupIDs     []int64    `json:"group_ids"`
-	Group        *struct {
+	ID              int64      `json:"id"`
+	Key             string     `json:"key"`
+	KeyPrefix       string     `json:"key_prefix"`
+	KeyMasked       string     `json:"key_masked"`
+	KeyRotatedAt    *time.Time `json:"key_rotated_at"`
+	HasSealedSecret bool       `json:"has_sealed_secret"`
+	SealAuthFactor  string     `json:"seal_auth_factor"`
+	Name            string     `json:"name"`
+	Status          string     `json:"status"`
+	Description     string     `json:"description"`
+	Desc            string     `json:"desc"`
+	Remark          string     `json:"remark"`
+	GroupID         *int64     `json:"group_id"`
+	GroupIDs        []int64    `json:"group_ids"`
+	Group           *struct {
 		ID             int64    `json:"id"`
 		Name           string   `json:"name"`
 		Platform       string   `json:"platform"`
@@ -227,6 +229,7 @@ type sub2APIUpstreamSnapshot struct {
 	ProfileErr         error
 	RefreshedTokens    *sub2APIRefreshData
 	Warnings           []string
+	sealAccessToken    string
 }
 
 type sub2APISyncTarget struct {
@@ -606,6 +609,9 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 	if err != nil {
 		return snapshot, err
 	}
+	if isKedayaKeySealOrigin(cfg.SiteURL) {
+		snapshot.sealAccessToken = session.accessToken
+	}
 	now := time.Now()
 	out := make([]UpstreamKey, 0, len(session.keys))
 	for _, upstreamKey := range session.keys {
@@ -731,6 +737,8 @@ func syncSub2APIUpstreamSnapshot(ctx context.Context, cfg *UpstreamConfig, proxy
 			RemoteKeyPrefix:         remotePrefix,
 			RemoteKeyMasked:         remoteMasked,
 			RemoteKeyRotatedAt:      upstreamKey.KeyRotatedAt,
+			RemoteHasSealedSecret:   upstreamKey.HasSealedSecret,
+			RemoteSealAuthFactor:    upstreamKey.SealAuthFactor,
 			RemoteGroupIDs:          upstreamKey.GroupIDs,
 			UpstreamGroupID:         groupID,
 			UpstreamGroupName:       groupName,
@@ -804,7 +812,7 @@ func (s *Sub2APIUpstreamRateSyncService) fetchSub2APIKeyBillingRates(ctx context
 		upstreamKey := keys[i]
 		key := strings.TrimSpace(upstreamKey.Key)
 		if upstreamKey.RemoteKeyID == nil || *upstreamKey.RemoteKeyID <= 0 || key == "" || isMaskedUpstreamKey(key) ||
-			upstreamKey.CredentialStatus == UpstreamKeyCredentialStatusRotationRequired {
+			upstreamKey.CredentialStatus == UpstreamKeyCredentialStatusRotationRequired || upstreamKey.RecoveredFromSeal {
 			continue
 		}
 		remoteKeyID := *upstreamKey.RemoteKeyID

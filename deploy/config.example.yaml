@@ -733,6 +733,7 @@ token_refresh:
 # Upstream background synchronization. Set UPSTREAM_SYNC_AUTO_ENABLED=false
 # during maintenance; explicit admin synchronization remains available.
 upstream_sync:
+  interval_seconds: 600
   auto_enabled: true
 
 # =============================================================================
