@@ -7,6 +7,8 @@ package apicompat
 import (
 	"bytes"
 	"encoding/json"
+
+	"github.com/tidwall/gjson"
 )
 
 // ---------------------------------------------------------------------------
@@ -385,8 +387,9 @@ type ResponsesInputItem struct {
 	ID        string `json:"id,omitempty"`
 
 	// type=function_call_output
-	Output    string `json:"output,omitempty"`
-	outputRaw json.RawMessage
+	Output            string `json:"output,omitempty"`
+	outputRaw         json.RawMessage
+	codexAgentContext bool
 }
 
 func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
@@ -400,6 +403,9 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	wire.alias = (*alias)(i)
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
+	}
+	if i.Type == "function_call_output" {
+		i.codexAgentContext = IsCodexAgentContextOutput(gjson.ParseBytes(data))
 	}
 
 	output := bytes.TrimSpace(wire.Output)

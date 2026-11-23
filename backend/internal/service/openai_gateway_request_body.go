@@ -137,6 +137,7 @@ func deleteOpenAIResponsesNoneReasoningEffortFromObject(account *Account, body m
 //
 // DeepSeek 另需把兼容格式的图片输入归一化为官方 image_url 字段；openai
 // 平台但 base_url 指向 api.deepseek.com 的映射账号同样走这条出站改写。
+// DeepSeek 与 Kimi 的独立 Codex 上下文沿用普通文本兼容格式。
 // 非 CN / 非 DeepSeek 上游原样返回。
 func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte {
 	if account == nil {
@@ -170,6 +171,24 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 	}
 
 	changed := false
+	if applyImages || (applyStateless && (account.Platform == PlatformDeepseek || account.Platform == PlatformKimi)) {
+		if items, ok := input.([]any); ok {
+			for index, item := range gjson.GetBytes(normalized, "input").Array() {
+				if !apicompat.IsCodexAgentContextOutput(item) {
+					continue
+				}
+				items[index] = map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []any{map[string]any{
+						"type": "input_text",
+						"text": apicompat.CodexAgentContextText(item.Get("name").String(), item.Get("output").String()),
+					}},
+				}
+				changed = true
+			}
+		}
+	}
 	if liftedInput, lifted := apicompat.LiftResponsesToolOutputMedia(input); lifted {
 		requestBody["input"] = liftedInput
 		input = liftedInput

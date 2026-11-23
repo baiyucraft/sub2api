@@ -37,6 +37,19 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 	if err := decoder.Decode(&items); err != nil {
 		return nil, fmt.Errorf("parse Grok Responses model input: %w", err)
 	}
+	// Grok's replay items require a matching call_id for each tool output.
+	// Project standalone Codex context to text before pairing any tool results.
+	for index, rawItem := range items {
+		item, ok := rawItem.(map[string]any)
+		if !ok || !apicompat.IsCodexAgentContextOutputMap(item) {
+			continue
+		}
+		items[index] = map[string]any{
+			"type":    "message",
+			"role":    "user",
+			"content": apicompat.CodexAgentContextText(grokStringValue(item["name"]), grokStringValue(item["output"])),
+		}
+	}
 	callIDs, outputIDs := pairGrokReplayCallIDs(items)
 	filtered := make([]any, 0, len(items))
 	pendingOutputImages := make([]grokToolOutputImage, 0)

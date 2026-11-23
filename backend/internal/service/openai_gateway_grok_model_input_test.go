@@ -65,6 +65,28 @@ func TestSanitizeGrokResponsesModelInputAgentMessageMixedHistory(t *testing.T) {
 	]`, gjson.GetBytes(patched, "input").Raw)
 }
 
+func TestSanitizeGrokResponsesModelInputKeepsGoalOutsideToolPairing(t *testing.T) {
+	body := []byte(`{"input":[
+		{"type":"message","role":"user","content":"start"},
+		{"type":"function_call","call_id":"call_lookup","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","id":"fco_goal","namespace":"agent","name":"goal_objective","output":"finish\n"},
+		{"type":"function_call_output","output":"lookup result"},
+		{"type":"function_call","call_id":"call_agent","namespace":"agent","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_agent","namespace":"agent","name":"lookup","output":"agent tool result"},
+		{"type":"message","role":"user","content":"continue"}
+	]}`)
+	patched, err := sanitizeGrokResponsesModelInput(body)
+	require.NoError(t, err)
+	input := gjson.GetBytes(patched, "input").Array()
+	require.Len(t, input, 7)
+	require.JSONEq(t, `{"type":"message","role":"user","content":"<external_goal_objective>finish\n</external_goal_objective>"}`, input[2].Raw)
+	require.Equal(t, "call_lookup", input[3].Get("call_id").String())
+	require.Equal(t, "lookup result", input[3].Get("output").String())
+	require.Equal(t, "call_agent", input[5].Get("call_id").String())
+	require.Equal(t, "agent tool result", input[5].Get("output").String())
+	require.Equal(t, "continue", input[6].Get("content").String())
+}
+
 func TestSanitizeGrokResponsesModelInputNormalizesReplayHistory(t *testing.T) {
 	body := []byte(`{
 		"input":[

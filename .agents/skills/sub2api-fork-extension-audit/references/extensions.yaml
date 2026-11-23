@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "catalog_version": "2026-11-20",
+  "catalog_version": "2026-11-23",
   "version_contract": {
     "upstream_path": "backend/cmd/server/VERSION",
     "fork_suffix": "-baiyu",
@@ -3479,6 +3479,54 @@
       ],
       "invariants": [
         "仅Windows错误1314允许跳过链接子用例，其他链接错误仍失败；目录穿越断言始终执行，Linux生产代码不变。"
+      ]
+    },
+    {
+      "id": "codex-agent-context-responses",
+      "title": "Codex 独立上下文与 Responses 工具续接",
+      "description": "提前采用 Sub2API PR #9019（c97fa46c923e1c32e343ce1b9e795448de09c078），保留 Goal、浏览器和终端等独立上下文，并兼容压缩历史重放及同帧 automation/delegation 引导项。",
+      "ownership": "upstream-adopted",
+      "risk_level": "high",
+      "paths": [
+        "backend/internal/handler/openai_gateway_handler.go",
+        "backend/internal/handler/openai_page_context.go",
+        "backend/internal/handler/openai_page_context_test.go",
+        "backend/internal/handler/openai_codex_agent_context_test.go",
+        "backend/internal/handler/openai_codex_call_output_gate_test.go",
+        "backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go",
+        "backend/internal/pkg/apicompat/codex_agent_context.go",
+        "backend/internal/pkg/apicompat/codex_agent_context_test.go",
+        "backend/internal/pkg/apicompat/responses_to_anthropic_request.go",
+        "backend/internal/pkg/apicompat/types.go",
+        "backend/internal/service/openai_codex_agent_context_test.go",
+        "backend/internal/service/openai_codex_transform.go",
+        "backend/internal/service/openai_gateway_forward.go",
+        "backend/internal/service/openai_gateway_grok_model_input.go",
+        "backend/internal/service/openai_gateway_grok_model_input_test.go",
+        "backend/internal/service/openai_gateway_request_body.go",
+        "backend/internal/service/openai_responses_namespace.go",
+        "backend/internal/service/openai_tool_continuation.go",
+        "backend/internal/service/openai_ws_forwarder_payload.go"
+      ],
+      "symbols": ["IsCodexAgentContextOutput", "IsCodexAgentContextOutputMap", "validateFunctionCallOutputRequest", "normalizeCodexCallOutputBootstrap", "stripOpenAIResponsesInputNamespacesKeeping", "CodexAgentContextText"],
+      "api_routes": ["/v1/responses", "/v1/responses/compact", "/backend-api/codex/responses"],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": [
+        "backend/internal/handler/openai_codex_agent_context_test.go",
+        "backend/internal/handler/openai_codex_call_output_gate_test.go",
+        "backend/internal/handler/openai_automation_bootstrap_test.go",
+        "backend/internal/pkg/apicompat/codex_agent_context_test.go",
+        "backend/internal/service/openai_codex_agent_context_test.go",
+        "backend/internal/service/openai_gateway_grok_model_input_test.go"
+      ],
+      "invariants": [
+        "仅 function_call_output、agent 命名空间、合规名称、字符串 output 且 call_id 缺失或为空白字符串的独立上下文可跳过 HTTP/WS 工具配对校验。",
+        "真实工具输出沿用原配对校验，独立上下文的 id 不得派生为 call_id。",
+        "OpenAI OAuth 或 API Key 的兼容 Responses 路径保留命名空间和正文，Compact 省略命名空间和 ID，Chat Completions 与 Anthropic 转换在原位置投影为带外部上下文标签的文本。",
+        "Grok、DeepSeek、Kimi 的原生 Responses 适配和映射到官方 DeepSeek 主机的链路采用外部上下文文本，工具结果继续配对。",
+        "HTTP automation/delegation 引导扫描允许同帧合法 agent 上下文，各自原有引导校验继续生效。",
+        "后续上游合并按 #9019 固定提交复核协议覆盖及 fork 的混合上下文回归。"
       ]
     },
     {

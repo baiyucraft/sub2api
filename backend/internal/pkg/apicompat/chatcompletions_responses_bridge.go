@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -542,6 +544,13 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			continue
 		case "function_call_output", "custom_tool_call_output", "tool_search_output":
+			if IsCodexAgentContextOutput(gjson.ParseBytes(raw)) {
+				content, _ := json.Marshal(CodexAgentContextText(rawString(item["name"]), rawString(item["output"])))
+				messages = append(messages, ChatMessage{Role: "user", Content: content})
+				pendingReasoning = ""
+				lastTurnReasoning = ""
+				continue
+			}
 			outputRaw := bytesTrimSpace(item["output"])
 			if itemType == "tool_search_output" && (len(outputRaw) == 0 || string(outputRaw) == "null") {
 				// Newer clients return discoveries in tools[] without a separate

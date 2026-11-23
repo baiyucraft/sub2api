@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -646,7 +647,7 @@ func openAIWSRawItemsHasPrefix(items []json.RawMessage, prefix []json.RawMessage
 
 func openAIWSRawItemsHasFunctionCallOutput(items []json.RawMessage) bool {
 	for _, item := range items {
-		if isCodexToolCallOutputItemType(gjson.GetBytes(item, "type").String()) {
+		if isCodexToolCallOutputItemType(gjson.GetBytes(item, "type").String()) && !apicompat.IsCodexAgentContextOutput(gjson.ParseBytes(item)) {
 			return true
 		}
 	}
@@ -660,6 +661,9 @@ func openAIWSRawItemsHaveToolCallContextForOutputs(items []json.RawMessage) bool
 	contextCallIDs := make(map[string]struct{})
 	outputCallIDs := make(map[string]struct{})
 	for _, item := range items {
+		if apicompat.IsCodexAgentContextOutput(gjson.ParseBytes(item)) {
+			continue
+		}
 		itemType := gjson.GetBytes(item, "type").String()
 		callID := strings.TrimSpace(gjson.GetBytes(item, "call_id").String())
 		switch {
@@ -730,14 +734,14 @@ func openAIWSRawPayloadHasToolCallOutput(payload []byte) bool {
 	}
 	if input.IsArray() {
 		for _, item := range input.Array() {
-			if isCodexToolCallOutputItemType(item.Get("type").String()) {
+			if isCodexToolCallOutputItemType(item.Get("type").String()) && !apicompat.IsCodexAgentContextOutput(item) {
 				return true
 			}
 		}
 		return false
 	}
 	if input.Type == gjson.JSON {
-		return isCodexToolCallOutputItemType(input.Get("type").String())
+		return isCodexToolCallOutputItemType(input.Get("type").String()) && !apicompat.IsCodexAgentContextOutput(input)
 	}
 	return false
 }
