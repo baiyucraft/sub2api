@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "catalog_version": "2026-11-23",
+  "catalog_version": "2026-11-24",
   "version_contract": {
     "upstream_path": "backend/cmd/server/VERSION",
     "fork_suffix": "-baiyu",
@@ -169,13 +169,14 @@
     "283": {"version": "0.2.20-baiyu", "parent": "282", "gate_schema": 2, "new_migrations": ["308_mcp_oauth.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "284": {"version": "0.2.21-baiyu", "parent": "283", "gate_schema": 2, "new_migrations": ["309_add_usage_logs_api_key_cost_index_notx.sql", "310_openai_cache_write_ttl.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "285": {"version": "0.2.22-baiyu", "parent": "284", "gate_schema": 2, "new_migrations": ["311_group_force_openai_ultrafast.sql", "312_group_usage_rollup_nonblocking_build.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "286": {"version": "0.2.23-baiyu", "parent": "285", "gate_schema": 2, "new_migrations": ["313_channel_pricing_ultrafast_multiplier.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "286": {"version": "0.2.23-baiyu", "parent": "285", "gate_schema": 2, "new_migrations": ["313_channel_pricing_ultrafast_multiplier.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "287": {"version": "0.2.24-baiyu", "parent": "286", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "287",
+    "id": "288",
     "status": "pending",
-    "version": "0.2.24-baiyu",
-    "parent": "286",
+    "version": "0.2.25-baiyu",
+    "parent": "287",
     "gate_schema": 2,
     "new_migrations": [],
     "release_policy": {
@@ -2524,7 +2525,7 @@
         "官方限定管理员密钥PostgreSQL回归只将迁移读取名改为305，原字节305/306与官方247/248一致，旧SQL不回写。",
         "profile282现为历史profile，保持0.2.19-baiyu、parent281、仅新增307_user_default_group_rate_percent.sql；原始profile/SQL/checksum/恢复审阅不变。profile283为0.2.20-baiyu、parent282，仅新增原字节重编号的308_mcp_oauth.sql；目标官方249_mcp_oauth SQL原字节相同。全部入口接纳283并拒绝未知284，current-only仅283；保留downtime和301停旧写者/coordinated_restore，不新增恢复豁免。",
         "Profile285为0.2.22-baiyu、parent284，仅新增原字节重编号311/312。",
-        "历史 profile 286 为0.2.23-baiyu、parent285，仅新增原字节重编号的313渠道 Ultra Fast 倍率，历史合同和恢复审阅保持不变。当前 pending profile 287 为0.2.24-baiyu、parent286、new_migrations=[]，只在.release/contract.json追加，无需修改发布入口。仍继承downtime、停旧写者和301 coordinated_restore，不新增恢复豁免。"
+        "历史 profile 286 为0.2.23-baiyu、parent285，仅新增原字节重编号的313渠道 Ultra Fast 倍率；历史 profile 287 为0.2.24-baiyu、parent286、new_migrations=[]。当前 pending profile 288 为0.2.25-baiyu、parent287、new_migrations=[]，只在.release/contract.json追加，无需修改发布入口。仍继承downtime、停旧写者和301 coordinated_restore，不新增恢复豁免。"
       ]
     },
     {
@@ -3516,8 +3517,6 @@
       "risk_level": "high",
       "paths": [
         "backend/internal/handler/openai_gateway_handler.go",
-        "backend/internal/handler/openai_page_context.go",
-        "backend/internal/handler/openai_page_context_test.go",
         "backend/internal/handler/openai_codex_agent_context_test.go",
         "backend/internal/handler/openai_codex_call_output_gate_test.go",
         "backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go",

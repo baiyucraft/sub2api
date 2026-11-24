@@ -117,6 +117,8 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			abortWithGoogleError(c, 401, "User account is not active")
 			return
 		}
+		c.Request = c.Request.WithContext(service.WithHeaderOverrideRequestScope(
+			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID))
 		if cfg.RunMode != config.RunModeSimple && shouldDeferAPIKeyGroupBilling(c) && !skipAPIKeyBillingForRequest(c) {
 			if abortIfGoogleAPIKeyUsageUnavailable(c, apiKey) {
 				return

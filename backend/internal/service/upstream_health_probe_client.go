@@ -779,7 +779,7 @@ func (s *AccountTestService) runOpenAIChatCompletionsUpstreamHealthProbe(ctx con
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return s.executeUpstreamHealthProbe(req, account, result, challenge.Expected, parseOpenAIChatCompletionsUpstreamHealthStream)
 }
 
@@ -830,7 +830,7 @@ func (s *AccountTestService) runCNNativeResponsesUpstreamHealthProbe(ctx context
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	applyOpenAICodexProbeHeaders(req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return s.executeUpstreamHealthProbe(req, account, result, challenge.Expected, parseOpenAIUpstreamHealthStream)
 }
 
@@ -917,7 +917,7 @@ func (s *AccountTestService) runOpenAIUpstreamHealthProbe(ctx context.Context, a
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	applyOpenAICodexProbeHeaders(req.Header)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	expected := challenge.Expected
 	if confidenceEnabled {
 		expected = ""
@@ -991,7 +991,7 @@ func (s *AccountTestService) runAnthropicUpstreamHealthProbe(ctx context.Context
 	}
 	req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
 	setAnthropicAPIKeyAuthHeader(req.Header, account, apiKey, baseURL)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return s.executeUpstreamHealthProbe(req, account, result, challenge.Expected, parseAnthropicUpstreamHealthStream)
 }
 
@@ -1048,7 +1048,7 @@ func (s *AccountTestService) runGeminiUpstreamHealthProbe(ctx context.Context, a
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Content-Type", "application/json")
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return s.executeUpstreamHealthProbeWithValidator(req, account, result, func(text string) bool {
 		return validateGeminiUpstreamHealthChallenge(text, challenge)
 	}, parseGeminiUpstreamHealthStream)

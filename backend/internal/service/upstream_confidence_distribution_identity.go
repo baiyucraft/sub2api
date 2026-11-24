@@ -168,7 +168,7 @@ func (s *AccountTestService) resolveDistributionRequestWithPolicy(account *Accou
 			headers.Set("version", clientVersion)
 		}
 	}
-	snapshot.ApplyHeaderOverrides(headers)
+	snapshot.ApplyHeaderOverrides(context.Background(), headers)
 	stableHeaders := make(map[string][]string, len(headers))
 	for name, values := range headers {
 		if strings.EqualFold(name, "Authorization") {

@@ -91,7 +91,7 @@ func TestLockAndMergeAccountProbeExtraUsesCurrentDatabaseSnapshot(t *testing.T) 
 				Credentials: map[string]any{"api_key": "sk-test"},
 				Extra:       tt.inputExtra,
 			}
-			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, nil, nil)
+			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, service.AccountBillingSettingsUpdate{})
 			require.NoError(t, err)
 			if tt.wantSnapshot == nil {
 				require.NotContains(t, got, service.UpstreamBillingProbeExtraKey)
@@ -108,11 +108,11 @@ func probeBoolPtr(value bool) *bool {
 	return &value
 }
 
-// The probe switch drives the rate-sync switch and never the other way round:
+// The probe switch drives the rate and group sync switches:
 // syncing depends on probing, so a row where sync is on but the probe key is
 // missing must lose the sync flag instead of silently gaining periodic
 // outbound calls on the next unrelated edit.
-func TestLockAndMergeAccountProbeExtraNeverInfersProbeFromRateSync(t *testing.T) {
+func TestLockAndMergeAccountProbeExtraNeverInfersProbeFromSync(t *testing.T) {
 	tests := []struct {
 		name                 string
 		databaseEnabled      any
@@ -173,7 +173,7 @@ func TestLockAndMergeAccountProbeExtraNeverInfersProbeFromRateSync(t *testing.T)
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 				WithArgs(int64(31), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
 				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "opencode_group_unchanged", "opencode_auto", "opencode_snapshot", "grok_observed_models", "upstream_model_metadata", "current_extra"}).
-					AddRow(true, false, true, tt.databaseEnabled, tt.databaseRateSync, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+					AddRow(true, false, true, tt.databaseEnabled, tt.databaseRateSync, nil, nil, nil, nil, false, nil, nil, nil, nil, []byte(`{"upstream_billing_group_sync_enabled":true}`)))
 
 			account := &service.Account{
 				ID:          31,
@@ -182,7 +182,7 @@ func TestLockAndMergeAccountProbeExtraNeverInfersProbeFromRateSync(t *testing.T)
 				Credentials: map[string]any{"api_key": "sk-test"},
 			}
 			got, err := lockAndMergeAccountProbeExtra(
-				context.Background(), client, account, tt.explicitProbeEnabled, tt.explicitRateSync,
+				context.Background(), client, account, service.AccountBillingSettingsUpdate{ProbeEnabled: tt.explicitProbeEnabled, RateSyncEnabled: tt.explicitRateSync},
 			)
 			require.NoError(t, err)
 			if tt.wantEnabled == nil {
@@ -195,6 +195,7 @@ func TestLockAndMergeAccountProbeExtraNeverInfersProbeFromRateSync(t *testing.T)
 			} else {
 				require.Equal(t, tt.wantRateSync, got[service.UpstreamBillingRateSyncEnabledExtraKey])
 			}
+			require.Equal(t, tt.wantEnabled == true, got[service.UpstreamBillingGroupSyncEnabledExtraKey])
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
@@ -223,7 +224,7 @@ func TestLockAndMergeAccountProbeExtraProtectsOllamaManagedFields(t *testing.T) 
 					service.OllamaCloudUsageSnapshotExtraKey:    map[string]any{"status": "forged"},
 				},
 			}
-			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, nil, nil)
+			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, service.AccountBillingSettingsUpdate{})
 			require.NoError(t, err)
 			if identityUnchanged {
 				require.Equal(t, "local-ciphertext", got[service.OllamaCloudUsageSessionExtraKey])
@@ -249,7 +250,7 @@ func TestLockAndMergeAccountProbeExtraKeepsOllamaManagedFieldsForUpstreamBoundAc
 	mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 		WithArgs(int64(30), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"key","base_url":"https://ollama.com"}`, nil).
 		WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "opencode_group_unchanged", "opencode_auto", "opencode_snapshot", "grok_observed_models", "upstream_model_metadata", "current_extra"}).
-			AddRow(true, true, true, []byte(`true`), []byte(`true`), []byte(`{"status":"probe"}`), []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), false, nil, nil, nil, nil, nil))
+			AddRow(true, true, true, []byte(`true`), []byte(`true`), []byte(`{"status":"probe"}`), []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), false, nil, nil, nil, nil, []byte(`{"upstream_billing_group_sync_enabled":true}`)))
 
 	configID, keyID := int64(10), int64(20)
 	account := &service.Account{
@@ -258,18 +259,20 @@ func TestLockAndMergeAccountProbeExtraKeepsOllamaManagedFieldsForUpstreamBoundAc
 		UpstreamKeyID:    &keyID,
 		Credentials:      map[string]any{"api_key": "key", "base_url": "https://ollama.com"},
 		Extra: map[string]any{
-			service.UpstreamBillingProbeEnabledExtraKey:    true,
-			service.UpstreamBillingRateSyncEnabledExtraKey: true,
-			service.UpstreamBillingProbeExtraKey:           map[string]any{"status": "forged"},
-			service.OllamaCloudUsageSessionExtraKey:        "forged-ciphertext",
-			service.OllamaCloudUsageAutoRefreshExtraKey:    false,
-			service.OllamaCloudUsageSnapshotExtraKey:       map[string]any{"status": "forged"},
+			service.UpstreamBillingProbeEnabledExtraKey:     true,
+			service.UpstreamBillingRateSyncEnabledExtraKey:  true,
+			service.UpstreamBillingGroupSyncEnabledExtraKey: true,
+			service.UpstreamBillingProbeExtraKey:            map[string]any{"status": "forged"},
+			service.OllamaCloudUsageSessionExtraKey:         "forged-ciphertext",
+			service.OllamaCloudUsageAutoRefreshExtraKey:     false,
+			service.OllamaCloudUsageSnapshotExtraKey:        map[string]any{"status": "forged"},
 		},
 	}
-	got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, nil, nil)
+	got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, service.AccountBillingSettingsUpdate{})
 	require.NoError(t, err)
 	require.NotContains(t, got, service.UpstreamBillingProbeEnabledExtraKey)
 	require.NotContains(t, got, service.UpstreamBillingRateSyncEnabledExtraKey)
+	require.NotContains(t, got, service.UpstreamBillingGroupSyncEnabledExtraKey)
 	require.NotContains(t, got, service.UpstreamBillingProbeExtraKey)
 	require.Equal(t, "local-ciphertext", got[service.OllamaCloudUsageSessionExtraKey])
 	require.Equal(t, true, got[service.OllamaCloudUsageAutoRefreshExtraKey])
@@ -457,11 +460,12 @@ func TestUpdateWithAccountBillingSettingsRollsBackWhenOutboxFails(t *testing.T) 
 	repo := newAccountRepositoryWithSQL(client, db, nil)
 
 	probeDisabled := false
-	err = repo.UpdateWithAccountBillingSettings(context.Background(), account, &probeDisabled, nil, nil)
+	err = repo.UpdateWithAccountBillingSettings(context.Background(), account, service.AccountBillingSettingsUpdate{ProbeEnabled: &probeDisabled})
 
 	require.EqualError(t, err, "outbox failed")
 	require.Equal(t, false, account.Extra[service.UpstreamBillingProbeEnabledExtraKey])
 	require.Equal(t, false, account.Extra[service.UpstreamBillingRateSyncEnabledExtraKey])
+	require.Equal(t, false, account.Extra[service.UpstreamBillingGroupSyncEnabledExtraKey])
 	require.NotContains(t, account.Extra, service.UpstreamBillingProbeExtraKey)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

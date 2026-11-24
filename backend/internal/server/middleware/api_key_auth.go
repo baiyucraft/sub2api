@@ -166,6 +166,9 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			return
 		}
 		billingInfoRequest := c.Request.URL.Path == "/v1/sub2api/billing"
+		// Use the authenticated key's original group, before request mapping.
+		ctx := service.WithHeaderOverrideRequestScope(c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID)
+		c.Request = c.Request.WithContext(ctx)
 		// Optional fork extensions may need to replace the request-scoped group
 		// after identity authentication. In that mode, defer all group and billing
 		// admission until the final group has been selected.
@@ -183,7 +186,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		if abortIfAPIKeyGroupNotAllowed(c, apiKey) {
 			return
 		}
-		ctx := context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
+		ctx = context.WithValue(c.Request.Context(), ctxkey.UserID, apiKey.User.ID)
 		c.Request = c.Request.WithContext(ctx)
 		// Async image task polling only reads data that already belongs to the
 		// authenticated key and must remain available after the completed
