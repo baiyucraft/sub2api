@@ -382,6 +382,12 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 
 来源登记须区分Chanshui数据入口与实际行为画像来源：data_ref/probe_v3e_snapshot.json记录@bazaarlink/probe-engine/openruterati的2026-08-07 benign-ladder生产聚合画像，34条无原始分组；ModelTrace另有18模型648数字样本。没有跨方法独立联合验证，3/2/1为工程默认。运行时固定资产，不联网更新。最低定向回归包括统一summary、两轮状态、原fingerprint/distribution、管理响应/前端健康格及test_profile280_release_contract.py；发布前再按正式Gate范围执行完整验证。
 
+### 可信度数字 bank 来源更新
+
+数字 bank 接入固定 `Ikaleio/lm-detector@e0472890bea827d15ca883636a77d4c10bbe843b` 的 `data/unified_bank.json`，原文件 SHA-256 为 `06397f4ed64911abab9f3b05843f5e87fc92057040aa9aa43bc6f16eb242b1aa`，库内 `reference_sha256` 为 `2adbac82431b55acfe43ca2f30ac1f493e74d34dab8168fae9b07ace56217e10`，闭集有 76 个标签。压缩后评分 JSON 保留候选来源和采集条件，仅省略算法不使用的频率参考数组。解压 SHA-256 为 `5245d38e662a2742e2075e1a89e9b66866cb29dd803d4954e6f80cd5a092e1ac`，gzip SHA-256 为 `4e108aaf46b510cb93d65d95f921fc51ca7c29c7d927d68cf59e6b6eff2bc633`。Chanshui 固定行为基线 `2e23eeac864a7c7f5cb0fe0574215c903cd7a7f7` 的 34 条画像不变；其 75 项数字库是 lm-detector 的子集，不能重复合并。不得混入 ModelTrace v6 `absolute-dominance-v6-bank`。
+
+最低回归运行 `modeltrace_numeric/scorer_test.go` 和 `lm_detector_numeric/scorer_test.go`，验证来源/内置 SHA、schema、候选覆盖、`robust.model_order` 一一对应及 `calibration` 键 `1`/`2`/`3`。对完整新闭集使用 lm-detector 同源 JavaScript scorer 固定样例比较排序、分数和支持度；旧 18 模型校准值不得沿用。覆盖 `gpt-6.1-terra` 和 `gpt-6.2-sol` / `gpt-6.2-astra` 精确命中、`gpt-6.1-sol` 缺少精确数字基线时保持 unknown、七个显式 Claude 标点 alias、日期版 Haiku 的旧库回退、平台/协议适用性及新数字排名零融合权重。验证数字基线升级只清除数字方法样本和序号，保留行为样本、协议证据和全局序号，并拒绝过期数字 lease 完成。更新无 SQL migration，不需新增 release profile；若后续以 pending profile 288 发布，需在发布前验证 profile contract digest 覆盖所有实际 Gate、部署、备份及 DR 入口，286 legacy fallback 不替代 288 合同。上游仓库 MIT 文件和 Chanshui 第三方声明须随来源记录；模型 API 输出的再分发授权仍为未核实，不因代码许可证而推定已清权。
+
 
 ### 官方 0.2.19 合并与 profile 281
 

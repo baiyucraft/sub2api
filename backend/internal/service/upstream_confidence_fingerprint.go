@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/service/lm_detector_numeric"
 	"github.com/Wei-Shaw/sub2api/internal/service/modeltrace_numeric"
 )
 
@@ -153,44 +154,73 @@ func ConfidenceFingerprintBaselineVersion(platform, model, protocol string) stri
 
 func confidenceFingerprintBaselines(platform, model, protocol string) map[string]string {
 	platform = strings.ToLower(strings.TrimSpace(platform))
-	model = strings.ToLower(strings.TrimSpace(model))
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
-	if !referenceFingerprintProtocolSupported(platform, protocol) {
+	fixedProtocolSupported := referenceFingerprintProtocolSupported(platform, protocol)
+	// The adaptive Zhipu probe uses Chat Completions as its sole route.
+	zhipuAdaptive := platform == PlatformZhipu && protocol == upstreamHealthProbeProtocolAdaptive
+	if !fixedProtocolSupported && !zhipuAdaptive {
+		return map[string]string{}
+	}
+	model, modelOK := confidenceFingerprintModelAlias(platform, model)
+	if !modelOK {
 		return map[string]string{}
 	}
 	result := make(map[string]string, 2)
-	chanshuiPlatform := map[string]string{
-		PlatformOpenAI: "openai", PlatformAnthropic: "anthropic", PlatformDeepseek: "deepseek",
-		PlatformGemini: "google", PlatformGrok: "x-ai", PlatformZhipu: "z-ai",
-	}[platform]
-	if chanshuiPlatform != "" {
-		chanshuiModelID := model
-		if prefix, _, ok := strings.Cut(model, "/"); ok {
-			if prefix != chanshuiPlatform {
-				chanshuiModelID = ""
-			}
-		} else {
-			chanshuiModelID = chanshuiPlatform + "/" + model
-		}
-		if chanshuiModelID != "" && HasChanshuiBehavioralBaseline(chanshuiModelID) {
-			result["chanshui_behavioral"] = ChanshuiBehavioralBaselineVersion
-		}
+	if namespace := confidenceModelNamespace(platform); fixedProtocolSupported && namespace != "" && HasChanshuiBehavioralBaseline(namespace+"/"+model) {
+		result["chanshui_behavioral"] = ChanshuiBehavioralBaselineVersion
 	}
-	if modeltracePlatformMatches(platform, model) && modeltrace_numeric.HasTarget(model) {
-		result["modeltrace_numeric"] = "modeltrace-numeric-" + modeltrace_numeric.SourceCommit[:7]
+	if version := confidenceNumericBaseline(platform, model); version != "" {
+		result["modeltrace_numeric"] = version
 	}
 	return result
 }
 
-func modeltracePlatformMatches(platform, model string) bool {
-	switch {
-	case strings.HasPrefix(model, "gpt-"):
-		return platform == PlatformOpenAI
-	case strings.HasPrefix(model, "claude-"):
-		return platform == PlatformAnthropic
-	default:
-		return false
+func confidenceFingerprintModelAlias(platform, model string) (string, bool) {
+	model = strings.ToLower(strings.TrimSpace(model))
+	if model == "" {
+		return "", false
 	}
+	if namespace, unqualified, ok := strings.Cut(model, "/"); ok {
+		if namespace != confidenceModelNamespace(platform) || namespace == "" || strings.Contains(unqualified, "/") || unqualified != strings.TrimSpace(unqualified) || unqualified == "" {
+			return "", false
+		}
+		model = unqualified
+	}
+	return model, true
+}
+
+func confidenceModelNamespace(platform string) string {
+	switch platform {
+	case PlatformOpenAI, PlatformAnthropic, PlatformDeepseek, PlatformMiniMax:
+		return platform
+	case PlatformGemini:
+		return "google"
+	case PlatformGrok:
+		return "x-ai"
+	case PlatformZhipu:
+		return "z-ai"
+	case PlatformKimi:
+		return "moonshotai"
+	}
+	return ""
+}
+
+func confidenceNumericBaseline(platform, model string) string {
+	if target, ok := lm_detector_numeric.LookupTarget(model); ok {
+		familyPlatform := map[string]string{
+			"gpt": PlatformOpenAI, "claude": PlatformAnthropic, "gemini": PlatformGemini,
+			"grok": PlatformGrok, "deepseek": PlatformDeepseek, "glm": PlatformZhipu,
+			"kimi": PlatformKimi, "minimax": PlatformMiniMax,
+		}
+		if targetPlatform := familyPlatform[target.Family]; targetPlatform != "" && targetPlatform == platform {
+			return lm_detector_numeric.BaselineVersion
+		}
+		return ""
+	}
+	if platform == PlatformAnthropic && model == "claude-haiku-4-5-20251001" && modeltrace_numeric.HasTarget(model) {
+		return "modeltrace-numeric-" + modeltrace_numeric.SourceCommit[:7]
+	}
+	return ""
 }
 
 func referenceFingerprintProtocolSupported(platform, protocol string) bool {
@@ -705,6 +735,9 @@ func scoreReferenceMethod(identity ConfidenceFingerprintIdentity, state *Confide
 	}
 	latest.Weight = confidenceMethodWeight(method)
 	latest.CurrentSampleCount = current.SampleCount
+	if method == "modeltrace_numeric" && baseline == lm_detector_numeric.BaselineVersion && latest.Status == "reference_only" {
+		return latest
+	}
 	candidate := qualifiedReferenceCandidate(method, latest)
 	if candidate == "" {
 		if latest.SampleCount == 3 {
@@ -800,7 +833,15 @@ func scoreReferenceBlock(identity ConfidenceFingerprintIdentity, state *Confiden
 			}
 			outputs[i] = modeltrace_numeric.Output{Text: text.String(), ExpectedCount: expectedCounts[i]}
 		}
-		result, err := modeltrace_numeric.Analyze(outputs, identity.Model)
+		target, ok := confidenceFingerprintModelAlias(identity.Platform, identity.Model)
+		if !ok {
+			return summary
+		}
+		analyze := modeltrace_numeric.Analyze
+		if baseline == lm_detector_numeric.BaselineVersion {
+			analyze = lm_detector_numeric.Analyze
+		}
+		result, err := analyze(outputs, target)
 		if err != nil || result.Status != "reference_only" || !result.TargetPresent {
 			if err != nil {
 				summary.Status, summary.Reason = "unknown", "baseline_unavailable"

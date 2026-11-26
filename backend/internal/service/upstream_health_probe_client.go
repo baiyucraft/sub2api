@@ -570,10 +570,10 @@ func (s *AccountTestService) runOpenCodeGoUpstreamHealthProbe(ctx context.Contex
 func (s *AccountTestService) runCNAdaptiveUpstreamHealthProbe(ctx context.Context, account *Account, result UpstreamHealthProbeResult, challenge upstreamHealthChallenge) (UpstreamHealthProbeResult, error) {
 	if account.Platform == PlatformZhipu {
 		chatResult, chatErr := s.runOpenAIChatCompletionsUpstreamHealthProbe(ctx, account, result, challenge)
-		chatResult.Protocol = upstreamHealthProbeProtocolAdaptive
 		chatResult.ProtocolResults = map[string]UpstreamHealthProbeResult{
 			upstreamHealthProbeProtocolOpenAIChat: chatResult,
 		}
+		chatResult.Protocol = upstreamHealthProbeProtocolAdaptive
 		return chatResult, chatErr
 	}
 

@@ -85,7 +85,7 @@
               <tbody>
                 <tr v-for="method in confidenceMethods" :key="method.id" class="border-t border-white/10 align-top" :data-test="`confidence-method-${method.id}`">
                   <td class="py-2 pr-3">
-                    <div class="font-medium text-gray-100">{{ attributionMethodName(method.id) }}</div>
+                    <div class="font-medium text-gray-100">{{ attributionMethodName(method.id, method.baseline_version) }}</div>
                     <div class="mt-1 whitespace-nowrap tabular-nums text-gray-300" :data-test="`confidence-progress-${method.id}`">
                       <template v-if="method.baseline_version && method.minimum_samples && method.id !== 'behavioral'">{{ method.sample_count }} / {{ method.minimum_samples }}</template>
                       <template v-else>{{ t('admin.upstreamManagement.health.attribution.collectedSamples', { count: method.sample_count }) }}</template>
@@ -125,7 +125,7 @@
                 <dd data-test="attribution-protocol-status" class="break-all text-right">{{ attributionProtocolLabel }}</dd>
               </template>
               <template v-for="method in confidenceMethods.filter(value => value.baseline_version)" :key="method.id">
-                <dt>{{ attributionMethodName(method.id) }}</dt>
+                <dt>{{ attributionMethodName(method.id, method.baseline_version) }}</dt>
                 <dd class="break-all text-right">{{ method.baseline_version }}</dd>
               </template>
             </dl>
@@ -203,8 +203,10 @@ function attributionMethodLabel(status: string) {
   const key = `admin.upstreamManagement.health.attribution.methodStatuses.${status}`
   return te(key) ? t(key) : t('admin.upstreamManagement.health.attribution.methodStatuses.unknown')
 }
-function attributionMethodName(id: string) {
-  const key = `admin.upstreamManagement.health.attribution.methodNames.${id}`
+function attributionMethodName(id: string, baselineVersion?: string) {
+  const name = id === 'modeltrace_numeric' && baselineVersion?.startsWith('lm-detector-numeric-')
+    ? 'lm_detector_numeric' : id
+  const key = `admin.upstreamManagement.health.attribution.methodNames.${name}`
   return te(key) ? t(key) : id
 }
 function safeConfidenceReason(reason: string) {

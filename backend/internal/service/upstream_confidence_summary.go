@@ -4,7 +4,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/Wei-Shaw/sub2api/internal/service/modeltrace_numeric"
+	"github.com/Wei-Shaw/sub2api/internal/service/lm_detector_numeric"
 )
 
 const ConfidenceFusionVersion = 1
@@ -69,6 +69,9 @@ func qualifiedReferenceCandidate(method string, summary ConfidenceFingerprintMet
 	var top, next, threshold, margin float64
 	switch method {
 	case "modeltrace_numeric":
+		if summary.BaselineVersion == lm_detector_numeric.BaselineVersion {
+			return ""
+		}
 		top, next, threshold, margin = first.ClosedSetSupport, second.ClosedSetSupport, .80, .65
 	case "chanshui_behavioral":
 		top, next, threshold, margin = first.Score, second.Score, .88, .03
@@ -81,28 +84,14 @@ func qualifiedReferenceCandidate(method string, summary ConfidenceFingerprintMet
 	return canonicalConfidenceModel(first.ModelID)
 }
 
-func confidenceReferenceCovers(method, candidate string) bool {
-	candidate = canonicalConfidenceModel(candidate)
-	if method == "modeltrace_numeric" {
-		return modeltrace_numeric.HasTarget(candidate)
-	}
-	if method != "chanshui_behavioral" {
-		return false
-	}
-	for _, prefix := range []string{"openai/", "anthropic/", "google/", "deepseek/", "x-ai/", "z-ai/"} {
-		if HasChanshuiBehavioralBaseline(prefix + candidate) {
-			return true
-		}
-	}
-	return false
-}
-
 func BuildConfidenceSummary(distribution *UpstreamConfidenceDistribution, attribution *ConfidenceFingerprintAttribution) *ConfidenceSummary {
 	if distribution == nil && attribution == nil {
 		return nil
 	}
 	summary := &ConfidenceSummary{Status: "insufficient", Reason: "no_matching_baseline", FusionVersion: ConfidenceFusionVersion, Methods: map[string]ConfidenceFingerprintMethodSummary{}}
+	platform := ""
 	if attribution != nil {
+		platform = strings.ToLower(strings.TrimSpace(attribution.Platform))
 		summary.TargetModel, summary.EffectiveModel = attribution.TargetModel, attribution.Model
 		summary.Protocol, summary.ObservedProtocol = attribution.Protocol, attribution.ObservedProtocol
 		summary.ProtocolStatus, summary.ProtocolReason = attribution.ProtocolStatus, attribution.ProtocolReason
@@ -153,21 +142,26 @@ func BuildConfidenceSummary(distribution *UpstreamConfidenceDistribution, attrib
 		return summary
 	}
 	target := canonicalConfidenceModel(summary.TargetModel)
+	targetBaselines := confidenceFingerprintBaselines(platform, summary.TargetModel, summary.Protocol)
+	effectiveBaselines := confidenceFingerprintBaselines(platform, summary.EffectiveModel, summary.Protocol)
 	votes := map[string]int{}
 	collecting, ambiguous := false, false
 	possibleWeight := 0
 	for name, method := range summary.Methods {
 		method.Weight = confidenceMethodWeight(name)
-		if !confidenceMethodUnavailable(method.Reason) && (name == "distribution" && method.Status != "unavailable" && method.Status != "unknown" || name != "distribution" && confidenceReferenceCovers(name, target)) {
-			possibleWeight += method.Weight
-		}
-		if name != "distribution" {
-			// Both the selected target and any asserted candidate need exact coverage.
-			if !confidenceReferenceCovers(name, target) || !confidenceReferenceCovers(name, method.CandidateModel) || method.ConfirmedRounds < 2 {
+		available := !confidenceMethodUnavailable(method.Reason)
+		if name == "distribution" {
+			available = available && method.Status != "unavailable" && method.Status != "unknown"
+		} else {
+			version := targetBaselines[name]
+			available = available && version != "" && effectiveBaselines[name] == version && method.BaselineVersion == version && version != lm_detector_numeric.BaselineVersion
+			if method.ConfirmedRounds < 2 || confidenceFingerprintBaselines(platform, method.CandidateModel, summary.Protocol)[name] != version {
 				method.Participating = false
 			}
 		}
-		if confidenceMethodUnavailable(method.Reason) {
+		if available {
+			possibleWeight += method.Weight
+		} else {
 			method.Participating = false
 		}
 		method.EffectiveWeight = 0
@@ -176,10 +170,10 @@ func BuildConfidenceSummary(distribution *UpstreamConfidenceDistribution, attrib
 			method.EffectiveWeight = method.Weight
 			votes[method.CandidateModel] += method.Weight
 		} else {
-			if method.Reason == "weak_evidence" || method.Reason == "invalid_round" || method.Status == "insufficient" && method.SampleCount >= method.MinimumSamples && method.MinimumSamples > 0 {
+			if available && (method.Reason == "weak_evidence" || method.Reason == "invalid_round" || method.Status == "insufficient" && method.SampleCount >= method.MinimumSamples && method.MinimumSamples > 0) {
 				ambiguous = true
 			}
-			if !confidenceMethodUnavailable(method.Reason) && (method.Reason == "awaiting_confirmation" || method.Status == "collecting" || method.SampleCount < method.MinimumSamples && method.MinimumSamples > 0 && method.Status != "unavailable" && method.Status != "unknown") {
+			if available && (method.Reason == "awaiting_confirmation" || method.Status == "collecting" || method.SampleCount < method.MinimumSamples && method.MinimumSamples > 0 && method.Status != "unavailable" && method.Status != "unknown") {
 				collecting = true
 			}
 		}

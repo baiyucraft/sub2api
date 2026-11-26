@@ -137,6 +137,25 @@ describe('UpstreamHealthCell', () => {
     expect(wrapper.text()).not.toContain('98%')
   })
 
+  it('labels the numeric reference source from its baseline version', () => {
+    const wrapper = mountSummary(summary({ methods: {
+      modeltrace_numeric: { status: 'reference_only', sample_count: 3, minimum_samples: 3,
+        baseline_version: 'lm-detector-numeric-e047289', weight: 2, effective_weight: 0,
+        participating: false, candidate_model: 'gpt-6.2-sol' }
+    } }))
+    const method = wrapper.get('[data-test="confidence-method-modeltrace_numeric"]')
+    expect(method.text()).toContain('LM Detector 数字指纹')
+    expect(method.text()).not.toContain('ModelTrace 数字指纹')
+    expect(method.text()).toContain('gpt-6.2-sol')
+
+    const legacy = mountSummary(summary({ methods: {
+      modeltrace_numeric: { status: 'reference_only', sample_count: 3, minimum_samples: 3,
+        baseline_version: 'modeltrace-numeric-6cd4a8f', weight: 2, effective_weight: 0,
+        participating: false, candidate_model: 'claude-haiku-4-5-20251001' }
+    } }), 'anthropic')
+    expect(legacy.get('[data-test="confidence-method-modeltrace_numeric"]').text()).toContain('ModelTrace 数字指纹')
+  })
+
   it('leaves a server conflict insufficient even when an individual method supports the target', () => {
     const wrapper = mountSummary(summary({ status: 'insufficient', reason: 'methods_conflict', methods: {
       distribution: { status: 'match', sample_count: 128, minimum_samples: 128, weight: 3,
@@ -211,5 +230,6 @@ describe('UpstreamHealthCell', () => {
 
   it('keeps both locales aligned for the four-state result', () => {
     expect(Object.keys(zh.upstreamManagement.health.unified.statuses)).toEqual(Object.keys(en.upstreamManagement.health.unified.statuses))
+    expect(Object.keys(zh.upstreamManagement.health.attribution.methodNames)).toEqual(Object.keys(en.upstreamManagement.health.attribution.methodNames))
   })
 })

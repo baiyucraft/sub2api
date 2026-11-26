@@ -62,7 +62,7 @@ func minimumValidNumbers(expectedCount int) int {
 //go:embed bank.json
 var bankBytes []byte
 var bankOnce sync.Once
-var embeddedBank *bank
+var embeddedBank *ReferenceBank
 var embeddedBankErr error
 
 type Model struct {
@@ -106,6 +106,12 @@ type bank struct {
 	Calibration map[string]Calibration `json:"calibration"`
 }
 
+// ReferenceBank is a validated snapshot of a complete robust numeric candidate set.
+type ReferenceBank struct {
+	bank
+	sourceCommit string
+}
+
 type Output struct {
 	Text          string
 	ExpectedCount int
@@ -133,42 +139,74 @@ type Result struct {
 
 var digits = regexp.MustCompile(`[0-9]+`)
 
-func loadBank() (*bank, error) {
+func loadBank() (*ReferenceBank, error) {
 	bankOnce.Do(func() {
-		h := sha256.Sum256(bankBytes)
-		if hex.EncodeToString(h[:]) != BankSHA256 {
-			embeddedBankErr = fmt.Errorf("ModelTrace numeric bank checksum mismatch")
-			return
-		}
-		var b bank
-		if err := json.Unmarshal(bankBytes, &b); err != nil {
-			embeddedBankErr = fmt.Errorf("decode ModelTrace numeric bank: %w", err)
-			return
-		}
-		if err := validateBank(&b); err != nil {
-			embeddedBankErr = err
-			return
-		}
-		embeddedBank = &b
+		embeddedBank, embeddedBankErr = LoadReferenceBank(bankBytes, SourceCommit, BankSHA256, 18)
 	})
 	return embeddedBank, embeddedBankErr
 }
 
-func validateBank(b *bank) error {
-	if b.Schema != "robust-number-fingerprint-bank" || b.MinimumValidNumbers != MinimumValid || len(b.Models) != 18 || len(b.Calibration) != 3 || len(b.Robust.ModelOrder) != len(b.Models) {
-		return fmt.Errorf("ModelTrace numeric bank contract mismatch")
+// LoadReferenceBank verifies the bytes and scoring dimensions of a pinned bank.
+func LoadReferenceBank(raw []byte, sourceCommit, checksum string, modelCount int) (*ReferenceBank, error) {
+	digest := sha256.Sum256(raw)
+	if hex.EncodeToString(digest[:]) != checksum {
+		return nil, fmt.Errorf("numeric bank checksum mismatch")
 	}
+	b := &ReferenceBank{sourceCommit: sourceCommit}
+	if err := json.Unmarshal(raw, &b.bank); err != nil {
+		return nil, fmt.Errorf("decode numeric bank: %w", err)
+	}
+	if err := validateBank(&b.bank, modelCount); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func validateBank(b *bank, modelCount int) error {
+	if b.Schema != "robust-number-fingerprint-bank" || b.MinimumValidNumbers != MinimumValid || modelCount < 2 || len(b.Models) != modelCount || len(b.Calibration) != 3 || len(b.Robust.ModelOrder) != modelCount || b.RecommendedQueries != 3 || len(b.Method.Range) != 2 || b.Method.Range[0] != ValueMin || b.Method.Range[1] != ValueMax || b.Method.Alpha != .5 || b.Method.OrderedBlockWeight != .25 {
+		return fmt.Errorf("numeric bank contract mismatch")
+	}
+	seen := make(map[string]bool, modelCount)
 	for i, m := range b.Models {
-		if m.ID == "" || i >= len(b.Robust.ModelOrder) || b.Robust.ModelOrder[i] != m.ID || len(m.Counts) != Dimension {
-			return fmt.Errorf("ModelTrace numeric model contract mismatch at %d", i)
+		id := strings.ToLower(strings.TrimSpace(m.ID))
+		if id == "" || seen[id] || m.Family == "" || b.Robust.ModelOrder[i] != m.ID || len(m.Counts) != Dimension {
+			return fmt.Errorf("numeric model contract mismatch at %d", i)
 		}
+		seen[id] = true
 	}
 	for _, key := range []string{"1", "2", "3"} {
 		if c, ok := b.Calibration[key]; !ok || c.Beta <= 0 || math.IsNaN(c.Beta) || math.IsInf(c.Beta, 0) {
-			return fmt.Errorf("ModelTrace calibration %s unavailable", key)
+			return fmt.Errorf("numeric calibration %s unavailable", key)
 		}
 	}
+	if !validArtifact(b.Robust.Hellinger, Dimension, modelCount) || !validArtifact(b.Robust.OrderedBlocks, 74, modelCount) || len(b.Robust.OrderedBlocks.EnvironmentCentroids) == 0 {
+		return fmt.Errorf("numeric bank feature dimensions mismatch")
+	}
 	return nil
+}
+
+func validArtifact(a artifact, features, models int) bool {
+	if len(a.FeatureMean) != features || len(a.FeatureScale) != features || len(a.Centroids) != models {
+		return false
+	}
+	for _, scale := range a.FeatureScale {
+		if scale <= 0 {
+			return false
+		}
+	}
+	for _, matrix := range append([][][]float64{a.Centroids, a.NuisanceBasis}, a.EnvironmentCentroids...) {
+		for _, row := range matrix {
+			if len(row) != features {
+				return false
+			}
+		}
+	}
+	for _, matrix := range a.EnvironmentCentroids {
+		if len(matrix) != models {
+			return false
+		}
+	}
+	return true
 }
 
 // Models returns a copy of the exact closed-set candidate catalog.
@@ -177,31 +215,38 @@ func Models() ([]Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Model, len(b.Models))
-	for i, model := range b.Models {
+	return b.Models(), nil
+}
+
+// Models returns a copy of the candidate catalog and reference counts.
+func (b *ReferenceBank) Models() []Model {
+	out := make([]Model, len(b.bank.Models))
+	for i, model := range b.bank.Models {
 		out[i] = model
 		out[i].Counts = append([]int(nil), model.Counts...)
 	}
-	return out, nil
+	return out
 }
 
 // HasTarget reports whether targetModel is an exact ID in the embedded bank.
 // Matching folds case and surrounding whitespace only; it does not resolve aliases.
 func HasTarget(targetModel string) bool {
-	targetModel = strings.ToLower(strings.TrimSpace(targetModel))
-	if targetModel == "" {
-		return false
-	}
 	b, err := loadBank()
-	if err != nil {
-		return false
-	}
-	for _, model := range b.Models {
-		if strings.ToLower(strings.TrimSpace(model.ID)) == targetModel {
-			return true
-		}
+	if err == nil {
+		_, ok := b.TargetFamily(targetModel)
+		return ok
 	}
 	return false
+}
+
+// TargetFamily looks up an exact candidate ID and returns its family.
+func (b *ReferenceBank) TargetFamily(id string) (string, bool) {
+	for _, model := range b.bank.Models {
+		if strings.EqualFold(model.ID, strings.TrimSpace(id)) {
+			return model.Family, true
+		}
+	}
+	return "", false
 }
 
 // ParseNumbers mirrors ModelTrace's longest digit-run parser (letter-separated
@@ -255,13 +300,14 @@ func Analyze(outputs []Output, targetModel string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	out := Result{Status: "unknown", Reason: "insufficient_valid_outputs", Method: b.Method.Name, SourceCommit: SourceCommit, BankVersion: b.BuiltAt, Candidates: []Candidate{}}
-	for _, m := range b.Models {
-		if strings.EqualFold(strings.TrimSpace(m.ID), strings.TrimSpace(targetModel)) {
-			out.TargetPresent = true
-			break
-		}
-	}
+	return b.Analyze(outputs, targetModel), nil
+}
+
+// Analyze ranks outputs within this snapshot's closed candidate set.
+func (reference *ReferenceBank) Analyze(outputs []Output, targetModel string) Result {
+	b := &reference.bank
+	_, targetPresent := reference.TargetFamily(targetModel)
+	out := Result{Status: "unknown", Reason: "insufficient_valid_outputs", Method: b.Method.Name, SourceCommit: reference.sourceCommit, BankVersion: b.BuiltAt, Candidates: []Candidate{}, TargetPresent: targetPresent}
 	if !out.TargetPresent && strings.TrimSpace(targetModel) != "" {
 		out.Reason = "target_not_in_closed_set"
 	}
@@ -285,7 +331,7 @@ func Analyze(outputs []Output, targetModel string) (Result, error) {
 		valid = append(valid, accepted{numbers, counts, scores})
 	}
 	if len(valid) == 0 {
-		return out, nil
+		return out
 	}
 	out.UsedOutputs = len(valid)
 	combined := make([]float64, len(b.Models))
@@ -310,7 +356,7 @@ func Analyze(outputs []Output, targetModel string) (Result, error) {
 		out.Status = "reference_only"
 		out.Reason = "closed_set_relative_fit_not_identity_probability"
 	}
-	return out, nil
+	return out
 }
 
 func indexOfModel(models []Model, id string) int {

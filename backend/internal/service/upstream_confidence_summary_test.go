@@ -6,11 +6,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/lm_detector_numeric"
 	"github.com/stretchr/testify/require"
 )
 
 func fusionReference(method, candidate string) ConfidenceFingerprintMethodSummary {
-	return ConfidenceFingerprintMethodSummary{Status: "reference_only", SampleCount: 3, MinimumSamples: 3, CandidateModel: candidate, ConfirmedRounds: 2, Participating: true, Weight: confidenceMethodWeight(method)}
+	version := ChanshuiBehavioralBaselineVersion
+	if method == "modeltrace_numeric" {
+		version = lm_detector_numeric.BaselineVersion
+	}
+	return ConfidenceFingerprintMethodSummary{Status: "reference_only", SampleCount: 3, MinimumSamples: 3, BaselineVersion: version, CandidateModel: candidate, ConfirmedRounds: 2, Participating: true, Weight: confidenceMethodWeight(method)}
 }
 
 func TestConfidenceSummaryFourStatesAndWeightedQuorum(t *testing.T) {
@@ -22,17 +27,17 @@ func TestConfidenceSummaryFourStatesAndWeightedQuorum(t *testing.T) {
 		inference    bool
 	}{
 		{"no baseline", nil, nil, "insufficient", "no_matching_baseline", false},
-		{"collecting", nil, map[string]ConfidenceFingerprintMethodSummary{"chanshui_behavioral": {Status: "insufficient", SampleCount: 1, MinimumSamples: 3}, "modeltrace_numeric": {Status: "insufficient", SampleCount: 0, MinimumSamples: 3}}, "collecting", "collecting_samples", false},
+		{"collecting", &UpstreamConfidenceDistribution{Status: "collecting", ClaimedModel: "gpt-5.6-sol"}, nil, "collecting", "collecting_samples", false},
 		{"distribution alone", &UpstreamConfidenceDistribution{Status: "match", ClaimedModel: "gpt-5.6-sol", ClosestModel: "gpt-5.6-sol", ValidSamples: 128}, nil, "match", "evidence_matches_target", false},
 		{"distribution other", &UpstreamConfidenceDistribution{Status: "mismatch", ClaimedModel: "gpt-5.6-sol", ClosestModel: distributionOther, ValidSamples: 128}, nil, "suspected", "evidence_supports_other", false},
-		{"numeric cannot expand weight", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-5.6-sol")}, "insufficient", "insufficient_weight", false},
-		{"both support target", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-5.6-sol"), "chanshui_behavioral": fusionReference("chanshui_behavioral", "openai/gpt-5.6-sol")}, "match", "reference_consensus", true},
-		{"both support alternative", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-5.6-terra"), "chanshui_behavioral": fusionReference("chanshui_behavioral", "openai/gpt-5.6-terra")}, "suspected", "reference_consensus", true},
+		{"numeric cannot expand weight", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-5.6-sol")}, "insufficient", "no_matching_baseline", false},
+		{"both support target", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-5.6-sol"), "chanshui_behavioral": fusionReference("chanshui_behavioral", "openai/gpt-5.6-sol")}, "insufficient", "insufficient_weight", false},
+		{"both support alternative", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-5.6-terra"), "chanshui_behavioral": fusionReference("chanshui_behavioral", "openai/gpt-5.6-terra")}, "insufficient", "insufficient_weight", false},
 		{"explicit conflict", &UpstreamConfidenceDistribution{Status: "match", ClaimedModel: "gpt-5.6-sol", ClosestModel: "gpt-5.6-sol", ValidSamples: 128}, map[string]ConfidenceFingerprintMethodSummary{"chanshui_behavioral": fusionReference("chanshui_behavioral", "gpt-5.6-terra")}, "insufficient", "methods_conflict", false},
 		{"unknown target cannot borrow", nil, map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-6.1-sol"), "chanshui_behavioral": fusionReference("chanshui_behavioral", "gpt-6.1-sol")}, "insufficient", "no_matching_baseline", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := BuildConfidenceSummary(tc.distribution, &ConfidenceFingerprintAttribution{TargetModel: "gpt-5.6-sol", Model: "gpt-5.6-sol", Methods: tc.methods})
+			got := BuildConfidenceSummary(tc.distribution, &ConfidenceFingerprintAttribution{Platform: PlatformOpenAI, TargetModel: "gpt-5.6-sol", Model: "gpt-5.6-sol", Protocol: upstreamHealthProbeProtocolOpenAI, Methods: tc.methods})
 			require.Equal(t, tc.want, got.Status)
 			require.Equal(t, tc.reason, got.Reason)
 			require.Equal(t, tc.inference, got.Inference)
@@ -48,15 +53,31 @@ func TestConfidenceSummaryFourStatesAndWeightedQuorum(t *testing.T) {
 }
 
 func TestConfidenceSummaryMappingAndExactCoverage(t *testing.T) {
-	a := &ConfidenceFingerprintAttribution{TargetModel: "gpt-6.1-sol", Model: "gpt-6-sol", Methods: map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-6-sol")}}
+	a := &ConfidenceFingerprintAttribution{Platform: PlatformOpenAI, TargetModel: "gpt-6.1-sol", Model: "gpt-6-sol", Methods: map[string]ConfidenceFingerprintMethodSummary{"modeltrace_numeric": fusionReference("modeltrace_numeric", "gpt-6-sol")}}
 	summary := BuildConfidenceSummary(nil, a)
 	require.Equal(t, "insufficient", summary.Status)
 	require.Equal(t, "target_model_mismatch", summary.Reason)
 	require.False(t, summary.Methods["modeltrace_numeric"].Participating)
 	require.Equal(t, "gpt-6-sol", canonicalConfidenceModel(" OPENAI/gpt-6-sol "))
 	require.NotEqual(t, canonicalConfidenceModel("gpt-6-sol"), canonicalConfidenceModel("gpt-6.1-sol"))
-	require.False(t, confidenceReferenceCovers("modeltrace_numeric", "gpt-6.1-sol"))
-	require.False(t, confidenceReferenceCovers("chanshui_behavioral", "gpt-6.1-sol"))
+}
+
+func TestConfidenceSummaryReferenceCandidatesRequireTargetPlatformCoverage(t *testing.T) {
+	methods := map[string]ConfidenceFingerprintMethodSummary{
+		"modeltrace_numeric":  fusionReference("modeltrace_numeric", "gpt-5.6-sol"),
+		"chanshui_behavioral": fusionReference("chanshui_behavioral", "gpt-5.6-sol"),
+	}
+	summary := BuildConfidenceSummary(nil, &ConfidenceFingerprintAttribution{
+		Platform:    PlatformAnthropic,
+		TargetModel: "gpt-5.6-sol",
+		Model:       "gpt-5.6-sol",
+		Protocol:    upstreamHealthProbeProtocolAnthropic,
+		Methods:     methods,
+	})
+	require.Equal(t, "insufficient", summary.Status)
+	require.Equal(t, "no_matching_baseline", summary.Reason)
+	require.False(t, summary.Methods["modeltrace_numeric"].Participating)
+	require.False(t, summary.Methods["chanshui_behavioral"].Participating)
 }
 
 func TestConfidenceTargetBindingMatchesDispatchAndPreservesOldSeries(t *testing.T) {
@@ -103,6 +124,7 @@ func TestConfidenceSummaryUnavailableIsNotCollecting(t *testing.T) {
 		"chanshui_behavioral": {Status: "insufficient", SampleCount: 0, MinimumSamples: 3, Reason: "fingerprint_read_unavailable"},
 		"modeltrace_numeric":  {Status: "insufficient", SampleCount: 0, MinimumSamples: 3, Reason: "fingerprint_read_unavailable"},
 	}}
+	a.Platform = PlatformOpenAI
 	summary := BuildConfidenceSummary(nil, a)
 	require.Equal(t, "insufficient", summary.Status)
 	require.Equal(t, "confidence_read_unavailable", summary.Reason)

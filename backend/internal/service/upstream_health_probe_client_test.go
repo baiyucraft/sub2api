@@ -18,6 +18,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/service/lm_detector_numeric"
+	"github.com/Wei-Shaw/sub2api/internal/service/modeltrace_numeric"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -597,6 +599,49 @@ func TestCNAdaptiveProbeCoversEveryForwardingProtocol(t *testing.T) {
 			require.NotNil(t, result.OutputTokens)
 		})
 	}
+}
+
+func TestZhipuAdaptiveGLM54CollectsNumericFingerprintThroughChat(t *testing.T) {
+	const model = "glm-5.4"
+	account := &Account{ID: 923, Platform: PlatformZhipu, Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{
+		"api_key": "secret", "api_protocol": APIProtocolAdaptive, "base_url": "https://relay.example/v1",
+	}}
+	identity, ok := ConfidenceFingerprintIdentityForAccount(account, model)
+	require.True(t, ok)
+	require.Equal(t, upstreamHealthProbeProtocolAdaptive, identity.Protocol)
+	require.Equal(t, lm_detector_numeric.BaselineVersion, identity.Components["baseline_modeltrace_numeric"])
+
+	state, err := NewConfidenceFingerprintState(identity)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	attempt, err := state.Claim(now)
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	require.Equal(t, "modeltrace_numeric", attempt.Method)
+
+	answer := strings.TrimSpace(strings.Repeat("23 ", modeltrace_numeric.ChallengeExpectedCounts()[0]))
+	upstream := &upstreamHealthProbeHTTPStub{
+		stream: fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", answer) +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+	}
+	svc := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}}
+	ctx := context.WithValue(context.Background(), confidenceFingerprintAttemptContextKey{}, attempt)
+	result, err := svc.RunUpstreamHealthProbe(ctx, account, model)
+	require.NoError(t, err)
+	require.Equal(t, upstreamHealthProbeProtocolAdaptive, result.Protocol)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "https://relay.example/v1/chat/completions", upstream.req.URL.String())
+	require.Equal(t, model, gjson.GetBytes(upstream.body, "model").String())
+	require.Equal(t, modeltrace_numeric.ChallengePrompts()[0], gjson.GetBytes(upstream.body, "messages.0.content").String())
+
+	probe, route := effectiveFingerprintProbeResult(result)
+	require.Equal(t, upstreamHealthProbeProtocolOpenAIChat, route)
+	evidence := confidenceFingerprintEvidenceFromProbe(probe, route)
+	addReferenceFingerprintPayload(&evidence, attempt, probe.probeResponseText)
+	require.Len(t, evidence.Numbers, modeltrace_numeric.ChallengeExpectedCounts()[0])
+	require.NoError(t, state.Finish(attempt, evidence, now))
+	require.Len(t, state.Samples, 1)
+	require.Equal(t, upstreamHealthProbeProtocolOpenAIChat, state.Samples[0].Evidence.Route)
 }
 
 func TestCNAdaptiveProbeOptionalAnthropicFailureDoesNotFailAccount(t *testing.T) {

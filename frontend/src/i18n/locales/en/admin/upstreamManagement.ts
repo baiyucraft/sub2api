@@ -424,7 +424,7 @@ export default {
         protocolStatus: 'Protocol evidence',
         observedProtocol: 'Protocol used',
         methods: 'Attribution methods',
-        methodNames: { behavioral: 'Legacy behavioral sampling', chanshui_behavioral: 'Chanshui behavioral fingerprint', modeltrace_numeric: 'ModelTrace numeric fingerprint', distribution: 'Distribution fingerprint' },
+        methodNames: { behavioral: 'Legacy behavioral sampling', chanshui_behavioral: 'Chanshui behavioral fingerprint', lm_detector_numeric: 'LM Detector numeric fingerprint', modeltrace_numeric: 'ModelTrace numeric fingerprint', distribution: 'Distribution fingerprint' },
         samples: 'Valid samples',
         collectedSamples: '{count} collected',
         noApplicableBaseline: 'No applicable reference baseline',

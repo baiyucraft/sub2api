@@ -424,7 +424,7 @@ export default {
         protocolStatus: '协议证据',
         observedProtocol: '本次实际协议',
         methods: '归因方法',
-        methodNames: { behavioral: '旧行为采样', chanshui_behavioral: 'Chanshui 行为指纹', modeltrace_numeric: 'ModelTrace 数字指纹', distribution: '分布指纹' },
+        methodNames: { behavioral: '旧行为采样', chanshui_behavioral: 'Chanshui 行为指纹', lm_detector_numeric: 'LM Detector 数字指纹', modeltrace_numeric: 'ModelTrace 数字指纹', distribution: '分布指纹' },
         samples: '有效样本',
         collectedSamples: '已采集 {count} 条',
         noApplicableBaseline: '暂无适用参考基线',

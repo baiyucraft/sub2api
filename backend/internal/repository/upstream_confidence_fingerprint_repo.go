@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -16,6 +17,13 @@ import (
 )
 
 var _ service.ConfidenceFingerprintRepository = (*upstreamConfigRepository)(nil)
+
+const (
+	confidenceFingerprintNumericBaselineKey         = "baseline_modeltrace_numeric"
+	confidenceFingerprintBaselineKey                = "baseline"
+	confidenceFingerprintNumericBaselineUpgradeFrom = "baseline_modeltrace_numeric_upgrade_from"
+	confidenceFingerprintNumericMethod              = "modeltrace_numeric"
+)
 
 func (r *upstreamConfigRepository) fingerprintDB() (*sql.DB, error) {
 	if r == nil || r.client == nil {
@@ -79,11 +87,17 @@ func (r *upstreamConfigRepository) ClaimConfidenceFingerprint(ctx context.Contex
 			_ = tx.Rollback()
 			return nil, err
 		}
-		if state != nil && !stateIdentityMatches(state, identity) && state.Pending != nil && state.LeaseExpires.After(now) {
+		if isPreviousConfidenceFingerprintNumericBaseline(state, identity) {
 			_ = tx.Rollback()
 			return nil, nil
 		}
-		if state == nil || !stateIdentityMatches(state, identity) {
+		upgraded := upgradeConfidenceFingerprintNumericBaseline(state, identity)
+		blocked := state != nil && state.Pending != nil && state.LeaseExpires.After(now)
+		if blocked && !upgraded {
+			_ = tx.Rollback()
+			return nil, nil
+		}
+		if !stateIdentityMatches(state, identity) {
 			nextSequence := int64(1)
 			if state != nil && state.NextSequence > 0 {
 				nextSequence = state.NextSequence
@@ -95,10 +109,6 @@ func (r *upstreamConfigRepository) ClaimConfidenceFingerprint(ctx context.Contex
 			}
 			state.NextSequence = nextSequence
 		}
-		if state.Pending != nil && state.LeaseExpires.After(now) {
-			_ = tx.Rollback()
-			return nil, nil
-		}
 		// Older series can omit the model component. The matching fingerprint
 		// authenticates the current identity; fill only this missing scheduling
 		// input when a new claim is actually persisted, preserving the series.
@@ -108,10 +118,13 @@ func (r *upstreamConfigRepository) ClaimConfidenceFingerprint(ctx context.Contex
 			}
 			state.Components["model"] = identity.Model
 		}
-		attempt, err := state.Claim(now)
-		if err != nil {
-			_ = tx.Rollback()
-			return nil, err
+		var attempt *service.ConfidenceFingerprintAttempt
+		if !blocked {
+			attempt, err = state.Claim(now)
+			if err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
 		}
 		changed, err := saveConfidenceFingerprintState(ctx, tx, keyID, revision, state, now)
 		if err != nil {
@@ -137,6 +150,85 @@ func stateIdentityMatches(state *service.ConfidenceFingerprintState, identity se
 	return true
 }
 
+func upgradeConfidenceFingerprintNumericBaseline(state *service.ConfidenceFingerprintState, identity service.ConfidenceFingerprintIdentity) bool {
+	if state == nil || state.Fingerprint == identity.Fingerprint || state.PolicyVersion != service.ConfidenceFingerprintPolicyVersion ||
+		!confidenceFingerprintOnlyNumericBaselineChanged(state, identity.Components) {
+		return false
+	}
+	if isPreviousConfidenceFingerprintNumericBaseline(state, identity) {
+		return false
+	}
+
+	keptSamples := make([]service.ConfidenceFingerprintSample, 0, len(state.Samples))
+	for _, sample := range state.Samples {
+		if sample.Method != confidenceFingerprintNumericMethod {
+			keptSamples = append(keptSamples, sample)
+		}
+	}
+	state.Samples = keptSamples
+	delete(state.MethodSequences, confidenceFingerprintNumericMethod)
+	if state.LastProtocolEvidence != nil {
+		state.LastProtocolEvidence.Evidence.Numbers = nil
+	}
+	if state.Pending != nil && state.Pending.Method == confidenceFingerprintNumericMethod {
+		state.Pending = nil
+		state.LeaseExpires = time.Time{}
+	}
+	// Keep the old fingerprint for attempts claimed before this upgrade.
+	components := maps.Clone(identity.Components)
+	components[confidenceFingerprintNumericBaselineUpgradeFrom] = state.Fingerprint
+	state.Components = components
+	state.Fingerprint = identity.Fingerprint
+	return true
+}
+
+func isPreviousConfidenceFingerprintNumericBaseline(state *service.ConfidenceFingerprintState, identity service.ConfidenceFingerprintIdentity) bool {
+	return state != nil && identity.Fingerprint != "" &&
+		state.Components[confidenceFingerprintNumericBaselineUpgradeFrom] == identity.Fingerprint
+}
+
+func confidenceFingerprintOnlyNumericBaselineChanged(state *service.ConfidenceFingerprintState, next map[string]string) bool {
+	current := state.Components
+	currentNumeric := current[confidenceFingerprintNumericBaselineKey]
+	nextNumeric := next[confidenceFingerprintNumericBaselineKey]
+	if nextNumeric == "" || currentNumeric == nextNumeric {
+		return false
+	}
+	// The aggregate baseline is derived from the two method versions.
+	const behavior = "baseline_chanshui_behavioral"
+	if current[confidenceFingerprintBaselineKey] != joinedConfidenceFingerprintBaselines(current[behavior], currentNumeric) ||
+		next[confidenceFingerprintBaselineKey] != joinedConfidenceFingerprintBaselines(next[behavior], nextNumeric) {
+		return false
+	}
+	currentOther := confidenceFingerprintNonNumericComponents(current)
+	nextOther := confidenceFingerprintNonNumericComponents(next)
+	if currentNumeric == "" && current[behavior] == "" && next[behavior] == "" &&
+		len(state.Samples) == 0 && len(state.MethodSequences) == 0 &&
+		current["challenge"] == "health-structure-v1" && next["challenge"] == "reference-probe-suite-v1" &&
+		current["normalization"] == "response-shape-v1" && next["normalization"] == "reference-feature-v1" {
+		// The first reference method changes the suite and feature versions.
+		// Protocol evidence still describes the same request identity.
+		currentOther["challenge"] = next["challenge"]
+		currentOther["normalization"] = next["normalization"]
+	}
+	return maps.Equal(currentOther, nextOther)
+}
+
+func joinedConfidenceFingerprintBaselines(behavior, numeric string) string {
+	if behavior == "" || numeric == "" {
+		return behavior + numeric
+	}
+	return behavior + "+" + numeric
+}
+
+func confidenceFingerprintNonNumericComponents(components map[string]string) map[string]string {
+	out := maps.Clone(components)
+	delete(out, confidenceFingerprintBaselineKey)
+	delete(out, confidenceFingerprintNumericBaselineKey)
+	delete(out, confidenceFingerprintNumericBaselineUpgradeFrom)
+	return out
+}
+
 func (r *upstreamConfigRepository) FinishConfidenceFingerprint(ctx context.Context, keyID int64, attempt *service.ConfidenceFingerprintAttempt, identity service.ConfidenceFingerprintIdentity, evidence service.ConfidenceFingerprintEvidence, now time.Time) error {
 	if keyID <= 0 || attempt == nil || identity.Version != service.ConfidenceFingerprintIdentityVersion || identity.Fingerprint == "" {
 		return errors.New("confidence fingerprint finish is incomplete")
@@ -159,11 +251,17 @@ func (r *upstreamConfigRepository) FinishConfidenceFingerprint(ctx context.Conte
 			_ = tx.Rollback()
 			return errors.New("confidence fingerprint state missing")
 		}
+		priorIdentity := isPreviousConfidenceFingerprintNumericBaseline(state, identity)
+		upgraded := upgradeConfidenceFingerprintNumericBaseline(state, identity)
+		if (priorIdentity || upgraded) && attempt.Method == confidenceFingerprintNumericMethod {
+			_ = tx.Rollback()
+			return errors.New("confidence fingerprint numeric baseline changed during probe")
+		}
 		if err := state.Finish(attempt, evidence, now); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
-		if !stateIdentityMatches(state, identity) {
+		if !stateIdentityMatches(state, identity) && !priorIdentity {
 			nextSequence := state.NextSequence
 			state, err = service.NewConfidenceFingerprintState(identity)
 			if err != nil {
@@ -208,7 +306,12 @@ func (r *upstreamConfigRepository) RecordConfidenceFingerprintSample(ctx context
 			_ = tx.Rollback()
 			return err
 		}
-		if state == nil || !stateIdentityMatches(state, identity) {
+		if isPreviousConfidenceFingerprintNumericBaseline(state, identity) {
+			_ = tx.Rollback()
+			return errors.New("confidence fingerprint numeric baseline is stale")
+		}
+		upgradeConfidenceFingerprintNumericBaseline(state, identity)
+		if !stateIdentityMatches(state, identity) {
 			state, err = service.NewConfidenceFingerprintState(identity)
 			if err != nil {
 				_ = tx.Rollback()
@@ -278,11 +381,7 @@ func (r *upstreamConfigRepository) LoadConfidenceFingerprints(ctx context.Contex
 				out[keyID] = service.ConfidenceFingerprintReadResult{Err: decodeErr}
 				continue
 			}
-			if !stateIdentityMatches(state, identities[keyID]) {
-				out[keyID] = service.ConfidenceFingerprintReadResult{}
-				continue
-			}
-			out[keyID] = service.ConfidenceFingerprintReadResult{State: state}
+			out[keyID] = service.ConfidenceFingerprintReadResult{State: confidenceFingerprintStateForRead(state, identities[keyID])}
 		}
 		return out, nil
 	}
@@ -306,14 +405,17 @@ func (r *upstreamConfigRepository) LoadConfidenceFingerprints(ctx context.Contex
 			out[keyID] = service.ConfidenceFingerprintReadResult{Err: decodeErr}
 			continue
 		}
-		if !stateIdentityMatches(state, identities[keyID]) {
-			out[keyID] = service.ConfidenceFingerprintReadResult{}
-			continue
-		}
-		out[keyID] = service.ConfidenceFingerprintReadResult{State: state}
+		out[keyID] = service.ConfidenceFingerprintReadResult{State: confidenceFingerprintStateForRead(state, identities[keyID])}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func confidenceFingerprintStateForRead(state *service.ConfidenceFingerprintState, identity service.ConfidenceFingerprintIdentity) *service.ConfidenceFingerprintState {
+	if stateIdentityMatches(state, identity) || upgradeConfidenceFingerprintNumericBaseline(state, identity) {
+		return state
+	}
+	return nil
 }
