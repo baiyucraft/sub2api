@@ -185,7 +185,7 @@ func TestUpstreamConcurrencySnapshotSemantics(t *testing.T) {
 
 func TestNilProfileWithoutErrorWritesStaleConcurrencySnapshot(t *testing.T) {
 	t.Run("sub2api preserves history", func(t *testing.T) {
-		cfg := &UpstreamConfig{Credentials: map[string]any{}, Extra: map[string]any{upstreamConcurrencySnapshotKey: map[string]any{
+		cfg := &UpstreamConfig{Provider: UpstreamProviderSub2API, Credentials: map[string]any{}, Extra: map[string]any{upstreamConcurrencySnapshotKey: map[string]any{
 			"version": 1, "provider": UpstreamProviderSub2API, "status": upstreamConcurrencyStatusCurrent,
 			"semantics": upstreamConcurrencySemanticsLimited, "raw_value": "7", "limit": "7", "observed_at": "earlier",
 		}}}
