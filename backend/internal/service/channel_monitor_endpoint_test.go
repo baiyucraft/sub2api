@@ -97,10 +97,10 @@ func TestCallProvider_BasePath(t *testing.T) {
 		{"zhipu encoded slash", MonitorProviderZhipu, "", "/api%2Fpaas/v4", "/api%2Fpaas/v4/v1/chat/completions"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, status, _, _, err := callProvider(context.Background(), tc.provider,
+			result, err := callProvider(context.Background(), tc.provider,
 				server.URL+tc.basePath, "test-key", "test-model", "hello", &CheckOptions{APIMode: tc.apiMode})
 			require.NoError(t, err)
-			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, http.StatusOK, result.Status)
 			require.Equal(t, tc.wantPath, <-requests)
 		})
 	}
