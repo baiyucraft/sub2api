@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { enableAutoUnmount, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
+
+enableAutoUnmount(afterEach)
 
 function getTooltipElement(): HTMLDivElement {
   const tooltip = document.body.querySelector('[role="tooltip"]')
@@ -13,8 +15,9 @@ function getTooltipElement(): HTMLDivElement {
 
 describe('HelpTooltip', () => {
   afterEach(() => {
-    document.body.innerHTML = ''
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
   })
 
   it('clamps mobile edges, flips below the trigger and ignores document scroll offsets', async () => {
@@ -32,7 +35,7 @@ describe('HelpTooltip', () => {
     await nextTick()
     expect(getTooltipElement().dataset.placement).toBe('bottom')
     expect(getTooltipElement().style.top).toBe('82px')
-    expect(getTooltipElement().style.left).toBe('195px')
+    expect(getTooltipElement().style.left).toBe('16px')
     expect(getTooltipElement().style.maxWidth).toBe('calc(100vw - 32px)')
     wrapper.unmount()
   })
@@ -50,7 +53,7 @@ describe('HelpTooltip', () => {
     await nextTick()
     expect(getTooltipElement().dataset.placement).toBe('top')
     expect(getTooltipElement().style.top).toBe('252px')
-    expect(getTooltipElement().style.left).toBe('208px')
+    expect(getTooltipElement().style.left).toBe('16px')
     wrapper.unmount()
   })
 
@@ -221,4 +224,85 @@ describe('HelpTooltip', () => {
 
     wrapper.unmount()
   })
+
+  it.each([
+    { scrollX: 120, scrollY: 0 },
+    { scrollX: 0, scrollY: 240 },
+    { scrollX: 120, scrollY: 240 },
+  ])('uses viewport coordinates when opening with scroll ($scrollX, $scrollY)', async ({ scrollX, scrollY }) => {
+    vi.stubGlobal('scrollX', scrollX)
+    vi.stubGlobal('scrollY', scrollY)
+    const wrapper = mount(HelpTooltip, {
+      attachTo: document.body,
+      props: { content: 'positioned details' },
+    })
+    const trigger = wrapper.get('.group')
+    vi.spyOn(trigger.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(80, 160, 24, 24))
+
+    await trigger.trigger('mouseenter')
+    await nextTick()
+
+    const tooltip = getTooltipElement()
+    expect(tooltip.style.display).not.toBe('none')
+    expect(tooltip.classList.contains('fixed')).toBe(true)
+    expect(tooltip.style.left).toBe('92px')
+    expect(tooltip.style.top).toBe('152px')
+  })
+
+  it('keeps the tooltip inside a narrow mobile viewport', async () => {
+    vi.stubGlobal('innerWidth', 375)
+    const wrapper = mount(HelpTooltip, {
+      attachTo: document.body,
+      props: { content: 'edge details' },
+    })
+    const trigger = wrapper.get('.group')
+    // 图标贴在视口左侧、靠近顶部：居中会向左溢出，上方也放不下
+    vi.spyOn(trigger.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 40, 16, 16))
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 256, 80))
+
+    await trigger.trigger('mouseenter')
+    await nextTick()
+
+    const tooltip = getTooltipElement()
+    expect(tooltip.style.left).toBe('16px')
+    expect(tooltip.style.top).toBe('64px')
+  })
+
+  it.each(['window scroll', 'nested scroll', 'resize'] as const)(
+    'recalculates viewport coordinates for an open tooltip on %s',
+    async (change) => {
+      const container = document.createElement('div')
+      document.body.appendChild(container)
+      const wrapper = mount(HelpTooltip, {
+        attachTo: container,
+        props: { content: 'moving details', trigger: 'click' },
+      })
+      const trigger = wrapper.get('.group')
+      const getBoundingClientRect = vi.spyOn(trigger.element, 'getBoundingClientRect')
+        .mockReturnValue(new DOMRect(80, 160, 24, 24))
+
+      await trigger.trigger('click')
+      await nextTick()
+
+      const tooltip = getTooltipElement()
+      expect(tooltip.style.left).toBe('92px')
+      expect(tooltip.style.top).toBe('152px')
+
+      vi.stubGlobal('scrollX', 120)
+      vi.stubGlobal('scrollY', 240)
+      getBoundingClientRect.mockReturnValue(new DOMRect(40, 100, 32, 24))
+
+      if (change === 'nested scroll') {
+        container.dispatchEvent(new Event('scroll', { bubbles: false }))
+      } else {
+        window.dispatchEvent(new Event(change === 'resize' ? 'resize' : 'scroll'))
+      }
+      await nextTick()
+
+      expect(tooltip.style.display).not.toBe('none')
+      expect(getBoundingClientRect).toHaveBeenCalledTimes(2)
+      expect(tooltip.style.left).toBe('56px')
+      expect(tooltip.style.top).toBe('92px')
+    },
+  )
 })

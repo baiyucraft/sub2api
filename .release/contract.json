@@ -12,6 +12,12 @@
       "parent": "287",
       "version": "0.2.25-baiyu",
       "new_migrations": []
+    },
+    {
+      "profile": "289",
+      "parent": "288",
+      "version": "0.2.26-baiyu",
+      "new_migrations": []
     }
   ]
 }

@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils'
 
 import UsageStatsCards from '../UsageStatsCards.vue'
 import AccountCostAmount from '../AccountCostAmount.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 
 const messages: Record<string, string> = {
   'usage.totalRequests': 'Total Requests',
@@ -89,7 +90,7 @@ describe('UsageStatsCards', () => {
     wrapper.unmount()
   })
 
-  it('shows cache token breakdown values', () => {
+  it('shows cache token breakdown values on hover', async () => {
     const wrapper = mount(UsageStatsCards, {
       props: {
         stats,
@@ -97,17 +98,21 @@ describe('UsageStatsCards', () => {
       global: {
         stubs: {
           Icon: true,
+          Teleport: true,
         },
       },
     })
 
-    const text = wrapper.text()
-    expect(text).toContain('Cache: 34')
+    const trigger = wrapper.getComponent(HelpTooltip)
+    expect(trigger.text()).toContain('Cache: 34')
+    await trigger.trigger('mouseenter')
+    const text = wrapper.get('[role="tooltip"]').text()
     expect(text).toContain('Cache Token Breakdown')
     expect(text).toContain('Cache Creation')
     expect(text).toContain('12')
     expect(text).toContain('Cache Read')
     expect(text).toContain('22')
+    wrapper.unmount()
   })
 
   it('keeps the cache tooltip out of the layout while it is hidden', () => {
@@ -118,17 +123,12 @@ describe('UsageStatsCards', () => {
       global: {
         stubs: {
           Icon: true,
+          Teleport: true,
         },
       },
     })
 
-    const tooltip = wrapper.findAll('span').find((el) => el.classes().includes('group-hover:block'))
-
-    expect(tooltip).toBeDefined()
-    // `opacity-0` hides the tooltip visually but keeps it in the layout, so its
-    // fixed width still widens the document and causes horizontal scrolling on
-    // narrow screens. `hidden` (display: none) takes it out of the flow.
-    expect(tooltip?.classes()).toContain('hidden')
-    expect(tooltip?.classes()).not.toContain('opacity-0')
+    expect(wrapper.find('[role="tooltip"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, useTemplateRef, nextTick, watch } from 'vue'
+import { getTooltipPosition } from '@/utils/floatingPanel'
 
 const props = withDefaults(defineProps<{
   content?: string
@@ -106,25 +107,19 @@ function onViewportChange() {
 function updatePosition() {
   if (!show.value) return
   const el = triggerRef.value
-  if (!el) return
+  const tip = tooltipRef.value
+  if (!el || !tip) return
   const rect = el.getBoundingClientRect()
-  const tooltipRect = tooltipRef.value?.getBoundingClientRect()
   const margin = 16
   const gap = 8
-  const width = Math.min(tooltipRect?.width || 0, Math.max(window.innerWidth - margin * 2, 0))
-  const height = tooltipRect?.height || 0
-  const above = rect.top - gap - height
-  placement.value = above >= margin ? 'top' : 'bottom'
-  const desiredTop = placement.value === 'top' ? above : rect.bottom + gap
-  const top = Math.max(margin, Math.min(desiredTop, window.innerHeight - margin - height))
+  const viewportWidth = document.documentElement.clientWidth || window.innerWidth
+  const { width: measuredWidth, height } = tip.getBoundingClientRect()
+  const width = Math.min(measuredWidth, Math.max(viewportWidth - margin * 2, 0))
+  const { left, top } = getTooltipPosition(rect, { width, height }, viewportWidth, window.innerHeight, 'top', gap, margin)
+  placement.value = top >= rect.bottom ? 'bottom' : 'top'
   const center = rect.left + rect.width / 2
-  const left = Math.max(margin + width / 2, Math.min(center, window.innerWidth - margin - width / 2))
-  arrowLeft.value = `${Math.max(12, Math.min(center - left + width / 2, width - 12))}px`
-  tooltipStyle.value = {
-    top: `${top}px`,
-    left: `${left}px`,
-    maxWidth: 'calc(100vw - 32px)',
-  }
+  arrowLeft.value = `${Math.max(12, Math.min(center - left, width - 12))}px`
+  tooltipStyle.value = { top: `${top}px`, left: `${left}px`, maxWidth: 'calc(100vw - 32px)' }
 }
 
 let viewportListenersAttached = false
@@ -198,7 +193,7 @@ onBeforeUnmount(() => {
         role="tooltip"
         :data-placement="placement"
         :class="[
-          'fixed z-[99999] -translate-x-1/2 rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 selection:bg-primary-200 selection:text-gray-900 before:absolute before:inset-x-0 before:h-3 dark:bg-gray-800 dark:selection:bg-primary-200 dark:selection:text-gray-900',
+          'fixed z-[99999] rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 selection:bg-primary-200 selection:text-gray-900 before:absolute before:inset-x-0 before:h-3 dark:bg-gray-800 dark:selection:bg-primary-200 dark:selection:text-gray-900',
           placement === 'top' ? 'before:top-full' : 'before:bottom-full',
           props.widthClass,
         ]"

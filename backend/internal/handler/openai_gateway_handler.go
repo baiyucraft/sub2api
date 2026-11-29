@@ -4567,6 +4567,12 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareErrorWithCode(c, status, "invalid_request_error", string(service.OpenAIInvalidEncryptedContentReason), message, streamStarted, false)
 		return
 	}
+	if failoverErr.Reason == service.OpenAIResponsesToolsUnsupportedReason {
+		// No upstream request was sent for this local capability mismatch. Keep
+		// the original client error without attributing it to upstream health.
+		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
+		return
+	}
 	copyFailoverRetryAfter(c, failoverErr.ResponseHeaders)
 	if service.IsOpenAIImagePermissionFailover(failoverErr) {
 		h.handleStreamingAwareErrorWithCode(c, http.StatusServiceUnavailable, "server_error", "image_generation_unavailable", "No image-capable upstream account is available", streamStarted, false)
