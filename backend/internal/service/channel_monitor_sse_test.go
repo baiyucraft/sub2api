@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -41,6 +43,102 @@ func runMonitorSSEFixture(t *testing.T, body, provider, apiMode string) (monitor
 
 func monitorSSEFrame(lines ...string) string {
 	return "data: " + strings.Join(lines, "\ndata: ") + "\n\n"
+}
+
+func TestRunCheckForModel_ClassifiesSSETermination(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider string
+		apiMode  string
+		body     string
+		stage    string
+		status   string
+		reason   string
+		hasTTFT  bool
+	}{
+		{
+			name:     "empty completed chat",
+			provider: MonitorProviderOpenAI,
+			body:     monitorSSEFrame(monitorSSEChatStop),
+			stage:    "empty_response",
+			status:   MonitorStatusFailed,
+			reason:   "stop",
+		},
+		{
+			name:     "complete wrong answer",
+			provider: MonitorProviderOpenAI,
+			body:     monitorSSEFrame(`{"choices":[{"delta":{"content":"wrong"}}]}`) + monitorSSEFrame(monitorSSEChatStop),
+			stage:    "challenge_mismatch",
+			status:   MonitorStatusFailed,
+			reason:   "stop",
+			hasTTFT:  true,
+		},
+		{
+			name:     "empty chat hitting token limit",
+			provider: MonitorProviderOpenAI,
+			body:     monitorSSEFrame(`{"choices":[{"finish_reason":"length"}]}`),
+			stage:    "output_truncated",
+			status:   MonitorStatusFailed,
+			reason:   "length",
+		},
+		{
+			name:     "partial Anthropic answer hitting token limit",
+			provider: MonitorProviderAnthropic,
+			body: monitorSSEFrame(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"wrong"}}`) +
+				monitorSSEFrame(`{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}`) +
+				monitorSSEFrame(monitorSSEAnthStop),
+			stage:   "output_truncated",
+			status:  MonitorStatusFailed,
+			reason:  "max_tokens",
+			hasTTFT: true,
+		},
+		{
+			name:     "empty Gemini hitting token limit",
+			provider: MonitorProviderGemini,
+			body:     monitorSSEFrame(`{"candidates":[{"finishReason":"MAX_TOKENS"}]}`),
+			stage:    "output_truncated",
+			status:   MonitorStatusFailed,
+			reason:   "max_tokens",
+		},
+		{
+			name:     "incomplete Responses hitting token limit",
+			provider: MonitorProviderOpenAI,
+			apiMode:  MonitorAPIModeResponses,
+			body: monitorSSEFrame(monitorSSEResponse) +
+				monitorSSEFrame(`{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}`),
+			stage:   "output_truncated",
+			status:  MonitorStatusError,
+			reason:  "max_output_tokens",
+			hasTTFT: true,
+		},
+		{
+			name:     "disconnected after first text",
+			provider: MonitorProviderOpenAI,
+			body:     monitorSSEFrame(monitorSSEChatTwo),
+			stage:    "stream_incomplete",
+			status:   MonitorStatusError,
+			reason:   "unknown",
+			hasTTFT:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			swapMonitorHTTPClient(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			t.Cleanup(srv.Close)
+
+			result := runCheckForModel(context.Background(), tt.provider, srv.URL, "key", "model", &CheckOptions{APIMode: tt.apiMode})
+			require.Equal(t, http.StatusOK, result.httpStatus)
+			require.Equal(t, tt.status, result.Status)
+			require.Equal(t, tt.stage, result.failureStage)
+			require.Equal(t, tt.reason, safeMonitorFinishReason(result.finishReason))
+			require.Equal(t, tt.hasTTFT, result.TTFTMs != nil)
+		})
+	}
 }
 
 func TestPostRawMonitorStream_CompatibleFraming(t *testing.T) {

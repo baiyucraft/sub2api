@@ -136,6 +136,9 @@ const (
 	monitorMinProbeAttempts        = 1
 	monitorMaxProbeAttempts        = 5
 	monitorProbeRetryDelay         = 500 * time.Millisecond
+	// monitorMinimumRetryAttemptBudget avoids starting an extra probe that the
+	// enclosing scheduled round is almost certain to cancel.
+	monitorMinimumRetryAttemptBudget = 10 * time.Second
 
 	// providerOpenAIPath OpenAI Chat Completions 路径（Kimi / DeepSeek 同为 OpenAI 兼容）。
 	providerOpenAIPath = "/v1/chat/completions"

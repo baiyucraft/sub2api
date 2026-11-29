@@ -934,6 +934,8 @@ func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *Chan
 		ExtraHeaders:     m.ExtraHeaders,
 		BodyOverrideMode: m.BodyOverrideMode,
 		BodyOverride:     m.BodyOverride,
+		monitorID:        m.ID,
+		managedLocal:     m.CredentialMode == ChannelMonitorCredentialManagedLocal,
 	}
 
 	var eg errgroup.Group

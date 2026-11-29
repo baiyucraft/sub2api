@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -60,6 +62,28 @@ type CheckOptions struct {
 	// BodyOverride 在 merge 模式下做浅合并（key 命中黑名单时静默丢弃），
 	// 在 replace 模式下直接当作完整 body。
 	BodyOverride map[string]any
+	monitorID    int64
+	requestID    string
+	managedLocal bool
+}
+
+type monitorProviderResponse struct {
+	Text         string
+	RawBody      string
+	Status       int
+	SwitchCount  int
+	TTFTMs       *int64
+	FinishReason string
+}
+
+// Carry the termination reason across the atomic SSE frame parser while
+// preserving the existing error and status for incomplete Responses events.
+type monitorResponsesIncompleteError struct {
+	finishReason string
+}
+
+func (e monitorResponsesIncompleteError) Error() string {
+	return "monitor responses stream reported response.incomplete"
 }
 
 // runCheckForModel 对单个 (provider, model) 做一次完整检测。
@@ -72,16 +96,25 @@ func runCheckForModel(ctx context.Context, provider, endpoint, apiKey, model str
 		Status:    MonitorStatusError,
 		CheckedAt: time.Now(),
 	}
+	var requestOptions CheckOptions
+	if opts != nil {
+		requestOptions = *opts
+	}
+	requestOptions.requestID = uuid.NewString()
+	res.monitorID = requestOptions.monitorID
+	res.requestID = requestOptions.requestID
 
 	challenge := generateChallenge()
 	probePrompt := probeInputWithMinimumTokens(&Account{ProbeMinInputTokens: channelMonitorProbeMinimumInputTokens}, challenge.Prompt)
 	mode := bodyOverrideMode(opts)
 
 	start := time.Now()
-	respText, rawBody, statusCode, switchCount, ttftMs, err := callProvider(ctx, provider, endpoint, apiKey, model, probePrompt, opts)
-	res.AccountSwitchCount = switchCount
-	if ttftMs != nil {
-		value := int(*ttftMs)
+	response, err := callProvider(ctx, provider, endpoint, apiKey, model, probePrompt, &requestOptions)
+	res.AccountSwitchCount = response.SwitchCount
+	res.httpStatus = response.Status
+	res.finishReason = response.FinishReason
+	if response.TTFTMs != nil {
+		value := int(*response.TTFTMs)
 		res.TTFTMs = &value
 	}
 	latency := time.Since(start)
@@ -91,14 +124,16 @@ func runCheckForModel(ctx context.Context, provider, endpoint, apiKey, model str
 	if err != nil {
 		res.Status = MonitorStatusError
 		res.Message = truncateMessage(sanitizeErrorMessage(err.Error()))
+		res.failureStage = classifyMonitorRequestFailure(err, response.FinishReason)
 		return res
 	}
-	if statusCode < 200 || statusCode >= 300 {
+	if response.Status < 200 || response.Status >= 300 {
 		// 错误路径：用 rawBody 而非 respText（gjson textPath 抽取在错误响应里通常为空，
 		// 会丢掉真正的上游错误信息，例如 `{"error":{"message":"No available accounts ..."}}`）。
 		res.Status = MonitorStatusError
-		bodySnippet := truncateForErrorBody(rawBody)
-		res.Message = truncateMessage(sanitizeErrorMessage(fmt.Sprintf("upstream HTTP %d: %s", statusCode, bodySnippet)))
+		bodySnippet := truncateForErrorBody(response.RawBody)
+		res.Message = truncateMessage(sanitizeErrorMessage(fmt.Sprintf("upstream HTTP %d: %s", response.Status, bodySnippet)))
+		res.failureStage = "http_status"
 		return res
 	}
 
@@ -106,26 +141,84 @@ func runCheckForModel(ctx context.Context, provider, endpoint, apiKey, model str
 	// 改用「HTTP 2xx + 响应文本（adapter.textPath 抽取）非空」作为 operational 判定。
 	// 响应文本为空则降级为 failed（视为上游回了 200 但没实际内容）。
 	if mode == MonitorBodyOverrideModeReplace {
-		if strings.TrimSpace(respText) == "" {
+		if strings.TrimSpace(response.Text) == "" {
 			res.Status = MonitorStatusFailed
 			res.Message = truncateMessage("replace-mode: upstream returned 2xx with empty text")
+			res.failureStage = classifyMonitorChallengeFailure(response.Text, response.FinishReason)
 			return res
 		}
-		return finalizeOperationalOrDegraded(res, latency, latencyMs, policies...)
-	}
-
-	if !validateChallenge(respText, challenge.Expected) {
+	} else if !validateChallenge(response.Text, challenge.Expected) {
 		res.Status = MonitorStatusFailed
-		res.Message = truncateMessage(sanitizeErrorMessage(fmt.Sprintf("challenge mismatch (expected %s, got %q)", challenge.Expected, respText)))
+		res.Message = truncateMessage(sanitizeErrorMessage(fmt.Sprintf("challenge mismatch (expected %s, got %q)", challenge.Expected, response.Text)))
+		res.failureStage = classifyMonitorChallengeFailure(response.Text, response.FinishReason)
 		return res
 	}
 
+	res.failureStage = "success"
 	return finalizeOperationalOrDegraded(res, latency, latencyMs, policies...)
 }
 
+func classifyMonitorRequestFailure(err error, finishReason string) string {
+	message := err.Error()
+	var networkErr net.Error
+	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout())
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "request_cancelled"
+	case strings.HasPrefix(message, "do request:"):
+		if strings.HasSuffix(message, "timeout awaiting response headers") {
+			return "response_headers_timeout"
+		}
+		if timedOut {
+			return "request_timeout_before_headers"
+		}
+		return "request_transport"
+	case strings.HasPrefix(message, "read stream:"):
+		if timedOut {
+			return "stream_timeout"
+		}
+		return "stream_read"
+	case strings.HasPrefix(message, "read body:"):
+		if timedOut {
+			return "response_body_timeout"
+		}
+		return "response_read"
+	case strings.HasPrefix(message, "build request:"):
+		return "request_build"
+	case message == "monitor stream ended before completion":
+		return "stream_incomplete"
+	case strings.HasPrefix(message, "monitor SSE response exceeded"):
+		return "stream_limit"
+	case isMonitorOutputTruncated(finishReason):
+		return "output_truncated"
+	case strings.Contains(message, "stream reported"), strings.HasPrefix(message, "decode monitor"):
+		return "stream_protocol"
+	default:
+		return "request_error"
+	}
+}
+
+func classifyMonitorChallengeFailure(text, finishReason string) string {
+	if isMonitorOutputTruncated(finishReason) {
+		return "output_truncated"
+	}
+	if strings.TrimSpace(text) == "" {
+		return "empty_response"
+	}
+	return "challenge_mismatch"
+}
+
+func isMonitorOutputTruncated(finishReason string) bool {
+	switch safeMonitorFinishReason(finishReason) {
+	case "length", "max_tokens", "max_output_tokens":
+		return true
+	default:
+		return false
+	}
+}
+
 // runCheckForModelWithRetry 在完整网关请求失败后重新发起独立探测。
-// runCheckForModel 每次都会创建新 challenge；callProvider 也会为每条 HTTP 请求
-// 生成新的客户端请求 ID，因此本站网关会把每次尝试作为独立 usage 处理。
+// 每次尝试生成新的 challenge 和客户端请求 ID，供本站网关独立记录用量。
 func runCheckForModelWithRetry(
 	ctx context.Context,
 	provider, endpoint, apiKey, model string,
@@ -143,10 +236,16 @@ func runCheckForModelWithRetry(
 		maxAttempts = monitorDefaultMaxProbeAttempts
 	}
 	var last *CheckResult
+	var roundID string
 	roundStart := time.Now()
 	totalSwitches := 0
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		attemptStart := time.Now()
 		last = runCheckForModel(ctx, provider, endpoint, apiKey, model, opts, policy)
+		if attempt == 1 {
+			roundID = last.requestID
+		}
+		logChannelMonitorAttempt(ctx, last, roundID, attempt, time.Since(attemptStart))
 		totalSwitches += last.AccountSwitchCount
 		last.AccountSwitchCount = totalSwitches
 		last.RetryCount = attempt - 1
@@ -154,18 +253,92 @@ func runCheckForModelWithRetry(
 			elapsed := time.Since(roundStart)
 			latencyMs := int(elapsed / time.Millisecond)
 			last.LatencyMs = &latencyMs
-			return finalizeOperationalOrDegraded(last, elapsed, latencyMs, policy)
+			last = finalizeOperationalOrDegraded(last, elapsed, latencyMs, policy)
+			break
 		}
 		if attempt == maxAttempts {
 			break
 		}
-		if !waitForProbeRetry(ctx, retryDelay) {
-			last.Status = MonitorStatusError
-			last.Message = truncateMessage("探测重试已取消")
-			return last
+		if !hasMonitorRetryBudget(ctx, retryDelay, monitorMinimumRetryAttemptBudget) {
+			markMonitorRetryStopped(ctx, last)
+			break
+		}
+		if !waitForProbeRetry(ctx, retryDelay) || !hasMonitorRetryBudget(ctx, 0, monitorMinimumRetryAttemptBudget) {
+			markMonitorRetryStopped(ctx, last)
+			break
 		}
 	}
+	logChannelMonitorRound(ctx, last, roundID, time.Since(roundStart))
 	return last
+}
+
+func markMonitorRetryStopped(ctx context.Context, result *CheckResult) {
+	taskCtx := channelMonitorRunnerTaskContext(ctx)
+	if errors.Is(ctx.Err(), context.Canceled) || (taskCtx != nil && taskCtx.Err() != nil) {
+		result.Status = MonitorStatusError
+		result.Message = "探测重试已取消"
+		result.failureStage = "retry_cancelled"
+		return
+	}
+	// The last failed request retains its status, message and history latency.
+	result.retryBudgetExhausted = true
+}
+
+func hasMonitorRetryBudget(ctx context.Context, retryDelay, minimumAttempt time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) >= retryDelay+minimumAttempt
+}
+
+func logChannelMonitorAttempt(ctx context.Context, result *CheckResult, roundID string, attempt int, elapsed time.Duration) {
+	slog.InfoContext(ctx, "channel_monitor.probe_attempt",
+		"monitor_id", result.monitorID,
+		"model", result.Model,
+		"request_id", result.requestID,
+		"round_id", roundID,
+		"attempt", attempt,
+		"attempt_duration_ms", elapsed.Milliseconds(),
+		"ttft_ms", result.TTFTMs,
+		"status", result.Status,
+		"failure_stage", result.failureStage,
+		"http_status", result.httpStatus,
+		"finish_reason", safeMonitorFinishReason(result.finishReason),
+	)
+}
+
+func logChannelMonitorRound(ctx context.Context, result *CheckResult, roundID string, elapsed time.Duration) {
+	slog.InfoContext(ctx, "channel_monitor.probe_round",
+		"monitor_id", result.monitorID,
+		"model", result.Model,
+		"request_id", result.requestID,
+		"round_id", roundID,
+		"attempt_count", result.RetryCount+1,
+		"round_duration_ms", elapsed.Milliseconds(),
+		"status", result.Status,
+		"failure_stage", result.failureStage,
+		"http_status", result.httpStatus,
+		"finish_reason", safeMonitorFinishReason(result.finishReason),
+		"retry_budget_exhausted", result.retryBudgetExhausted,
+	)
+}
+
+func safeMonitorFinishReason(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	switch value {
+	case "":
+		return "unknown"
+	case "stop", "end_turn", "stop_sequence", "length", "max_tokens", "max_output_tokens",
+		"completed", "incomplete", "tool_use", "tool_calls", "function_call", "content_filter",
+		"refusal", "safety", "recitation", "malformed_function_call":
+		return value
+	default:
+		return "other"
+	}
 }
 
 func waitForProbeRetry(ctx context.Context, delay time.Duration) bool {
@@ -397,59 +570,74 @@ func providerAdapterFor(provider, apiMode string) (providerAdapter, string, bool
 
 // callProvider 通过 providerAdapters 分发到具体实现。
 // opts 承载用户的自定义 headers / body 覆盖（可为 nil）。
-//
-// 返回值：
-//   - extractedText: 按 textPath 抽出的成功文本，仅在 status 2xx 时有意义；非 2xx 时通常为空串
-//   - rawBody: 完整响应体的字符串形式（已被 monitorResponseMaxBytes 截断），用于错误路径保留上游真实回包
-//   - status: HTTP 状态码
-//   - err: 网络 / 序列化错误
-func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt string, opts *CheckOptions) (extractedText, rawBody string, status, switchCount int, ttftMs *int64, err error) {
+func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt string, opts *CheckOptions) (monitorProviderResponse, error) {
 	requestedAPIMode := checkAPIMode(opts)
 	if err := validateAPIMode(provider, requestedAPIMode); err != nil {
-		return "", "", 0, 0, nil, err
+		return monitorProviderResponse{}, err
 	}
 	adapter, apiMode, ok := providerAdapterFor(provider, requestedAPIMode)
 	if !ok {
-		return "", "", 0, 0, nil, fmt.Errorf("unsupported provider %q", provider)
+		return monitorProviderResponse{}, fmt.Errorf("unsupported provider %q", provider)
 	}
 	body, err := buildRequestBody(adapter, provider, apiMode, model, prompt, opts)
 	if err != nil {
-		return "", "", 0, 0, nil, err
+		return monitorProviderResponse{}, err
 	}
 	headers := mergeHeaders(adapter.buildHeaders(apiKey), opts)
-	headers["X-Client-Request-ID"] = uuid.NewString()
+	requestID := ""
+	managedLocal := false
+	if opts != nil {
+		requestID = opts.requestID
+		managedLocal = opts.managedLocal
+	}
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+	for name := range headers {
+		if strings.EqualFold(name, "X-Client-Request-ID") || (managedLocal && strings.EqualFold(name, "X-Request-ID")) {
+			delete(headers, name)
+		}
+	}
+	headers["X-Client-Request-ID"] = requestID
+	if managedLocal {
+		headers["X-Request-ID"] = requestID
+	}
 	if provider == MonitorProviderOpenCodeGo {
 		// OpenCode Go requires a per-request session identifier on all native
 		// protocol paths, including Chat Completions and Responses probes.
 		headers["X-OpenCode-Session"] = uuid.NewString()
 	}
 	full := joinURL(endpoint, monitorRequestPath(provider, endpoint, adapter, model, apiMode))
-	streaming := modeUsesMonitorStreaming(body, opts)
+	var response monitorProviderResponse
 	var respBytes []byte
-	if streaming {
+	usesResponses := (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu || provider == MonitorProviderOpenCodeGo) && apiMode == MonitorAPIModeResponses
+	if modeUsesMonitorStreaming(body, opts) {
 		var streamed monitorStreamResult
-		streamed, status, switchCount, err = postRawMonitorStream(ctx, full, body, headers, provider, apiMode)
-		if err != nil {
-			return "", string(streamed.RawBody), status, switchCount, streamed.TTFTMs, err
-		}
-		if streamed.Text == "" && len(streamed.RawBody) > 0 {
-			if (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu || provider == MonitorProviderOpenCodeGo) && apiMode == MonitorAPIModeResponses {
-				streamed.Text = extractOpenAIResponsesText(streamed.RawBody)
-			} else {
-				streamed.Text = extractMonitorResponseText(adapter, streamed.RawBody)
-			}
-		}
-		return streamed.Text, string(streamed.RawBody), status, switchCount, streamed.TTFTMs, nil
+		streamed, response.Status, response.SwitchCount, err = postRawMonitorStream(ctx, full, body, headers, provider, apiMode)
+		response.TTFTMs = streamed.TTFTMs
+		response.FinishReason = streamed.FinishReason
+		response.Text = streamed.Text
+		respBytes = streamed.RawBody
 	} else {
-		respBytes, status, switchCount, err = postRawJSON(ctx, full, body, headers)
+		respBytes, response.Status, response.SwitchCount, err = postRawJSON(ctx, full, body, headers)
 	}
 	if err != nil {
-		return "", "", status, 0, nil, err
+		var incomplete monitorResponsesIncompleteError
+		if errors.As(err, &incomplete) {
+			response.FinishReason = incomplete.finishReason
+		}
+		return response, err
 	}
-	if (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu || provider == MonitorProviderOpenCodeGo) && apiMode == MonitorAPIModeResponses {
-		return extractOpenAIResponsesText(respBytes), string(respBytes), status, switchCount, nil, nil
+	if response.Status < 200 || response.Status >= 300 {
+		response.RawBody = string(respBytes)
+	} else if response.Text == "" && len(respBytes) > 0 {
+		if usesResponses {
+			response.Text = extractOpenAIResponsesText(respBytes)
+		} else {
+			response.Text = extractMonitorResponseText(adapter, respBytes)
+		}
 	}
-	return extractMonitorResponseText(adapter, respBytes), string(respBytes), status, switchCount, nil, nil
+	return response, nil
 }
 
 func modeUsesMonitorStreaming(body []byte, opts *CheckOptions) bool {
@@ -899,7 +1087,10 @@ func parseMonitorResponsesEvent(data []byte, output *strings.Builder, result *mo
 		result.FinishReason = event.Response.Status
 		return true, nil
 	}
-	if event.Type == "response.failed" || event.Type == "response.incomplete" {
+	if event.Type == "response.incomplete" {
+		return false, monitorResponsesIncompleteError{finishReason: gjson.GetBytes(data, "response.incomplete_details.reason").String()}
+	}
+	if event.Type == "response.failed" {
 		return false, fmt.Errorf("monitor responses stream reported %s", event.Type)
 	}
 	return false, nil
@@ -924,8 +1115,15 @@ func parseMonitorAnthropicEvent(data []byte, output *strings.Builder, result *mo
 		setMonitorTTFT(result, started)
 		output.WriteString(event.Delta.Text)
 	}
+	if event.Type == "message_delta" {
+		if reason := strings.TrimSpace(gjson.GetBytes(data, "delta.stop_reason").String()); reason != "" {
+			result.FinishReason = reason
+		}
+	}
 	if event.Type == "message_stop" {
-		result.FinishReason = "stop"
+		if result.FinishReason == "" {
+			result.FinishReason = "stop"
+		}
 		return true, nil
 	}
 	return false, nil
