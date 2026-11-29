@@ -484,7 +484,7 @@ var providerAdapters = map[string]providerAdapter{
 				"contents": []map[string]any{
 					{"role": "user", "parts": []map[string]any{{"text": prompt}}},
 				},
-				"generationConfig": map[string]any{"maxOutputTokens": monitorChallengeMaxTokens},
+				"generationConfig": map[string]any{"maxOutputTokens": monitorGeminiChallengeMaxOutputTokens},
 			})
 		},
 		// 使用 x-goog-api-key header 而不是 ?key= query，避免 *url.Error 把 key 回填到错误日志。

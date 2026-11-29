@@ -299,6 +299,9 @@ func TestRunCheckForModel_OpenAI_DefaultChatRequest(t *testing.T) {
 	if h.lastBody["stream"] != true {
 		t.Errorf("chat body should set stream=true, got %v", h.lastBody["stream"])
 	}
+	if got := h.lastBody["max_tokens"]; got != float64(50) {
+		t.Errorf("chat body max_tokens = %v, want 50", got)
+	}
 	if h.lastHeaders.Get("Authorization") != "Bearer sk-openai" {
 		t.Errorf("expected bearer auth header, got %q", h.lastHeaders.Get("Authorization"))
 	}
@@ -897,5 +900,73 @@ func TestGeminiMonitorBodyIncludesExplicitUserRole(t *testing.T) {
 	}
 	if payload.Contents[0].Role != "user" {
 		t.Fatalf("contents[0].role = %q, want user", payload.Contents[0].Role)
+	}
+}
+
+func TestRunCheckForModel_GeminiOutputBudget(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		opts       *CheckOptions
+		wantTokens int
+	}{
+		{name: "default", wantTokens: 128},
+		{
+			name: "explicit merge override",
+			opts: &CheckOptions{
+				BodyOverrideMode: MonitorBodyOverrideModeMerge,
+				BodyOverride: map[string]any{
+					"generationConfig": map[string]any{"maxOutputTokens": 256},
+				},
+			},
+			wantTokens: 256,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			swapMonitorHTTPClient(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				const streamPath = "/v1beta/models/gemini-test:streamGenerateContent?alt=sse"
+				if got := r.URL.RequestURI(); got != streamPath {
+					t.Errorf("request URI = %q, want %q", got, streamPath)
+				}
+				var payload struct {
+					Contents []struct {
+						Parts []struct {
+							Text string `json:"text"`
+						} `json:"parts"`
+					} `json:"contents"`
+					GenerationConfig struct {
+						MaxOutputTokens int `json:"maxOutputTokens"`
+					} `json:"generationConfig"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if len(payload.Contents) != 1 || len(payload.Contents[0].Parts) != 1 {
+					t.Error("expected one challenge prompt")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				tokens := payload.GenerationConfig.MaxOutputTokens
+				if tokens != test.wantTokens {
+					t.Errorf("maxOutputTokens = %d, want %d", tokens, test.wantTokens)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if tokens < 128 {
+					_, _ = fmt.Fprint(w, `data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}`+"\n\n")
+					return
+				}
+				answer := answerFromChallengePrompt(payload.Contents[0].Parts[0].Text)
+				_, _ = fmt.Fprintf(w, `data: {"candidates":[{"content":{"parts":[{"text":%q}]}}]}`+"\n\n", answer)
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", monitorSSEGemStop)
+			}))
+			t.Cleanup(srv.Close)
+
+			result := runCheckForModel(context.Background(), MonitorProviderGemini, srv.URL, "fake-key", "gemini-test", test.opts)
+			if result.Status != MonitorStatusOperational || result.TTFTMs == nil || result.finishReason != "STOP" {
+				t.Fatalf("expected successful streamed challenge, got status=%s finish=%q ttft=%v message=%q", result.Status, result.finishReason, result.TTFTMs, result.Message)
+			}
+		})
 	}
 }

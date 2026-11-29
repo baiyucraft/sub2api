@@ -226,6 +226,9 @@ const (
 	monitorAnthropicAPIVersion = "2023-06-01"
 	// monitorChallengeMaxTokens 单次 challenge 请求的 max_tokens（足够回答个位数算术）。
 	monitorChallengeMaxTokens = 50
+	// monitorGeminiChallengeMaxOutputTokens Gemini 原生 challenge 请求的输出上限。
+	// Gemini 在 50 个输出 token 时可能以 MAX_TOKENS 结束而没有正文。
+	monitorGeminiChallengeMaxOutputTokens = 128
 
 	// monitorRunOneBuffer runOne 的总超时缓冲（除请求超时与 ping 超时外的额外裕量）。
 	monitorRunOneBuffer = 10 * time.Second
