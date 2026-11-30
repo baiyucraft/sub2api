@@ -38,8 +38,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({ t: (key: string) => {
-      if (key === 'admin.upstreamManagement.confidenceProbe.window') return zh.upstreamManagement.confidenceProbe.window
-      if (key === 'admin.upstreamManagement.confidenceProbe.samplePolicy') return zh.upstreamManagement.confidenceProbe.samplePolicy
+      if (key === 'admin.upstreamManagement.confidenceProbe.description') return zh.upstreamManagement.confidenceProbe.description
       return key
     } })
   }
@@ -353,52 +352,77 @@ describe('UpstreamManagementSettingsDialog', () => {
     expect(wrapper.find('button.btn-primary').attributes('disabled')).toBeDefined()
   })
 
-  it('keeps confidence disabled by default and explains the unified sampling contract', async () => {
+  it('defaults the confidence timeout and saves it without sending the legacy switch', async () => {
     const wrapper = mountDialog(true, true)
     await flushPromises()
-    expect(wrapper.find('[data-test="fixed-openai-probe-model"]').exists()).toBe(false)
+    const timeout = wrapper.get('[data-test="confidence-probe-timeout-seconds"]')
+    expect(timeout.element).toHaveProperty('value', '60')
+    expect(wrapper.text()).toContain(zh.upstreamManagement.confidenceProbe.description)
+    expect(wrapper.find('[aria-label="admin.upstreamManagement.confidenceProbe.enabled"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="cache-guard-settings"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain(zh.upstreamManagement.confidenceProbe.window)
-    expect(wrapper.get('[data-test="confidence-sample-policy"]').text()).toBe(zh.upstreamManagement.confidenceProbe.samplePolicy)
-    expect(wrapper.get('[data-test="confidence-sample-policy"]').text()).toContain('数字和行为指纹每轮各 3 条，参考推断需连续两轮确认')
-    expect(wrapper.get('[data-test="confidence-sample-policy"]').text()).toContain('不增加健康探针请求次数')
-    expect(wrapper.get('[data-test="confidence-selected-openai-model"]').text()).toBe('OpenAI: gpt-live')
-    await wrapper.find('button.btn-primary').trigger('click')
+    await timeout.setValue(75)
+    await wrapper.get('button.btn-primary').trigger('click')
     await flushPromises()
     expect(updateProbeSettings).toHaveBeenCalledWith(expect.objectContaining({
-      confidence_probe: expect.objectContaining({ enabled: false, reasoning_effort: 'low', long_context_enabled: false, quality_degrade_threshold: 0, prompt_version: 'openai-sol-distribution-v1' }),
+      confidence_probe_timeout_seconds: 75,
       probe_models: expect.objectContaining({ openai: 'gpt-live' })
     }))
+    expect(updateProbeSettings.mock.calls[0]?.[0]).not.toHaveProperty('confidence_probe')
     expect(updateProbeSettings.mock.calls[0]?.[0]).not.toHaveProperty('cache_guard')
     expect(getGroups).not.toHaveBeenCalled()
   })
 
-  it('shows the active legacy Sol model in an editable selector and opts into model selection only on save', async () => {
+  it.each(['', '29', '60.5', '91'])('rejects an invalid confidence timeout (%j)', async value => {
+    const wrapper = mountDialog(true, true)
+    await flushPromises()
+    await wrapper.get('[data-test="confidence-probe-timeout-seconds"]').setValue(value)
+    const save = wrapper.get('button.btn-primary')
+    expect(save.attributes('disabled')).toBeDefined()
+    await save.trigger('click')
+    expect(updateProbeSettings).not.toHaveBeenCalled()
+  })
+
+  it('loads a stored timeout and saves it with the effective legacy Sol selection', async () => {
+    const settings = await getSettings()
     getProbeSettings.mockResolvedValueOnce({
-      ttft_guard: { enabled: true, degradation_ttft_seconds: 30, min_samples: 7 },
-      probe_guard: { enabled: true, suspend_after_failures: 3, recovery_successes: 2, custom_error_codes_enabled: false, custom_error_codes: [] },
-      probe_models: { openai: 'ordinary-original-model', anthropic: 'claude-live', gemini: 'gemini-live' }, probe_interval_seconds: 300,
-      confidence_probe: { enabled: true, reasoning_effort: 'high', long_context_enabled: true, long_context_max_tokens: 2048, quality_degrade_threshold: 70, prompt_version: 'openai-juice-multiprobe-v2' }
+      ...settings,
+      probe_models: { openai: 'ordinary-original-model', anthropic: 'claude-live', gemini: 'gemini-live' },
+      confidence_probe_timeout_seconds: 90,
+      confidence_probe: { enabled: true }
     })
     const wrapper = mountDialog(true, true)
     await flushPromises()
-    expect(wrapper.find('[data-test="fixed-openai-probe-model"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-test="select"]')).toHaveLength(3)
+    const timeout = wrapper.get('[data-test="confidence-probe-timeout-seconds"]')
+    expect(timeout.element).toHaveProperty('value', '90')
     expect(wrapper.findAll('[data-test="select"]')[0]?.text()).toBe('gpt-6.1-sol')
-    expect(wrapper.get('[data-test="confidence-selected-openai-model"]').text()).toBe('OpenAI: gpt-6.1-sol')
-    expect(updateProbeSettings).not.toHaveBeenCalled()
-    await wrapper.findAll('[data-test="select"]')[0]?.trigger('click')
-    expect(wrapper.get('[data-test="confidence-selected-openai-model"]').text()).toBe('OpenAI: custom-model')
-    await wrapper.find('button.btn-primary').trigger('click')
+    await timeout.setValue(30)
+    await wrapper.get('button.btn-primary').trigger('click')
     await flushPromises()
-    expect(updateProbeSettings).toHaveBeenCalledWith(expect.objectContaining({
-      confidence_probe: expect.objectContaining({ enabled: true, reasoning_effort: 'low', long_context_enabled: false, quality_degrade_threshold: 0, prompt_version: 'openai-sol-distribution-v1', model_selection_version: 1 }),
+    expect(updateProbeSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      confidence_probe_timeout_seconds: 30,
+      probe_models: expect.objectContaining({ openai: 'gpt-6.1-sol' })
+    }))
+    expect(updateProbeSettings.mock.calls[0]?.[0]).not.toHaveProperty('confidence_probe')
+
+    await wrapper.findAll('[data-test="select"]')[0]?.trigger('click')
+    await wrapper.get('button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateProbeSettings).toHaveBeenLastCalledWith(expect.objectContaining({
       probe_models: expect.objectContaining({ openai: 'custom-model' })
     }))
-    await wrapper.get('[aria-label="admin.upstreamManagement.confidenceProbe.enabled"]').trigger('click')
-    expect(wrapper.find('[data-test="fixed-openai-probe-model"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-test="select"]')).toHaveLength(3)
-    expect(wrapper.text()).toContain('custom-model')
+  })
+
+  it('leaves the confidence timeout untouched when saving general upstream settings', async () => {
+    const settings = await getSettings()
+    getSettings.mockResolvedValueOnce({ ...settings, confidence_probe_timeout_seconds: 90 })
+    const wrapper = mountDialog()
+    await flushPromises()
+    expect(wrapper.find('[data-test="confidence-probe-timeout-seconds"]').exists()).toBe(false)
+    await wrapper.get('button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledOnce()
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('confidence_probe_timeout_seconds')
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('confidence_probe')
   })
 
   it('retains the explicitly selected confidence model when reopening settings', async () => {

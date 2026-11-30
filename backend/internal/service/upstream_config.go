@@ -117,6 +117,7 @@ type UpstreamManagementSettings struct {
 	ProbeIntervalSeconds          int                             `json:"probe_interval_seconds"`
 	ProbeGuard                    UpstreamProbeGuardSettings      `json:"probe_guard"`
 	ModelAliasRules               map[string]string               `json:"model_alias_rules"`
+	ConfidenceProbeTimeoutSeconds int                             `json:"confidence_probe_timeout_seconds"`
 	ConfidenceProbe               UpstreamConfidenceProbeSettings `json:"confidence_probe"`
 	PoolModeRetryStatusCodes      []int                           `json:"pool_mode_retry_status_codes"`
 }
@@ -568,7 +569,15 @@ func (s *UpstreamConfigService) GetProbeModels(ctx context.Context) (UpstreamPro
 	if s == nil || s.settingService == nil {
 		return DefaultUpstreamProbeModels(), nil
 	}
-	return s.settingService.GetUpstreamProbeModels(ctx)
+	models, err := s.settingService.GetUpstreamProbeModels(ctx)
+	if err != nil {
+		return models, err
+	}
+	confidence, _, err := s.settingService.GetUpstreamConfidenceProbeSettingsState(ctx)
+	if err != nil {
+		return models, err
+	}
+	return EffectiveUpstreamConfidenceProbeModels(models, confidence), nil
 }
 
 func (s *UpstreamConfigService) GetProbePlatformCatalog() []UpstreamProbePlatform {
@@ -578,7 +587,7 @@ func (s *UpstreamConfigService) GetProbePlatformCatalog() []UpstreamProbePlatfor
 func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (UpstreamManagementSettings, error) {
 	if s == nil || s.settingService == nil {
 		cacheGuard := DefaultUpstreamCacheGuardSettings()
-		return UpstreamManagementSettings{SchedulingProtectionPlatforms: DefaultSchedulingProtectionPlatforms(), SchedulingPriority: SchedulingPriorityCacheFirst, CacheGuard: &cacheGuard, TTFTGuard: *DefaultOpenAITTFTGuardSettings(), ProbeModels: DefaultUpstreamProbeModels(), ProbeIntervalSeconds: DefaultUpstreamProbeIntervalSeconds, ProbeGuard: DefaultUpstreamProbeGuardSettings(), ModelAliasRules: map[string]string{}, ConfidenceProbe: DefaultUpstreamConfidenceProbeSettings(), PoolModeRetryStatusCodes: cloneUpstreamPoolModeRetryStatusCodes(defaultUpstreamPoolModeRetryStatusCodes)}, nil
+		return UpstreamManagementSettings{SchedulingProtectionPlatforms: DefaultSchedulingProtectionPlatforms(), SchedulingPriority: SchedulingPriorityCacheFirst, CacheGuard: &cacheGuard, TTFTGuard: *DefaultOpenAITTFTGuardSettings(), ProbeModels: DefaultUpstreamProbeModels(), ProbeIntervalSeconds: DefaultUpstreamProbeIntervalSeconds, ProbeGuard: DefaultUpstreamProbeGuardSettings(), ModelAliasRules: map[string]string{}, ConfidenceProbeTimeoutSeconds: DefaultUpstreamConfidenceProbeTimeoutSeconds, ConfidenceProbe: DefaultUpstreamConfidenceProbeSettings(), PoolModeRetryStatusCodes: cloneUpstreamPoolModeRetryStatusCodes(defaultUpstreamPoolModeRetryStatusCodes)}, nil
 	}
 	ttft, err := s.settingService.GetOpenAITTFTGuardSettings(ctx)
 	if err != nil {
@@ -606,6 +615,10 @@ func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (Upst
 		return UpstreamManagementSettings{}, confidenceErr
 	}
 	models = EffectiveUpstreamConfidenceProbeModels(models, confidence)
+	confidenceTimeout, err := s.settingService.GetUpstreamConfidenceProbeTimeoutSeconds(ctx)
+	if err != nil {
+		return UpstreamManagementSettings{}, err
+	}
 	retryCodes, retryErr := s.getManagementRetryStatusCodes(ctx)
 	if retryErr != nil {
 		return UpstreamManagementSettings{}, retryErr
@@ -623,7 +636,7 @@ func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (Upst
 	if err != nil {
 		return UpstreamManagementSettings{}, err
 	}
-	return UpstreamManagementSettings{SchedulingProtectionPlatforms: platforms, SchedulingPriority: priority, CacheGuard: &cacheGuard, TTFTGuard: *ttft, ProbeModels: models, ProbeIntervalSeconds: interval, ProbeGuard: guard, ModelAliasRules: aliases, ConfidenceProbe: confidence, PoolModeRetryStatusCodes: retryCodes}, nil
+	return UpstreamManagementSettings{SchedulingProtectionPlatforms: platforms, SchedulingPriority: priority, CacheGuard: &cacheGuard, TTFTGuard: *ttft, ProbeModels: models, ProbeIntervalSeconds: interval, ProbeGuard: guard, ModelAliasRules: aliases, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidence, PoolModeRetryStatusCodes: retryCodes}, nil
 }
 
 func (s *UpstreamConfigService) getManagementRetryStatusCodes(ctx context.Context) ([]int, error) {
@@ -706,10 +719,7 @@ func (s *UpstreamConfigService) SetManagementSettings(ctx context.Context, setti
 	if err != nil {
 		return err
 	}
-	if err := s.settingService.SetOpenAITTFTGuardProbeModelsIntervalAndGuardWithAliases(ctx, &settings.TTFTGuard, settings.ProbeModels, settings.ProbeIntervalSeconds, settings.ProbeGuard, aliases); err != nil {
-		return err
-	}
-	if err := s.settingService.SetUpstreamConfidenceProbeSettings(ctx, settings.ConfidenceProbe); err != nil {
+	if err := s.settingService.setUpstreamManagementProbeSettings(ctx, settings, aliases); err != nil {
 		return err
 	}
 	if settings.CacheGuard != nil {
@@ -1696,205 +1706,65 @@ func (s *UpstreamConfigService) probeKeyUnlocked(ctx context.Context, keyID int6
 	account := accounts[0]
 	models := DefaultUpstreamProbeModels()
 	probeGuard := DefaultUpstreamProbeGuardSettings()
-	confidenceIndependent := false
 	probeModelsAvailable := true
+	legacyConfidenceEnabled := false
 	if s.settingService != nil {
-		if configured, loadErr := s.settingService.GetUpstreamProbeModels(ctx); loadErr == nil {
+		if configured, err := s.settingService.GetUpstreamProbeModels(ctx); err == nil {
 			models = configured
 		} else {
 			probeModelsAvailable = false
 		}
-		if configured, loadErr := s.settingService.GetUpstreamProbeGuardSettings(ctx); loadErr == nil {
+		if configured, err := s.settingService.GetUpstreamProbeGuardSettings(ctx); err == nil {
 			probeGuard = configured
 		}
-		if confidence, configured, loadErr := s.settingService.GetUpstreamConfidenceProbeSettingsState(ctx); loadErr == nil && configured {
-			confidenceIndependent = confidence.Enabled && probeModelsAvailable
+		if confidence, configured, err := s.settingService.GetUpstreamConfidenceProbeSettingsState(ctx); err == nil {
+			legacyConfidenceEnabled = configured && confidence.Enabled
 			models = EffectiveUpstreamConfidenceProbeModels(models, confidence)
+		} else {
+			probeModelsAvailable = false
 		}
 	}
 	model := models.ModelFor(account.Platform)
 	if model == "" || !UpstreamProbePlatformSupported(account.Platform) {
 		return UpstreamHealthSnapshot{}, infraerrors.BadRequest("UPSTREAM_KEY_PROBE_PLATFORM_UNSUPPORTED", "upstream key platform does not support active probing")
 	}
-	// Scheduler feedback is reserved for the independent confidence mode: an
-	// explicitly stored, enabled confidence configuration. Missing, disabled,
-	// or invalid settings must not feed probe samples into the scheduler.
-	distributionEnabled := confidenceIndependent && account.Type == AccountTypeAPIKey && DistributionProbeSupportsModel(account.Platform, account.GetMappedModel(model), distributionAccountProtocol(&account))
-	fingerprintEnabled := confidenceIndependent && account.Type == AccountTypeAPIKey
-	var fingerprintIdentity ConfidenceFingerprintIdentity
-	var fingerprintAttempt *ConfidenceFingerprintAttempt
-	fingerprintClaimUnavailable := false
-	if fingerprintEnabled {
-		var ok bool
-		fingerprintIdentity, ok = ConfidenceFingerprintIdentityForAccount(&account, model)
-		if !ok {
-			fingerprintEnabled = false
-			fingerprintClaimUnavailable = true
-		}
-	}
-	var result UpstreamHealthProbeResult
-	var probeErr error
-	runProbe := func(probeCtx context.Context) {
-		probeModel := model
-		probeContext := probeCtx
-		distributionClaimAttached := false
-		if fingerprintEnabled {
-			fingerprintCollector, available := s.repo.(ConfidenceFingerprintRepository)
-			if available {
-				attempt, claimErr := fingerprintCollector.ClaimConfidenceFingerprint(probeCtx, keyID, fingerprintIdentity, time.Now().UTC())
-				if claimErr != nil {
-					slog.Warn("failed to claim upstream confidence fingerprint; continuing health probe", "upstream_key_id", keyID, "error", claimErr)
-					fingerprintEnabled = false
-					fingerprintClaimUnavailable = true
-				} else if attempt != nil {
-					fingerprintAttempt = attempt
-					probeContext = context.WithValue(probeContext, confidenceFingerprintAttemptContextKey{}, attempt)
-				} else {
-					fingerprintEnabled = false
-					fingerprintClaimUnavailable = true
-				}
-			} else {
-				slog.Warn("upstream confidence fingerprint collector unavailable; continuing health probe", "upstream_key_id", keyID)
-				fingerprintEnabled = false
-				fingerprintClaimUnavailable = true
-			}
-		}
-		if fingerprintClaimUnavailable {
-			probeContext = context.WithValue(probeContext, confidenceFingerprintUnavailableContextKey{}, true)
-		}
-		if distributionEnabled && (fingerprintAttempt == nil || !fingerprintEnabled || fingerprintAttempt.Method == "distribution") {
-			collector, available := s.repo.(UpstreamConfidenceDistributionRepository)
-			if available {
-				distributionClaimAttached = true
-				probeContext = context.WithValue(probeContext, distributionProbeModelContextKey{}, model)
-				probeContext = context.WithValue(probeContext, distributionProbeContextKey{}, distributionProbeClaim(func(claimCtx context.Context, identity ConfidenceDistributionIdentity) (*DistributionAttempt, error) {
-					return collector.ClaimConfidenceDistribution(claimCtx, keyID, identity, time.Now().UTC())
-				}))
-			} else {
-				probeContext = context.WithValue(probeContext, confidenceFingerprintUnavailableContextKey{}, true)
-			}
-		}
-		result, probeErr = s.accountProber.RunUpstreamHealthProbe(probeContext, &account, probeModel)
-		if distributionClaimAttached && result.distributionAttempt == nil && probeCtx.Err() == nil {
-			// The distribution request claims its own lease before dispatch. If it
-			// cannot be claimed, use this same health cycle for the ordinary probe.
-			fallbackContext := context.WithValue(probeCtx, confidenceFingerprintUnavailableContextKey{}, true)
-			result, probeErr = s.accountProber.RunUpstreamHealthProbe(fallbackContext, &account, probeModel)
-		}
-	}
+
 	if background {
 		var current UpstreamHealthSnapshot
 		var skip bool
-		err := s.withHealthKeyLock(keyID, func() error {
+		if err := s.withHealthKeyLock(keyID, func() error {
 			current = GlobalUpstreamHealthRegistry().Snapshot(keyID)
+			if key.ObservationEnabledKnown {
+				applyPersistedObservationPreference(&current, *key)
+			}
 			cutoff := time.Now().UTC().Add(-s.effectiveHealthProbeInterval(ctx))
-			if current.LastProbeAt != nil && current.LastProbeAt.After(cutoff) {
-				skip = true
-			}
-			if !confidenceIndependent && current.LastEvidenceAt != nil && current.LastEvidenceAt.After(cutoff) {
-				skip = true
-			}
-			if skip {
-				return nil
-			}
-			probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			runProbe(probeCtx)
+			skip = !upstreamKeyIsActive(key) || !current.ObservationEnabled || current.Status == UpstreamHealthDisabled ||
+				(current.LastProbeAt != nil && current.LastProbeAt.After(cutoff)) || hasRecentSuccessfulUpstreamTraffic(current, cutoff)
 			return nil
-		})
-		if err != nil {
+		}); err != nil {
 			return UpstreamHealthSnapshot{}, err
 		}
 		if skip {
-			if fingerprintAttempt != nil {
-				if collector, ok := s.repo.(ConfidenceFingerprintRepository); ok {
-					evidence := ConfidenceFingerprintEvidence{ProtocolStatus: "unknown", ProtocolReason: "probe_not_due"}
-					persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-					if finishErr := collector.FinishConfidenceFingerprint(persistCtx, keyID, fingerprintAttempt, fingerprintIdentity, evidence, time.Now().UTC()); finishErr != nil {
-						slog.Warn("failed to finish skipped upstream confidence fingerprint", "upstream_key_id", keyID, "error", finishErr)
-					}
-					cancel()
-				}
-			}
 			return current, nil
 		}
-	} else {
-		probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		runProbe(probeCtx)
 	}
-	probeRequestSucceeded := probeErr == nil
-	if errors.Is(probeErr, errDistributionProbeBusy) {
-		if fingerprintAttempt != nil {
-			if collector, ok := s.repo.(ConfidenceFingerprintRepository); ok {
-				evidence := ConfidenceFingerprintEvidence{ProtocolStatus: "unknown", ProtocolReason: "probe_not_dispatched"}
-				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				if finishErr := collector.FinishConfidenceFingerprint(persistCtx, keyID, fingerprintAttempt, fingerprintIdentity, evidence, time.Now().UTC()); finishErr != nil {
-					slog.Warn("failed to finish skipped upstream confidence fingerprint", "upstream_key_id", keyID, "error", finishErr)
-				}
-				cancel()
-			}
-		}
-		return GlobalUpstreamHealthRegistry().Snapshot(keyID), nil
-	}
-	if result.distributionAttempt != nil {
-		// Persist even if the caller cancelled after the upstream request. The
-		// lease bounds crash recovery; completing a sample never sends a retry.
-		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		collector := s.repo.(UpstreamConfidenceDistributionRepository)
-		distribution, _, persistErr := collector.FinishConfidenceDistribution(persistCtx, keyID, result.distributionAttempt, result.distributionSample, time.Now().UTC())
-		if persistErr != nil {
-			return UpstreamHealthSnapshot{}, persistErr
-		}
-		result.ConfidenceStatus = distribution.Status
-	}
-	if fingerprintAttempt != nil {
-		if fingerprintCollector, ok := s.repo.(ConfidenceFingerprintRepository); ok {
-			fingerprintResult, fingerprintProtocol := effectiveFingerprintProbeResult(result)
-			identity := fingerprintIdentity
-			if !(account.IsCNProvider() && account.IsAdaptiveAPIProtocol()) && fingerprintProtocol != "" && fingerprintProtocol != upstreamHealthProbeProtocolAdaptive && fingerprintResult.Model != "" {
-				if resolved, ok := ConfidenceFingerprintIdentityForEffectiveModel(&account, fingerprintResult.Model, fingerprintProtocol); ok {
-					identity = bindConfidenceFingerprintTarget(resolved, model)
-				}
-			}
-			fingerprintEvidence := confidenceFingerprintEvidenceFromProbe(fingerprintResult, fingerprintProtocol)
-			addReferenceFingerprintPayload(&fingerprintEvidence, fingerprintAttempt, fingerprintResult.probeResponseText)
-			persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			if err := fingerprintCollector.FinishConfidenceFingerprint(persistCtx, keyID, fingerprintAttempt, identity, fingerprintEvidence, time.Now().UTC()); err != nil {
-				slog.Warn("failed to persist upstream confidence fingerprint", "upstream_key_id", keyID, "error", err)
-			}
-			cancel()
-		}
-	} else if fingerprintEnabled {
-		if fingerprintCollector, ok := s.repo.(ConfidenceFingerprintRepository); ok {
-			fingerprintResult, fingerprintProtocol := effectiveFingerprintProbeResult(result)
-			if !(account.IsCNProvider() && account.IsAdaptiveAPIProtocol()) && fingerprintProtocol != "" && fingerprintProtocol != upstreamHealthProbeProtocolAdaptive && fingerprintResult.Model != "" {
-				if identity, ok := ConfidenceFingerprintIdentityForEffectiveModel(&account, fingerprintResult.Model, fingerprintProtocol); ok {
-					identity = bindConfidenceFingerprintTarget(identity, model)
-					fingerprintEvidence := confidenceFingerprintEvidenceFromProbe(fingerprintResult, fingerprintProtocol)
-					persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-					if err := fingerprintCollector.RecordConfidenceFingerprintSample(persistCtx, keyID, identity, "protocol", fingerprintEvidence, time.Now().UTC()); err != nil {
-						slog.Warn("failed to persist upstream confidence fingerprint", "upstream_key_id", keyID, "error", err)
-					}
-					cancel()
-				}
-			}
-		}
+
+	probeCtx, cancel := context.WithTimeout(withUpstreamHealthChallenge(ctx), 30*time.Second)
+	result, probeErr := s.accountProber.RunUpstreamHealthProbe(probeCtx, &account, model)
+	cancel()
+	if err := ctx.Err(); err != nil {
+		return UpstreamHealthSnapshot{}, err
 	}
 	s.persistCNProtocolCapabilities(ctx, &account, result)
-	if confidenceIndependent && !distributionEnabled && s.openAIScheduleReporter != nil {
+	// Preserve the prior scheduler feedback scope when sending short health probes.
+	distribution := account.Type == AccountTypeAPIKey && DistributionProbeSupportsModel(account.Platform, account.GetMappedModel(model), distributionAccountProtocol(&account))
+	if probeModelsAvailable && legacyConfidenceEnabled && !distribution && s.openAIScheduleReporter != nil {
 		var firstTokenMs *int
 		if result.TTFTMs != nil && *result.TTFTMs > 0 {
 			value := int(*result.TTFTMs)
 			firstTokenMs = &value
 		}
-		s.reportOpenAIScheduleResult(&account, result.Model, probeRequestSucceeded, firstTokenMs)
-	}
-	if !distributionEnabled && probeErr == nil && account.Platform == PlatformOpenAI && result.ConfidenceScore != nil && result.ConfidenceStatus != "current_success" {
-		probeErr = infraerrors.New(http.StatusBadGateway, "UPSTREAM_KEY_PROBE_QUALITY_DEGRADED", "upstream Juice confidence classification is not current_success")
-		result.Result = "quality_degraded"
-		result.Reason = "probe_quality_degraded"
+		s.reportOpenAIScheduleResult(&account, result.Model, probeErr == nil, firstTokenMs)
 	}
 	now := time.Now().UTC()
 	var item UpstreamHealthSnapshot
@@ -1947,11 +1817,6 @@ func (s *UpstreamConfigService) probeKeyUnlocked(ctx context.Context, keyID int6
 			}
 		}
 		return item, infraerrors.New(http.StatusBadGateway, "UPSTREAM_KEY_PROBE_FAILED", "upstream key probe failed").WithMetadata(metadata)
-	}
-	if confidenceIndependent && (distributionEnabled || fingerprintEnabled) {
-		if confidence, err := s.GetUpstreamHealthConfidence(ctx, keyID); err == nil {
-			item = MergeUpstreamHealthConfidence(item, confidence)
-		}
 	}
 	return item, nil
 }

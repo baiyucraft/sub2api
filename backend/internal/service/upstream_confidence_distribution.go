@@ -35,13 +35,14 @@ const (
 // DistributionSample keeps the actual request sequence distinct from the
 // successful sampling position. Only valid samples enter the effective window.
 type DistributionSample struct {
-	Sequence      int64     `json:"sequence"`
-	ValidSequence int64     `json:"valid_sequence,omitempty"`
-	ProbeID       string    `json:"probe_id"`
-	Answer        string    `json:"answer,omitempty"`
-	Valid         bool      `json:"valid"`
-	Reason        string    `json:"reason,omitempty"`
-	ObservedAt    time.Time `json:"observed_at"`
+	Observation   *ConfidenceProbeObservation `json:"observation,omitempty"`
+	Sequence      int64                       `json:"sequence"`
+	ValidSequence int64                       `json:"valid_sequence,omitempty"`
+	ProbeID       string                      `json:"probe_id"`
+	Answer        string                      `json:"answer,omitempty"`
+	Valid         bool                        `json:"valid"`
+	Reason        string                      `json:"reason,omitempty"`
+	ObservedAt    time.Time                   `json:"observed_at"`
 }
 
 type UpstreamConfidenceDistributionCell struct {

@@ -42,6 +42,44 @@ func newConfidenceFingerprintSQLite(t *testing.T) (*upstreamConfigRepository, *s
 	return &upstreamConfigRepository{client: client}, db
 }
 
+func TestConfidenceProbeScheduleSurvivesCompletionAndIdentityChange(t *testing.T) {
+	repo, _ := newConfidenceFingerprintSQLite(t)
+	ctx := context.Background()
+	now := time.Date(2026, 11, 30, 2, 0, 0, 0, time.UTC)
+	identity := service.NewConfidenceFingerprintIdentity("grok", "grok-4.7", "grok_responses", "https://api.example.test/v1")
+	changed := service.NewConfidenceFingerprintIdentity("grok", "grok-4.7", "grok_responses", "https://other.example.test/v1")
+	const interval = 5 * time.Minute
+
+	attempt, err := repo.ClaimDueConfidenceFingerprint(ctx, 1, identity, now, interval)
+	require.NoError(t, err)
+	require.NotNil(t, attempt)
+	require.NoError(t, repo.FinishConfidenceFingerprint(ctx, 1, attempt, identity, service.ConfidenceFingerprintEvidence{
+		ProtocolStatus: "unknown", Observation: &service.ConfidenceProbeObservation{Result: "timeout", Phase: "after_first_token"},
+	}, now.Add(time.Minute)))
+
+	restarted := &upstreamConfigRepository{client: repo.client}
+	schedule, err := restarted.LoadConfidenceProbeSchedule(ctx, []int64{1, 2})
+	require.NoError(t, err)
+	require.True(t, now.Equal(schedule[1].LastAttempt))
+	require.True(t, schedule[1].LeaseExpires.IsZero())
+	require.True(t, schedule[2].LastAttempt.IsZero())
+	blocked, err := restarted.ClaimDueConfidenceFingerprint(ctx, 1, changed, now.Add(interval-time.Second), interval)
+	require.NoError(t, err)
+	require.Nil(t, blocked, "identity changes must respect the per-Key interval")
+
+	next, err := restarted.ClaimDueConfidenceFingerprint(ctx, 1, changed, now.Add(interval), interval)
+	require.NoError(t, err)
+	require.NotNil(t, next)
+	require.NotEqual(t, attempt.SeriesID, next.SeriesID)
+	schedule, err = restarted.LoadConfidenceProbeSchedule(ctx, []int64{1})
+	require.NoError(t, err)
+	require.True(t, now.Add(interval).Equal(schedule[1].LastAttempt))
+	require.True(t, now.Add(interval+2*time.Minute).Equal(schedule[1].LeaseExpires))
+	read, err := restarted.LoadConfidenceFingerprints(ctx, map[int64]service.ConfidenceFingerprintIdentity{1: changed})
+	require.NoError(t, err)
+	require.Empty(t, read[1].State.Samples, "the old timeout remains in the old identity")
+}
+
 func TestConfidenceFingerprintRepositoryRestartLeaseAndIdentity(t *testing.T) {
 	repo, _ := newConfidenceFingerprintSQLite(t)
 	ctx := context.Background()

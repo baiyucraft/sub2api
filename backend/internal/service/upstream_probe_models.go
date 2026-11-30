@@ -208,7 +208,9 @@ func (s *SettingService) SetUpstreamProbeModels(ctx context.Context, models Upst
 	if err != nil {
 		return err
 	}
-	confidence.ModelSelectionVersion = 1
+	if !confidence.Enabled || models.OpenAI != UpstreamConfidenceDistributionClaimedModel {
+		confidence.ModelSelectionVersion = 1
+	}
 	confidenceRaw, err := json.Marshal(confidence)
 	if err != nil {
 		return err

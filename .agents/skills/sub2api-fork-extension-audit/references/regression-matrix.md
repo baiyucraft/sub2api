@@ -370,7 +370,7 @@ profile 279 为 parent 278、版本 `0.2.21-baiyu`，不新增 SQL migration。�
 
 定向回归覆盖：精确挑战文本、不注入健康填充/Claude Code system/固定温度、2,048/4,096 输出预算、SSE/JSON 空白一致性、空回答和失败不采样、截断/拒绝/内容过滤不生成参考特征；重启与幂等完成后每十次仍为九次分布一次参考。只有最新完整三挑战区块可排名，失效或新块开始时不复用旧排名。已有参考排名的整体状态为 `reference_only`，不再误报无基线；旧分布融合语义和健康调度边界不变。数字评分使用固定源 Python 实现的三输出 fixture 对照，不把候选概率作为身份概率。
 
-验证平台/模型精确匹配、无近似别名回退、三条挑战组成一个评分窗口、错误/协议不兼容样本不污染窗口、原始回答不落库。管理输出只能展示参考候选和相对分数，不得表达身份概率或可靠 match/mismatch。明确检查 `gpt-6-sol` 命中不意味着 `gpt-6.1-sol` 命中。基线存在时确认每次仍只用现有健康探针请求，OpenAI 维持每十次最多一次对应行为挑战、其余九次分布挑战；没有适用条目时继续按旧规则采集，不增加请求。必要的回归包括 `chanshui_behavioral_test.go`、`modeltrace_numeric/scorer_test.go`、`upstream_confidence_fingerprint_test.go`、探针调用路径和 `test_profile279_release_contract.py`。稳定行为见 `.wiki/03-模块指南/17-跨平台上游可信度探针.md`。
+验证平台/模型精确匹配、无近似别名回退、三条挑战组成一个评分窗口、错误/协议不兼容样本不污染窗口、原始回答不落库。管理输出只能展示参考候选和相对分数，不得表达身份概率或可靠 match/mismatch。明确检查 `gpt-6-sol` 命中不意味着 `gpt-6.1-sol` 命中。对 profile 279 原实现的历史回归须确认行为挑战仍与健康探针共用请求。当前独立采样合同见下方。必要的回归包括 `chanshui_behavioral_test.go`、`modeltrace_numeric/scorer_test.go`、`upstream_confidence_fingerprint_test.go`、探针调用路径和 `test_profile279_release_contract.py`。稳定行为见 `.wiki/03-模块指南/17-跨平台上游可信度探针.md`。
 
 
 ### 统一跨平台可信度推断 profile 280
@@ -382,6 +382,12 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 统一摘要覆盖collecting/insufficient/match/suspected，单一方法、意见一致和有效冲突；总有效权重至少3，合格分布可单独结论，无分布时必须数字/行为各自两轮后同候选，单参考方法不足，reference共识的inference=true；冲突返回insufficient，target/effective不同以target_model_mismatch拒绝身份推断；只有分布允许other。无精确平台/模型/协议条目不得借用相似模型。页面只显示一套摘要和方法证据，旧对外字段缺失是明确协调接口变更；协议证据、健康和调度保持独立。
 
 来源登记须区分Chanshui数据入口与实际行为画像来源：data_ref/probe_v3e_snapshot.json记录@bazaarlink/probe-engine/openruterati的2026-08-07 benign-ladder生产聚合画像，34条无原始分组；ModelTrace另有18模型648数字样本。没有跨方法独立联合验证，3/2/1为工程默认。运行时固定资产，不联网更新。最低定向回归包括统一summary、两轮状态、原fingerprint/distribution、管理响应/前端健康格及test_profile280_release_contract.py；发布前再按正式Gate范围执行完整验证。
+
+### 独立可信度采样
+
+健康探针发送短验答并保持 30 秒预算。定时任务在入队和发出前检查近期业务成功，手动接口前端保留 40 秒等待。可信度按账号类型、有效模型和协议匹配精确基线，缺基线只执行健康探针。验证独立后台任务每 30 秒最多两个 Key、忙时跳过、到期顺序、跨实例租约竞争和取消。分布/行为/数字轮换继续使用已有序号，单次采样最多一个上游请求，可信度错误只写采样证据。
+
+验证保存 `confidence_probe_timeout_seconds` 的默认 60、整数 30–90、非法值原子拒绝、旧客户端省略保留、热更新及原 Sol 不随其他设置变化。覆盖超过旧 30 秒仍成功、超过配置预算超时、响应头前/首字前/首字后失败，以及健康状态和调度反馈隔离。账号摘要区分无适用基线、超时配置无效或读取失败、缺少凭据和无效地址，页面按账号结果展示实际方法。PostgreSQL 验证领取、到期与租约恢复。
 
 ### 可信度数字 bank 来源更新
 

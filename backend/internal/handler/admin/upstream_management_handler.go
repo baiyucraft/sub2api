@@ -21,11 +21,12 @@ type upstreamManagementSettingsRequest struct {
 	SchedulingProtectionPlatforms *[]string                                `json:"scheduling_protection_platforms"`
 	SchedulingPriority            *string                                  `json:"scheduling_priority"`
 	CacheGuard                    json.RawMessage                          `json:"cache_guard"`
-	TTFTGuard                     service.OpenAITTFTGuardSettings          `json:"ttft_guard"`
-	ProbeModels                   service.UpstreamProbeModels              `json:"probe_models"`
-	ProbeIntervalSeconds          int                                      `json:"probe_interval_seconds"`
+	TTFTGuard                     *service.OpenAITTFTGuardSettings         `json:"ttft_guard"`
+	ProbeModels                   *service.UpstreamProbeModels             `json:"probe_models"`
+	ProbeIntervalSeconds          *int                                     `json:"probe_interval_seconds"`
 	ProbeGuard                    *service.UpstreamProbeGuardSettings      `json:"probe_guard"`
 	ModelAliasRules               map[string]string                        `json:"model_alias_rules"`
+	ConfidenceProbeTimeoutSeconds *int                                     `json:"confidence_probe_timeout_seconds"`
 	ConfidenceProbe               *service.UpstreamConfidenceProbeSettings `json:"confidence_probe"`
 	PoolModeRetryStatusCodes      *[]int                                   `json:"pool_mode_retry_status_codes"`
 }
@@ -139,6 +140,14 @@ func (h *UpstreamConfigHandler) PutUpstreamManagementSettings(c *gin.Context) {
 		response.BadRequest(c, "invalid upstream management settings: "+err.Error())
 		return
 	}
+	var confidenceTimeout int
+	if req.ConfidenceProbeTimeoutSeconds != nil {
+		confidenceTimeout = *req.ConfidenceProbeTimeoutSeconds
+		if err := service.ValidateUpstreamConfidenceProbeTimeoutSeconds(confidenceTimeout); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
 	cacheGuard, cacheErr := decodeUpstreamCacheGuardSettings(req.CacheGuard)
 	if cacheErr != nil {
 		response.BadRequest(c, cacheErr.Error())
@@ -157,15 +166,35 @@ func (h *UpstreamConfigHandler) PutUpstreamManagementSettings(c *gin.Context) {
 	if modelAliasRules == nil {
 		modelAliasRules = currentSettings.ModelAliasRules
 	}
+	probeModels := currentSettings.ProbeModels
+	if req.ProbeModels != nil {
+		probeModels = *req.ProbeModels
+	}
+	ttftGuard := currentSettings.TTFTGuard
+	if req.TTFTGuard != nil {
+		ttftGuard = *req.TTFTGuard
+	}
+	probeInterval := currentSettings.ProbeIntervalSeconds
+	if req.ProbeIntervalSeconds != nil {
+		probeInterval = *req.ProbeIntervalSeconds
+	}
 	confidenceProbe := currentSettings.ConfidenceProbe
 	if req.ConfidenceProbe != nil {
 		confidenceProbe = *req.ConfidenceProbe
+	}
+	// The form includes the current model when saving other probe settings.
+	confidenceProbe.ModelSelectionVersion = currentSettings.ConfidenceProbe.ModelSelectionVersion
+	if strings.TrimSpace(probeModels.OpenAI) != strings.TrimSpace(currentSettings.ProbeModels.OpenAI) {
+		confidenceProbe.ModelSelectionVersion = 1
+	} else if currentSettings.ConfidenceProbe.ModelSelectionVersion == 0 && currentSettings.ConfidenceProbe.Enabled {
+		// Preserve the rollback setting that kept this legacy selection pinned.
+		confidenceProbe.Enabled = true
 	}
 	priority := currentSettings.SchedulingPriority
 	if req.SchedulingPriority != nil {
 		priority = *req.SchedulingPriority
 	}
-	settings := service.UpstreamManagementSettings{SchedulingPriority: priority, CacheGuard: cacheGuard, TTFTGuard: req.TTFTGuard, ProbeModels: req.ProbeModels, ProbeIntervalSeconds: req.ProbeIntervalSeconds, ProbeGuard: probeGuard, ModelAliasRules: modelAliasRules, ConfidenceProbe: confidenceProbe}
+	settings := service.UpstreamManagementSettings{SchedulingPriority: priority, CacheGuard: cacheGuard, TTFTGuard: ttftGuard, ProbeModels: probeModels, ProbeIntervalSeconds: probeInterval, ProbeGuard: probeGuard, ModelAliasRules: modelAliasRules, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidenceProbe}
 	if req.SchedulingProtectionPlatforms != nil {
 		settings.SchedulingProtectionPlatforms = append([]string{}, (*req.SchedulingProtectionPlatforms)...)
 	}

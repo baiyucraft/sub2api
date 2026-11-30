@@ -100,7 +100,11 @@ func BuildConfidenceSummary(distribution *UpstreamConfidenceDistribution, attrib
 				summary.Methods[name] = method
 			}
 		}
-		if attribution.Reason == "fingerprint_read_unavailable" || attribution.Reason == "fingerprint_storage_unavailable" {
+		switch attribution.Reason {
+		case "no_applicable_baseline", "request_configuration_unavailable", "probe_credentials_missing", "probe_base_url_invalid":
+			summary.Reason = attribution.Reason
+			return summary
+		case "fingerprint_read_unavailable", "fingerprint_storage_unavailable":
 			summary.Reason = "confidence_read_unavailable"
 		}
 	}
@@ -129,6 +133,9 @@ func BuildConfidenceSummary(distribution *UpstreamConfidenceDistribution, attrib
 			}
 		} else if len(distribution.Reasons) > 0 {
 			method.Reason = distribution.Reasons[0]
+			if distribution.Status == "unavailable" && summary.Reason == "no_matching_baseline" {
+				summary.Reason = method.Reason
+			}
 		}
 		summary.Methods["distribution"] = method
 	}

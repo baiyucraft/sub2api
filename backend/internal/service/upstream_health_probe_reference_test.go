@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service/modeltrace_numeric"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -235,5 +237,91 @@ func TestUpstreamHealthReferenceProbeTerminalTextAfterWhitespace(t *testing.T) {
 		text, err := parseOpenAIUpstreamHealthStream(strings.NewReader(body), time.Now(), &result)
 		require.NoError(t, err)
 		require.Equal(t, want, text)
+	}
+}
+
+type confidenceProbeStreamFixture struct {
+	upstreamHealthProbeHTTPStub
+	client *http.Client
+}
+
+func (s *confidenceProbeStreamFixture) DoWithTLS(req *http.Request, _ string, _ int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return s.client.Do(req)
+}
+
+func TestUpstreamHealthShortResponsesIgnoresLegacyJuiceSwitch(t *testing.T) {
+	transport := &upstreamHealthProbeHTTPStub{}
+	account := distributionIdentityTestAccount()
+	svc := distributionIdentityTestService()
+	svc.httpUpstream = transport
+	svc.settingService = NewSettingService(&upstreamManagementSettingRepoStub{values: map[string]string{
+		SettingKeyUpstreamConfidenceProbe: `{"enabled":true}`,
+	}}, nil)
+	result, err := svc.RunUpstreamHealthProbe(withUpstreamHealthChallenge(context.Background()), account, UpstreamConfidenceDistributionClaimedModel)
+	require.NoError(t, err)
+	require.Equal(t, "success", result.Result)
+	require.Nil(t, result.ConfidenceScore)
+	require.Len(t, transport.requests, 1)
+	require.Contains(t, gjson.GetBytes(transport.body, "input").String(), "Reply with only the decimal number")
+	require.False(t, gjson.GetBytes(transport.body, "reasoning").Exists())
+}
+
+func TestUpstreamConfidenceProbeStreamUsesWholeRequestDeadline(t *testing.T) {
+	// A millisecond-scale reproduction of a response that needs 35 seconds,
+	// plus three variants that miss a 60-second deadline in different phases.
+	for _, tt := range []struct {
+		name        string
+		headers     bool
+		text        bool
+		finishAfter time.Duration
+		phase       string
+	}{
+		{"completed", true, true, 350 * time.Millisecond, "complete"},
+		{"waiting for headers", false, false, 0, "response_headers"},
+		{"waiting for text", true, false, 0, "before_first_token"},
+		{"waiting for terminal", true, true, 0, "after_first_token"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.headers {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				if tt.text {
+					_, _ = fmt.Fprint(w, "data: {\x22type\x22:\x22response.output_text.delta\x22,\x22delta\x22:\x221 2 3\x22}\n\n")
+					w.(http.Flusher).Flush()
+				}
+				if tt.finishAfter == 0 {
+					<-r.Context().Done()
+					return
+				}
+				timer := time.NewTimer(tt.finishAfter)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					_, _ = fmt.Fprint(w, "data: {\x22type\x22:\x22response.completed\x22,\x22response\x22:{\x22status\x22:\x22completed\x22}}\n\n")
+				case <-r.Context().Done():
+				}
+			}))
+			defer server.Close()
+			svc := &AccountTestService{httpUpstream: &confidenceProbeStreamFixture{client: server.Client()}}
+			ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, http.NoBody)
+			require.NoError(t, err)
+			initial := UpstreamHealthProbeResult{Protocol: upstreamHealthProbeProtocolGrok, fingerprintMethod: "modeltrace_numeric"}
+			result, err := svc.executeUpstreamHealthProbeWithValidator(req, &Account{ID: 1}, initial, nil, parseOpenAIUpstreamHealthStream)
+			if tt.phase == "complete" {
+				require.NoError(t, err)
+				require.Equal(t, "1 2 3", result.probeResponseText)
+				require.Greater(t, *result.DurationMs, int64(300))
+			} else {
+				require.Error(t, err)
+				require.Equal(t, "timeout", result.Result)
+				require.Empty(t, result.probeResponseText)
+			}
+			require.Equal(t, tt.phase, confidenceProbeObservation(result, err).Phase)
+		})
 	}
 }

@@ -70,6 +70,17 @@ func saveConfidenceFingerprintState(ctx context.Context, tx *sql.Tx, keyID, revi
 }
 
 func (r *upstreamConfigRepository) ClaimConfidenceFingerprint(ctx context.Context, keyID int64, identity service.ConfidenceFingerprintIdentity, now time.Time) (*service.ConfidenceFingerprintAttempt, error) {
+	return r.claimConfidenceFingerprint(ctx, keyID, identity, now, 0)
+}
+
+func (r *upstreamConfigRepository) ClaimDueConfidenceFingerprint(ctx context.Context, keyID int64, identity service.ConfidenceFingerprintIdentity, now time.Time, interval time.Duration) (*service.ConfidenceFingerprintAttempt, error) {
+	if interval <= 0 {
+		return nil, errors.New("confidence probe interval must be positive")
+	}
+	return r.claimConfidenceFingerprint(ctx, keyID, identity, now, interval)
+}
+
+func (r *upstreamConfigRepository) claimConfidenceFingerprint(ctx context.Context, keyID int64, identity service.ConfidenceFingerprintIdentity, now time.Time, interval time.Duration) (*service.ConfidenceFingerprintAttempt, error) {
 	if keyID <= 0 || identity.Version != service.ConfidenceFingerprintIdentityVersion || identity.Fingerprint == "" {
 		return nil, errors.New("invalid confidence fingerprint claim")
 	}
@@ -86,6 +97,11 @@ func (r *upstreamConfigRepository) ClaimConfidenceFingerprint(ctx context.Contex
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
+		}
+		if interval > 0 && state != nil && (state.LastProbeAttemptAt().After(now.Add(-interval)) ||
+			(state.Pending != nil && state.LeaseExpires.After(now))) {
+			_ = tx.Rollback()
+			return nil, nil
 		}
 		if isPreviousConfidenceFingerprintNumericBaseline(state, identity) {
 			_ = tx.Rollback()
@@ -346,17 +362,48 @@ func (r *upstreamConfigRepository) RecordConfidenceFingerprintSample(ctx context
 }
 
 func (r *upstreamConfigRepository) LoadConfidenceFingerprints(ctx context.Context, identities map[int64]service.ConfidenceFingerprintIdentity) (map[int64]service.ConfidenceFingerprintReadResult, error) {
-	out := make(map[int64]service.ConfidenceFingerprintReadResult, len(identities))
-	if len(identities) == 0 {
+	keyIDs := make([]int64, 0, len(identities))
+	for keyID := range identities {
+		keyIDs = append(keyIDs, keyID)
+	}
+	out, err := r.loadConfidenceFingerprintStates(ctx, keyIDs)
+	if err != nil {
+		return nil, err
+	}
+	for keyID, read := range out {
+		read.State = confidenceFingerprintStateForRead(read.State, identities[keyID])
+		out[keyID] = read
+	}
+	return out, nil
+}
+
+func (r *upstreamConfigRepository) LoadConfidenceProbeSchedule(ctx context.Context, keyIDs []int64) (map[int64]service.ConfidenceProbeSchedule, error) {
+	states, err := r.loadConfidenceFingerprintStates(ctx, keyIDs)
+	if err != nil {
+		return nil, err
+	}
+	schedule := make(map[int64]service.ConfidenceProbeSchedule, len(states))
+	for keyID, read := range states {
+		entry := service.ConfidenceProbeSchedule{Err: read.Err}
+		if read.State != nil {
+			entry.LastAttempt = read.State.LastProbeAttemptAt()
+			if read.State.Pending != nil {
+				entry.LeaseExpires = read.State.LeaseExpires
+			}
+		}
+		schedule[keyID] = entry
+	}
+	return schedule, nil
+}
+
+func (r *upstreamConfigRepository) loadConfidenceFingerprintStates(ctx context.Context, keyIDs []int64) (map[int64]service.ConfidenceFingerprintReadResult, error) {
+	out := make(map[int64]service.ConfidenceFingerprintReadResult, len(keyIDs))
+	if len(keyIDs) == 0 {
 		return out, nil
 	}
 	db, err := r.fingerprintDB()
 	if err != nil {
 		return nil, err
-	}
-	keyIDs := make([]int64, 0, len(identities))
-	for keyID := range identities {
-		keyIDs = append(keyIDs, keyID)
 	}
 	query := `SELECT upstream_key_id,state_json FROM upstream_confidence_fingerprint_states WHERE upstream_key_id=ANY($1)`
 	var rows *sql.Rows
@@ -381,7 +428,7 @@ func (r *upstreamConfigRepository) LoadConfidenceFingerprints(ctx context.Contex
 				out[keyID] = service.ConfidenceFingerprintReadResult{Err: decodeErr}
 				continue
 			}
-			out[keyID] = service.ConfidenceFingerprintReadResult{State: confidenceFingerprintStateForRead(state, identities[keyID])}
+			out[keyID] = service.ConfidenceFingerprintReadResult{State: state}
 		}
 		return out, nil
 	}
@@ -405,7 +452,7 @@ func (r *upstreamConfigRepository) LoadConfidenceFingerprints(ctx context.Contex
 			out[keyID] = service.ConfidenceFingerprintReadResult{Err: decodeErr}
 			continue
 		}
-		out[keyID] = service.ConfidenceFingerprintReadResult{State: confidenceFingerprintStateForRead(state, identities[keyID])}
+		out[keyID] = service.ConfidenceFingerprintReadResult{State: state}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

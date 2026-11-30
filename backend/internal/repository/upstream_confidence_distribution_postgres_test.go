@@ -108,6 +108,52 @@ func TestConfidenceDistributionNativePostgres(t *testing.T) {
 			testConfidenceDistributionSamplingPolicyUpgrade(t, repo, db, int64(6+i), pendingOutcome)
 		})
 	}
+	t.Run("scheduled_fingerprint_lease_and_interval", func(t *testing.T) {
+		identity := service.NewConfidenceFingerprintIdentity("grok", "grok-4.7", "grok_responses", "https://api.example.test/v1")
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		const interval = time.Minute
+		other := &upstreamConfigRepository{client: client}
+		type claimResult struct {
+			attempt *service.ConfidenceFingerprintAttempt
+			err     error
+		}
+		start := make(chan struct{})
+		results := make(chan claimResult, 2)
+		for _, instance := range []*upstreamConfigRepository{repo, other} {
+			go func() {
+				<-start
+				attempt, err := instance.ClaimDueConfidenceFingerprint(ctx, 7, identity, now, interval)
+				results <- claimResult{attempt, err}
+			}()
+		}
+		close(start)
+		first, second := <-results, <-results
+		require.NoError(t, first.err)
+		require.NoError(t, second.err)
+		require.NotEqual(t, first.attempt == nil, second.attempt == nil)
+		owner := first.attempt
+		if owner == nil {
+			owner = second.attempt
+		}
+		blocked, err := other.ClaimDueConfidenceFingerprint(ctx, 7, identity, now.Add(interval), interval)
+		require.NoError(t, err)
+		require.Nil(t, blocked, "the longer lease takes precedence over the configured interval")
+		recoveredAt := now.Add(2 * time.Minute)
+		recovered, err := other.ClaimDueConfidenceFingerprint(ctx, 7, identity, recoveredAt, interval)
+		require.NoError(t, err)
+		require.NotNil(t, recovered)
+		require.NotEqual(t, owner.Token, recovered.Token)
+		evidence := service.ConfidenceFingerprintEvidence{ProtocolStatus: "compatible"}
+		require.ErrorContains(t, repo.FinishConfidenceFingerprint(ctx, 7, owner, identity, evidence, recoveredAt), "lease lost")
+		require.NoError(t, other.FinishConfidenceFingerprint(ctx, 7, recovered, identity, evidence, recoveredAt))
+		blocked, err = repo.ClaimDueConfidenceFingerprint(ctx, 7, identity, recoveredAt.Add(time.Second), interval)
+		require.NoError(t, err)
+		require.Nil(t, blocked, "successful finalization does not allow immediate re-claim")
+		schedule, err := repo.LoadConfidenceProbeSchedule(ctx, []int64{7})
+		require.NoError(t, err)
+		require.True(t, recoveredAt.Equal(schedule[7].LastAttempt))
+		require.True(t, schedule[7].LeaseExpires.IsZero())
+	})
 	t.Run("fingerprint_cross_instance_claim", func(t *testing.T) {
 		identity := service.NewConfidenceFingerprintIdentity("openai", "gpt-6.1-sol", "responses", "https://api.example.test/v1")
 		start := make(chan struct{})

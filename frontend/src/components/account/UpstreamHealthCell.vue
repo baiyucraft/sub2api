@@ -172,15 +172,17 @@ const { t, te } = useI18n()
 const health = computed(() => props.snapshot ?? props.account?.upstream_health)
 const schedulable = computed(() => props.schedulable ?? props.account?.schedulable)
 const unifiedConfidence = computed(() => health.value?.confidence_summary ?? undefined)
+const noApplicableBaseline = computed(() => unifiedConfidence.value?.reason === 'no_applicable_baseline')
 const attributionProtocolLabel = computed(() => t(`admin.upstreamManagement.health.attribution.protocolStatuses.${unifiedConfidence.value?.protocol_status || 'unknown'}`))
 const unifiedConfidenceLabel = computed(() => {
+  if (noApplicableBaseline.value) return t('admin.upstreamManagement.health.unified.noApplicableBaseline')
   const summary = unifiedConfidence.value
   const label = t(`admin.upstreamManagement.health.unified.statuses.${summary?.status || 'insufficient'}`)
   return summary?.status === 'suspected' && summary.candidate_model
     ? `${label} · ${confidenceModelLabel(summary.candidate_model)}` : label
 })
 const unifiedConfidenceClass = computed(() => {
-  switch (unifiedConfidence.value?.status) {
+  switch (noApplicableBaseline.value ? undefined : unifiedConfidence.value?.status) {
     case 'match': return 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'
     case 'suspected': return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
     case 'insufficient': return 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'

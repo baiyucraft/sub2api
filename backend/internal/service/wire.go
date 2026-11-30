@@ -527,6 +527,12 @@ func ProvideUpstreamHealthProbeRunner(service *UpstreamConfigService) *UpstreamH
 	return runner
 }
 
+func ProvideUpstreamConfidenceProbeRunner(service *UpstreamConfigService) *UpstreamConfidenceProbeRunner {
+	runner := &UpstreamConfidenceProbeRunner{provider: service, interval: upstreamConfidenceProbeTick}
+	startReleaseActivatedTask(func() { runner.Start(context.Background()) })
+	return runner
+}
+
 func ProvideGrokQuotaService(
 	accountRepo AccountRepository,
 	proxyRepo ProxyRepository,
@@ -1345,6 +1351,7 @@ var ProviderSet = wire.NewSet(
 	NewTLSFingerprintProfileService,
 	ProvideUpstreamConfigService,
 	ProvideUpstreamHealthProbeRunner,
+	ProvideUpstreamConfidenceProbeRunner,
 	ProvidePluginManager,
 	NewDigestSessionStore,
 	ProvideIdempotencyCoordinator,

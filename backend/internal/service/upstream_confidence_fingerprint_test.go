@@ -67,6 +67,22 @@ func (*fingerprintBusyProbeRepo) ClaimConfidenceDistribution(context.Context, in
 	return nil, nil
 }
 
+func (r *fingerprintOnlyProbeRepo) ClaimDueConfidenceFingerprint(ctx context.Context, id int64, identity ConfidenceFingerprintIdentity, now time.Time, _ time.Duration) (*ConfidenceFingerprintAttempt, error) {
+	return r.ClaimConfidenceFingerprint(ctx, id, identity, now)
+}
+
+func (r *fingerprintBusyProbeRepo) ClaimDueConfidenceFingerprint(ctx context.Context, id int64, identity ConfidenceFingerprintIdentity, now time.Time, _ time.Duration) (*ConfidenceFingerprintAttempt, error) {
+	return r.ClaimConfidenceFingerprint(ctx, id, identity, now)
+}
+
+func (*fingerprintOnlyProbeRepo) LoadConfidenceProbeSchedule(context.Context, []int64) (map[int64]ConfidenceProbeSchedule, error) {
+	return nil, nil
+}
+
+func (*fingerprintBusyProbeRepo) LoadConfidenceProbeSchedule(context.Context, []int64) (map[int64]ConfidenceProbeSchedule, error) {
+	return nil, nil
+}
+
 type fingerprintBusyTestProber struct {
 	*AccountTestService
 	calls int
@@ -96,7 +112,7 @@ func TestConfidenceFingerprintBusyLeaseDoesNotSkipHealthProbe(t *testing.T) {
 		attempt *ConfidenceFingerprintAttempt
 		wantRun int
 	}{
-		{name: "fingerprint claim already leased", wantRun: 2},
+		{name: "fingerprint claim already leased", wantRun: 1},
 		{name: "distribution claim already leased", attempt: &ConfidenceFingerprintAttempt{SeriesID: "series", Token: "token", Method: "distribution", ObservedAt: time.Now().UTC(), Sequence: 2}, wantRun: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -106,7 +122,7 @@ func TestConfidenceFingerprintBusyLeaseDoesNotSkipHealthProbe(t *testing.T) {
 			account := distributionIdentityTestAccount()
 			account.UpstreamKeyID = int64Ptr(keyID)
 			platform := PlatformOpenAI
-			windowRepo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform}}}
+			windowRepo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, BoundAccountCount: 1, Platform: &platform}}}
 			repo := &fingerprintBusyProbeRepo{distributionWindowTestRepo: windowRepo, fingerprintAttempt: test.attempt}
 			accounts := &healthProbeAccountRepo{account: *account}
 			settings := NewSettingService(&upstreamManagementSettingRepoStub{values: map[string]string{SettingKeyUpstreamConfidenceProbe: `{"enabled":true}`}}, nil)
@@ -114,6 +130,9 @@ func TestConfidenceFingerprintBusyLeaseDoesNotSkipHealthProbe(t *testing.T) {
 			svc := NewUpstreamConfigService(repo, nil, accounts)
 			svc.SetHealthProbeDependencies(prober, settings)
 
+			if err := svc.probeDueConfidenceKey(context.Background(), keyID); err != nil {
+				t.Fatalf("sampling contention failed: %v", err)
+			}
 			item, err := svc.ProbeKey(context.Background(), keyID)
 
 			if errors.Is(err, errDistributionProbeBusy) {
@@ -135,7 +154,7 @@ func TestConfidenceFingerprintBusyLeaseDoesNotSkipHealthProbe(t *testing.T) {
 	}
 }
 
-func TestConfidenceFingerprintStorageWithoutDistributionCollectorFallsBackToHealthProbe(t *testing.T) {
+func TestConfidenceFingerprintStorageWithoutDistributionCollectorPreservesHealthProbe(t *testing.T) {
 	const keyID int64 = 99422
 	GlobalUpstreamHealthRegistry().Forget(keyID)
 	t.Cleanup(func() { GlobalUpstreamHealthRegistry().Forget(keyID) })
@@ -143,13 +162,18 @@ func TestConfidenceFingerprintStorageWithoutDistributionCollectorFallsBackToHeal
 	account.UpstreamKeyID = int64Ptr(keyID)
 	platform := PlatformOpenAI
 	repo := &fingerprintOnlyProbeRepo{
-		healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform}},
+		healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, BoundAccountCount: 1, Platform: &platform}},
+		fingerprintAttempt:  &ConfidenceFingerprintAttempt{Method: "distribution"},
 	}
 	accounts := &healthProbeAccountRepo{account: *account}
 	settings := NewSettingService(&upstreamManagementSettingRepoStub{values: map[string]string{SettingKeyUpstreamConfidenceProbe: `{"enabled":true}`}}, nil)
 	prober := &fingerprintBusyTestProber{AccountTestService: distributionIdentityTestService()}
 	svc := NewUpstreamConfigService(repo, nil, accounts)
 	svc.SetHealthProbeDependencies(prober, settings)
+
+	if err := svc.probeDueConfidenceKey(context.Background(), keyID); err != nil {
+		t.Fatalf("unavailable distribution sampler should skip the request: %v", err)
+	}
 
 	item, err := svc.ProbeKey(context.Background(), keyID)
 	if err != nil {
@@ -158,7 +182,7 @@ func TestConfidenceFingerprintStorageWithoutDistributionCollectorFallsBackToHeal
 	if item.LastProbeStatus != "success" || prober.calls != 1 {
 		t.Fatalf("health result/status calls = %q/%d, want success/1", item.LastProbeStatus, prober.calls)
 	}
-	if item.ConfidenceAttribution == nil || item.ConfidenceAttribution.Status == "match" || item.ConfidenceAttribution.Status == "mismatch" {
+	if item.ConfidenceAttribution != nil {
 		t.Fatalf("missing distribution evidence must not produce a model identity conclusion: %#v", item.ConfidenceAttribution)
 	}
 }

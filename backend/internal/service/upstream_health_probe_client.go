@@ -447,6 +447,17 @@ func isReferenceFingerprintMethod(method string) bool {
 	return method == "chanshui_behavioral" || method == "modeltrace_numeric"
 }
 
+type upstreamHealthChallengeContextKey struct{}
+type upstreamConfidenceProtocolContextKey struct{}
+
+func withUpstreamHealthChallenge(ctx context.Context) context.Context {
+	return context.WithValue(ctx, upstreamHealthChallengeContextKey{}, true)
+}
+
+func withUpstreamConfidenceProtocol(ctx context.Context, protocol string) context.Context {
+	return context.WithValue(ctx, upstreamConfidenceProtocolContextKey{}, protocol)
+}
+
 func (s *AccountTestService) RunUpstreamHealthProbe(ctx context.Context, account *Account, model string) (UpstreamHealthProbeResult, error) {
 	result := UpstreamHealthProbeResult{Model: strings.TrimSpace(model)}
 	if attempt, ok := ctx.Value(confidenceFingerprintAttemptContextKey{}).(*ConfidenceFingerprintAttempt); ok && attempt != nil {
@@ -480,7 +491,7 @@ func (s *AccountTestService) RunUpstreamHealthProbe(ctx context.Context, account
 			challenge = padUpstreamHealthChallenge(account, challenge)
 			return s.runOpenAIChatCompletionsUpstreamHealthProbe(ctx, account, result, challenge)
 		}
-		if _, fingerprint := ctx.Value(confidenceFingerprintAttemptContextKey{}).(*ConfidenceFingerprintAttempt); fingerprint {
+		if _, fingerprint := ctx.Value(confidenceFingerprintAttemptContextKey{}).(*ConfidenceFingerprintAttempt); fingerprint || ctx.Value(upstreamHealthChallengeContextKey{}) == true {
 			challenge, challengeErr := newUpstreamHealthChallengeForContext(ctx, account)
 			if challengeErr != nil {
 				return failUpstreamHealthProbe(result, "challenge_error", "probe_challenge_error", challengeErr)
@@ -511,7 +522,19 @@ func (s *AccountTestService) RunUpstreamHealthProbe(ctx context.Context, account
 		// Chat Completions, not OpenAI Responses. Keep the probe protocol
 		// explicit so platform-specific base URLs and credentials are preserved.
 		if account.GetAPIProtocol() == APIProtocolAdaptive {
-			return s.runCNAdaptiveUpstreamHealthProbe(ctx, account, result, challenge)
+			switch ctx.Value(upstreamConfidenceProtocolContextKey{}) {
+			case upstreamHealthProbeProtocolAnthropic:
+				return s.runAnthropicUpstreamHealthProbe(ctx, account, result, challenge)
+			case upstreamHealthProbeProtocolOpenAIChat:
+				return s.runOpenAIChatCompletionsUpstreamHealthProbe(ctx, account, result, challenge)
+			case upstreamHealthProbeProtocolOpenAI:
+				if account.SupportsNativeCNResponses() {
+					return s.runCNNativeResponsesUpstreamHealthProbe(ctx, account, result, challenge)
+				}
+				return failUpstreamHealthProbe(result, "unsupported_protocol", "probe_protocol_unsupported", errors.New("configured responses protocol is not supported by this provider"))
+			default:
+				return s.runCNAdaptiveUpstreamHealthProbe(ctx, account, result, challenge)
+			}
 		}
 		if account.GetAPIProtocol() == APIProtocolAnthropic {
 			return s.runAnthropicUpstreamHealthProbe(ctx, account, result, challenge)
@@ -849,7 +872,7 @@ func (s *AccountTestService) runOpenAIUpstreamHealthProbe(ctx context.Context, a
 	}
 	fingerprintUnavailable, _ := ctx.Value(confidenceFingerprintUnavailableContextKey{}).(bool)
 	confidenceEnabled := false
-	if s.settingService != nil {
+	if s.settingService != nil && ctx.Value(upstreamHealthChallengeContextKey{}) != true {
 		if configured, explicitlyConfigured, loadErr := s.settingService.GetUpstreamConfidenceProbeSettingsState(ctx); loadErr == nil {
 			confidenceEnabled = explicitlyConfigured && configured.Enabled && !(hasFingerprintAttempt && fingerprintAttempt != nil) && !fingerprintUnavailable
 		}
@@ -866,7 +889,7 @@ func (s *AccountTestService) runOpenAIUpstreamHealthProbe(ctx context.Context, a
 			result.RequestedEffort = upstreamConfidenceDefaultEffort
 		}
 	} else {
-		if challenge.ReferenceMethod == "" {
+		if challenge.ReferenceMethod == "" && ctx.Value(upstreamHealthChallengeContextKey{}) != true {
 			legacyChallenge, challengeErr := newUpstreamHealthChallenge()
 			if challengeErr != nil {
 				return failUpstreamHealthProbe(result, "challenge_error", "probe_challenge_error", challengeErr)

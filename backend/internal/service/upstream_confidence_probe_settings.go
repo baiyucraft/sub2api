@@ -5,10 +5,42 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
-const SettingKeyUpstreamConfidenceProbe = "upstream_confidence_probe_settings"
+const (
+	SettingKeyUpstreamConfidenceProbe            = "upstream_confidence_probe_settings"
+	settingKeyUpstreamConfidenceProbeTimeout     = "upstream_confidence_probe_timeout_seconds"
+	DefaultUpstreamConfidenceProbeTimeoutSeconds = 60
+)
+
+func ValidateUpstreamConfidenceProbeTimeoutSeconds(seconds int) error {
+	if seconds < 30 || seconds > 90 {
+		return infraerrors.BadRequest("INVALID_CONFIDENCE_PROBE_TIMEOUT", "confidence_probe_timeout_seconds must be an integer from 30 to 90")
+	}
+	return nil
+}
+
+func (s *SettingService) GetUpstreamConfidenceProbeTimeoutSeconds(ctx context.Context) (int, error) {
+	if s == nil || s.settingRepo == nil {
+		return DefaultUpstreamConfidenceProbeTimeoutSeconds, nil
+	}
+	raw, err := s.settingRepo.GetValue(ctx, settingKeyUpstreamConfidenceProbeTimeout)
+	if errors.Is(err, ErrSettingNotFound) {
+		return DefaultUpstreamConfidenceProbeTimeoutSeconds, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || ValidateUpstreamConfidenceProbeTimeoutSeconds(seconds) != nil {
+		return 0, fmt.Errorf("stored confidence probe timeout is invalid")
+	}
+	return seconds, nil
+}
 
 type UpstreamConfidenceProbeSettings struct {
 	Enabled                 bool   `json:"enabled"`

@@ -197,16 +197,33 @@ func (s *SettingService) SetOpenAITTFTGuardProbeModelsAndInterval(ctx context.Co
 // upstream-management settings. The legacy three-setting method above stays
 // available for older callers.
 func (s *SettingService) SetOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx context.Context, settings *OpenAITTFTGuardSettings, models UpstreamProbeModels, intervalSeconds int, guard UpstreamProbeGuardSettings) error {
-	return s.setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx, settings, models, intervalSeconds, guard, nil, false)
+	return s.setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx, settings, models, intervalSeconds, guard, nil, false, nil)
 }
 
-// SetOpenAITTFTGuardProbeModelsIntervalAndGuardWithAliases atomically persists
-// all upstream-management settings, including the global model alias rules.
 func (s *SettingService) SetOpenAITTFTGuardProbeModelsIntervalAndGuardWithAliases(ctx context.Context, settings *OpenAITTFTGuardSettings, models UpstreamProbeModels, intervalSeconds int, guard UpstreamProbeGuardSettings, aliases map[string]string) error {
-	return s.setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx, settings, models, intervalSeconds, guard, aliases, true)
+	return s.setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx, settings, models, intervalSeconds, guard, aliases, true, nil)
 }
 
-func (s *SettingService) setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx context.Context, settings *OpenAITTFTGuardSettings, models UpstreamProbeModels, intervalSeconds int, guard UpstreamProbeGuardSettings, aliases map[string]string, includeAliases bool) error {
+func (s *SettingService) setUpstreamManagementProbeSettings(ctx context.Context, settings UpstreamManagementSettings, aliases map[string]string) error {
+	confidence, err := normalizeUpstreamConfidenceProbeSettings(settings.ConfidenceProbe)
+	if err != nil {
+		return infraerrors.BadRequest("INVALID_CONFIDENCE_PROBE_SETTINGS", err.Error())
+	}
+	raw, err := json.Marshal(confidence)
+	if err != nil {
+		return err
+	}
+	values := map[string]string{SettingKeyUpstreamConfidenceProbe: string(raw)}
+	if settings.ConfidenceProbeTimeoutSeconds != 0 {
+		if err := ValidateUpstreamConfidenceProbeTimeoutSeconds(settings.ConfidenceProbeTimeoutSeconds); err != nil {
+			return err
+		}
+		values[settingKeyUpstreamConfidenceProbeTimeout] = strconv.Itoa(settings.ConfidenceProbeTimeoutSeconds)
+	}
+	return s.setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx, &settings.TTFTGuard, settings.ProbeModels, settings.ProbeIntervalSeconds, settings.ProbeGuard, aliases, true, values)
+}
+
+func (s *SettingService) setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx context.Context, settings *OpenAITTFTGuardSettings, models UpstreamProbeModels, intervalSeconds int, guard UpstreamProbeGuardSettings, aliases map[string]string, includeAliases bool, additionalValues map[string]string) error {
 	if err := validateOpenAITTFTGuardSettings(settings); err != nil {
 		return err
 	}
@@ -255,6 +272,9 @@ func (s *SettingService) setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx conte
 	}
 	if includeAliases {
 		values[SettingKeyUpstreamModelAliasRules] = aliasRaw
+	}
+	for key, value := range additionalValues {
+		values[key] = value
 	}
 	if err := s.settingRepo.SetMultiple(ctx, values); err != nil {
 		s.openAITTFTGuardUpdateMu.Unlock()

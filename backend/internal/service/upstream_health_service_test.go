@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -785,47 +784,32 @@ func TestUpstreamConfigServiceListDueHealthProbeKeysReloadsConfiguredInterval(t 
 	require.Equal(t, []int64{keyID}, ids, "the next scan observes the updated interval without restarting the runner")
 }
 
-func TestUpstreamConfigServiceListDueHealthProbeKeysUsesConfidenceIndependentMode(t *testing.T) {
+func TestUpstreamConfigServiceListDueHealthProbeKeysUsesSuccessfulTraffic(t *testing.T) {
 	now := time.Date(2026, 8, 24, 9, 0, 0, 0, time.UTC)
 	cutoff := now.Add(-time.Duration(DefaultUpstreamProbeIntervalSeconds) * time.Second)
-	active := StatusActive
-	openai := PlatformOpenAI
-	gemini := "gemini"
-	const openAIEnabledID int64 = 92101
-	const nonOpenAIID int64 = 92104
+	const successID int64 = 92101
+	const failureID int64 = 92104
 	repo := &healthEventCaptureRepo{keys: []UpstreamKey{
-		{ID: openAIEnabledID, Status: active, Platform: &openai, BoundAccountCount: 1},
-		{ID: nonOpenAIID, Status: active, Platform: &gemini, BoundAccountCount: 1},
+		{ID: successID, Status: StatusActive, BoundAccountCount: 1},
+		{ID: failureID, Status: StatusActive, BoundAccountCount: 1},
 	}}
-	for _, keyID := range []int64{openAIEnabledID, nonOpenAIID} {
-		item := defaultUpstreamHealthSnapshot(keyID)
+	for id, status := range map[int64]string{successID: "200", failureID: "503"} {
+		item := defaultUpstreamHealthSnapshot(id)
 		item.LastEvidenceAt = upstreamHealthTimePtr(now.Add(-10 * time.Second))
+		item.LastTrafficStatus = status
 		item.LastProbeAt = upstreamHealthTimePtr(cutoff.Add(-time.Second))
 		GlobalUpstreamHealthRegistry().Hydrate(item)
+		defer GlobalUpstreamHealthRegistry().Forget(id)
 	}
-	settingsRepo := &upstreamManagementSettingRepoStub{values: map[string]string{}}
-	raw, err := json.Marshal(UpstreamConfidenceProbeSettings{Enabled: true})
-	require.NoError(t, err)
-	settingsRepo.values[SettingKeyUpstreamConfidenceProbe] = string(raw)
+	settings := NewSettingService(&upstreamManagementSettingRepoStub{values: map[string]string{
+		SettingKeyUpstreamConfidenceProbe: `{"enabled":true}`,
+	}}, nil)
 	svc := NewUpstreamConfigService(repo, nil, nil)
-	svc.SetHealthProbeDependencies(nil, NewSettingService(settingsRepo, nil))
+	svc.SetHealthProbeDependencies(nil, settings)
 
 	ids, err := svc.ListDueHealthProbeKeyIDs(context.Background(), now, 20)
 	require.NoError(t, err)
-	require.Equal(t, []int64{openAIEnabledID, nonOpenAIID}, ids)
-
-	settingsRepo.values[SettingKeyUpstreamConfidenceProbe] = "{\"enabled\":false}"
-	ids, err = svc.ListDueHealthProbeKeyIDs(context.Background(), now, 20)
-	require.NoError(t, err)
-	require.Empty(t, ids, "disabled or missing confidence settings use traffic freshness suppression")
-	settingsRepo.values[SettingKeyUpstreamConfidenceProbe] = "{"
-	ids, err = svc.ListDueHealthProbeKeyIDs(context.Background(), now, 20)
-	require.NoError(t, err)
-	require.Empty(t, ids, "invalid confidence settings are treated as disabled")
-	delete(settingsRepo.values, SettingKeyUpstreamConfidenceProbe)
-	ids, err = svc.ListDueHealthProbeKeyIDs(context.Background(), now, 20)
-	require.NoError(t, err)
-	require.Empty(t, ids, "missing confidence settings are treated as disabled")
+	require.Equal(t, []int64{failureID}, ids)
 }
 
 func TestUpstreamConfigServiceProbeDueKeyRechecksTrafficFreshness(t *testing.T) {
@@ -835,6 +819,7 @@ func TestUpstreamConfigServiceProbeDueKeyRechecksTrafficFreshness(t *testing.T) 
 	platform := PlatformOpenAI
 	previous := defaultUpstreamHealthSnapshot(keyID)
 	previous.LastEvidenceAt = upstreamHealthTimePtr(now.Add(-time.Second))
+	previous.LastTrafficStatus = "200"
 	previous.LastProbeAt = upstreamHealthTimePtr(now.Add(-2 * time.Minute))
 	GlobalUpstreamHealthRegistry().Hydrate(previous)
 	repo := &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: active, Platform: &platform}}

@@ -133,6 +133,7 @@ func provideCleanup(
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	upstreamHealthProbe *service.UpstreamHealthProbeRunner,
+	upstreamConfidenceProbe *service.UpstreamConfidenceProbeRunner,
 	upstreamCacheGuard *service.UpstreamCacheGuardRunner,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
@@ -429,6 +430,12 @@ func provideCleanup(
 			{"UpstreamHealthProbeRunner", func() error {
 				if upstreamHealthProbe != nil {
 					upstreamHealthProbe.Stop()
+				}
+				return nil
+			}},
+			{"UpstreamConfidenceProbeRunner", func() error {
+				if upstreamConfidenceProbe != nil {
+					upstreamConfidenceProbe.Stop()
 				}
 				return nil
 			}},

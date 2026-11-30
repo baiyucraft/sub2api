@@ -155,19 +155,22 @@
           <span class="block text-xs text-gray-400 dark:text-dark-500">{{ t('admin.upstreamManagement.probeModels.intervalRange') }}</span>
         </label>
         <div class="mt-6 border-t border-gray-200 pt-5 dark:border-dark-700">
-          <div class="flex items-start justify-between gap-5">
-            <div>
-              <h5 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.upstreamManagement.confidenceProbe.title') }}</h5>
-              <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.confidenceProbe.description') }}</p>
-            </div>
-            <Toggle v-model="draft.confidence_probe.enabled" :aria-label="t('admin.upstreamManagement.confidenceProbe.enabled')" />
-          </div>
-          <div class="mt-4 flex flex-wrap gap-2 text-xs">
-            <span data-test="confidence-selected-openai-model" class="rounded-md border border-gray-200 bg-gray-50 px-2.5 py-1.5 font-medium text-gray-700 dark:border-dark-600 dark:bg-dark-800 dark:text-gray-200">OpenAI: {{ draft.probe_models.openai }}</span>
-            <span class="rounded-md border border-gray-200 px-2.5 py-1.5 text-gray-600 dark:border-dark-600 dark:text-gray-300">{{ t('admin.upstreamManagement.confidenceProbe.window') }}</span>
-          </div>
-          <p data-test="confidence-sample-policy" class="mt-3 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.confidenceProbe.samplePolicy') }}</p>
-          <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.confidenceProbe.displayOnly') }}</p>
+          <h5 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.upstreamManagement.confidenceProbe.title') }}</h5>
+          <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.confidenceProbe.description') }}</p>
+          <label class="mt-4 block max-w-xs space-y-1.5">
+            <span class="text-sm font-medium text-gray-700 dark:text-gray-200">{{ t('admin.upstreamManagement.confidenceProbe.timeout') }}</span>
+            <input
+              v-model.number="confidenceTimeoutSeconds"
+              data-test="confidence-probe-timeout-seconds"
+              aria-describedby="confidence-probe-timeout-hint"
+              type="number"
+              :min="MIN_CONFIDENCE_TIMEOUT_SECONDS"
+              :max="MAX_CONFIDENCE_TIMEOUT_SECONDS"
+              step="1"
+              class="input"
+            />
+            <span id="confidence-probe-timeout-hint" class="block text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.confidenceProbe.timeoutHint') }}</span>
+          </label>
         </div>
         <div class="mt-6 border-t border-gray-200 pt-5 dark:border-dark-700">
           <div class="flex items-start justify-between gap-5">
@@ -257,6 +260,9 @@ const legacyPlatforms: ProbePlatformDescriptor[] = [
   { id: 'gemini', label: 'Gemini', models: [], probe_supported: true }
 ]
 type SettingsDraft = UpstreamManagementSettings & { cache_guard: UpstreamCacheGuardSettings; scheduling_protection_platforms: string[] }
+const DEFAULT_CONFIDENCE_TIMEOUT_SECONDS = 60
+const MIN_CONFIDENCE_TIMEOUT_SECONDS = 30
+const MAX_CONFIDENCE_TIMEOUT_SECONDS = 90
 const defaults: SettingsDraft = {
   scheduling_priority: 'cache_first',
   scheduling_protection_platforms: ['openai'],
@@ -271,8 +277,7 @@ const defaults: SettingsDraft = {
   },
   probe_models: { openai: 'gpt-4o-mini', anthropic: 'claude-3-5-haiku-latest', gemini: 'gemini-2.0-flash' },
   probe_interval_seconds: 300,
-  confidence_probe: { enabled: false, reasoning_effort: 'low', long_context_enabled: false, long_context_max_tokens: 2048, quality_degrade_threshold: 0, prompt_version: 'openai-sol-distribution-v1', model_selection_version: 1 }
-  , pool_mode_retry_status_codes: [401, 403, 429]
+  pool_mode_retry_status_codes: [401, 403, 429]
 }
 const draft = reactive<SettingsDraft>(structuredClone(defaults))
 const sessionWindowMigrationThreshold = computed<number | ''>({
@@ -298,6 +303,7 @@ const cacheGuardValid = computed(() => {
     guard.recovery_threshold_percent > guard.threshold_percent
 })
 const probeIntervalMinutes = ref(5)
+const confidenceTimeoutSeconds = ref(DEFAULT_CONFIDENCE_TIMEOUT_SECONDS)
 const candidates = reactive<Record<string, string[]>>({})
 const loading = ref(false)
 let loadGeneration = 0
@@ -314,6 +320,7 @@ const valid = computed(() => {
   const threshold = Number(draft.ttft_guard.degradation_ttft_seconds)
   const samples = Number(draft.ttft_guard.min_samples)
   const intervalMinutes = Number(probeIntervalMinutes.value)
+  const confidenceTimeout = Number(confidenceTimeoutSeconds.value)
   const suspendAfterFailures = Number(draft.probe_guard.suspend_after_failures)
   const recoverySuccesses = Number(draft.probe_guard.recovery_successes)
   const customCodes = draft.probe_guard.custom_error_codes || []
@@ -321,6 +328,7 @@ const valid = computed(() => {
   return Number.isFinite(threshold) && threshold >= 5 && threshold <= 300 &&
     Number.isInteger(samples) && samples >= 2 && samples <= 20 &&
     Number.isInteger(intervalMinutes) && intervalMinutes >= 1 && intervalMinutes <= 60 &&
+    (!probeOnly.value || (Number.isInteger(confidenceTimeout) && confidenceTimeout >= MIN_CONFIDENCE_TIMEOUT_SECONDS && confidenceTimeout <= MAX_CONFIDENCE_TIMEOUT_SECONDS)) &&
     Number.isInteger(suspendAfterFailures) && suspendAfterFailures >= 1 && suspendAfterFailures <= 20 &&
     Number.isInteger(recoverySuccesses) && recoverySuccesses >= 1 && recoverySuccesses <= 20 &&
     customCodes.every(code => Number.isInteger(code) && code >= 100 && code <= 599) &&
@@ -369,14 +377,10 @@ async function load() {
     Object.assign(draft.probe_guard, settings.probe_guard || defaults.probe_guard)
     draft.probe_models = { ...defaults.probe_models, ...(settings.probe_models || {}) }
     draft.probe_interval_seconds = settings.probe_interval_seconds ?? defaults.probe_interval_seconds
-    draft.confidence_probe = { ...defaults.confidence_probe, ...(settings.confidence_probe || {}) }
+    confidenceTimeoutSeconds.value = settings.confidence_probe_timeout_seconds ?? DEFAULT_CONFIDENCE_TIMEOUT_SECONDS
     if (settings.confidence_probe?.enabled && !settings.confidence_probe.model_selection_version) {
       draft.probe_models.openai = 'gpt-6.1-sol'
     }
-    draft.confidence_probe.reasoning_effort = 'low'
-    draft.confidence_probe.prompt_version = 'openai-sol-distribution-v1'
-    draft.confidence_probe.long_context_enabled = false
-    draft.confidence_probe.quality_degrade_threshold = 0
     const loadedRetryStatusCodes = settings.pool_mode_retry_status_codes?.length ? settings.pool_mode_retry_status_codes : DEFAULT_POOL_MODE_RETRY_STATUS_CODES
     draft.pool_mode_retry_status_codes = [...loadedRetryStatusCodes]
     poolModeRetryStatusCodesInput.value = loadedRetryStatusCodes.join(', ')
@@ -425,7 +429,7 @@ async function save() {
       },
       probe_models: Object.fromEntries(Object.entries(draft.probe_models).map(([platform, model]) => [platform, model.trim()])),
       probe_interval_seconds: probeIntervalMinutes.value * 60,
-      confidence_probe: { ...draft.confidence_probe, reasoning_effort: 'low', long_context_enabled: false, quality_degrade_threshold: 0, prompt_version: 'openai-sol-distribution-v1', model_selection_version: 1 },
+      ...(probeOnly.value ? { confidence_probe_timeout_seconds: Number(confidenceTimeoutSeconds.value) } : {}),
       ...(probeOnly.value ? {} : { pool_mode_retry_status_codes: retryStatusCodes, cache_guard: { ...draft.cache_guard, session_window_migration_threshold_percent: draft.cache_guard.session_window_migration_threshold_percent == null ? null : Number(draft.cache_guard.session_window_migration_threshold_percent), recovery_min_sessions: Number(draft.cache_guard.recovery_min_sessions), group_ids: [...new Set(draft.cache_guard.group_ids)].sort((a, b) => a - b) } })
     }
     const saved = probeOnly.value

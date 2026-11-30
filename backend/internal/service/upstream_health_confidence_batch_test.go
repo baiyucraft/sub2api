@@ -12,10 +12,14 @@ import (
 type confidenceBatchSettingsRepo struct {
 	*upstreamManagementSettingRepoStub
 	reads map[string]int
+	errs  map[string]error
 }
 
 func (r *confidenceBatchSettingsRepo) GetValue(ctx context.Context, key string) (string, error) {
 	r.reads[key]++
+	if err := r.errs[key]; err != nil {
+		return "", err
+	}
 	return r.upstreamManagementSettingRepoStub.GetValue(ctx, key)
 }
 
@@ -89,9 +93,8 @@ func TestUpstreamHealthConfidencesIndependentReadIgnoresLegacyFailureAndUsesFixe
 	got, err := svc.GetUpstreamHealthConfidencesAt(context.Background(), []int64{1, 2}, now)
 	require.NoError(t, err)
 	require.Equal(t, "match", got[1].Status)
-	require.Equal(t, "confidence_read_unavailable", got[2].Distribution.Reasons[0])
-	require.Equal(t, []int64{2}, repo.lastIDs)
-	require.Equal(t, now.UTC(), repo.evaluatedAt)
+	require.Equal(t, "no_applicable_baseline", got[2].Attribution.Reason)
+	require.Zero(t, repo.batchCalls)
 	require.Equal(t, now.UTC(), repo.distributionAt)
 	repo.batchCalls = 0
 	_, err = svc.GetUpstreamHealthConfidencesAt(context.Background(), []int64{1}, now)
@@ -156,14 +159,13 @@ func TestUpstreamHealthConfidencesBatchEquivalentAndReadsConfigurationOnce(t *te
 	got, err := svc.GetUpstreamHealthConfidences(context.Background(), ids)
 	require.NoError(t, err)
 	require.Len(t, got, 8)
-	require.Equal(t, []int64{5}, repo.lastIDs, "distribution keys never read legacy evidence")
-	require.Equal(t, 1, repo.batchCalls)
+	require.Zero(t, repo.batchCalls, "legacy answers do not provide capability evidence")
 	require.Zero(t, repo.singleCalls)
 	require.Equal(t, 1, accountsRepo.batchCalls)
 	require.Zero(t, accountsRepo.singleCalls)
 	require.Equal(t, 1, repo.distributionBatchCalls)
 	require.Zero(t, repo.distributionSingleCalls)
-	require.Equal(t, map[string]int{SettingKeyUpstreamConfidenceProbe: 1, SettingKeyOpenAICodexClientVersion: 1, SettingKeyOpenAICodexClientVersionSynced: 1}, settingsRepo.reads)
+	require.Equal(t, map[string]int{SettingKeyUpstreamProbeModels: 1, SettingKeyUpstreamConfidenceProbe: 1, settingKeyUpstreamConfidenceProbeTimeout: 1, SettingKeyOpenAICodexClientVersion: 1, SettingKeyOpenAICodexClientVersionSynced: 1}, settingsRepo.reads)
 	require.Len(t, repo.lastDistributionIdentities, 4)
 	require.Equal(t, "chat_completions", repo.lastDistributionIdentities[4].Protocol)
 	for id := int64(1); id <= 8; id++ {
@@ -174,7 +176,77 @@ func TestUpstreamHealthConfidencesBatchEquivalentAndReadsConfigurationOnce(t *te
 	for _, id := range []int64{1, 2, 3, 4, 6, 7, 8} {
 		require.Nil(t, got[id].Score7d, "independent mode must not fall back to the old score")
 	}
-	require.Equal(t, &oldScore, got[5].Score7d, "ordinary platform retains existing behavior")
+	require.Equal(t, "no_applicable_baseline", got[5].Attribution.Reason)
+}
+
+func TestUpstreamHealthConfidencesDistinguishesConfigurationAndMissingBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		timeout           string
+		timeoutErr        error
+		missingCredential bool
+		invalidEndpoint   bool
+		reason            string
+	}{
+		{name: "invalid timeout", timeout: "100", reason: "request_configuration_unavailable"},
+		{name: "unreadable timeout", timeoutErr: errors.New("timeout setting read failed"), reason: "request_configuration_unavailable"},
+		{name: "missing credential", timeout: "60", missingCredential: true, reason: "probe_credentials_missing"},
+		{name: "invalid endpoint", timeout: "60", invalidEndpoint: true, reason: "probe_base_url_invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const grokKey, geminiKey, openAIKey, unboundKey = 1, 2, 3, 4
+			grok := confidenceRunnerAccount(grokKey)
+			if tc.missingCredential {
+				delete(grok.Credentials, "api_key")
+			}
+			if tc.invalidEndpoint {
+				grok.Credentials["base_url"] = "not-an-endpoint"
+			}
+			gemini := confidenceRunnerAccount(geminiKey)
+			gemini.Platform = PlatformGemini
+			openAI := distributionIdentityTestAccount()
+			openAI.ID, openAI.UpstreamKeyID = 103, int64Ptr(openAIKey)
+			accounts := &confidenceBatchAccountRepo{healthProbeAccountRepo: &healthProbeAccountRepo{}, accounts: map[int64][]Account{
+				grokKey: {grok}, geminiKey: {gemini}, openAIKey: {*openAI},
+			}}
+			settingsRepo := &confidenceBatchSettingsRepo{
+				upstreamManagementSettingRepoStub: &upstreamManagementSettingRepoStub{values: map[string]string{
+					SettingKeyUpstreamProbeModels:            `{"openai":"gpt-4o-mini","anthropic":"claude-3-5-haiku-latest","gemini":"gemini-fixture-without-baseline","grok":"grok-4.7"}`,
+					SettingKeyUpstreamConfidenceProbe:        `{"enabled":true}`,
+					settingKeyUpstreamConfidenceProbeTimeout: tc.timeout,
+				}},
+				reads: map[string]int{},
+				errs:  map[string]error{settingKeyUpstreamConfidenceProbeTimeout: tc.timeoutErr},
+			}
+			repo := &confidenceBatchSummaryRepo{
+				distributionWindowTestRepo: &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{}},
+				results: map[int64]ConfidenceDistributionReadResult{
+					openAIKey: {Distribution: &UpstreamConfidenceDistribution{Status: "match", ClaimedModel: "gpt-6.1-sol", ValidSamples: 128}},
+				},
+			}
+			svc := NewUpstreamConfigService(repo, nil, accounts)
+			svc.SetHealthProbeDependencies(distributionIdentityTestService(), NewSettingService(settingsRepo, nil))
+			got, err := svc.GetUpstreamHealthConfidences(context.Background(), []int64{grokKey, geminiKey, openAIKey, unboundKey})
+			require.NoError(t, err)
+			require.Equal(t, 1, settingsRepo.reads[settingKeyUpstreamConfidenceProbeTimeout])
+			grokSummary := BuildConfidenceSummary(got[grokKey].Distribution, got[grokKey].Attribution)
+			require.NotNil(t, grokSummary)
+			require.Equal(t, tc.reason, grokSummary.Reason)
+			require.Equal(t, "grok-4.7", grokSummary.TargetModel)
+			require.Equal(t, upstreamHealthProbeProtocolGrok, grokSummary.Protocol)
+			require.Equal(t, "no_applicable_baseline", got[geminiKey].Attribution.Reason)
+			require.Equal(t, []string{"account_binding_unavailable"}, got[unboundKey].Distribution.Reasons)
+			if tc.missingCredential || tc.invalidEndpoint {
+				require.Equal(t, "match", got[openAIKey].Distribution.Status)
+				require.Equal(t, 1, repo.distributionBatchCalls)
+			} else {
+				openAISummary := BuildConfidenceSummary(got[openAIKey].Distribution, got[openAIKey].Attribution)
+				require.NotNil(t, openAISummary)
+				require.Equal(t, tc.reason, openAISummary.Reason)
+				require.Zero(t, repo.distributionBatchCalls)
+			}
+		})
+	}
 }
 
 func TestUpstreamHealthConfidencesBatchDisabledModeAndEmptyInput(t *testing.T) {
@@ -185,14 +257,16 @@ func TestUpstreamHealthConfidencesBatchDisabledModeAndEmptyInput(t *testing.T) {
 	svc.SetHealthProbeDependencies(nil, NewSettingService(settingsRepo, nil))
 	got, err := svc.GetUpstreamHealthConfidences(context.Background(), []int64{1, 2, 1})
 	require.NoError(t, err)
-	require.Equal(t, map[int64]UpstreamHealthConfidenceSummary{1: repo.legacy, 2: repo.legacy}, got)
+	require.Len(t, got, 2)
+	require.Equal(t, []string{"account_binding_unavailable"}, got[1].Distribution.Reasons)
+	require.Equal(t, []string{"account_binding_unavailable"}, got[2].Distribution.Reasons)
 	require.Equal(t, 1, settingsRepo.reads[SettingKeyUpstreamConfidenceProbe])
-	require.Zero(t, accounts.batchCalls)
+	require.Equal(t, 1, accounts.batchCalls)
 	require.Zero(t, repo.distributionBatchCalls)
 	got, err = svc.GetUpstreamHealthConfidences(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, got)
-	require.Equal(t, 1, repo.batchCalls)
+	require.Zero(t, repo.batchCalls)
 	require.Equal(t, 1, settingsRepo.reads[SettingKeyUpstreamConfidenceProbe])
 }
 

@@ -30,18 +30,29 @@ const (
 type confidenceFingerprintAttemptContextKey struct{}
 type confidenceFingerprintUnavailableContextKey struct{}
 
+type ConfidenceProbeObservation struct {
+	HTTPStatus  *int   `json:"http_status,omitempty"`
+	TTFTMs      *int64 `json:"ttft_ms,omitempty"`
+	DurationMs  *int64 `json:"duration_ms,omitempty"`
+	Phase       string `json:"phase,omitempty"`
+	Result      string `json:"result,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	SampleValid *bool  `json:"sample_valid,omitempty"`
+}
+
 type ConfidenceFingerprintEvidence struct {
-	ProtocolStatus string    `json:"protocol_status"`
-	ProtocolReason string    `json:"protocol_reason,omitempty"`
-	Route          string    `json:"route,omitempty"`
-	Shape          string    `json:"shape,omitempty"`
-	FinishClass    string    `json:"finish_class,omitempty"`
-	OutputClass    string    `json:"output_class,omitempty"`
-	Reasoning      bool      `json:"reasoning,omitempty"`
-	ChallengeIndex int       `json:"challenge_index,omitempty"`
-	MethodSequence int64     `json:"method_sequence,omitempty"`
-	Feature        []float64 `json:"reference_feature,omitempty"`
-	Numbers        []int     `json:"reference_numbers,omitempty"`
+	Observation    *ConfidenceProbeObservation `json:"observation,omitempty"`
+	ProtocolStatus string                      `json:"protocol_status"`
+	ProtocolReason string                      `json:"protocol_reason,omitempty"`
+	Route          string                      `json:"route,omitempty"`
+	Shape          string                      `json:"shape,omitempty"`
+	FinishClass    string                      `json:"finish_class,omitempty"`
+	OutputClass    string                      `json:"output_class,omitempty"`
+	Reasoning      bool                        `json:"reasoning,omitempty"`
+	ChallengeIndex int                         `json:"challenge_index,omitempty"`
+	MethodSequence int64                       `json:"method_sequence,omitempty"`
+	Feature        []float64                   `json:"reference_feature,omitempty"`
+	Numbers        []int                       `json:"reference_numbers,omitempty"`
 }
 
 type ConfidenceFingerprintIdentity struct {
@@ -75,6 +86,7 @@ type ConfidenceFingerprintAttempt struct {
 }
 
 type ConfidenceFingerprintState struct {
+	LastAttemptAt         *time.Time                    `json:"last_attempt_at,omitempty"`
 	PolicyVersion         int                           `json:"policy_version"`
 	SamplingPolicyVersion int                           `json:"sampling_policy_version,omitempty"`
 	SeriesID              string                        `json:"series_id"`
@@ -296,6 +308,16 @@ func bindConfidenceFingerprintTarget(identity ConfidenceFingerprintIdentity, req
 }
 
 func ConfidenceFingerprintIdentityForEffectiveModel(account *Account, effectiveModel, protocolOverride string) (ConfidenceFingerprintIdentity, bool) {
+	identity, ok := confidenceFingerprintRouteIdentity(account, effectiveModel, protocolOverride)
+	if !ok {
+		return identity, false
+	}
+	return bindConfidenceFingerprintAccount(identity, account)
+}
+
+// confidenceFingerprintRouteIdentity determines which baselines apply before
+// binding the concrete account and credential to a storage series.
+func confidenceFingerprintRouteIdentity(account *Account, effectiveModel, protocolOverride string) (ConfidenceFingerprintIdentity, bool) {
 	if account == nil || account.Type != AccountTypeAPIKey {
 		return ConfidenceFingerprintIdentity{}, false
 	}
@@ -309,7 +331,7 @@ func ConfidenceFingerprintIdentityForEffectiveModel(account *Account, effectiveM
 		identity := NewConfidenceFingerprintIdentity(platform, model, "adaptive_multi_protocol", "https://confidence.invalid")
 		identity.Endpoint = confidenceFingerprintAdaptiveEndpointIdentity(account)
 		identity.Components["endpoint"] = identity.Endpoint
-		return bindConfidenceFingerprintAccount(identity, account)
+		return identity, true
 	}
 	protocol, endpoint := "", ""
 	switch platform {
@@ -381,8 +403,7 @@ func ConfidenceFingerprintIdentityForEffectiveModel(account *Account, effectiveM
 			endpoint = account.GetCredential("base_url")
 		}
 	}
-	identity := NewConfidenceFingerprintIdentity(platform, model, protocol, endpoint)
-	return bindConfidenceFingerprintAccount(identity, account)
+	return NewConfidenceFingerprintIdentity(platform, model, protocol, endpoint), true
 }
 
 func bindConfidenceFingerprintAccount(identity ConfidenceFingerprintIdentity, account *Account) (ConfidenceFingerprintIdentity, bool) {
@@ -398,7 +419,7 @@ func bindConfidenceFingerprintAccount(identity ConfidenceFingerprintIdentity, ac
 	if credential == "" {
 		credential = account.GetCredential("api_key")
 	}
-	if credential == "" {
+	if strings.TrimSpace(credential) == "" {
 		return ConfidenceFingerprintIdentity{}, false
 	}
 	credentialDigest := sha256.Sum256([]byte(credential))
@@ -449,6 +470,29 @@ func (s *ConfidenceFingerprintState) Validate() error {
 	return nil
 }
 
+func (s *ConfidenceFingerprintState) LastProbeAttemptAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	if s.LastAttemptAt != nil {
+		return *s.LastAttemptAt
+	}
+	// Existing states kept the attempt time in their pending or completed sample.
+	var last time.Time
+	if s.Pending != nil {
+		last = s.Pending.ObservedAt
+	}
+	if s.LastProtocolEvidence != nil && s.LastProtocolEvidence.ObservedAt.After(last) {
+		last = s.LastProtocolEvidence.ObservedAt
+	}
+	for _, sample := range s.Samples {
+		if sample.ObservedAt.After(last) {
+			last = sample.ObservedAt
+		}
+	}
+	return last
+}
+
 func (s *ConfidenceFingerprintState) Claim(now time.Time) (*ConfidenceFingerprintAttempt, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
@@ -479,6 +523,7 @@ func (s *ConfidenceFingerprintState) Claim(now time.Time) (*ConfidenceFingerprin
 	}
 	s.NextSequence++
 	s.Pending = attempt
+	s.LastAttemptAt = &attempt.ObservedAt
 	s.LeaseExpires = now.UTC().Add(confidenceFingerprintLease)
 	return attempt, nil
 }

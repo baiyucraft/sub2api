@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { updateSettings, type UpstreamManagementSettings } from '../upstreamManagement'
+import { probeKey, updateSettings, type UpstreamManagementSettings } from '../upstreamManagement'
 import { SCHEDULING_PROTECTION_SETTINGS_UPDATED } from '@/utils/schedulingProtection'
 
-const { put } = vi.hoisted(() => ({ put: vi.fn() }))
-vi.mock('../../client', () => ({ apiClient: { put } }))
+const { put, post } = vi.hoisted(() => ({ put: vi.fn(), post: vi.fn() }))
+vi.mock('../../client', () => ({ apiClient: { put, post } }))
 
-beforeEach(() => { put.mockReset() })
+beforeEach(() => {
+  put.mockReset()
+  post.mockReset()
+})
 
 describe('scheduling protection settings refresh', () => {
   it('notifies mounted views only after an atomic settings update succeeds, preserving an empty scope', async () => {
@@ -33,4 +36,11 @@ describe('scheduling protection settings refresh', () => {
       expect(notify).not.toHaveBeenCalled()
     } finally { window.removeEventListener(SCHEDULING_PROTECTION_SETTINGS_UPDATED, notify) }
   })
+})
+
+it('gives the manual health probe enough time to return after its server deadline', async () => {
+  const snapshot = { key_id: 418, status: 'healthy', observation_enabled: true }
+  post.mockResolvedValueOnce({ data: snapshot })
+  expect(await probeKey(418)).toEqual(snapshot)
+  expect(post).toHaveBeenCalledWith('/admin/upstream-management/keys/418/probe', undefined, { timeout: 40_000 })
 })

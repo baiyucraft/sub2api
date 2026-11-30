@@ -188,22 +188,15 @@ export default {
       placeholder: '选择或输入模型',
       useCustom: '使用自定义模型：',
       interval: '自动探针间隔',
-      intervalTip: '每个启用观测的 Key 按此频率执行轻量流式探针；缩短间隔会增加上游请求量和少量 Token 消耗。',
+      intervalTip: '此间隔用于判断健康探针和可信度采样是否到期。近期业务成功可跳过定时健康探针，可信度任务会按并发额度排队。',
       minutes: '分钟',
       intervalRange: '1–60 分钟，默认 5 分钟'
     },
     confidenceProbe: {
-      title: '模型可信度探针',
-      description: '按平台所选型号和适用基线采集指纹，融合为一个模型匹配结论。',
-      enabled: '启用可信度探针',
-      effort: '推理档位',
-      fixedEffort: '固定档位：low',
-      window: '按适用方法采样',
-      samplePolicy: '分布指纹使用 128 条有效样本；数字和行为指纹每轮各 3 条，参考推断需连续两轮确认。方法按平台、型号和协议精确选择，复用已有样本，不增加健康探针请求次数。',
-      displayOnly: '仅用于管理诊断，不改变账号健康或调度；关闭后仍使用所选平台模型执行普通健康探针。',
-      threshold: '质量异常阈值',
-      longContext: '加入有界长上下文',
-      maxTokens: '上下文 Token'
+      title: '模型可信度',
+      description: '有适用基线的账号自动进行分布或指纹采样。实际适用方法由账号类型、模型映射及请求协议决定，请查看账号的可信度摘要。',
+      timeout: '可信度探针超时（秒）',
+      timeoutHint: '30–90 秒，默认 60 秒。从发出请求计时，到流式响应结束为止。独立的短健康探针使用 30 秒。'
     },
     probeGuard: {
       title: '探针调度保护',
@@ -311,7 +304,7 @@ export default {
           probe_pending: '本次探针进行中',
           probe_credentials_missing: '缺少上游凭据',
           probe_base_url_invalid: '上游地址配置无效',
-          probe_model_unsupported: '账号不支持 Sol 探针模型',
+          probe_model_unsupported: '账号不支持所选探针模型',
           probe_request_invalid: '探针请求配置无效',
           request_configuration_unavailable: '无法解析当前探针配置',
           account_binding_unavailable: '无法确认唯一的账号绑定',
@@ -369,6 +362,7 @@ export default {
       },
       confidenceDisclaimer: '分数表示有效返回中的 Juice 命中比例，不是模型身份或路由概率。',
       unified: {
+        noApplicableBaseline: '暂无适用基线',
         title: '模型可信度',
         targetModel: '目标模型',
         effectiveModel: '实际发送型号',
@@ -398,6 +392,8 @@ export default {
           evidence_supports_other: '当前有效指纹证据更支持其他型号',
           collecting_samples: '正在采集有效样本',
           weak_evidence: '现有证据支持度或领先幅度不足',
+          request_configuration_unavailable: '可信度探针配置暂不可用',
+          account_binding_unavailable: '未找到唯一的上游账号绑定',
           confidence_read_unavailable: '可信度证据暂时读取失败',
           reference_evidence_confirmed: '已连续完成两个同向的有效轮次',
           methods_conflict: '方法结论冲突，暂不判定具体型号',

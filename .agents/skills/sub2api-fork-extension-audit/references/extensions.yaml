@@ -2839,7 +2839,7 @@
       "invariants": ["一个未删除 upstream key 最多绑定一个派生账号，历史重复在迁移前 fail-closed", "认证会话按 upstream_config_id 唯一且与配置删除同事务清理", "secret_ciphertext 只允许加密存储，禁止出现在 API、日志和错误文本", "策略返回认证成功 handle 后，业务请求前即时密文 checkpoint；保存失败停止业务，业务失败记账读取最新快照，不覆盖轮转凭据", "NewAPI 通过可选 DurableAuthLifecycle 启用过期句柄续期和即时认证计数；Sub2API 保留原计数与恢复预算，checkpoint 本身不改变旧计数；LCodex认证策略退场不改变共享密文存储和历史lcodex_login_password安全边界；旧认证指纹材料遗留字段只用于内部摘要兼容，避免Sub2API/NewAPI现有持久会话因退场整体失效，最低回归绑定upstream_auth_session_test.go的TestUpstreamAuthFingerprintRetiredProviderRemovalPreservesActiveSessions", "成功业务后重新序列化最新 Cookie；NewAPI 失败请求不清零连续认证异常，原冷却阈值与持续时间不变", "Key base_url 为空时回退配置 URL，显式 Key URL 优先", "上游绑定账号的实际 Key base_url 高于历史 api_base_urls 与平台官方默认地址，任何协议探针和业务请求都不得把第三方 Key 静默发送到官方域名", "国产平台 adaptive 仅在真实端点能力明确为 supported 时走原生 Responses，unknown、not_configured 与 unsupported 走 Chat Completions 转换；OpenCode Go 继续以模型级 protocol_rules 为准", "上游绑定账号只允许保存经过校验的账号级 api_protocol，base_url、api_base_urls 与 api_key 继续由绑定 Key 管理"]
     },
     {
-      "id": "upstream-confidence-juice-probe", "title": "Juice 单请求多探针可信度与有效样本调度反馈", "description": "使用 openai-juice-multiprobe-v2 单请求随机探针：70% Juice、15% Coverage、15% 输出完整性；Juice 固定使用 high effort。按 current_success/mixed/unsuccessful/network_error 记录 Juice，保存 expected/observed/matched-models 结构化证据；Coverage 与输出改写作为独立 24h 硬异常。可信度配置未明确启用时不进入独立后台探针和调度反馈。", "ownership": "fork", "risk_level": "critical", "paths": ["backend/ent/schema/upstream_health_observation.go", "backend/internal/service/upstream_confidence_probe_settings.go", "backend/internal/service/upstream_health_probe_client.go", "backend/internal/service/upstream_health_probe.go", "backend/internal/service/upstream_config.go", "backend/internal/repository/upstream_health_observation_repo.go", "backend/internal/service/openai_account_scheduler.go", "backend/internal/handler/admin/upstream_management_handler.go", "frontend/src/components/admin/account/UpstreamManagementSettingsDialog.vue", "frontend/src/components/account/UpstreamHealthCell.vue", "frontend/src/i18n/locales/zh/admin/upstreamManagement.ts", "frontend/src/i18n/locales/en/admin/upstreamManagement.ts", "backend/migrations/248_upstream_confidence_probe.sql", "backend/migrations/249_upstream_confidence_juice_reset.sql", "backend/migrations/250_upstream_confidence_multiprobe_v2.sql", "backend/internal/service/upstream_health_confidence_batch.go", "backend/internal/service/upstream_health_confidence_batch_test.go", "backend/internal/repository/upstream_health_confidence_batch_test.go"], "symbols": ["UpstreamConfidenceProbeSettings", "GetUpstreamConfidenceProbeSettingsState", "openai-juice-multiprobe-v2", "confidenceEvidence", "current_success", "mixed", "network_error", "ReportOpenAIAccountScheduleResult", "confidenceProbeIndependent", "GetUpstreamHealthConfidences", "UpstreamHealthConfidencesReader"], "api_routes": ["/admin/upstream-management/settings", "/admin/upstream-management/keys"], "settings_keys": ["upstream_confidence_probe_settings"], "migration_files": ["248_upstream_confidence_probe.sql", "249_upstream_confidence_juice_reset.sql", "250_upstream_confidence_multiprobe_v2.sql"], "required_tests": ["backend/internal/service/upstream_confidence_probe_settings_test.go", "backend/internal/service/upstream_health_probe_client_test.go", "backend/internal/service/upstream_health_service_test.go", "backend/internal/repository/upstream_health_confidence_test.go", "backend/internal/repository/upstream_health_observation_repo_test.go", "backend/migrations/profile_249_migrations_test.go", "frontend/src/components/account/__tests__/UpstreamHealthCell.spec.ts", "frontend/src/components/admin/account/__tests__/UpstreamManagementSettingsDialog.spec.ts", "backend/internal/repository/upstream_health_confidence_batch_test.go", "backend/internal/service/upstream_health_confidence_batch_test.go"], "invariants": ["只有数据库中存在合法配置且 enabled=true 才启用独立模式；缺失、空值、disabled、读取失败和非法 JSON 均视为未启用", "可信度版本固定为 openai-juice-multiprobe-v2；每次只发送一个请求，Juice/覆盖/输出完整性分别按 70/15/15 选择", "Juice effort 固定为 high；不再随机选择 low/medium/xhigh/max；不比较 response.completed.response.model，不注入额外 instructions 或 max_output_tokens", "网络错误、HTTP 错误、超时、流中断和无有效返回不进入 Juice 分母；有效完成但 Juice 错误值或 mixed 保留为可信度失败证据", "Coverage 与输出完整性不进入 Juice 数字分数；24h 出现硬异常时可信度徽标降级", "24h/7d Juice 分数按 current_success/valid_completed 计算，样本不足单独标记，不伪装成 0", "Juice 探针首字和网络结果仅在可信度配置明确启用时进入调度反馈；TTFT 保留，质量降级不改写网络 success", "非 OpenAI 不显示可信度占位；健康和可信度徽标同行；旧 v1 不参与 v2 统计；清理只清空旧可信度字段，保留普通健康证据", "列表可信度批量读取保留完整七天窗口、版本和每Key原有时间/ID顺序及聚合口径，不以Limit截断窗口；配置仅在本次请求复用，无跨请求结果缓存"]
+      "id": "upstream-confidence-juice-probe", "title": "历史 Juice 多探针与旧可信度证据", "description": "历史版本使用 openai-juice-multiprobe-v2 单请求随机探针：70% Juice、15% Coverage、15% 输出完整性；Juice 固定使用 high effort。按 current_success/mixed/unsuccessful/network_error 记录 Juice，保存 expected/observed/matched-models 结构化证据；Coverage 与输出改写作为独立 24h 硬异常。当前账号健康和可信度采用独立探针，历史 Juice 字段及旧配置用于兼容。", "ownership": "fork", "risk_level": "critical", "paths": ["backend/ent/schema/upstream_health_observation.go", "backend/internal/service/upstream_confidence_probe_settings.go", "backend/internal/service/upstream_health_probe_client.go", "backend/internal/service/upstream_health_probe.go", "backend/internal/service/upstream_config.go", "backend/internal/repository/upstream_health_observation_repo.go", "backend/internal/service/openai_account_scheduler.go", "backend/internal/handler/admin/upstream_management_handler.go", "frontend/src/components/admin/account/UpstreamManagementSettingsDialog.vue", "frontend/src/components/account/UpstreamHealthCell.vue", "frontend/src/i18n/locales/zh/admin/upstreamManagement.ts", "frontend/src/i18n/locales/en/admin/upstreamManagement.ts", "backend/migrations/248_upstream_confidence_probe.sql", "backend/migrations/249_upstream_confidence_juice_reset.sql", "backend/migrations/250_upstream_confidence_multiprobe_v2.sql", "backend/internal/service/upstream_health_confidence_batch.go", "backend/internal/service/upstream_health_confidence_batch_test.go", "backend/internal/repository/upstream_health_confidence_batch_test.go"], "symbols": ["UpstreamConfidenceProbeSettings", "GetUpstreamConfidenceProbeSettingsState", "openai-juice-multiprobe-v2", "confidenceEvidence", "current_success", "mixed", "network_error", "ReportOpenAIAccountScheduleResult", "GetUpstreamHealthConfidences", "UpstreamHealthConfidencesReader"], "api_routes": ["/admin/upstream-management/settings", "/admin/upstream-management/keys"], "settings_keys": ["upstream_confidence_probe_settings"], "migration_files": ["248_upstream_confidence_probe.sql", "249_upstream_confidence_juice_reset.sql", "250_upstream_confidence_multiprobe_v2.sql"], "required_tests": ["backend/internal/service/upstream_confidence_probe_settings_test.go", "backend/internal/service/upstream_health_probe_client_test.go", "backend/internal/service/upstream_health_service_test.go", "backend/internal/repository/upstream_health_confidence_test.go", "backend/internal/repository/upstream_health_observation_repo_test.go", "backend/migrations/profile_249_migrations_test.go", "frontend/src/components/account/__tests__/UpstreamHealthCell.spec.ts", "frontend/src/components/admin/account/__tests__/UpstreamManagementSettingsDialog.spec.ts", "backend/internal/repository/upstream_health_confidence_batch_test.go", "backend/internal/service/upstream_health_confidence_batch_test.go"], "invariants": ["全局 enabled 是旧客户端兼容字段，现行可信度采样按账号基线能力自动启用", "旧 Juice 版本为 openai-juice-multiprobe-v2；每次只发送一个请求，Juice/覆盖/输出完整性分别按 70/15/15 选择", "Juice effort 固定为 high；不再随机选择 low/medium/xhigh/max；不比较 response.completed.response.model，不注入额外 instructions 或 max_output_tokens", "网络错误、HTTP 错误、超时、流中断和无有效返回不进入 Juice 分母；有效完成但 Juice 错误值或 mixed 保留为可信度失败证据", "Coverage 与输出完整性不进入 Juice 数字分数；24h 出现硬异常时可信度徽标降级", "24h/7d Juice 分数按 current_success/valid_completed 计算，样本不足单独标记，不伪装成 0", "账号健康探针的调度反馈独立于可信度采样和旧 Juice 配置", "健康和可信度徽标独立展示；旧 v1 不参与 v2 统计；清理只清空旧可信度字段，保留普通健康证据", "列表可信度批量读取保留完整七天窗口、版本和每Key原有时间/ID顺序及聚合口径，不以Limit截断窗口；配置仅在本次请求复用，无跨请求结果缓存"]
     },
     {
       "id": "registration-email-abuse-guard", "title": "注册邮箱别名与 Gmail 普通地址限制", "description": "基于官方注册、验证码、OAuth 建号与邮箱白名单基座，fork 增加收件箱身份归一化去重，并在白名单显式包含 Gmail 家族时限制为字母数字普通地址。", "ownership": "fork", "risk_level": "high",
@@ -2904,7 +2904,7 @@
     {
       "id": "openai-sol-confidence-distribution",
       "title": "OpenAI 单次 Sol 探针与 128 条有效样本分布",
-      "description": "每次真实探针只发送一个随机短题，以持久化固定有效题序及最近 128 条有效样本计算 Sol 行为匹配分数；失败仅计健康和累计尝试，判定只用于展示和独立告警。",
+      "description": "每次分布采样只发送一个随机短题，以持久化固定有效题序及最近 128 条有效样本计算模型行为匹配分数；采样失败计入本系列，判定用于展示和独立告警。",
       "ownership": "fork",
       "risk_level": "high",
       "paths": ["backend/internal/service/upstream_confidence_distribution.go", "backend/internal/service/upstream_confidence_distribution_state.go", "backend/internal/service/upstream_confidence_distribution_probe.go", "backend/internal/service/upstream_confidence_distribution_identity.go", "backend/internal/service/upstream_confidence_probe_settings.go", "backend/internal/service/confidence_baselines/**", "backend/internal/service/upstream_health_probe_client.go", "backend/internal/service/upstream_config.go", "backend/internal/service/upstream_model_custom_rules.go", "backend/internal/service/upstream_model_sync.go", "backend/internal/handler/admin/upstream_management_handler.go", "backend/internal/service/upstream_health.go", "backend/internal/repository/upstream_confidence_distribution_repo.go", "backend/internal/repository/upstream_health_observation_repo.go", "backend/migrations/288_upstream_confidence_distribution.sql", "frontend/src/components/account/UpstreamHealthCell.vue", "frontend/src/views/admin/upstream/UpstreamKeyRateTrendPanel.vue", "frontend/src/i18n/locales/zh/admin/accounts.ts", "frontend/src/i18n/locales/en/admin/accounts.ts", "frontend/src/i18n/locales/zh/admin/upstreamConfigs.ts", "frontend/src/i18n/locales/en/admin/upstreamConfigs.ts", "frontend/src/components/admin/account/UpstreamManagementSettingsDialog.vue", "frontend/src/types/index.ts", "frontend/src/api/admin/upstreamManagement.ts", "frontend/src/api/admin/upstreamConfigs.ts", "frontend/src/components/common/HelpTooltip.vue", "frontend/src/i18n/locales/zh/admin/upstreamManagement.ts", "frontend/src/i18n/locales/en/admin/upstreamManagement.ts", "backend/internal/service/upstream_health_confidence_batch.go", "backend/internal/service/upstream_confidence_identity_batch.go", "backend/internal/service/upstream_health_confidence_batch_test.go", "backend/internal/repository/upstream_health_confidence_batch_test.go", "backend/internal/service/upstream_confidence_distribution_identity_test.go", "backend/internal/service/upstream_confidence_distribution_probe_test.go"],
@@ -2914,7 +2914,7 @@
       "migration_files": ["288_upstream_confidence_distribution.sql"],
       "required_tests": ["backend/internal/service/upstream_confidence_distribution_test.go", "backend/internal/service/upstream_confidence_distribution_state_test.go", "backend/internal/service/upstream_confidence_distribution_probe_test.go", "backend/internal/service/upstream_confidence_distribution_identity_test.go", "backend/internal/handler/admin/upstream_management_distribution_test.go", "backend/internal/service/upstream_confidence_probe_settings_test.go", "backend/internal/repository/upstream_confidence_distribution_repo_test.go", "backend/internal/repository/upstream_confidence_distribution_integration_test.go", "backend/internal/repository/upstream_confidence_distribution_postgres_test.go", "frontend/src/components/account/__tests__/UpstreamHealthCell.spec.ts", "frontend/src/views/admin/upstream/__tests__/UpstreamKeyRateTrendPanel.spec.ts", "frontend/src/components/admin/account/__tests__/UpstreamManagementSettingsDialog.spec.ts", "frontend/src/components/common/__tests__/HelpTooltip.spec.ts", "backend/migrations/profile_262_migrations_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile262_release_contract.py", "backend/internal/repository/upstream_health_confidence_batch_test.go", "backend/internal/service/upstream_health_confidence_batch_test.go"],
       "invariants": [
-        "OpenAI 分布探针使用平台所选及账号实际映射型号，只对内置基准精确支持的gpt-6.1-sol/gpt-6-astra/gpt-5.6-terra/gpt-6-luna及协议启用；空历史、system 点号、low、128 输出 token、流式；Responses store=false 与 Chat Completions 协议各用对应授权基准，不进行 padding、额外挑战、立即重试或第二请求；旧启用设置在明确保存模型选择前仍实际使用Sol",
+        "OpenAI 分布探针使用平台所选及账号实际映射型号，只对内置基准精确支持的gpt-6.1-sol/gpt-6-astra/gpt-5.6-terra/gpt-6-luna及协议启用；空历史、system 点号、low、128 输出 token、流式；Responses store=false 与 Chat Completions 协议各用对应授权基准，不进行 padding、额外挑战、立即重试或第二请求；旧启用设置在明确更换模型选择前仍实际使用Sol",
         "随机排列包含 64 标点、16 国家、48 整数并始终循环同一有效序列，只有合法有效完成才推进；任意最近 128 条有效样本保持配额；超时、HTTP错误、取消、空回答、不完整响应和崩溃不占有效窗口，下一次正常到期继续当前题型，不立即重试；未发送的配置失败或跳过不消费实际尝试",
         "持久化独立表使用 revision CAS 和 120 秒租约；手动与定时按 Key 共享执行锁，开始发送前只消费实际尝试序号并写pending，独立有效序号用于连续性；无效Finish或lease过期只计一次失败且不淘汰有效样本；系列绑定完整请求合同和基准版本，35天清理保留最后过期项之后连续有效尾段，CAS不覆盖并发Claim/Finish，保留身份、题序和两套递增序号",
         "满128条有效且标点/国家/整数64/16/48完整才判定，不再用60%有效门槛；在途或失败保留已有完整有效窗口判定，只有新的有效样本淘汰旧有效样本；trim与Unicode casefold按原长度规则规范化，非空未知答案保留unknown，不修正数字或合并国家别名",
@@ -3143,7 +3143,7 @@
     {
       "id": "cross-platform-upstream-confidence-fingerprint",
       "title": "跨平台上游可信度指纹探针",
-      "description": "复用上游健康周期，为支持主动探测的 API Key 账号生成统一 confidence_summary；通过精确基线、方法门槛和独立轮次进行保守推断，协议证据独立，不影响健康或调度。",
+      "description": "独立可信度任务按实际基线资格采样，使用精确平台、模型与协议生成统一 confidence_summary。短健康探针负责可用性、暂停与恢复。",
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
@@ -3152,6 +3152,14 @@
         ".wiki/03-模块指南/12-OpenAI-Sol分布可信探针.md",
         ".wiki/INDEX.md",
         "backend/internal/service/upstream_confidence_fingerprint*.go",
+        "backend/internal/service/upstream_confidence_probe_runner.go",
+        "backend/internal/service/upstream_confidence_probe_runner_test.go",
+        "backend/internal/service/upstream_confidence_distribution.go",
+        "backend/internal/repository/upstream_confidence_distribution_postgres_test.go",
+        "backend/internal/service/wire.go",
+        "backend/cmd/server/wire.go",
+        "backend/cmd/server/wire_gen.go",
+        "backend/cmd/server/wire_gen_test.go",
         "backend/internal/service/chanshui_behavioral.go",
         "backend/internal/service/chanshui_behavioral_baseline.json",
         "backend/internal/service/modeltrace_numeric/**",
@@ -3160,6 +3168,16 @@
         "backend/internal/service/upstream_health_confidence_batch.go",
         "backend/internal/service/upstream_health.go",
         "backend/internal/service/upstream_health_probe_client.go",
+        "backend/internal/service/upstream_health_probe.go",
+        "backend/internal/service/upstream_health_probe_reference_test.go",
+        "backend/internal/service/upstream_probe_models.go",
+        "backend/internal/service/upstream_management_settings_test.go",
+        "backend/internal/service/upstream_confidence_probe_settings.go",
+        "backend/internal/service/openai_ttft_guard_settings.go",
+        "frontend/src/components/admin/account/UpstreamManagementSettingsDialog.vue",
+        "frontend/src/components/admin/account/__tests__/UpstreamManagementSettingsDialog.spec.ts",
+        "frontend/src/components/account/__tests__/UpstreamHealthCell.spec.ts",
+        "frontend/src/api/admin/__tests__/upstreamManagementSchedulingProtection.spec.ts",
         "backend/internal/service/upstream_config.go",
         "backend/internal/repository/upstream_confidence_fingerprint*.go",
         "backend/internal/repository/upstream_confidence_fingerprint_repo_test.go",
@@ -3172,10 +3190,16 @@
         "frontend/src/i18n/locales/en/admin/upstreamManagement.ts",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile280_release_contract.py",
         "backend/internal/service/upstream_confidence_summary.go",
-        "backend/internal/service/upstream_confidence_summary_test.go"
+        "backend/internal/service/upstream_confidence_summary_test.go",
+        "backend/internal/service/upstream_confidence_probe_settings_test.go",
+        "backend/internal/service/upstream_health_service_test.go",
+        "frontend/src/components/admin/account/__tests__/UpstreamManagementSettingsDialog.spec.ts",
+        "frontend/src/api/admin/__tests__/upstreamManagementSchedulingProtection.spec.ts"
       ],
       "symbols": [
         "RunUpstreamHealthProbe",
+        "UpstreamConfidenceProbeRunner",
+        "GetUpstreamConfidenceProbeTimeoutSeconds",
         "GetUpstreamHealthConfidencesAt",
         "ConfidenceFingerprintIdentity",
         "ClaimConfidenceFingerprint",
@@ -3199,13 +3223,16 @@
         "/admin/upstream-management"
       ],
       "settings_keys": [
-        "upstream_confidence_probe_settings"
+        "upstream_confidence_probe_settings",
+        "upstream_confidence_probe_timeout_seconds"
       ],
       "migration_files": [
         "304_upstream_confidence_fingerprint.sql"
       ],
       "required_tests": [
         "backend/internal/service/upstream_confidence_fingerprint_test.go",
+        "backend/internal/service/upstream_confidence_probe_runner_test.go",
+        "backend/internal/repository/upstream_confidence_distribution_postgres_test.go",
         "backend/internal/service/chanshui_behavioral_test.go",
         "backend/internal/service/modeltrace_numeric/scorer_test.go",
         "backend/internal/service/lm_detector_numeric/scorer_test.go",
@@ -3221,21 +3248,23 @@
         "backend/internal/service/upstream_confidence_summary_test.go"
       ],
       "invariants": [
-        "只覆盖现有主动健康探测支持的 API Key 上游账号；OAuth 和服务账号不做模型身份归因；复用既有探针周期，不增加自动上游请求总量",
-        "每次探针至多执行当前轮换选中的一个算法；OpenAI 在既有 128 有效样本分布与指纹方法间轮换，不改变分布窗口与有效样本口径",
+        "实际账号类型、有效模型和协议命中精确分布或参考基线才自动采样；OAuth 和服务账号不做模型身份归因；缺基线只跑健康探针并显示 no_applicable_baseline",
+        "可信度预算覆盖请求至 SSE 结束，confidence_probe_timeout_seconds 默认60、整数30–90，与探针配置原子保存；旧客户端省略保留原值，旧启用的 Sol 保留到明确更换型号",
+        "独立采样每30秒检查最多两个 Key、最高两并发，忙时跳过；按每 Key 探针周期、最近尝试时间和 Key ID 排队，120秒 CAS 租约防重，可记录HTTP状态、首字和失败阶段",
+        "每次采样至多执行当前轮换选中的一个算法；OpenAI 在既有 128 有效样本分布与指纹方法间轮换，不改变分布窗口与有效样本口径",
         "系列身份绑定 Key/账号绑定、平台、实际映射模型、协议、规范化端点身份摘要、凭据身份摘要、挑战/解析/归一化版本及基线版本；自适应国产协议按已配置端点集合保持稳定系列，每条样本另存实际路由协议；明文凭据不得持久化",
         "Chanshui 行为 34 条固定画像和 lm-detector 数字 76 个候选分别按固定提交随版本内置；Chanshui 数字库是 lm-detector 的 75 候选子集，不重复评分。日期版 Haiku 才回退到旧 ModelTrace 库；无精确标签时为 unknown。Claude 的七个点号/连字符版本别名显式登记，日期型标签不模糊匹配",
         "新 lm-detector 数字排名验证前仅作参考、融合权重为0；日期版 Haiku 旧 ModelTrace 及 Chanshui 行为方法保留既有门槛；只有已验证的适用方法才能按3/2/1工程权重参与统一推断。权重不是实测准确率或身份概率。参考方法须两个完整不重叠轮同候选，不能滑窗复用、GET或幂等重放制造确认",
         "协议证据独立于模型归因；协议不匹配不得转换为模型 mismatch；未知基线、采样失败或单Key状态读取失败不得污染其他Key",
         "对外只返回 health.confidence_summary，状态collecting/insufficient/match/suspected，包含target/effective/candidate模型、reason、fusion_version=1、inference和方法明细；旧confidence_distribution/attribution字段移除，前后端协调发布。方法明细保留weight/effective_weight/participating/candidate_model/confirmed_rounds；有效方法冲突返回insufficient，不以票重压过冲突；target与effective不同时先target_model_mismatch；只有分布允许other候选",
-        "所有模型归因只用于管理诊断，不改变健康状态、账号可用性、停用行为或调度权重；指纹租约竞争或分布采样不可用不得跳过本轮健康探针，真实网络/鉴权/协议失败仍按既有健康探针语义处理",
+        "所有模型归因只用于管理诊断，不改变健康状态、账号可用性、停用行为或调度权重；可信度失败及租约竞争仅进入可信度侧；短健康探针30秒，手测客户端40秒，定时任务可由近期业务成功证据跳过",
         "行为画像固定Chanshui提交2e23eeac864a7c7f5cb0fe0574215c903cd7a7f7的data_ref/probe_v3e_snapshot.json，来源@bazaarlink/probe-engine/openruterati生产submodel_baselines_v3（2026-08-07 benign ladder），34条聚合画像保持不变；数字bank固定lm-detector提交e0472890bea827d15ca883636a77d4c10bbe843b的data/unified_bank.json，文件SHA256 06397f4ed64911abab9f3b05843f5e87fc92057040aa9aa43bc6f16eb242b1aa、reference_sha256 2adbac82431b55acfe43ca2f30ac1f493e74d34dab8168fae9b07ace56217e10、76个精确候选。Chanshui numeric bank是该76候选的75项子集，不重复合并；不混入ModelTrace v6 absolute-dominance数据；gpt-6.1-sol缺少精确数字条目，点号/连字符及日期标签差异不自动alias",
         "完整76候选的robust.model_order和三个挑战轮次calibration键1/2/3必须一致；评分和校准使用76候选完整robust artifacts，旧18模型校准不得迁入；固定三输出 fixture 与 lm-detector JavaScript scorer 的模型顺序及支持度一致。所有支持度仅为封闭集相对拟合，非身份概率",
         "Chanshui、lm-detector和ModelTrace仓库均有MIT LICENSE，但Chanshui THIRD_PARTY_NOTICES明确代码MIT不重新许可第三方数字数据；当前资料未独立确认模型API输出再分发授权，登记时持续保留此未核实边界及上游归属",
         "状态只持久化 Chanshui 六维特征或 lm-detector 解析后的数字，不持久化原始回答；固定源版本、基线版本及压缩/解压资产校验值，运行时不联网更新；仅数字基线变化且其余系列身份相同时保留行为样本、协议状态和全局序号，清除数字样本及数字序号并使旧数字租约失效；lm-detector 输出排名不参与融合；参考挑战不加健康填充或Claude系统提示，保留空白，截断/拒绝/内容过滤不计样本，仅最新完整三挑战区块可排名",
         "profile277由migration304引入跨平台状态，278/279/280依次为0.2.20/0.2.21/0.2.22-baiyu且均无新增SQL，280 parent279；内部distribution/fingerprint持久化和128有效样本保留，不因统一对外摘要删除算法；旧writer不得混跑，Claim/Finish/清理写者与前后端协调切换；不修改历史288/304或profile",
-        "无精确适用参考基线时 OpenAI 每个既有探针机会都采 distribution，非 OpenAI 只保存独立最近协议证据；存在适用参考条目时 OpenAI 每十次恰采一次行为挑战，其他平台才采行为挑战",
-        "行为挑战与 distribution 共用原探针周期且单次请求只归属一个方法；失败消耗排程位置，不立即补发；当前128条有效分布窗口不得因策略更新而重置",
+        "只有精确分布基线时每个可信度采样机会都采 distribution；同时具备分布和参考基线时每十次九次分布、一次参考挑战；仅适用参考基线时轮换对应参考挑战",
+        "分布、行为和数字挑战由独立可信度任务执行，单次请求只归属一个方法；失败消耗排程位置，不立即补发；当前128条有效分布窗口不得因策略更新而重置",
         "sampling policy 版本、序号、样本与在途 lease 兼容旧 JSON；有效旧 lease 按持久化 attempt 方法完成，方法不可由回退路径改写；最近协议证据独立于64条行为样本容量",
         "有效候选一致且总有效权重≥3才生成match/suspected；分布可独立达到3。无分布时必须数字和行为分别通过两轮并同候选（2+1），inference=true；单数字或单行为仅证据不足。不得以总分或方法原始分数充当身份概率"
       ]

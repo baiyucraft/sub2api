@@ -25,6 +25,36 @@ type distributionWindowTestRepo struct {
 	*healthProbeLockRepo
 	state  *ConfidenceDistributionState
 	alerts int
+	ConfidenceFingerprintRepository
+	lastFingerprint ConfidenceFingerprintEvidence
+}
+
+func (*distributionWindowTestRepo) LoadConfidenceFingerprints(context.Context, map[int64]ConfidenceFingerprintIdentity) (map[int64]ConfidenceFingerprintReadResult, error) {
+	return nil, nil
+}
+
+func (*distributionWindowTestRepo) LoadConfidenceProbeSchedule(context.Context, []int64) (map[int64]ConfidenceProbeSchedule, error) {
+	return nil, nil
+}
+
+func (*distributionWindowTestRepo) ClaimDueConfidenceFingerprint(context.Context, int64, ConfidenceFingerprintIdentity, time.Time, time.Duration) (*ConfidenceFingerprintAttempt, error) {
+	return &ConfidenceFingerprintAttempt{Method: "distribution"}, nil
+}
+
+func (r *distributionWindowTestRepo) FinishConfidenceFingerprint(_ context.Context, _ int64, _ *ConfidenceFingerprintAttempt, _ ConfidenceFingerprintIdentity, evidence ConfidenceFingerprintEvidence, _ time.Time) error {
+	r.lastFingerprint = evidence
+	return nil
+}
+
+func runDistributionFixture(t *testing.T, svc *UpstreamConfigService, repo *distributionWindowTestRepo, keyID int64, account *Account) {
+	t.Helper()
+	ctx := context.Background()
+	model := UpstreamConfidenceDistributionClaimedModel
+	identity, protocol, distribution, reason := resolveUpstreamConfidenceProbe(account, model)
+	require.Empty(t, reason)
+	require.True(t, distribution)
+	require.NoError(t, svc.runClaimedConfidenceProbe(ctx, repo, keyID, account, model, identity, protocol, distribution,
+		&ConfidenceFingerprintAttempt{Method: "distribution"}, 60*time.Second))
 }
 
 func (r *distributionWindowTestRepo) ClaimConfidenceDistribution(_ context.Context, _ int64, identity ConfidenceDistributionIdentity, now time.Time) (*DistributionAttempt, error) {
@@ -94,13 +124,13 @@ func (p *distributionTimeoutFixtureProber) RunUpstreamHealthProbe(ctx context.Co
 	}, context.DeadlineExceeded
 }
 
-func TestDistributionTimeoutWithHTTP200RemainsHealthEvidenceWithoutEffectiveSample(t *testing.T) {
+func TestDistributionTimeoutWithHTTP200WritesOnlyConfidenceFailure(t *testing.T) {
 	distributionTestClientResolver(t, func() string { return buildCodexCLIUserAgent("0.160.0") })
 	const keyID int64 = 92325
 	GlobalUpstreamHealthRegistry().Forget(keyID)
 	defer GlobalUpstreamHealthRegistry().Forget(keyID)
 	platform := PlatformOpenAI
-	repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform}}}
+	repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform, BoundAccountCount: 1}}}
 	accounts := &healthProbeAccountRepo{account: Account{ID: 22325, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1, UpstreamKeyID: int64Ptr(keyID), Credentials: map[string]any{"api_key": "synthetic-key", "base_url": "https://probe.example"}}}
 	upstream := &upstreamHealthProbeHTTPStub{stream: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"47\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"}
 	client := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}}
@@ -108,28 +138,25 @@ func TestDistributionTimeoutWithHTTP200RemainsHealthEvidenceWithoutEffectiveSamp
 	prober := &distributionTimeoutFixtureProber{AccountTestService: client}
 	svc := NewUpstreamConfigService(repo, nil, accounts)
 	svc.SetHealthProbeDependencies(prober, settings)
-	_, err := svc.ProbeKey(context.Background(), keyID)
-	require.Error(t, err)
+	runDistributionFixture(t, svc, repo, keyID, &accounts.account)
 	require.Empty(t, repo.state.Samples)
 	require.Equal(t, int64(1), repo.state.NextValidSequence)
 	require.Equal(t, 1, repo.state.FailedAttempts)
-	require.Len(t, repo.histories[keyID], 1)
-	failed := repo.histories[keyID][0]
-	require.Equal(t, "timeout", failed.Result)
-	require.Equal(t, "probe_timeout", failed.Reason)
-	require.Equal(t, http.StatusOK, *failed.HTTPStatus)
-	require.Equal(t, 0, failed.ConfidenceChecks["valid_completed"])
-	require.Equal(t, "probe_timeout", failed.ConfidenceEvidence["failure_reason"])
-	item, err := svc.ProbeKey(context.Background(), keyID)
+	require.Empty(t, repo.histories[keyID])
+	require.Equal(t, "after_first_token", repo.lastFingerprint.Observation.Phase)
+	require.Equal(t, http.StatusOK, *repo.lastFingerprint.Observation.HTTPStatus)
+	require.Equal(t, "probe_timeout", repo.lastFingerprint.Observation.Reason)
+
+	runDistributionFixture(t, svc, repo, keyID, &accounts.account)
+	item, err := svc.GetUpstreamHealthConfidence(context.Background(), keyID)
 	require.NoError(t, err)
-	require.Equal(t, "success", item.LastProbeStatus)
-	require.Equal(t, 2, item.ConfidenceDistribution.Attempted)
-	require.Equal(t, 1, item.ConfidenceDistribution.FailedAttempts)
-	require.Equal(t, 1, item.ConfidenceDistribution.ValidSamples)
+	require.Equal(t, 2, item.Distribution.Attempted)
+	require.Equal(t, 1, item.Distribution.FailedAttempts)
+	require.Equal(t, 1, item.Distribution.ValidSamples)
 	require.Equal(t, int64(2), repo.state.Samples[0].Sequence)
 	require.Equal(t, int64(1), repo.state.Samples[0].ValidSequence)
 	require.Equal(t, repo.state.ProbeOrder[0], repo.state.Samples[0].ProbeID)
-	require.Len(t, repo.histories[keyID], 2, "failed health history remains after successful collection")
+	require.Empty(t, repo.histories[keyID])
 }
 
 func TestDistributionProbeRunsWhenSolIsDeniedForRequests(t *testing.T) {
@@ -150,12 +177,13 @@ func TestDistributionProbeRunsWhenSolIsDeniedForRequests(t *testing.T) {
 		AccountUpstreamModelCustomRulesExtraKey: []UpstreamModelCustomRule{{Source: model, Action: UpstreamModelCustomRuleActionDeny}},
 	}
 	require.False(t, account.IsModelSupported(model), "the request mapping remains denied")
-	repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform}}}
+	repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform, BoundAccountCount: 1}}}
 	accounts := &healthProbeAccountRepo{account: *account}
 	upstream := &upstreamHealthProbeHTTPStub{stream: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Canada\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"}
 	client := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}}
 	settingRepo := newCodexVersionSyncSettingRepoStub(map[string]string{
 		SettingKeyUpstreamConfidenceProbe:        `{"enabled":true}`,
+		settingKeyUpstreamConfidenceProbeTimeout: "60",
 		SettingKeyOpenAICodexClientVersionSynced: "0.160.0",
 		SettingKeyUpstreamProbeModels:            `{"openai":"gpt-4o-mini","anthropic":"claude-3-5-haiku-latest","gemini":"gemini-2.0-flash"}`,
 	})
@@ -164,11 +192,11 @@ func TestDistributionProbeRunsWhenSolIsDeniedForRequests(t *testing.T) {
 	svc := NewUpstreamConfigService(repo, nil, accounts)
 	svc.SetHealthProbeDependencies(client, settings)
 
-	item, err := svc.ProbeKey(context.Background(), keyID)
+	runDistributionFixture(t, svc, repo, keyID, &accounts.account)
+	summary, err := svc.GetUpstreamHealthConfidence(context.Background(), keyID)
 	require.NoError(t, err)
-	require.Equal(t, "success", item.LastProbeStatus)
-	require.Equal(t, 1, item.ConfidenceDistribution.Attempted)
-	require.Equal(t, 1, item.ConfidenceDistribution.ValidSamples)
+	require.Equal(t, 1, summary.Distribution.Attempted)
+	require.Equal(t, 1, summary.Distribution.ValidSamples)
 	require.Len(t, upstream.bodies, 1)
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(upstream.bodies[0], &payload))
@@ -199,7 +227,7 @@ func TestDistributionProbeDeniedModelRequiresSuccessfulSyncSnapshot(t *testing.T
 				AccountUpstreamModelSyncExtraKey:        tc.syncState,
 				AccountUpstreamModelCustomRulesExtraKey: []UpstreamModelCustomRule{{Source: model, Action: UpstreamModelCustomRuleActionDeny}},
 			}
-			repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform}}}
+			repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform, BoundAccountCount: 1}}}
 			accounts := &healthProbeAccountRepo{account: *account}
 			upstream := &upstreamHealthProbeHTTPStub{}
 			client := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}}
@@ -207,8 +235,7 @@ func TestDistributionProbeDeniedModelRequiresSuccessfulSyncSnapshot(t *testing.T
 			svc := NewUpstreamConfigService(repo, nil, accounts)
 			svc.SetHealthProbeDependencies(client, settings)
 
-			_, err := svc.ProbeKey(context.Background(), keyID)
-			require.Error(t, err)
+			require.NoError(t, svc.probeDueConfidenceKey(context.Background(), keyID))
 			require.Nil(t, repo.state, "configuration rejection must not claim a sample")
 			require.Empty(t, upstream.requests, "configuration rejection must not send a request")
 		})
@@ -323,7 +350,7 @@ func TestDistributionProbeFullWindowIntegration(t *testing.T) {
 	GlobalUpstreamHealthRegistry().Forget(keyID)
 	defer GlobalUpstreamHealthRegistry().Forget(keyID)
 	platform := PlatformOpenAI
-	repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform}}}
+	repo := &distributionWindowTestRepo{healthProbeLockRepo: &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &platform, BoundAccountCount: 1}}}
 	accounts := &healthProbeAccountRepo{account: Account{ID: 22321, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1, UpstreamKeyID: int64Ptr(keyID), Credentials: map[string]any{"api_key": "synthetic-key", "base_url": "https://probe.example"}}}
 	var fixture distributionOracleFixture
 	for _, candidate := range distributionFixtures(t, "responses") {
@@ -337,6 +364,7 @@ func TestDistributionProbeFullWindowIntegration(t *testing.T) {
 	client := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{Enabled: false}}}}
 	settingRepo := newCodexVersionSyncSettingRepoStub(map[string]string{
 		SettingKeyUpstreamConfidenceProbe:        `{"enabled":true}`,
+		settingKeyUpstreamConfidenceProbeTimeout: "60",
 		SettingKeyOpenAICodexClientVersionSynced: version,
 		SettingKeyUpstreamProbeModels:            `{"openai":"gpt-4o-mini","anthropic":"claude-3-5-haiku-latest","gemini":"gemini-2.0-flash"}`,
 	})
@@ -353,37 +381,36 @@ func TestDistributionProbeFullWindowIntegration(t *testing.T) {
 		// request window, including its sampling boundary at 127/128/129.
 		accounts.account.Credentials["model_mapping"] = map[string]any{UpstreamConfidenceDistributionClaimedModel: UpstreamConfidenceDistributionClaimedModel, fmt.Sprintf("unrelated-%d", i): "unrelated"}
 		accounts.account.Extra = map[string]any{"upstream_model_sync": map[string]any{"checked_at": i}}
-		item, err := svc.ProbeKey(context.Background(), keyID)
+		runDistributionFixture(t, svc, repo, keyID, &accounts.account)
+		item, err := svc.GetUpstreamHealthConfidence(context.Background(), keyID)
 		require.NoError(t, err)
-		require.Equal(t, "success", item.LastProbeStatus)
 		require.Len(t, upstream.requests, i)
 		require.Equal(t, "0.160.0", distributionRequestHeader(upstream.req.Header, "version"))
 		require.Equal(t, buildCodexCLIUserAgent("0.160.0"), distributionRequestHeader(upstream.req.Header, "User-Agent"))
-		require.NotNil(t, item.ConfidenceDistribution)
-		require.Equal(t, i, item.ConfidenceDistribution.Attempted)
-		require.Nil(t, item.ConfidenceScore7d, "old Juice ratios must not be presented for a new series")
+		require.NotNil(t, item.Distribution)
+		require.Equal(t, i, item.Distribution.Attempted)
+		require.Nil(t, item.Score7d, "old Juice ratios must not be presented for a new series")
 		if i < 128 {
-			require.Equal(t, "collecting", item.ConfidenceDistribution.Status)
+			require.Equal(t, "collecting", item.Distribution.Status)
 		} else {
-			require.Equal(t, "mismatch", item.ConfidenceDistribution.Status)
-			require.Equal(t, "gpt-6-astra", item.ConfidenceDistribution.ClosestModel)
-			require.Equal(t, 128, item.ConfidenceDistribution.ValidSamples)
+			require.Equal(t, "mismatch", item.Distribution.Status)
+			require.Equal(t, "gpt-6-astra", item.Distribution.ClosestModel)
+			require.Equal(t, 128, item.Distribution.ValidSamples)
 		}
 	}
 	require.Equal(t, 1, repo.alerts)
 	require.Empty(t, reporter.reports)
 	require.Nil(t, accounts.account.TempUnschedulableUntil)
-	require.Len(t, repo.histories[keyID], 128)
-	require.Equal(t, "distribution", repo.histories[keyID][127].ConfidenceEvidence["kind"])
-	require.Nil(t, repo.histories[keyID][127].ConfidenceScore)
+	require.Empty(t, repo.histories[keyID], "confidence probes never write health observations")
 	seriesID := repo.state.SeriesID
 	oldest := repo.state.Samples[0].Sequence
 	version = "0.164.0"
 	require.NoError(t, settingRepo.Set(context.Background(), SettingKeyOpenAICodexClientVersionSynced, version))
-	item, err := svc.ProbeKey(context.Background(), keyID)
+	runDistributionFixture(t, svc, repo, keyID, &accounts.account)
+	item, err := svc.GetUpstreamHealthConfidence(context.Background(), keyID)
 	require.NoError(t, err)
 	require.Equal(t, seriesID, repo.state.SeriesID)
-	require.Equal(t, 129, item.ConfidenceDistribution.Attempted)
+	require.Equal(t, 129, item.Distribution.Attempted)
 	require.Len(t, repo.state.Samples, 128)
 	require.Equal(t, oldest+1, repo.state.Samples[0].Sequence)
 	require.Len(t, upstream.requests, 129)

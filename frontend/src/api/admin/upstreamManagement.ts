@@ -49,7 +49,9 @@ export interface UpstreamManagementSettings {
   probe_models: Record<string, string>
   probe_interval_seconds: number
   model_alias_rules?: Record<string, string>
-  confidence_probe: UpstreamConfidenceProbeSettings
+  confidence_probe_timeout_seconds?: number
+  /** Readable for legacy clients. The settings dialog uses account-level eligibility. */
+  confidence_probe?: UpstreamConfidenceProbeSettings
   pool_mode_retry_status_codes?: number[]
 }
 
@@ -266,7 +268,7 @@ export async function setKeyObservation(id: number, enabled: boolean): Promise<U
 }
 
 export async function probeKey(id: number): Promise<UpstreamHealthSnapshot> {
-  const { data } = await apiClient.post<UpstreamHealthSnapshot>(`/admin/upstream-management/keys/${id}/probe`)
+  const { data } = await apiClient.post<UpstreamHealthSnapshot>(`/admin/upstream-management/keys/${id}/probe`, undefined, { timeout: 40_000 })
   return data
 }
 

@@ -100,6 +100,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		nil, // quotaFlusher
 		nil, // upstreamBillingProbe
 		nil, // upstreamHealthProbe
+		nil, // upstreamConfidenceProbe
 		nil, // upstreamCacheGuard
 		nil, // ollamaCloudUsage
 		nil, // opencodeGoUsage

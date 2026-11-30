@@ -72,9 +72,10 @@ func TestSetManagementSettingsPersistsAtomicallyAndPublishesTTFT(t *testing.T) {
 	upstreamService := NewUpstreamConfigService(nil, nil, nil)
 	upstreamService.SetHealthProbeDependencies(nil, settingService)
 	settings := UpstreamManagementSettings{
-		TTFTGuard:            OpenAITTFTGuardSettings{Enabled: true, DegradationTTFTSeconds: 35, MinSamples: 6},
-		ProbeModels:          UpstreamProbeModels{OpenAI: " gpt-custom ", Anthropic: "claude-custom", Gemini: "gemini-custom"},
-		ProbeIntervalSeconds: 600,
+		TTFTGuard:                     OpenAITTFTGuardSettings{Enabled: true, DegradationTTFTSeconds: 35, MinSamples: 6},
+		ProbeModels:                   UpstreamProbeModels{OpenAI: " gpt-custom ", Anthropic: "claude-custom", Gemini: "gemini-custom"},
+		ProbeIntervalSeconds:          600,
+		ConfidenceProbeTimeoutSeconds: 75,
 		ProbeGuard: UpstreamProbeGuardSettings{
 			Enabled: true, SuspendAfterFailures: 4, RecoverySuccesses: 2,
 			CustomErrorCodesEnabled: true, CustomErrorCodes: []int{429, 404, 404},
@@ -84,7 +85,8 @@ func TestSetManagementSettingsPersistsAtomicallyAndPublishesTTFT(t *testing.T) {
 
 	require.NoError(t, upstreamService.SetManagementSettings(context.Background(), settings))
 	require.Equal(t, 1, repo.setMultipleCalls)
-	require.Len(t, repo.lastMultiple, 5)
+	require.Len(t, repo.lastMultiple, 7)
+	require.Equal(t, "75", repo.lastMultiple[settingKeyUpstreamConfidenceProbeTimeout])
 	require.JSONEq(t, `{"enabled":true,"degradation_ttft_seconds":35,"min_samples":6}`, repo.lastMultiple[SettingKeyOpenAITTFTGuardSettings])
 	require.JSONEq(t, `{"openai":"gpt-custom","anthropic":"claude-custom","gemini":"gemini-custom"}`, repo.lastMultiple[SettingKeyUpstreamProbeModels])
 	require.Equal(t, "600", repo.lastMultiple[SettingKeyUpstreamProbeIntervalSeconds])
@@ -118,6 +120,7 @@ func TestGetManagementSettingsDefaultsMissingModelAliasesToEmpty(t *testing.T) {
 	got, err := upstreamService.GetManagementSettings(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, got.ModelAliasRules)
+	require.Equal(t, 60, got.ConfidenceProbeTimeoutSeconds)
 }
 
 func TestSetManagementSettingsValidatesEverythingBeforeWriting(t *testing.T) {
@@ -134,6 +137,42 @@ func TestSetManagementSettingsValidatesEverythingBeforeWriting(t *testing.T) {
 	require.Error(t, upstreamService.SetManagementSettings(context.Background(), settings))
 	require.Zero(t, repo.setMultipleCalls)
 	require.Empty(t, repo.values)
+}
+
+func TestManagementConfidenceProbeTimeoutPreservesSelectionAndRejectsInvalid(t *testing.T) {
+	ctx := context.Background()
+	repo := &upstreamManagementSettingRepoStub{values: map[string]string{
+		SettingKeyUpstreamConfidenceProbe:        `{"enabled":true}`,
+		settingKeyUpstreamConfidenceProbeTimeout: "75",
+	}}
+	settingsService := NewSettingService(repo, nil)
+	upstream := NewUpstreamConfigService(nil, nil, nil)
+	upstream.SetHealthProbeDependencies(nil, settingsService)
+
+	settings, err := upstream.GetManagementSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "gpt-6.1-sol", settings.ProbeModels.OpenAI)
+	require.Equal(t, 75, settings.ConfidenceProbeTimeoutSeconds)
+
+	settings.ConfidenceProbeTimeoutSeconds = 91
+	require.Error(t, upstream.SetManagementSettings(ctx, settings))
+	require.Zero(t, repo.setMultipleCalls)
+
+	settings.ConfidenceProbeTimeoutSeconds = 30
+	require.NoError(t, upstream.SetManagementSettings(ctx, settings))
+	require.Equal(t, "30", repo.lastMultiple[settingKeyUpstreamConfidenceProbeTimeout])
+	saved, _, err := settingsService.GetUpstreamConfidenceProbeSettingsState(ctx)
+	require.NoError(t, err)
+	require.True(t, saved.Enabled)
+	require.Zero(t, saved.ModelSelectionVersion)
+
+	settings.ConfidenceProbeTimeoutSeconds = 0
+	require.NoError(t, upstream.SetManagementSettings(ctx, settings))
+	require.NotContains(t, repo.lastMultiple, settingKeyUpstreamConfidenceProbeTimeout)
+	got, err := upstream.GetManagementSettings(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 30, got.ConfidenceProbeTimeoutSeconds)
+	require.Equal(t, "gpt-6.1-sol", got.ProbeModels.OpenAI)
 }
 
 type upstreamRetryStatusCodesRepoStub struct {

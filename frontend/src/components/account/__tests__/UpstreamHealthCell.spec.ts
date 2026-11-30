@@ -194,7 +194,11 @@ describe('UpstreamHealthCell', () => {
       target_model: 'gpt-6.1-sol', effective_model: 'gpt-6-sol', methods: {} }))
     expect(wrapper.get('[data-test="unified-confidence-reason"]').text()).toContain('目标与实际发送型号不一致')
     expect(wrapper.get('[data-test="confidence-effective-model"]').text()).toBe('gpt-6-sol')
-    expect(mountSummary(summary({ status: 'insufficient', reason: 'no_applicable_baseline' })).text()).toContain('暂无适用于目标型号和协议的基线')
+    const uncovered = mountSummary(summary({ status: 'insufficient', reason: 'no_applicable_baseline', methods: {} }))
+    expect(uncovered.get('[data-test="unified-confidence-badge"]').text()).toBe('暂无适用基线')
+    expect(uncovered.get('[data-test="unified-confidence-badge"]').classes()).toContain('bg-gray-100')
+    expect(uncovered.get('[data-test="unified-confidence-reason"]').text()).toContain('暂无适用于目标型号和协议的基线')
+    expect(uncovered.find('[data-test="confidence-progress-distribution"]').exists()).toBe(false)
   })
 
   it('never exposes an unknown raw reason', () => {
@@ -202,6 +206,17 @@ describe('UpstreamHealthCell', () => {
     const wrapper = mountSummary(summary({ reason: secret }))
     expect(wrapper.text()).not.toContain(secret)
     expect(wrapper.get('[data-test="unified-confidence-reason"]').text()).toContain('当前证据原因暂不可识别')
+  })
+
+  it.each([
+    ['request_configuration_unavailable', '可信度探针配置暂不可用'],
+    ['probe_credentials_missing', '缺少上游凭据'],
+    ['probe_base_url_invalid', '上游地址配置无效']
+  ])('shows %s without reporting missing baseline or changing health', (reason, label) => {
+    const wrapper = mountSummary(summary({ status: 'insufficient', reason, methods: {} }), 'grok')
+    expect(wrapper.get('[data-test="unified-confidence-badge"]').text()).toBe('证据不足')
+    expect(wrapper.get('[data-test="unified-confidence-reason"]').text()).toBe(label)
+    expect(wrapper.get('[data-upstream-health-state="healthy"]').exists()).toBe(true)
   })
 
   it('does not show a second badge from legacy confidence fields', () => {

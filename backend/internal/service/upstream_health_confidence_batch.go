@@ -58,6 +58,59 @@ func (s *UpstreamConfigService) readLegacyHealthConfidencesAt(ctx context.Contex
 	return out, nil
 }
 
+// resolveUpstreamConfidenceProbe keeps the read and dispatch eligibility in
+// agreement. Adaptive Zhipu retains its existing series for the fixed Chat route.
+func resolveUpstreamConfidenceProbe(account *Account, model string) (ConfidenceFingerprintIdentity, string, bool, string) {
+	if account == nil {
+		return ConfidenceFingerprintIdentity{}, "", false, "no_applicable_baseline"
+	}
+	effectiveModel := account.GetMappedModel(model)
+	if isTextProbeUnsupportedModel(effectiveModel) {
+		return ConfidenceFingerprintIdentity{}, "", false, "no_applicable_baseline"
+	}
+	identity, ok := confidenceFingerprintRouteIdentity(account, effectiveModel, "")
+	if !ok {
+		return ConfidenceFingerprintIdentity{}, "", false, "no_applicable_baseline"
+	}
+	protocol := identity.Protocol
+	endpoint := identity.Endpoint
+	if account.IsCNProvider() && account.IsAdaptiveAPIProtocol() {
+		protocol = upstreamHealthProbeProtocolOpenAIChat
+		if account.SupportsNativeCNResponses() {
+			protocol = upstreamHealthProbeProtocolOpenAI
+		}
+		fixed, ok := confidenceFingerprintRouteIdentity(account, effectiveModel, protocol)
+		if !ok || fixed.Baseline == "" {
+			return ConfidenceFingerprintIdentity{}, protocol, false, "no_applicable_baseline"
+		}
+		endpoint = fixed.Endpoint
+		if account.Platform != PlatformZhipu {
+			identity = fixed
+		}
+	}
+	distribution := DistributionProbeSupportsModel(account.Platform, identity.Model, protocol)
+	if !distribution && (identity.Baseline == "" || !account.IsModelSupported(model)) {
+		return ConfidenceFingerprintIdentity{}, protocol, false, "no_applicable_baseline"
+	}
+	if distribution && !account.IsModelSupported(model) && !distributionProbeModelSupported(account, model) {
+		return ConfidenceFingerprintIdentity{}, protocol, true, "probe_model_unsupported"
+	}
+	identity, ok = bindConfidenceFingerprintAccount(identity, account)
+	if !ok {
+		return ConfidenceFingerprintIdentity{}, protocol, distribution, "probe_credentials_missing"
+	}
+	if endpoint == "" {
+		return ConfidenceFingerprintIdentity{}, protocol, distribution, "probe_base_url_invalid"
+	}
+	return bindConfidenceFingerprintTarget(identity, model), protocol, distribution, ""
+}
+
+func unavailableConfidenceAttribution(account *Account, model, protocol, reason string) ConfidenceFingerprintAttribution {
+	item := ConfidenceFingerprintAttribution{Status: "unknown", Reason: reason, Methods: map[string]ConfidenceFingerprintMethodSummary{}}
+	item.Platform, item.TargetModel, item.Model, item.Protocol = account.Platform, model, account.GetMappedModel(model), protocol
+	return item
+}
+
 // GetUpstreamHealthConfidences takes one request-local settings snapshot and
 // batches storage reads. No cross-request cache or truncated history is used.
 func (s *UpstreamConfigService) GetUpstreamHealthConfidences(ctx context.Context, keyIDs []int64) (map[int64]UpstreamHealthConfidenceSummary, error) {
@@ -71,30 +124,17 @@ func (s *UpstreamConfigService) GetUpstreamHealthConfidencesAt(ctx context.Conte
 	if len(keyIDs) == 0 {
 		return out, nil
 	}
-	confidence := DefaultUpstreamConfidenceProbeSettings()
-	independent := false
-	if s.settingService != nil {
-		configured, stored, err := s.settingService.GetUpstreamConfidenceProbeSettingsState(ctx)
-		if err == nil && stored {
-			confidence, independent = configured, configured.Enabled
-		}
-	}
-	if !independent {
+	if s.settingService == nil {
 		return s.readLegacyHealthConfidencesAt(ctx, keyIDs, now)
 	}
-	models := DefaultUpstreamProbeModels()
-	_, fingerprintSupported := s.repo.(ConfidenceFingerprintRepository)
-	if s.settingService != nil && (confidence.ModelSelectionVersion > 0 || fingerprintSupported) {
-		configured, err := s.settingService.GetUpstreamProbeModels(ctx)
-		if err != nil {
-			for _, id := range keyIDs {
-				out[id] = unavailableConfidenceDistributionSummary("responses", "request_configuration_unavailable")
-			}
-			return out, nil
+	models, err := s.GetProbeModels(ctx)
+	if err != nil {
+		for _, id := range keyIDs {
+			out[id] = unavailableConfidenceDistributionSummary("", "request_configuration_unavailable")
 		}
-		models = configured
+		return out, nil
 	}
-	models = EffectiveUpstreamConfidenceProbeModels(models, confidence)
+	_, timeoutErr := s.settingService.GetUpstreamConfidenceProbeTimeoutSeconds(ctx)
 	ctx = context.WithValue(ctx, distributionProbeModelContextKey{}, models.OpenAI)
 
 	readErrors := map[int64]error{}
@@ -131,7 +171,6 @@ func (s *UpstreamConfigService) GetUpstreamHealthConfidencesAt(ctx context.Conte
 	eligible := make([]*Account, 0, len(keyIDs))
 	eligibleKeys := map[int64]int64{}
 	protocols := map[int64]string{}
-	legacyIDs := make([]int64, 0, len(keyIDs))
 	for _, id := range keyIDs {
 		if readErrors[id] != nil {
 			out[id] = unavailableConfidenceDistributionSummary("responses", "confidence_read_unavailable")
@@ -147,31 +186,29 @@ func (s *UpstreamConfigService) GetUpstreamHealthConfidencesAt(ctx context.Conte
 			continue
 		}
 		account := &accounts[0]
-		if account.Platform != PlatformOpenAI || account.Type != AccountTypeAPIKey {
-			legacyIDs = append(legacyIDs, id)
+		targetModel := models.ModelFor(account.Platform)
+		_, protocol, distribution, reason := resolveUpstreamConfidenceProbe(account, targetModel)
+		if reason != "no_applicable_baseline" && timeoutErr != nil {
+			out[id] = withConfidenceAttribution(UpstreamHealthConfidenceSummary{Status: "insufficient"},
+				unavailableConfidenceAttribution(account, targetModel, protocol, "request_configuration_unavailable"))
 			continue
 		}
+		if !distribution {
+			if reason != "" {
+				out[id] = withConfidenceAttribution(UpstreamHealthConfidenceSummary{Status: "insufficient"},
+					unavailableConfidenceAttribution(account, targetModel, protocol, reason))
+			}
+			continue
+		}
+		// Resolve exact distribution targets even when a request cannot be sent,
+		// to retain the specific request-identity error in the summary.
 		protocols[id] = distributionAccountProtocol(account)
-		if !DistributionProbeSupportsModel(account.Platform, account.GetMappedModel(models.OpenAI), protocols[id]) {
-			// Absence of a model-specific baseline is not a 0/128 collection.
-			// Reference methods may still be supported by the fingerprint reader.
-			out[id] = UpstreamHealthConfidenceSummary{Status: "insufficient", RequestedEffort: "low", PromptVersion: UpstreamConfidenceDistributionPromptVersion}
-			continue
-		}
 		if !supported || !available {
 			out[id] = unavailableConfidenceDistributionSummary(protocols[id], "request_configuration_unavailable")
 			continue
 		}
 		eligible = append(eligible, account)
 		eligibleKeys[account.ID] = id
-	}
-	legacy, legacyErr := s.readLegacyHealthConfidencesAt(ctx, legacyIDs, now)
-	for _, id := range legacyIDs {
-		if legacyErr != nil {
-			out[id] = unavailableConfidenceDistributionSummary("responses", "confidence_read_unavailable")
-		} else {
-			out[id] = legacy[id]
-		}
 	}
 	resolved := map[int64]ConfidenceDistributionIdentityResult{}
 	if batch, ok := s.accountProber.(upstreamConfidenceIdentityBatchResolver); ok {
@@ -255,34 +292,26 @@ func (s *UpstreamConfigService) attachConfidenceFingerprintAttributions(ctx cont
 			models = configured
 		}
 	}
-	collector, ok := s.repo.(ConfidenceFingerprintRepository)
-	if !ok {
-		for _, id := range keyIDs {
-			if len(accountsByKey[id]) == 1 && accountsByKey[id][0].Type == AccountTypeAPIKey {
-				account := &accountsByKey[id][0]
-				targetModel := models.ModelFor(account.Platform)
-				attribution := ConfidenceFingerprintAttribution{Status: "unknown", Reason: "fingerprint_storage_unavailable", Platform: account.Platform, TargetModel: targetModel, Model: account.GetMappedModel(targetModel), Methods: map[string]ConfidenceFingerprintMethodSummary{}}
-				if identity, valid := ConfidenceFingerprintIdentityForAccount(account, targetModel); valid {
-					attribution.Protocol = identity.Protocol
-				}
-				attribution = MergeConfidenceFingerprintAttribution(out[id].Distribution, attribution)
-				attribution.Reason = "fingerprint_storage_unavailable"
-				out[id] = withConfidenceAttribution(out[id], attribution)
-			}
-		}
-		return nil
-	}
+	collector, storageAvailable := s.repo.(ConfidenceFingerprintRepository)
 	identities := make(map[int64]ConfidenceFingerprintIdentity, len(keyIDs))
 	for _, id := range keyIDs {
 		accounts := accountsByKey[id]
-		if len(accounts) != 1 || accounts[0].Type != AccountTypeAPIKey || !UpstreamProbePlatformSupported(accounts[0].Platform) {
+		if len(accounts) != 1 || out[id].Attribution != nil {
 			continue
 		}
-		model := models.ModelFor(accounts[0].Platform)
-		identity, ok := ConfidenceFingerprintIdentityForAccount(&accounts[0], model)
-		if ok {
+		account := &accounts[0]
+		model := models.ModelFor(account.Platform)
+		identity, protocol, _, reason := resolveUpstreamConfidenceProbe(account, model)
+		if reason == "" && storageAvailable {
 			identities[id] = identity
+		} else if reason == "" {
+			out[id] = withConfidenceAttribution(out[id], unavailableConfidenceAttribution(account, model, protocol, "fingerprint_storage_unavailable"))
+		} else if out[id].Distribution == nil {
+			out[id] = withConfidenceAttribution(out[id], unavailableConfidenceAttribution(account, model, protocol, reason))
 		}
+	}
+	if len(identities) == 0 {
+		return nil
 	}
 	reads, err := collector.LoadConfidenceFingerprints(ctx, identities)
 	if reads == nil {

@@ -188,22 +188,15 @@ export default {
       placeholder: 'Select or enter a model',
       useCustom: 'Use custom model: ',
       interval: 'Automatic probe interval',
-      intervalTip: 'Each observed Key runs a lightweight streaming probe at this cadence. Shorter intervals increase upstream requests and small token costs.',
+      intervalTip: 'This interval controls when a Key is due for a health probe or confidence sample. A recent successful request can skip the scheduled health probe. Confidence samples wait for an available slot.',
       minutes: 'min',
       intervalRange: '1–60 minutes; default 5 minutes'
     },
     confidenceProbe: {
-      title: 'Model confidence probe',
-      description: 'Collect applicable fingerprints for each platform\'s selected model and combine them into one matching result.',
-      enabled: 'Enable confidence probe',
-      effort: 'Reasoning effort',
-      fixedEffort: 'Fixed effort: low',
-      window: 'Sample applicable methods',
-      samplePolicy: 'Distribution uses 128 valid samples. Numeric and behavioral fingerprints each use three challenges per round, with two confirming rounds required for reference inference. Methods require exact platform, model and protocol coverage; existing samples are reused without additional health-probe requests.',
-      displayOnly: 'Management diagnostics only; account health and scheduling are unaffected. Disabling uses the selected platform model for ordinary health probes.',
-      threshold: 'Degrade threshold',
-      longContext: 'Include bounded long context',
-      maxTokens: 'Context tokens'
+      title: 'Model confidence',
+      description: 'Accounts with an applicable baseline are sampled automatically. Check an account’s confidence summary for the methods supported by its account type, model mapping, and request protocol.',
+      timeout: 'Confidence probe timeout (seconds)',
+      timeoutHint: '30–90 seconds, 60 by default. Covers the full request through the end of the stream. The separate short health probe uses 30 seconds.'
     },
     probeGuard: {
       title: 'Probe scheduling protection',
@@ -311,7 +304,7 @@ export default {
           probe_pending: 'Probe in progress',
           probe_credentials_missing: 'Upstream credentials are missing',
           probe_base_url_invalid: 'Upstream URL configuration is invalid',
-          probe_model_unsupported: 'Account does not support the Sol probe model',
+          probe_model_unsupported: 'Account does not support the selected probe model',
           probe_request_invalid: 'Probe request configuration is invalid',
           request_configuration_unavailable: 'Current probe configuration is unavailable',
           account_binding_unavailable: 'A unique account binding cannot be confirmed',
@@ -369,6 +362,7 @@ export default {
       },
       confidenceDisclaimer: 'This score is the Juice hit ratio among valid completed responses, not model identity or routing probability.',
       unified: {
+        noApplicableBaseline: 'No applicable baseline',
         title: 'Model confidence',
         targetModel: 'Target model',
         effectiveModel: 'Model sent upstream',
@@ -398,6 +392,8 @@ export default {
           evidence_supports_other: 'Eligible fingerprint evidence supports another model',
           collecting_samples: 'Collecting valid samples',
           weak_evidence: 'Current evidence has insufficient support or lead',
+          request_configuration_unavailable: 'Confidence probe configuration is unavailable',
+          account_binding_unavailable: 'No unique upstream account binding is available',
           confidence_read_unavailable: 'Confidence evidence is temporarily unavailable',
           reference_evidence_confirmed: 'Two consecutive valid rounds support the same model',
           methods_conflict: 'Methods disagree; no specific model conclusion is made',

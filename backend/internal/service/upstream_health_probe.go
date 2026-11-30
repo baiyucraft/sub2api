@@ -234,7 +234,6 @@ func (s *UpstreamConfigService) ListDueHealthProbeKeyIDs(ctx context.Context, no
 		now = time.Now().UTC()
 	}
 	cutoff := now.Add(-s.effectiveHealthProbeInterval(ctx))
-	confidenceIndependent := s.confidenceProbeIndependent(ctx)
 	type dueHealthProbeCandidate struct {
 		id          int64
 		lastProbeAt *time.Time
@@ -263,7 +262,7 @@ func (s *UpstreamConfigService) ListDueHealthProbeKeyIDs(ctx context.Context, no
 		if item.LastProbeAt != nil && item.LastProbeAt.After(cutoff) {
 			continue
 		}
-		if !confidenceIndependent && item.LastEvidenceAt != nil && item.LastEvidenceAt.After(cutoff) {
+		if hasRecentSuccessfulUpstreamTraffic(item, cutoff) {
 			continue
 		}
 		candidates = append(candidates, dueHealthProbeCandidate{
@@ -297,12 +296,12 @@ func (s *UpstreamConfigService) ListDueHealthProbeKeyIDs(ctx context.Context, no
 	return ids, nil
 }
 
-func (s *UpstreamConfigService) confidenceProbeIndependent(ctx context.Context) bool {
-	if s == nil || s.settingService == nil {
+func hasRecentSuccessfulUpstreamTraffic(item UpstreamHealthSnapshot, cutoff time.Time) bool {
+	if item.LastEvidenceAt == nil || !item.LastEvidenceAt.After(cutoff) {
 		return false
 	}
-	settings, configured, err := s.settingService.GetUpstreamConfidenceProbeSettingsState(ctx)
-	return err == nil && configured && settings.Enabled
+	status, err := strconv.Atoi(item.LastTrafficStatus)
+	return item.LastTrafficStatus == "success" || (err == nil && status >= 200 && status < 300)
 }
 
 func (s *UpstreamConfigService) effectiveHealthProbeInterval(ctx context.Context) time.Duration {
