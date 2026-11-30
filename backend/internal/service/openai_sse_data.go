@@ -50,29 +50,32 @@ func forEachOpenAISSEFrame(body string, fn func(string, []byte)) {
 	}
 	var parser openAICompatSSEFrameParser
 	emit := func(frame openAICompatSSEFrame, ok bool) {
-		if !ok {
-			return
-		}
-		emitData := func(value string) {
-			value = strings.TrimSpace(value)
-			if value == "" || value == "[DONE]" {
-				return
-			}
-			data := []byte(value)
-			fn(effectiveOpenAISSEEventType(data, frame.EventType), data)
-		}
-		if gjson.Valid(frame.Data) {
-			emitData(frame.Data)
-			return
-		}
-		for _, value := range strings.Split(frame.Data, "\n") {
-			emitData(value)
+		if ok {
+			forEachOpenAISSEFramePayload(frame, fn)
 		}
 	}
 	for _, line := range strings.Split(body, "\n") {
 		emit(parser.AddLine(strings.TrimRight(line, "\r")))
 	}
 	emit(parser.Finish())
+}
+
+func forEachOpenAISSEFramePayload(frame openAICompatSSEFrame, fn func(string, []byte)) {
+	emit := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || value == "[DONE]" {
+			return
+		}
+		data := []byte(value)
+		fn(effectiveOpenAISSEEventType(data, frame.EventType), data)
+	}
+	if gjson.Valid(frame.Data) {
+		emit(frame.Data)
+		return
+	}
+	for _, value := range strings.Split(frame.Data, "\n") {
+		emit(value)
+	}
 }
 
 func emitOpenAISSEDataPayloads(lines []string, fn func([]byte)) {

@@ -393,8 +393,9 @@ func testRestoreSyncManagedAccountIdentity(t *testing.T, rotated, sealed bool) {
 		SetType(service.AccountTypeAPIKey).
 		SetCredentials(map[string]any{"pool_mode": true}).
 		SetExtra(map[string]any{
-			service.AccountUpstreamProviderKey:       config.Provider,
-			service.AccountSub2APIRateSyncAdapterKey: config.AuthMode,
+			service.AccountUpstreamProviderKey:        config.Provider,
+			service.AccountSub2APIRateSyncAdapterKey:  config.AuthMode,
+			service.OpenAIResponsesStreamOnlyExtraKey: true,
 		}).
 		SetConcurrency(100).
 		SetPriority(5).
@@ -496,6 +497,7 @@ func testRestoreSyncManagedAccountIdentity(t *testing.T, rotated, sealed bool) {
 	require.Nil(t, restoredAccount.DeletedAt)
 	require.Nil(t, restoredAccount.UpstreamArchiveReason)
 	require.Equal(t, keyID, *restoredAccount.UpstreamKeyID)
+	require.Equal(t, true, restoredAccount.Extra[service.OpenAIResponsesStreamOnlyExtraKey])
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM account_groups WHERE account_id = $1 AND group_id = $2", account.ID, group.ID).Scan(&groupLinkCount))
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM scheduled_test_plans WHERE id = $1 AND account_id = $2", planID, account.ID).Scan(&planCount))
 	require.Equal(t, 1, groupLinkCount)

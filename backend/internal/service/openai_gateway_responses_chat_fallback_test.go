@@ -70,13 +70,19 @@ func TestForwardResponses_ForceChatCompletionsRoutesNonStreamingToChatCompletion
 	}
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/responses")
 
-	result, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+	account := forceChatResponsesFallbackAccount()
+	configID, keyID := int64(1), int64(2)
+	account.UpstreamConfigID = &configID
+	account.UpstreamKeyID = &keyID
+	account.Extra[OpenAIResponsesStreamOnlyExtraKey] = true
+	result, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, "http://upstream.example/v1/chat/completions", upstream.lastReq.URL.String())
 	require.Equal(t, "/v1/chat/completions", GetActualOpenAIUpstreamEndpoint(c))
 	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
 	require.Equal(t, "hello", gjson.GetBytes(upstream.lastBody, "messages.0.content").String())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "stream").Bool())
 	require.False(t, gjson.GetBytes(upstream.lastBody, "input").Exists())
 	require.Equal(t, "response", gjson.Get(rec.Body.String(), "object").String())
 	require.Equal(t, "ok", gjson.Get(rec.Body.String(), "output.0.content.0.text").String())

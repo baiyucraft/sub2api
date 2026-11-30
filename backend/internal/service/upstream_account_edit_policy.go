@@ -51,6 +51,7 @@ var upstreamAccountEditableExtraKeys = map[string]struct{}{
 	"openai_passthrough_model_filter":               {},
 	"openai_passthrough":                            {},
 	"openai_responses_mode":                         {},
+	OpenAIResponsesStreamOnlyExtraKey:               {},
 	"quota_daily_limit":                             {},
 	"quota_daily_reset_hour":                        {},
 	"quota_daily_reset_mode":                        {},
@@ -95,6 +96,11 @@ func validateUpstreamAccountEditableUpdate(input *UpdateAccountInput) error {
 	}
 	if err := validateUpstreamAccountEditableKeys(input.Extra, upstreamAccountEditableExtraKeys, "extra"); err != nil {
 		return err
+	}
+	if value, present := input.Extra[OpenAIResponsesStreamOnlyExtraKey]; present {
+		if _, valid := value.(bool); !valid {
+			return infraerrors.BadRequest("INVALID_UPSTREAM_ACCOUNT_RESPONSES_STREAM_ONLY", "openai_responses_stream_only must be a boolean")
+		}
 	}
 	return validateUpstreamAccountEditableCredentialValues(input.Credentials)
 }

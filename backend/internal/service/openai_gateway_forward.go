@@ -1146,7 +1146,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	forceUpstreamStream := shouldForceOpenAIResponsesUpstreamStream(c, account)
 	for {
+		wireBody := body
+		if forceUpstreamStream {
+			var err error
+			wireBody, err = forceOpenAIResponsesUpstreamStream(body)
+			if err != nil {
+				return nil, err
+			}
+		}
 		// Build upstream request
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		var headerGuard *openAIFirstOutputHeaderGuard
@@ -1156,7 +1165,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 		}
 		syncOpenAIResponsesInstructionsEcho(c, body)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
+		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, wireBody, token, reqStream || forceUpstreamStream, promptCacheKey, isCodexCLI)
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}
@@ -1165,6 +1174,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				headerGuard.close()
 			}
 			return nil, err
+		}
+		if forceUpstreamStream {
+			upstreamReq.Header.Set("Accept", "text/event-stream")
 		}
 
 		// Get proxy URL
@@ -1316,7 +1328,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
 		defer func() { _ = resp.Body.Close() }()
-		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
+		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) && (!forceUpstreamStream || reqStream) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 				maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -1329,6 +1341,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		reqBody = nil
 
 		// Handle normal response
+		var forwardErr error
 		var usage *OpenAIUsage
 		var upstreamIncomplete, clientDisconnect bool
 		var firstTokenMs *int
@@ -1388,9 +1401,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			searchCount = streamResult.searchCount
 		} else {
 			restoreTTFTResponseContext := bindOpenAITTFTResponseContext(c, resp)
-			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+			var nonStreamResult *openaiNonStreamingResult
+			var err error
+			if forceUpstreamStream {
+				nonStreamResult, err = s.handleForcedResponsesStream(ctx, resp, c, account, originalModel, upstreamModel, false)
+			} else {
+				nonStreamResult, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+			}
 			restoreTTFTResponseContext()
-			if err != nil {
+			if err != nil && (!forceUpstreamStream || nonStreamResult == nil) {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
@@ -1406,6 +1425,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				}
 				return nil, err
 			}
+			forwardErr = err
 			usage = nonStreamResult.usage
 			upstreamIncomplete, clientDisconnect = nonStreamResult.upstreamIncomplete, nonStreamResult.clientDisconnect
 			responseID = strings.TrimSpace(nonStreamResult.responseID)
@@ -1413,7 +1433,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = nonStreamResult.imageOutputSizes
 			searchCount = nonStreamResult.searchCount
 		}
-		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		if forwardErr == nil {
+			s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		}
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
@@ -1464,7 +1486,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			forwardResult.SearchCount = searchCount
 		}
 		stampOpenAIResponsesUpstreamEndpoint(c, forwardResult)
-		return forwardResult, nil
+		return forwardResult, forwardErr
 	}
 }
 

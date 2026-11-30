@@ -373,6 +373,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	forceUpstreamStream := shouldForceOpenAIResponsesUpstreamStream(c, account)
+	var forwardErr error
 	var resp *http.Response
 	var usage *OpenAIUsage
 	var upstreamIncomplete, clientDisconnect bool
@@ -381,6 +383,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	imageCount := 0
 	var imageOutputSizes []string
 	for {
+		wireBody := body
+		if forceUpstreamStream {
+			wireBody, err = forceOpenAIResponsesUpstreamStream(body)
+			if err != nil {
+				return nil, err
+			}
+		}
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
 			actualModel = reqModel
@@ -388,10 +397,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		syncOpenAIResponsesInstructionsEcho(c, body)
-		upstreamReq, buildErr := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, body, token)
+		upstreamReq, buildErr := s.buildUpstreamRequestOpenAIPassthrough(upstreamCtx, c, account, wireBody, token)
 		releaseUpstreamCtx()
 		if buildErr != nil {
 			return nil, buildErr
+		}
+		if forceUpstreamStream {
+			upstreamReq.Header.Set("Accept", "text/event-stream")
 		}
 
 		upstreamStart := time.Now()
@@ -498,9 +510,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			imageOutputSizes = result.imageOutputSizes
 		} else {
 			restoreTTFTResponseContext := bindOpenAITTFTResponseContext(c, resp)
-			result, handleErr := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+			var result *openaiNonStreamingResult
+			var handleErr error
+			if forceUpstreamStream {
+				result, handleErr = s.handleForcedResponsesStream(ctx, resp, c, account, reqModel, upstreamPassthroughModel, true)
+			} else {
+				result, handleErr = s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+			}
 			restoreTTFTResponseContext()
-			if handleErr != nil {
+			if handleErr != nil && (!forceUpstreamStream || result == nil) {
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
@@ -520,6 +538,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				_ = resp.Body.Close()
 				return nil, handleErr
 			}
+			forwardErr = handleErr
 			usage = result.usage
 			upstreamIncomplete, clientDisconnect = result.upstreamIncomplete, result.clientDisconnect
 			responseID = strings.TrimSpace(result.responseID)
@@ -530,7 +549,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 	defer func() { _ = resp.Body.Close() }()
 	serviceTier := extractOpenAIServiceTierFromBody(body)
-	s.bindHTTPResponseAccount(ctx, c, account, responseID)
+	if forwardErr == nil {
+		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+	}
 
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if !account.IsShadow() {
@@ -572,7 +593,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		forwardResult.ImageOutputSizes = imageOutputSizes
 		forwardResult.BillingModel = imageBillingModel
 	}
-	return forwardResult, nil
+	return forwardResult, forwardErr
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
@@ -1270,16 +1291,6 @@ type openaiStreamingResultPassthrough struct {
 	responseID         string
 	imageCount         int
 	imageOutputSizes   []string
-}
-
-type openaiNonStreamingResultPassthrough struct {
-	upstreamIncomplete bool
-	clientDisconnect   bool
-	*OpenAIUsage
-	usage            *OpenAIUsage
-	responseID       string
-	imageCount       int
-	imageOutputSizes []string
 }
 
 const openAIStreamKeepaliveBytesKey = "openai_stream_keepalive_bytes"
@@ -2701,7 +2712,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	account *Account,
 	originalModel string,
 	mappedModel string,
-) (*openaiNonStreamingResultPassthrough, error) {
+) (*openaiNonStreamingResult, error) {
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
 	if err != nil {
 		return nil, err
@@ -2761,7 +2772,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		return nil, fmt.Errorf("restore OpenAI Responses client tools: %w", err)
 	}
 	delivered := writeOpenAINonStreamingBody(c, resp.StatusCode, contentType, body)
-	return &openaiNonStreamingResultPassthrough{
+	return &openaiNonStreamingResult{
 		upstreamIncomplete: openAIResponseStatusIncomplete(body),
 		clientDisconnect:   !delivered,
 		OpenAIUsage:        usage,
@@ -2776,7 +2787,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 // response for the passthrough path. It mirrors handleSSEToJSON while
 // preserving passthrough payloads, except compact-only model remapping may
 // rewrite model fields back to the original requested model.
-func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel string, mappedModel string) (*openaiNonStreamingResultPassthrough, error) {
+func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c *gin.Context, account *Account, body []byte, originalModel string, mappedModel string) (*openaiNonStreamingResult, error) {
 	bodyText := string(body)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
@@ -2844,7 +2855,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 	}
 	delivered := writeOpenAINonStreamingBody(c, resp.StatusCode, contentType, body)
 
-	return &openaiNonStreamingResultPassthrough{
+	return &openaiNonStreamingResult{
 		upstreamIncomplete: !terminalOK || !cacheGuardResponsesTerminalSucceeded(terminalPayload, terminalType),
 		clientDisconnect:   !delivered,
 		OpenAIUsage:        usage,

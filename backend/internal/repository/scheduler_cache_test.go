@@ -113,10 +113,12 @@ func TestSchedulerMetadataAccountKeepsUpstreamBinding(t *testing.T) {
 		ID:               24,
 		UpstreamConfigID: &configID,
 		UpstreamKeyID:    &keyID,
+		Extra:            map[string]any{service.OpenAIResponsesStreamOnlyExtraKey: true},
 	})
 
 	require.Equal(t, &configID, metadata.UpstreamConfigID)
 	require.Equal(t, &keyID, metadata.UpstreamKeyID)
+	require.Equal(t, true, metadata.Extra[service.OpenAIResponsesStreamOnlyExtraKey])
 }
 
 func TestSchedulerMetadataAccountKeepsProArgonQuotaIsolation(t *testing.T) {

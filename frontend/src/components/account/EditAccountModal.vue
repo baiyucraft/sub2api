@@ -2348,6 +2348,19 @@
           </div>
           <p class="input-hint">{{ t('admin.accounts.openai.endpointCapabilitiesDesc') }}</p>
         </div>
+        <div v-if="isUpstreamBoundAccount" class="flex items-center justify-between gap-4">
+          <div>
+            <span class="input-label mb-0">{{ t('admin.accounts.openai.responsesStreamOnly') }}</span>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.responsesStreamOnlyDesc') }}
+            </p>
+          </div>
+          <Toggle
+            v-model="openAIResponsesStreamOnly"
+            :aria-label="t('admin.accounts.openai.responsesStreamOnly')"
+            data-testid="openai-responses-stream-only-toggle"
+          />
+        </div>
       </div>
 
 <!-- OpenAI APIKey images: backfill b64_json from url -->
@@ -4352,6 +4365,7 @@ const openAILongContextBillingEnabled = ref(false)
 const editPlanType = ref<string>('')
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
+const openAIResponsesStreamOnly = ref(false)
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
@@ -5024,6 +5038,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   editPlanType.value = ''
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
+  openAIResponsesStreamOnly.value = false
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
   openAICompactModelMappings.value = []
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
@@ -5049,6 +5064,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     openAICompactMode.value = (extra?.openai_compact_mode as OpenAICompactMode) || 'auto'
     if (newAccount.type === 'apikey') {
       openAIResponsesMode.value = normalizeOpenAIResponsesMode(extra?.openai_responses_mode)
+      openAIResponsesStreamOnly.value = isUpstreamBoundAccount.value && extra?.openai_responses_stream_only === true
       openAIEndpointCapabilities.value = readOpenAIEndpointCapabilities(
         newAccount.credentials as Record<string, unknown> | undefined
       )
@@ -6661,6 +6677,10 @@ const handleSubmit = async () => {
           delete newExtra.openai_responses_mode
         } else {
           newExtra.openai_responses_mode = openAIResponsesMode.value
+        }
+        if (isUpstreamBoundAccount.value && canEditAccountLocalSettings.value &&
+          (openAIResponsesStreamOnly.value || 'openai_responses_stream_only' in currentExtra)) {
+          newExtra.openai_responses_stream_only = openAIResponsesStreamOnly.value
         }
         if (openAIImagesUrlToB64JsonEnabled.value) {
           newExtra.images_url_to_b64_json = true

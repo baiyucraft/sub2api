@@ -2406,6 +2406,55 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_responses_supported).toBe(true)
   })
 
+  it('saves the Responses stream-only toggle without overwriting other upstream account settings', async () => {
+    const account = buildUpstreamBoundAccount()
+    account.extra = {
+      openai_responses_mode: 'force_responses',
+      images_url_to_b64_json: true,
+      upstream_model_sync: { mode: 'sync_managed' }
+    }
+    updateAccountMock.mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account, { mode: 'upstream' })
+    const toggle = wrapper.get('[data-testid="openai-responses-stream-only-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra).toMatchObject({
+      openai_responses_stream_only: true,
+      openai_responses_mode: 'force_responses',
+      images_url_to_b64_json: true
+    })
+    expect(extra).not.toHaveProperty('upstream_model_sync')
+
+    const reopened = mountModal({ ...account, extra }, { mode: 'upstream' })
+    const reopenedToggle = reopened.get('[data-testid="openai-responses-stream-only-toggle"]')
+    expect(reopenedToggle.attributes('aria-checked')).toBe('true')
+
+    await reopenedToggle.trigger('click')
+    await reopened.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.openai_responses_stream_only).toBe(false)
+  })
+
+  it('interprets only a boolean true as enabled and limits the toggle to upstream account editing', () => {
+    const account = buildUpstreamBoundAccount()
+    account.extra = { openai_responses_stream_only: 'true' }
+    const selector = '[data-testid="openai-responses-stream-only-toggle"]'
+
+    expect(mountModal(account, { mode: 'upstream' }).get(selector).attributes('aria-checked')).toBe('false')
+    expect(mountModal(account).find(selector).exists()).toBe(false)
+    expect(mountModal(buildAccount(), { mode: 'upstream' }).find(selector).exists()).toBe(false)
+    expect(mountModal({ ...account, type: 'oauth' }, { mode: 'upstream' }).find(selector).exists()).toBe(false)
+    expect(mountModal({ ...account, platform: 'anthropic' }, { mode: 'upstream' }).find(selector).exists()).toBe(false)
+  })
+
   it.each([
     ['available', true, false, 'Allowed', 'AutoAllowedPolicy'],
     ['partial', true, false, 'Allowed', 'AutoAllowedPolicy'],

@@ -38,6 +38,7 @@ const EDITABLE_EXTRA_KEYS = new Set([
   'openai_passthrough',
   'openai_passthrough_model_filter',
   'openai_responses_mode',
+  'openai_responses_stream_only',
   'quota_daily_limit',
   'quota_daily_reset_hour',
   'quota_daily_reset_mode',

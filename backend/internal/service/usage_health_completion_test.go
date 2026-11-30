@@ -59,6 +59,9 @@ func TestRecordPartialUsageDoesNotRecoverUpstreamHealth(t *testing.T) {
 					}))
 				} else {
 					svc := newOpenAIRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{}, nil)
+					counter := &openAI403CounterCacheStub{}
+					svc.rateLimitService = &RateLimitService{openAI403CounterCache: counter}
+					account.Platform = PlatformOpenAI
 					result := &OpenAIForwardResult{RequestID: "partial-openai", Model: "gpt-5.1", Stream: stream, Duration: time.Second, ClientDisconnect: disconnect, UpstreamIncomplete: incomplete,
 						Usage: OpenAIUsage{InputTokens: 100, OutputTokens: 7}}
 					switch outcome {
@@ -78,6 +81,11 @@ func TestRecordPartialUsageDoesNotRecoverUpstreamHealth(t *testing.T) {
 						result.CacheUsageEvidence = &UpstreamCacheUsageEvidence{Status: upstreamcacheusage.Known, TotalInputTokens: 100, CacheReadTokens: 80}
 					}
 					require.NoError(t, svc.RecordUsage(ctx, &OpenAIRecordUsageInput{Result: result, ForwardFailed: failed, APIKey: key, User: user, Account: account}))
+					if failed || incomplete {
+						require.Empty(t, counter.resetCalls)
+					} else {
+						require.Equal(t, []int64{account.ID}, counter.resetCalls)
+					}
 				}
 				expected := 0
 				if outcome == "complete_without_cache_usage" || outcome == "ws_complete" || outcome == "nonstream_without_cache_usage" || outcome == "canceled_after_completion" || outcome == "gateway_completed_then_disconnect" {

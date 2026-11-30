@@ -23,6 +23,7 @@ func TestValidateUpstreamAccountEditableUpdate(t *testing.T) {
 				"openai_passthrough":                  true,
 				"openai_passthrough_model_filter":     true,
 				"openai_long_context_billing_enabled": true,
+				OpenAIResponsesStreamOnlyExtraKey:     true,
 				"quota_limit":                         float64(100),
 			},
 		})
@@ -33,6 +34,7 @@ func TestValidateUpstreamAccountEditableUpdate(t *testing.T) {
 		"credential secret": {Credentials: map[string]any{"api_key": "secret"}},
 		"runtime extra":     {Extra: map[string]any{UpstreamBillingProbeExtraKey: map[string]any{}}},
 		"unlisted extra":    {Extra: map[string]any{"provider_runtime_marker": true}},
+		"stream only type":  {Extra: map[string]any{OpenAIResponsesStreamOnlyExtraKey: "true"}},
 		"pool mode type":    {Credentials: map[string]any{"pool_mode": "true"}},
 		"protocol type":     {Credentials: map[string]any{"api_protocol": true}},
 		"protocol value":    {Credentials: map[string]any{"api_protocol": "invalid"}},
@@ -72,10 +74,12 @@ func TestMergeUpstreamAccountEditableExtraKeepsPassthroughModelFilter(t *testing
 		incoming := map[string]any{
 			"openai_passthrough":              true,
 			"openai_passthrough_model_filter": enabled,
+			OpenAIResponsesStreamOnlyExtraKey: enabled,
 		}
 		require.NoError(t, validateUpstreamAccountEditableUpdate(&UpdateAccountInput{Extra: incoming}))
 		merged := mergeUpstreamAccountEditableExtra(map[string]any{"quota_used": float64(12)}, incoming)
 		require.Equal(t, enabled, merged["openai_passthrough_model_filter"])
+		require.Equal(t, enabled, merged[OpenAIResponsesStreamOnlyExtraKey])
 		require.Equal(t, float64(12), merged["quota_used"])
 	}
 }
