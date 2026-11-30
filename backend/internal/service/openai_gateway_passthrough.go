@@ -483,6 +483,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
 			restoreTTFTResponseContext()
 			if handleErr != nil {
+				if result != nil {
+					noteDiscardedResponsesCost(ctx, c, account, upstreamPassthroughModel, resp, handleErr, result.usage)
+				}
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
@@ -519,6 +522,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 			restoreTTFTResponseContext()
 			if handleErr != nil && (!forceUpstreamStream || result == nil) {
+				if result != nil {
+					noteDiscardedResponsesCost(ctx, c, account, upstreamPassthroughModel, resp, handleErr, result.usage)
+				}
 				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {

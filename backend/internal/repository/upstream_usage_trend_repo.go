@@ -14,7 +14,7 @@ type UpstreamUsageTrendQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-const upstreamUsageTrendSQL = `
+var upstreamUsageTrendSQL = `
 	WITH params AS (
 		SELECT
 			$1::timestamptz AS start_time,
@@ -22,17 +22,29 @@ const upstreamUsageTrendSQL = `
 			$3::interval AS bucket_interval,
 			$4::text AS bucket_unit,
 			$5::bigint AS upstream_config_id,
-			$6::bigint[] AS group_ids
+			$6::bigint[] AS group_ids,
+			CASE WHEN ` + upstreamCostReportsEnabledSQL + ` THEN $7::timestamptz - ($2::timestamptz - $1::timestamptz) ELSE $1::timestamptz END report_start,
+			CASE WHEN ` + upstreamCostReportsEnabledSQL + ` THEN $7::timestamptz ELSE $2::timestamptz END report_end
 	),
 	buckets AS (
 		SELECT generate_series(
-			p.start_time,
-			p.end_time - p.bucket_interval,
+			date_trunc(p.bucket_unit, p.report_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+			date_trunc(p.bucket_unit, (p.report_end - INTERVAL '1 microsecond') AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
 			p.bucket_interval
 		) AS bucket_start
 		FROM params p
-	),
-	attributed AS (
+	), ` + upstreamCostRowsForWindow(`(SELECT report_start FROM params)`, `(SELECT report_end FROM params)`) + `,
+	cost_buckets AS (
+		SELECT date_trunc(p.bucket_unit, occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket_start,
+			COUNT(*) FILTER (WHERE usage_row AND source = 'business') requests,
+			COALESCE(SUM(base_cost), 0) base_cost, COALESCE(SUM(revenue), 0) revenue,
+			COALESCE(SUM(unconverted_cost), 0) unconverted_cost,
+			` + upstreamCostBreakdownProjection + `
+		FROM cost_rows CROSS JOIN params p
+		WHERE (p.upstream_config_id IS NULL OR config_id = p.upstream_config_id)
+		  AND (p.group_ids IS NULL OR group_id = ANY(p.group_ids))
+		GROUP BY 1
+	), attributed AS (
 		SELECT
 			date_trunc(p.bucket_unit, ul.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket_start,
 			(ul.upstream_config_id IS NULL AND a.upstream_config_id IS NOT NULL) AS legacy_attributed,
@@ -82,9 +94,17 @@ const upstreamUsageTrendSQL = `
 		COALESCE(a.billed_cost, 0) AS billed_cost,
 		COALESCE(a.billed_cost, 0) - COALESCE(a.upstream_cost, 0) AS gross_profit,
 		COALESCE(a.unconverted_cost, 0) AS unconverted_cost,
-		COALESCE(t.legacy_attributed_requests, 0) AS legacy_attributed_requests
+		COALESCE(t.legacy_attributed_requests, 0) AS legacy_attributed_requests,
+		COALESCE(cb.requests, 0), COALESCE(cb.base_cost, 0), COALESCE(cb.revenue, 0), COALESCE(cb.unconverted_cost, 0),
+		COALESCE(cb.business_cost, 0), COALESCE(cb.operational_cost, 0), COALESCE(cb.operational_attempts, 0),
+		COALESCE(cb.business_unpriced, 0), COALESCE(cb.operational_unpriced, 0), COALESCE(cb.quota_only_count, 0),
+		COALESCE(cb.unattributed_count, 0), COALESCE(cb.business_retry_cost, 0), COALESCE(cb.business_retry_unpriced, 0),
+		` + upstreamCostCoverageSQL + `, ` + upstreamCostReportsEnabledSQL + `
 	FROM buckets b
 	LEFT JOIN aggregated a ON a.bucket_start = b.bucket_start
+	LEFT JOIN cost_buckets cb(bucket_start, requests, base_cost, revenue, unconverted_cost,
+		business_cost, operational_cost, operational_attempts, business_unpriced, operational_unpriced,
+		quota_only_count, unattributed_count, business_retry_cost, business_retry_unpriced) ON cb.bucket_start = b.bucket_start
 	CROSS JOIN totals t
 	ORDER BY b.bucket_start ASC
 `
@@ -108,6 +128,7 @@ func QueryUpstreamUsageTrend(ctx context.Context, sqlq UpstreamUsageTrendQuerier
 		spec.BucketUnit,
 		query.UpstreamConfigID,
 		pq.Array(query.GroupIDs),
+		query.Now.UTC(),
 	)
 	if err != nil {
 		return nil, err
@@ -122,6 +143,8 @@ func QueryUpstreamUsageTrend(ctx context.Context, sqlq UpstreamUsageTrendQuerier
 	result = &usagestats.UpstreamUsageTrend{
 		Range:    spec.Range,
 		Currency: usagestats.UpstreamUsageTrendCurrency,
+		StartAt:  spec.StartTime,
+		EndAt:    spec.EndTime,
 		Points:   make([]usagestats.UpstreamUsageTrendPoint, 0, spec.PointCount),
 	}
 	for rows.Next() {
@@ -130,7 +153,10 @@ func QueryUpstreamUsageTrend(ctx context.Context, sqlq UpstreamUsageTrendQuerier
 			point  usagestats.UpstreamUsageTrendPoint
 			legacy int64
 		)
-		if err = rows.Scan(
+		var coverage sql.NullTime
+		var finance usagestats.UpstreamUsageTrendPoint
+		costs := &usagestats.UpstreamCostBreakdown{}
+		dest := []any{
 			&bucket,
 			&point.Requests,
 			&point.UpstreamBaseCost,
@@ -138,10 +164,28 @@ func QueryUpstreamUsageTrend(ctx context.Context, sqlq UpstreamUsageTrendQuerier
 			&point.BilledCost,
 			&point.GrossProfit,
 			&point.UnconvertedCost,
-			&legacy,
-		); err != nil {
+			&legacy, &finance.Requests, &finance.UpstreamBaseCost, &finance.BilledCost, &finance.UnconvertedCost,
+		}
+		dest = append(dest, costBreakdownDestinations(costs)...)
+		dest = append(dest, &coverage, &costs.ReportsEnabled)
+		if err = rows.Scan(dest...); err != nil {
 			return nil, err
 		}
+		costs.Finalize(finance.BilledCost)
+		if coverage.Valid {
+			costs.CoverageStartedAt = &coverage.Time
+		}
+		if costs.ReportsEnabled {
+			point = finance
+			point.UpstreamCost = costs.KnownTotalCost
+			if costs.BusinessUnpricedCount == 0 {
+				point.GrossProfit = finance.BilledCost - costs.BusinessCost
+			}
+			legacy = 0
+			result.EndAt = query.Now.UTC()
+			result.StartAt = result.EndAt.Add(-time.Duration(spec.PointCount) * spec.BucketInterval)
+		}
+		point.Costs = costs
 		point.Bucket = bucket.UTC().Format(time.RFC3339)
 		result.LegacyAttributedRequests = legacy
 		result.Points = append(result.Points, point)
@@ -181,11 +225,14 @@ func (r *upstreamConfigRepository) GetUpstreamUsageTrendWithGroups(ctx context.C
 			BilledCost:       point.BilledCost,
 			GrossProfit:      point.GrossProfit,
 			UnconvertedCost:  point.UnconvertedCost,
+			Costs:            point.Costs,
 		})
 	}
 	return &service.UpstreamUsageTrend{
 		Range:                    trend.Range,
 		Currency:                 trend.Currency,
+		StartAt:                  trend.StartAt,
+		EndAt:                    trend.EndAt,
 		LegacyAttributedRequests: trend.LegacyAttributedRequests,
 		Points:                   points,
 	}, nil

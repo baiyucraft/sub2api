@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -295,11 +296,10 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 		return
 	}
 	c.Header("X-Snapshot-Cache", cacheStatusValue(hit))
-	if h.extraCostService != nil && userID == 0 && apiKeyID == 0 && accountID == 0 && groupID == 0 && model == "" && requestType == nil && stream == nil && billingType == nil && nativeCompactionV2 == nil && upstreamModelMismatch == nil {
-		if dailyCosts, sumErr := h.extraCostService.DailySums(c.Request.Context(), &startTime, &endTime); sumErr == nil {
-			trend = mergeTrendAccountCosts(trend, dailyCosts, granularity)
-		} else {
-			response.ErrorFrom(c, sumErr)
+	if userID == 0 && apiKeyID == 0 && accountID == 0 && groupID == 0 && model == "" && strings.TrimSpace(c.Query("billing_mode")) == "" && requestType == nil && stream == nil && billingType == nil && nativeCompactionV2 == nil && upstreamModelMismatch == nil {
+		trend, err = h.mergeDashboardCosts(c.Request.Context(), trend, startTime, endTime, granularity)
+		if err != nil {
+			response.ErrorFrom(c, err)
 			return
 		}
 	}
@@ -312,23 +312,48 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 	})
 }
 
-func mergeTrendAccountCosts(trend []usagestats.TrendDataPoint, dailyCosts map[string]float64, granularity string) []usagestats.TrendDataPoint {
-	if len(trend) == 0 || len(dailyCosts) == 0 {
+func (h *DashboardHandler) mergeDashboardCosts(ctx context.Context, trend []usagestats.TrendDataPoint, start, end time.Time, granularity string) ([]usagestats.TrendDataPoint, error) {
+	operational, err := h.dashboardService.GetUpstreamCostTrend(ctx, start, end, granularity)
+	if err != nil {
+		return nil, err
+	}
+	var dailyCosts map[string]float64
+	if h.extraCostService != nil && granularity != "hour" && granularity != "week" && granularity != "month" {
+		dailyCosts, err = h.extraCostService.DailySums(ctx, &start, &end)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return mergeTrendCosts(trend, operational, dailyCosts), nil
+}
+
+func mergeTrendCosts(trend, costs []usagestats.TrendDataPoint, dailyCosts map[string]float64) []usagestats.TrendDataPoint {
+	if len(costs) == 0 && len(dailyCosts) == 0 {
 		return trend
 	}
 	merged := append([]usagestats.TrendDataPoint(nil), trend...)
-	used := make(map[string]bool, len(dailyCosts))
-	for i := range merged {
-		day := merged[i].Date
-		if len(day) > 10 {
-			day = day[:10]
-		}
-		if amount, ok := dailyCosts[day]; ok && !used[day] {
-			merged[i].AccountCost += amount
-			used[day] = true
-		}
+	indices := make(map[string]int, len(merged))
+	for i, point := range merged {
+		indices[point.Date] = i
 	}
-	_ = granularity // hourly buckets receive the day's manual cost at its first bucket.
+	bucket := func(date string) *usagestats.TrendDataPoint {
+		i, exists := indices[date]
+		if !exists {
+			i = len(merged)
+			indices[date] = i
+			merged = append(merged, usagestats.TrendDataPoint{Date: date})
+		}
+		return &merged[i]
+	}
+	for _, point := range costs {
+		bucket(point.Date).UpstreamCosts = point.UpstreamCosts
+	}
+	for date, amount := range dailyCosts {
+		point := bucket(date)
+		point.AccountCost += amount
+		point.ExtraCost = amount
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Date < merged[j].Date })
 	return merged
 }
 

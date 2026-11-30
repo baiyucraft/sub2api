@@ -184,6 +184,9 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 
 	probeCtx, cancel := context.WithTimeout(ctx, openaiResponsesProbeTimeout)
 	defer cancel()
+	probeCtx = WithOperationalCostScope(probeCtx, OperationalCostScope{
+		Source: OperationalCostSourceCapabilityProbe, Account: account, Model: probeModel, Protocol: "responses",
+	})
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, probeURL, bytes.NewReader(openaiResponsesProbePayload(probeModel)))
 	if err != nil {

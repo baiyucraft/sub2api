@@ -232,6 +232,7 @@ func (st *anthropicCompatStream) cacheUsageComplete() bool {
 func finishAnthropicCompatStreamFailure(c *gin.Context, writerSizeBeforeStream int, failure *anthropicCompatStreamFailure, result *ForwardResult, writeFailure func()) (*ForwardResult, error) {
 	var sseErr *sseStreamErrorEventError
 	if errors.As(failure.err, &sseErr) {
+		sseErr.usage = result.Usage.billingUsageTokens()
 		if c.Writer.Size() != writerSizeBeforeStream {
 			writeFailure()
 		}

@@ -35,18 +35,51 @@ type UpstreamUsageTrendRangeSpec struct {
 }
 
 type UpstreamUsageTrendPoint struct {
-	Bucket           string  `json:"bucket"`
-	Requests         int64   `json:"requests"`
-	UpstreamBaseCost float64 `json:"-"`
-	UpstreamCost     float64 `json:"upstream_cost"`
-	BilledCost       float64 `json:"billed_cost"`
-	GrossProfit      float64 `json:"gross_profit"`
-	UnconvertedCost  float64 `json:"unconverted_cost"`
+	Bucket           string                 `json:"bucket"`
+	Requests         int64                  `json:"requests"`
+	UpstreamBaseCost float64                `json:"-"`
+	UpstreamCost     float64                `json:"upstream_cost"`
+	BilledCost       float64                `json:"billed_cost"`
+	GrossProfit      float64                `json:"gross_profit"`
+	UnconvertedCost  float64                `json:"unconverted_cost"`
+	Costs            *UpstreamCostBreakdown `json:"costs,omitempty"`
+}
+
+// UpstreamCostBreakdown exposes known amounts and explicitly counts incomplete evidence.
+type UpstreamCostBreakdown struct {
+	ReportsEnabled           bool       `json:"reports_enabled"`
+	BusinessRevenue          float64    `json:"business_revenue"`
+	BusinessCost             float64    `json:"business_cost"`
+	OperationalCost          float64    `json:"operational_cost"`
+	KnownTotalCost           float64    `json:"known_total_cost"`
+	OperationalAttempts      int64      `json:"operational_attempts"`
+	BusinessUnpricedCount    int64      `json:"business_unpriced_count"`
+	OperationalUnpricedCount int64      `json:"operational_unpriced_count"`
+	UnpricedCount            int64      `json:"unpriced_count"`
+	QuotaOnlyCount           int64      `json:"quota_only_count"`
+	UnattributedCount        int64      `json:"unattributed_count"`
+	BusinessRetryCost        float64    `json:"business_retry_cost"`
+	BusinessRetryUnpriced    int64      `json:"business_retry_unpriced_count"`
+	CoverageStartedAt        *time.Time `json:"coverage_started_at,omitempty"`
+	ProfitAfterOperations    *float64   `json:"profit_after_operations"`
+}
+
+func (c *UpstreamCostBreakdown) Finalize(revenue float64) {
+	c.BusinessRevenue = revenue
+	c.KnownTotalCost = c.BusinessCost + c.OperationalCost
+	c.UnpricedCount = c.BusinessUnpricedCount + c.OperationalUnpricedCount
+	c.ProfitAfterOperations = nil
+	if c.UnpricedCount == 0 {
+		profit := revenue - c.KnownTotalCost
+		c.ProfitAfterOperations = &profit
+	}
 }
 
 type UpstreamUsageTrend struct {
 	Range                    string                    `json:"range"`
 	Currency                 string                    `json:"currency"`
+	StartAt                  time.Time                 `json:"start_at"`
+	EndAt                    time.Time                 `json:"end_at"`
 	LegacyAttributedRequests int64                     `json:"legacy_attributed_requests"`
 	Points                   []UpstreamUsageTrendPoint `json:"points"`
 }
@@ -137,32 +170,34 @@ type DashboardStats struct {
 	OverloadAccounts  int64 `json:"overload_accounts"`  // 过载账户数
 
 	// 累计 Token 使用统计
-	TotalRequests            int64   `json:"total_requests"`
-	TotalInputTokens         int64   `json:"total_input_tokens"`
-	TotalOutputTokens        int64   `json:"total_output_tokens"`
-	TotalCacheCreationTokens int64   `json:"total_cache_creation_tokens"`
-	TotalCacheReadTokens     int64   `json:"total_cache_read_tokens"`
-	TotalTokens              int64   `json:"total_tokens"`
-	TotalCost                float64 `json:"total_cost"`                         // 累计标准计费
-	TotalActualCost          float64 `json:"total_actual_cost"`                  // 累计实际扣除
-	TotalAccountCost         float64 `json:"total_account_cost"`                 // 累计账号成本
-	TotalUsageAccountCost    float64 `json:"total_usage_account_cost,omitempty"` // 用量产生的账号成本
-	TotalExtraCost           float64 `json:"total_extra_cost,omitempty"`         // 人工额外成本
-	TotalTotalAccountCost    float64 `json:"total_total_account_cost,omitempty"` // 用量成本与人工额外成本之和
+	TotalRequests            int64                  `json:"total_requests"`
+	TotalInputTokens         int64                  `json:"total_input_tokens"`
+	TotalOutputTokens        int64                  `json:"total_output_tokens"`
+	TotalCacheCreationTokens int64                  `json:"total_cache_creation_tokens"`
+	TotalCacheReadTokens     int64                  `json:"total_cache_read_tokens"`
+	TotalTokens              int64                  `json:"total_tokens"`
+	TotalCost                float64                `json:"total_cost"`                         // 累计标准计费
+	TotalActualCost          float64                `json:"total_actual_cost"`                  // 累计实际扣除
+	TotalAccountCost         float64                `json:"total_account_cost"`                 // 累计账号成本
+	TotalUsageAccountCost    float64                `json:"total_usage_account_cost,omitempty"` // 用量产生的账号成本
+	TotalExtraCost           float64                `json:"total_extra_cost,omitempty"`         // 人工额外成本
+	TotalTotalAccountCost    float64                `json:"total_total_account_cost,omitempty"` // 用量成本与人工额外成本之和
+	TotalUpstreamCosts       *UpstreamCostBreakdown `json:"total_upstream_costs,omitempty"`
 
 	// 今日 Token 使用统计
-	TodayRequests            int64   `json:"today_requests"`
-	TodayInputTokens         int64   `json:"today_input_tokens"`
-	TodayOutputTokens        int64   `json:"today_output_tokens"`
-	TodayCacheCreationTokens int64   `json:"today_cache_creation_tokens"`
-	TodayCacheReadTokens     int64   `json:"today_cache_read_tokens"`
-	TodayTokens              int64   `json:"today_tokens"`
-	TodayCost                float64 `json:"today_cost"`                         // 今日标准计费
-	TodayActualCost          float64 `json:"today_actual_cost"`                  // 今日实际扣除
-	TodayAccountCost         float64 `json:"today_account_cost"`                 // 今日账号成本
-	TodayUsageAccountCost    float64 `json:"today_usage_account_cost,omitempty"` // 今日用量产生的账号成本
-	TodayExtraCost           float64 `json:"today_extra_cost,omitempty"`         // 今日人工额外成本
-	TodayTotalAccountCost    float64 `json:"today_total_account_cost,omitempty"` // 今日用量成本与人工额外成本之和
+	TodayRequests            int64                  `json:"today_requests"`
+	TodayInputTokens         int64                  `json:"today_input_tokens"`
+	TodayOutputTokens        int64                  `json:"today_output_tokens"`
+	TodayCacheCreationTokens int64                  `json:"today_cache_creation_tokens"`
+	TodayCacheReadTokens     int64                  `json:"today_cache_read_tokens"`
+	TodayTokens              int64                  `json:"today_tokens"`
+	TodayCost                float64                `json:"today_cost"`                         // 今日标准计费
+	TodayActualCost          float64                `json:"today_actual_cost"`                  // 今日实际扣除
+	TodayAccountCost         float64                `json:"today_account_cost"`                 // 今日账号成本
+	TodayUsageAccountCost    float64                `json:"today_usage_account_cost,omitempty"` // 今日用量产生的账号成本
+	TodayExtraCost           float64                `json:"today_extra_cost,omitempty"`         // 今日人工额外成本
+	TodayTotalAccountCost    float64                `json:"today_total_account_cost,omitempty"` // 今日用量成本与人工额外成本之和
+	TodayUpstreamCosts       *UpstreamCostBreakdown `json:"today_upstream_costs,omitempty"`
 
 	// 系统运行统计
 	AverageDurationMs float64 `json:"average_duration_ms"` // 平均响应时间
@@ -174,16 +209,18 @@ type DashboardStats struct {
 
 // TrendDataPoint represents a single point in trend data
 type TrendDataPoint struct {
-	Date                string  `json:"date"`
-	Requests            int64   `json:"requests"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	TotalTokens         int64   `json:"total_tokens"`
-	Cost                float64 `json:"cost"`                   // 标准计费
-	ActualCost          float64 `json:"actual_cost"`            // 实际扣除
-	AccountCost         float64 `json:"account_cost,omitempty"` // 账号成本（含人工额外成本时由汇总层补入）
+	Date                string                 `json:"date"`
+	Requests            int64                  `json:"requests"`
+	InputTokens         int64                  `json:"input_tokens"`
+	OutputTokens        int64                  `json:"output_tokens"`
+	CacheCreationTokens int64                  `json:"cache_creation_tokens"`
+	CacheReadTokens     int64                  `json:"cache_read_tokens"`
+	TotalTokens         int64                  `json:"total_tokens"`
+	Cost                float64                `json:"cost"`                   // 标准计费
+	ActualCost          float64                `json:"actual_cost"`            // 实际扣除
+	AccountCost         float64                `json:"account_cost,omitempty"` // 账号成本（含人工额外成本时由汇总层补入）
+	ExtraCost           float64                `json:"extra_cost,omitempty"`
+	UpstreamCosts       *UpstreamCostBreakdown `json:"upstream_costs,omitempty"`
 }
 
 // ModelStat represents usage statistics for a single model

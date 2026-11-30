@@ -48,6 +48,7 @@
             <div class="financial-metric" data-test="financial-profit"><span>{{ t('admin.upstreamDashboard.metrics.estimatedProfit') }}</span><strong :class="profitClass(item.estimated_gross_profit)">{{ formatProfit(item.estimated_gross_profit) }}</strong></div>
             <div class="financial-metric" data-test="financial-margin"><span>{{ t('admin.upstreamDashboard.metrics.grossProfitRate') }}</span><strong :class="profitClass(item.estimated_gross_profit)">{{ formatProfitRate(item) }}</strong></div>
           </div>
+          <UpstreamCostBreakdown v-if="item.costs" :costs="item.costs" />
           <div class="card-core-metrics">
             <div class="success-metric"><span>{{ t('admin.upstreamDashboard.metrics.successRate') }}</span><strong>{{ formatRate(item.success_rate) }}</strong></div>
             <div class="request-metric"><span>{{ t('admin.upstreamDashboard.metrics.requests') }}</span><strong>{{ formatNumber(item.requests) }}</strong></div>
@@ -98,6 +99,23 @@
                 <div class="financial-metric" data-test="financial-profit"><span>{{ t('admin.upstreamDashboard.metrics.estimatedProfit') }}</span><strong :class="profitClass(detail.profit_unavailable ? null : detail.estimated_gross_profit)">{{ formatProfit(detail.profit_unavailable ? null : detail.estimated_gross_profit) }}</strong></div>
                 <div class="financial-metric" data-test="financial-margin"><span>{{ t('admin.upstreamDashboard.metrics.grossProfitRate') }}</span><strong :class="profitClass(detail.profit_unavailable ? null : detail.estimated_gross_profit)">{{ formatProfitRate(detail) }}</strong></div>
               </div>
+              <UpstreamCostBreakdown v-if="detail.costs" :costs="detail.costs" />
+              <section v-if="detail.recent_operational_costs?.length" class="detail-section">
+                <div class="section-heading"><h3>{{ t('admin.upstreamCostAccounting.recentAttempts') }}</h3></div>
+                <ul class="model-list">
+                  <li v-for="attempt in detail.recent_operational_costs" :key="attempt.attempt_id">
+                    <span class="min-w-0 break-words">
+                      <b>{{ te(`admin.upstreamCostAccounting.sources.${attempt.source}`) ? t(`admin.upstreamCostAccounting.sources.${attempt.source}`) : attempt.source }}</b>
+                      <small>{{ [attempt.model, attempt.protocol, attempt.account_id && `#${attempt.account_id}`].filter(Boolean).join(' · ') }}</small>
+                      <small>{{ formatObservedAt(attempt.occurred_at) }}</small>
+                    </span>
+                    <span>
+                      {{ attempt.cost_cny == null ? t(`admin.upstreamCostAccounting.${attempt.status}`) : formatCny(attempt.cost_cny) }}
+                      <small>{{ attempt.reason || (attempt.cost_cny != null ? t(`admin.upstreamCostAccounting.${attempt.status}`) : '') }}</small>
+                    </span>
+                  </li>
+                </ul>
+              </section>
               <section class="detail-section trend-section"><div class="section-heading"><span class="section-number">00</span><h3>{{ t('admin.upstreamDashboard.sections.trend') }}</h3></div><TrendBars v-if="detail.trend?.length" :points="detail.trend" compact /><p v-else class="detail-empty trend-empty">{{ t('admin.upstreamDashboard.noTrendData') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.requests') }} {{ formatNumber(detail.requests) }} <span>·</span> {{ t('admin.upstreamDashboard.metrics.failed') }} {{ formatNumber(detail.failed_requests) }}</p></section>
               <section class="detail-section"><div class="section-heading"><span class="section-number">01</span><h3>{{ t('admin.upstreamDashboard.sections.traffic') }}</h3></div><div class="detail-inline-metrics"><Metric :label="'429'" :value="formatNumber(detail.error_429)" /><Metric :label="'5xx'" :value="formatNumber(detail.error_5xx)" /><Metric :label="t('admin.upstreamDashboard.metrics.timeouts')" :value="formatNumber(detail.timeouts)" /></div><ul v-if="detail.traffic?.models?.length" class="model-list"><li v-for="model in detail.traffic.models" :key="model.model"><span class="truncate">{{ model.model }}</span><span>{{ formatNumber(model.requests) }}</span></li></ul><p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noTrafficData') }}</p></section>
               <section class="detail-section detail-section-probe"><div class="section-heading"><span class="section-number">02</span><h3>{{ t('admin.upstreamDashboard.sections.probe') }}</h3></div><p class="detail-callout">{{ stateLabel(detail.probe.latest_state) }}<span>·</span>{{ stateLabel(detail.probe.latest_reason) || t('admin.upstreamDashboard.noReason') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.probeSamples') }} {{ detail.probe.samples }} <span>·</span> TTFT {{ formatMs(detail.probe.average_ttft_ms) }} <span>·</span> {{ formatMs(detail.probe.average_duration_ms) }}</p><p v-if="detail.probe.latest_observed_at" class="detail-meta">{{ t('admin.upstreamDashboard.lastProbe', { time: formatObservedAt(detail.probe.latest_observed_at) }) }}</p><p v-if="detail.probe.confidence_status" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.confidence') }}: {{ stateLabel(detail.probe.confidence_status) }}</p></section>
@@ -125,6 +143,7 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import Select from '@/components/common/Select.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
 import { buildUpstreamRechargeURL } from '@/utils/upstreamRecharge'
 import { getDashboard, getDashboardDetail, type UpstreamDashboardCard, type UpstreamDashboardDetail, type UpstreamDashboardTrendPoint, type UpstreamDashboardWindow } from '@/api/admin/upstreamConfigs'
 
@@ -141,7 +160,7 @@ const TrendBars = defineComponent({
     }))
   }
 })
-const { t } = useI18n()
+const { t, te } = useI18n()
 const router = useRouter()
 const items = ref<UpstreamDashboardCard[]>([])
 const selected = ref<UpstreamDashboardCard | null>(null)

@@ -335,6 +335,10 @@
             />
             <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
           </div>
+          <div v-if="upstreamCosts" class="card p-4">
+            <UpstreamCostBreakdown :costs="upstreamCosts" />
+            <p class="mt-2 text-xs text-gray-500 dark:text-dark-300">{{ t('admin.upstreamCostAccounting.extraCostCurrency') }}</p>
+          </div>
 
           <!-- User Usage Trend (Full Width) -->
           <div class="card p-4">
@@ -393,6 +397,8 @@ import type {
   UserUsageTrendPoint,
   UserSpendingRankingItem
 } from '@/types'
+import type { UpstreamCostBreakdown as UpstreamCostTotals } from '@/api/admin/upstreamConfigs'
+import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -441,6 +447,7 @@ const showExtraCostsDialog = ref(false)
 
 // Chart data
 const trendData = ref<TrendDataPoint[]>([])
+const upstreamCosts = ref<UpstreamCostTotals | null>(null)
 const modelStats = ref<ModelStat[]>([])
 const userTrend = ref<UserUsageTrendPoint[]>([])
 const userTrendMetric = ref<'tokens' | 'actual_cost'>('tokens')
@@ -746,6 +753,7 @@ const loadDashboardSnapshot = async (includeStats: boolean) => {
       stats.value = response.stats
     }
     trendData.value = response.trend || []
+    upstreamCosts.value = response.upstream_costs ?? null
     modelStats.value = response.models || []
   } catch (error) {
     if (currentSeq !== chartLoadSeq) return

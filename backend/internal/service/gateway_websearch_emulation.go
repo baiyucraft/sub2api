@@ -184,6 +184,13 @@ func writeEmulatedWebSearch(
 	slog.Info("web search emulation: executing search",
 		"account_id", account.ID, "account_name", account.Name, "query", query)
 
+	groupID := int64(0)
+	if group := gatewayTokenRequestBillingGroupFromContext(ctx); group != nil {
+		groupID = group.ID
+	} else if key := getAPIKeyFromContext(c); key != nil {
+		groupID = derefGroupID(key.GroupID)
+	}
+	ctx = WithOperationalCostScope(ctx, OperationalCostScope{Source: OperationalCostSourceExternalSearch, Protocol: "search", GroupID: groupID})
 	resp, providerName, err := doWebSearch(ctx, account, query)
 	if err != nil {
 		// Proxy unavailable → trigger account switch via UpstreamFailoverError
@@ -217,12 +224,18 @@ func doWebSearch(ctx context.Context, account *Account, query string) (*websearc
 	}
 	resp, providerName, err := mgr.SearchWithBestProvider(ctx, websearch.SearchRequest{
 		Query: query, MaxResults: webSearchDefaultMaxResults, ProxyURL: proxyURL,
+		ObserveRequest: observeWebSearchRequest,
 	})
 	if err != nil {
 		slog.Error("web search emulation: search failed", "error", err)
 		return nil, "", fmt.Errorf("web search emulation: %w", err)
 	}
 	return resp, providerName, nil
+}
+
+func observeWebSearchRequest(provider string, request *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	ctx := WithOperationalCostScope(request.Context(), OperationalCostScope{Provider: provider})
+	return ObserveOperationalHTTPRequest(request.WithContext(ctx), send)
 }
 
 func resolveAccountProxyURL(account *Account) string {
@@ -257,7 +270,7 @@ func writeWebSearchStreamResponse(
 	}
 	w.Flush()
 
-	return &ForwardResult{Model: model, Duration: time.Since(startTime), Usage: ClaudeUsage{}}, nil
+	return &ForwardResult{Model: model, Duration: time.Since(startTime), ExternalSearchRecorded: true}, nil
 }
 
 func setSSEHeaders(c *gin.Context) {
@@ -382,7 +395,7 @@ func writeWebSearchNonStreamResponse(
 	}
 	c.Data(http.StatusOK, "application/json", body)
 
-	return &ForwardResult{Model: model, Duration: time.Since(startTime), Usage: ClaudeUsage{}}, nil
+	return &ForwardResult{Model: model, Duration: time.Since(startTime), ExternalSearchRecorded: true}, nil
 }
 
 // --- Helpers ---

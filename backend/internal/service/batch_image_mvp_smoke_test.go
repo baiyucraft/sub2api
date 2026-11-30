@@ -62,7 +62,7 @@ func TestBatchImageMVPFlow(t *testing.T) {
 			BillingRepo:      billing,
 		},
 		SettlementService: &BatchImageSettlementService{
-			Repo:        repo,
+			Repo:        repo.withSettlementBilling(billing),
 			BillingRepo: billing,
 			Pricing:     pricing,
 			Config:      cfg,

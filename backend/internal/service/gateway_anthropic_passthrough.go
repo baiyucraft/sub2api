@@ -110,6 +110,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		}
 
 		s.countLegacyAnthropicRPM(ctx, account)
+		SetOpsUpstreamModel(c, input.RequestModel)
 		if err := beginGatewaySchedulingProtectionSend(upstreamReq.Context(), account, input.RequestModel, "anthropic"); err != nil {
 			return nil, err
 		}

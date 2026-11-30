@@ -87,7 +87,7 @@ func TestBuildUsageLogBatchInsertQuery_UsesConflictDoNothing(t *testing.T) {
 	require.Equal(t, &toCNYRate, prepared.args[32])
 	require.Equal(t, 37, prepared.args[65])
 	require.Equal(t, 83, prepared.args[66])
-	require.Equal(t, log.CreatedAt, prepared.args[67])
+	require.Equal(t, log.CreatedAt, prepared.args[len(prepared.args)-1])
 	require.Equal(t, 3, strings.Count(query, "upstream_config_id"))
 	require.Equal(t, 3, strings.Count(query, "upstream_key_id"))
 	require.Equal(t, 3, strings.Count(query, "upstream_cost_currency"))

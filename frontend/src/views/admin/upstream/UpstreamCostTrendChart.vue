@@ -44,7 +44,7 @@ const series = computed<TrendChartSeries[]>(() => [
   },
   {
     label: t('admin.upstreamConfigs.operations.trendSeries.grossProfit'),
-    data: props.points.map((point) => point.gross_profit),
+    data: props.points.map((point) => point.costs?.reports_enabled && point.costs.business_unpriced_count > 0 ? null : point.gross_profit),
     tone: 'profit',
     fill: true,
     pointStyle: 'triangle',
@@ -53,9 +53,15 @@ const series = computed<TrendChartSeries[]>(() => [
 ])
 
 function requestFooter(index: number): string {
-  return t('admin.upstreamConfigs.operations.requestsTooltip', {
-    count: props.points[index]?.requests ?? 0
-  })
+  const point = props.points[index]
+  const requests = t('admin.upstreamConfigs.operations.requestsTooltip', { count: point?.requests ?? 0 })
+  const costs = point?.costs
+  if (!costs) return requests
+  return [
+    requests,
+    `${t('admin.upstreamCostAccounting.operationalCost')} ${formatMoney(costs.operational_cost)}`,
+    t('admin.upstreamCostAccounting.unpriced', { count: costs.unpriced_count })
+  ].join(' · ')
 }
 
 function formatMoney(value: number): string {

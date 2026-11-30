@@ -467,6 +467,12 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return nil
 	}
 
+	source := OperationalCostSourceAccountTest
+	if c.GetBool(accountTestBackgroundKey) {
+		source = OperationalCostSourceScheduledAccountTest
+	}
+	c.Request = c.Request.WithContext(WithOperationalCostScope(ctx, OperationalCostScope{Source: source, Account: account, Model: account.GetMappedModel(modelID)}))
+
 	// Route to platform-specific test method
 	// 按入站协议分流的多协议供应商（国产厂商等）：按账号协议选测试路径。
 	if account.RoutesProtocolByInbound() {
@@ -2928,7 +2934,8 @@ func createOpenAIChatCompletionsTestPayload(modelID string, prompt string) map[s
 				"content": testPrompt,
 			},
 		},
-		"stream": true,
+		"stream":         true,
+		"stream_options": map[string]bool{"include_usage": true},
 	}
 }
 

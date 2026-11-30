@@ -895,7 +895,10 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）。纯存储费不是一次模型请求，
 	// 账号统计成本回落 total_cost（官方存储价）。
-	if apiKey.GroupID != nil && !isCacheStorageOnlyResult(result) {
+	if result.ExternalSearchRecorded {
+		zero := 0.0
+		usageLog.AccountStatsCost = &zero
+	} else if apiKey.GroupID != nil && !isCacheStorageOnlyResult(result) {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
@@ -906,6 +909,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		)
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
 	}
+	usageLog.UpstreamCostUnknown = cost.PricingUnavailable && usageLog.AccountStatsCost == nil
 
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
@@ -1420,7 +1424,7 @@ func (s *GatewayService) calculateTokenCost(
 	})
 	if err != nil {
 		logger.LegacyPrintf("service.gateway", "Calculate cost failed: %v", err)
-		return &CostBreakdown{ActualCost: 0}
+		return &CostBreakdown{PricingUnavailable: true}
 	}
 	return cost
 }
@@ -1501,6 +1505,7 @@ func (s *GatewayService) buildRecordUsageLog(
 		CreatedAt:                time.Now(),
 	}
 	ApplyUpstreamUsageSnapshot(usageLog, account)
+	applyOperationalMonitorUsageSnapshot(usageLog, apiKey)
 	if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
 	}

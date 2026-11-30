@@ -479,6 +479,11 @@ func (s *AccountTestService) RunUpstreamHealthProbe(ctx context.Context, account
 	if s == nil || s.httpUpstream == nil {
 		return failUpstreamHealthProbe(result, "unavailable", "probe_transport_unavailable", errors.New("upstream HTTP client is unavailable"))
 	}
+	source := ""
+	if !HasOperationalCostScope(ctx) {
+		source = OperationalCostSourceHealthProbe
+	}
+	ctx = WithOperationalCostScope(ctx, OperationalCostScope{Source: source, Account: account, Model: result.Model})
 	if platform == PlatformOpenAI {
 		if _, ok := ctx.Value(distributionProbeContextKey{}).(distributionProbeClaim); ok {
 			return s.runOpenAIDistributionHealthProbe(ctx, account)
@@ -786,10 +791,11 @@ func (s *AccountTestService) runOpenAIChatCompletionsUpstreamHealthProbe(ctx con
 		probePrompt = challenge.Prompt
 	}
 	payload, err := json.Marshal(map[string]any{
-		"model":      result.Model,
-		"messages":   []map[string]string{{"role": "user", "content": probePrompt}},
-		"max_tokens": probeMaxOutputTokens(challenge, upstreamHealthProbeMaxOutputTokens),
-		"stream":     true,
+		"model":          result.Model,
+		"messages":       []map[string]string{{"role": "user", "content": probePrompt}},
+		"max_tokens":     probeMaxOutputTokens(challenge, upstreamHealthProbeMaxOutputTokens),
+		"stream":         true,
+		"stream_options": map[string]bool{"include_usage": true},
 	})
 	if err != nil {
 		return failUpstreamHealthProbe(result, "request_error", "probe_request_invalid", err)
@@ -1160,6 +1166,7 @@ func validateUpstreamArithmeticChallenge(responseText, expected string) bool {
 }
 
 func (s *AccountTestService) executeUpstreamHealthProbeWithValidator(req *http.Request, account *Account, result UpstreamHealthProbeResult, validate func(string) bool, parse upstreamHealthStreamParser) (UpstreamHealthProbeResult, error) {
+	req = req.WithContext(WithOperationalCostScope(req.Context(), OperationalCostScope{Account: account, Model: result.Model, Protocol: result.Protocol}))
 	started := time.Now()
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -1827,6 +1834,14 @@ func parseOpenAIChatCompletionsUpstreamHealthStream(reader io.Reader, started ti
 			result.Reason = "probe_protocol_mismatch"
 			return false, fmt.Errorf("decode OpenAI Chat Completions probe event: %w", err)
 		}
+		if event.Usage.PromptTokens > 0 {
+			value := event.Usage.PromptTokens
+			result.InputTokens = &value
+		}
+		if event.Usage.CompletionTokens > 0 {
+			value := event.Usage.CompletionTokens
+			result.OutputTokens = &value
+		}
 		if len(event.Choices) == 0 {
 			// Keep provider errors or unrelated SSE events out of the challenge
 			// output. A 2xx response without choices is a protocol mismatch, not
@@ -1862,17 +1877,9 @@ func parseOpenAIChatCompletionsUpstreamHealthStream(reader io.Reader, started ti
 				result.FinishReason = strings.TrimSpace(choice.FinishReason)
 			}
 		}
-		if event.Usage.PromptTokens > 0 {
-			value := event.Usage.PromptTokens
-			result.InputTokens = &value
-		}
-		if event.Usage.CompletionTokens > 0 {
-			value := event.Usage.CompletionTokens
-			result.OutputTokens = &value
-		}
-		return completed && result.distributionAttempt == nil, nil
+		return false, nil
 	})
-	if err != nil {
+	if err != nil && (!completed || result.distributionAttempt != nil) {
 		return output.String(), err
 	}
 	completed = completed || (result.distributionAttempt == nil && terminalSeen && output.Len() > 0)
@@ -2124,10 +2131,7 @@ func parseGeminiUpstreamHealthStream(reader io.Reader, started time.Time, result
 			result.Reason = "probe_protocol_mismatch"
 			return false, errors.New("Gemini probe response uses OpenAI-compatible format")
 		}
-		if len(chunk.Candidates) == 0 {
-			return false, nil
-		}
-		candidateSeen = true
+		candidateSeen = candidateSeen || len(chunk.Candidates) > 0
 		for _, candidate := range chunk.Candidates {
 			if strings.TrimSpace(candidate.FinishReason) != "" {
 				result.FinishReason = strings.TrimSpace(candidate.FinishReason)

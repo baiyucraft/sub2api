@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -66,7 +67,14 @@ func (s *ContentModerationService) callTypeSafeModeration(ctx context.Context, c
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	result, status, err := typesafe.Evaluate(ctx, client, cfg.BaseURL, key, typesafe.Request{
+	ctx = WithOperationalCostScope(ctx, OperationalCostScope{
+		Source: OperationalCostSourceExternalModeration, Provider: ContentModerationEngineTypeSafe,
+		Model: cfg.Model, Protocol: "typesafe_systemone",
+	})
+	send := func(req *http.Request) (*http.Response, error) {
+		return ObserveOperationalHTTPRequest(req, client.Do)
+	}
+	result, status, err := typesafe.EvaluateWithSender(ctx, send, cfg.BaseURL, key, typesafe.Request{
 		Model: cfg.Model, State: text, Questions: typeSafeModerationQuestions(),
 	})
 	if httpStatus != nil {

@@ -481,7 +481,21 @@ func (s *AntigravityGatewayService) TestConnectionWithPromptStreaming(ctx contex
 	var ttft *int64
 	finish := ""
 	completed := false
+	usageComplete := false
+	observesUsage := operationalCosts.Load() != nil && HasOperationalCostScope(ctx)
 	terminalSeen, scanErr := scanUpstreamHealthSSE(result.resp.Body, func(data []byte) (bool, error) {
+		if observesUsage && !usageComplete {
+			usage := gjson.GetBytes(data, "response.usageMetadata")
+			if !usage.Exists() {
+				usage = gjson.GetBytes(data, "usageMetadata")
+			}
+			usageComplete = geminiOperationalUsageComplete(usage)
+		}
+		// A separate usage frame can follow the candidate's finish reason.
+		// Preserve the completed probe result while reading that tail.
+		if completed {
+			return usageComplete, nil
+		}
 		var envelope struct {
 			Response struct {
 				Candidates []struct {
@@ -540,10 +554,10 @@ func (s *AntigravityGatewayService) TestConnectionWithPromptStreaming(ctx contex
 				completed = true
 			}
 		}
-		return completed, nil
+		return completed && (!observesUsage || usageComplete), nil
 	})
 	err = scanErr
-	if err != nil {
+	if err != nil && !completed {
 		streamResult := &TestConnectionStreamResult{Text: output.String(), MappedModel: mappedModel, TTFTMs: ttft, FinishReason: finish}
 		var probeErr *AntigravityProbeError
 		if errors.As(err, &probeErr) {

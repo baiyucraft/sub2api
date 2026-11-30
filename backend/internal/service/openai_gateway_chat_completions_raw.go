@@ -323,6 +323,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	var usage OpenAIUsage
+	var usageComplete bool
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
@@ -391,6 +392,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
+					uNode := gjson.Get(payload, "usage")
+					usageComplete = operationalHasCount(uNode, "prompt_tokens") && operationalHasCount(uNode, "completion_tokens")
 				}
 				if firstTokenMs == nil && !usageOnlyChunk {
 					elapsed := int(time.Since(startTime).Milliseconds())
@@ -471,7 +474,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		)
 		if !clientOutputStarted {
 			// 响应头尚未提交：可以透明换号重试，客户端不会看到半截流。
-			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+			failure := newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
+			failure.costUsage, failure.costUsageComplete = usage.billingUsageTokens(), usageComplete
+			failure.costHTTPStatus, failure.costProtocol = resp.StatusCode, "chat_completions"
+			return nil, failure
 		}
 		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
 		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
@@ -481,7 +487,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
 		if refusalDetector.IsSilentRefusal() {
-			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
+			failure := newOpenAISilentRefusalFailoverError(c, account, requestID)
+			failure.costUsage, failure.costUsageComplete = usage.billingUsageTokens(), usageComplete
+			failure.costHTTPStatus, failure.costProtocol = resp.StatusCode, "chat_completions"
+			return nil, failure
 		}
 		if len(pendingLines) > 0 {
 			writeStreamHeaders()

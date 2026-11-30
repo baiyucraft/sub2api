@@ -469,3 +469,14 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 - Windows cgroup路径测试：目录穿越始终验证，仅创建符号链接返回权限错误1314时跳过链接子用例；Linux原断言保持，不能将Windows跳过解释为Linux已验证。
 
 缓存 WS 逐轮入口执行 `upstream_cache_usage_ws_seed_test.go`：首帧缺可靠会话或非文本后，后续合格文本轮次须在真实 frame write 前取得 admission 并记录一次完成；覆盖嵌套 response 图片资格、握手头优先、正文会话不跨轮泄漏、同轮重试身份与换桥 failover 继承、后续 trial/newAllocation 清理。保留既有 WS 完成冻结、独立轮次诊断和保护预算回归。
+
+## 上游运营调用成本与 Profile 290
+
+| 范围 | 最低回归合同 |
+| --- | --- |
+| HTTP 采集与持久重放 | `upstream_operational_cost_test.go` 验证每次协议尝试、失败时保留用量、终止帧、缺失用量、发送前取消、验答失败与持久重放。数据库写入失败后的补记必须沿用原尝试 ID。 |
+| PostgreSQL 归属与对账 | `upstream_cost_reporting_integration_test.go` 验证只有探针的渠道仍有成本、托管流水只计一次、用户 1 普通 Key 仍属业务、缺价笔数与卡片、详情和趋势的已知金额合计一致。 |
+| 批量图片结算 | `batch_image_settlement_test.go` 与 `batch_image_usage_outbox_postgres_test.go` 验证合同基价独立于用户折扣，用户余额、批次状态、事件和统计待写记录原子保存，捕获失败全部回滚，并发重试只结算一次，旧版已经扣费的批次可继续补记。 |
+| 第三方合同计量 | `operational_supplier_pricing_test.go` 和 `upstream_operational_cost_test.go` 验证人民币及外币换算、实际计量单位、供应商金额优先、缺少合同价格或汇率时金额待定。 |
+| 管理报表 | 验证预览、切换与回退，零收入毛利率缺失、已知成本与待定价数、历史待归属和只含额外成本的日统计。全站日级额外成本与小时趋势分别核对，执行前端定向回归及生产构建。 |
+| 发布和覆盖 | Profile 290 继承 289，版本为 `0.2.26-baiyu`，新增 `314_upstream_operational_costs.sql`。先采集后切换，历史只按发生时的证据归类或补算。发布后使用相同 24 小时窗口核对实际尝试、已定价和待定价数。 |

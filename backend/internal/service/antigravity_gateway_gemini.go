@@ -101,6 +101,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 		return nil, s.writeGoogleError(c, http.StatusBadRequest, ImageGenerationPermissionMessage())
 	}
 	forwardedModel := mappedModel
+	SetOpsUpstreamModel(c, forwardedModel)
 
 	// 获取 access_token
 	if s.tokenProvider == nil {
@@ -220,6 +221,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 							_ = resp.Body.Close()
 							resp = fallbackResp
 							forwardedModel = fallbackModel
+							SetOpsUpstreamModel(c, forwardedModel)
 						} else if fallbackResp != nil {
 							_ = fallbackResp.Body.Close()
 						}

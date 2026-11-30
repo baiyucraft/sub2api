@@ -1528,9 +1528,10 @@
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.requests') }}</span><strong>{{ trendRequests }}</strong></div>
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.upstreamCost') }}</span><strong>{{ formatCNY(trendTotals.upstreamCost) }}</strong></div>
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.billedCost') }}</span><strong>{{ formatCNY(trendTotals.billedCost) }}</strong></div>
-            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.grossProfit') }}</span><strong>{{ formatCNY(trendTotals.grossProfit) }}</strong></div>
+            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.grossProfit') }}</span><strong>{{ formatCNY(trendCosts?.reports_enabled && trendCosts.business_unpriced_count ? null : trendTotals.grossProfit) }}</strong></div>
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.unconvertedCost') }}</span><strong>{{ formatBalanceAmount(trendTotals.unconvertedCost) }}</strong></div>
           </div>
+          <UpstreamCostBreakdown v-if="trendCosts" :costs="trendCosts" />
           <UpstreamCostTrendChart :points="usageTrend?.points || []" :loading="operationLoading.trend" />
           <p v-if="usageTrend?.legacy_attributed_requests" class="text-xs text-amber-600 dark:text-amber-400">
             {{ t('admin.upstreamConfigs.operations.legacyAttributed', { count: usageTrend.legacy_attributed_requests }) }}
@@ -1689,6 +1690,8 @@ import ProxySelector from '@/components/common/ProxySelector.vue'
 import Icon from '@/components/icons/Icon.vue'
 import UpstreamActionMenu from './upstream/UpstreamActionMenu.vue'
 import UpstreamCostTrendChart from './upstream/UpstreamCostTrendChart.vue'
+import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
+import type { UpstreamCostBreakdown as UpstreamCostTotals } from '@/api/admin/upstreamConfigs'
 import UpstreamKeyRateTrendPanel from './upstream/UpstreamKeyRateTrendPanel.vue'
 import type { Column } from '@/components/common/types'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
@@ -2764,6 +2767,46 @@ const trendTotals = computed(() => {
 const trendRequests = computed(() =>
   (usageTrend.value?.points || []).reduce((sum, point) => sum + point.requests, 0).toLocaleString()
 )
+
+const trendCosts = computed<UpstreamCostTotals | null>(() => {
+  const points = usageTrend.value?.points ?? []
+  const first = points.find(point => point.costs)?.costs
+  if (!first) return null
+  const totals: UpstreamCostTotals = {
+    reports_enabled: first.reports_enabled,
+    coverage_started_at: first.coverage_started_at,
+    business_revenue: 0,
+    business_cost: 0,
+    business_retry_cost: 0,
+    business_retry_unpriced_count: 0,
+    operational_cost: 0,
+    known_total_cost: 0,
+    operational_attempts: 0,
+    business_unpriced_count: 0,
+    operational_unpriced_count: 0,
+    unpriced_count: 0,
+    quota_only_count: 0,
+    unattributed_count: 0,
+    profit_after_operations: null
+  }
+  for (const { costs } of points) {
+    if (!costs) continue
+    totals.business_revenue += costs.business_revenue
+    totals.business_cost += costs.business_cost
+    totals.business_retry_cost += costs.business_retry_cost
+    totals.business_retry_unpriced_count += costs.business_retry_unpriced_count
+    totals.operational_cost += costs.operational_cost
+    totals.known_total_cost += costs.known_total_cost
+    totals.operational_attempts += costs.operational_attempts
+    totals.business_unpriced_count += costs.business_unpriced_count
+    totals.operational_unpriced_count += costs.operational_unpriced_count
+    totals.unpriced_count += costs.unpriced_count
+    totals.quota_only_count += costs.quota_only_count
+    totals.unattributed_count += costs.unattributed_count
+  }
+  if (totals.unpriced_count === 0) totals.profit_after_operations = totals.business_revenue - totals.known_total_cost
+  return totals
+})
 
 function ensureSelectedOperationsConfig() {
   if (!operationConfigs.value.some((item) => item.id === selectedOperationsConfigId.value)) {

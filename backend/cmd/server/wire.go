@@ -454,6 +454,7 @@ func provideCleanup(
 		}
 
 		infraSteps := []cleanupStep{
+			{"OperationalCostRecorder", func() error { return service.ShutdownOperationalCostRecorder(ctx) }},
 			{"Redis", func() error {
 				if rdb == nil {
 					return nil

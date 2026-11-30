@@ -398,7 +398,9 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	}
 	// 人工额外成本只属于全局账号成本，不混入用户、账号、分组或 API Key
 	// 的筛选结果；按成本发生日范围单独合并，避免污染用量日志统计。
-	if h.extraCostService != nil && userID == 0 && apiKeyID == 0 && accountID == 0 && groupID == 0 {
+	if h.extraCostService != nil && userID == 0 && apiKeyID == 0 && accountID == 0 && groupID == 0 &&
+		filters.Model == "" && filters.BillingMode == "" && filters.RequestType == nil && filters.Stream == nil &&
+		filters.NativeCompactionV2 == nil && filters.BillingType == nil && filters.UpstreamModelMismatch == nil {
 		extraCost, sumErr := h.extraCostService.Sum(c.Request.Context(), filters.StartTime, filters.EndTime)
 		if sumErr != nil {
 			response.ErrorFrom(c, sumErr)

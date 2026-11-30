@@ -593,6 +593,9 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 	if requestID == "" {
 		requestID = uuid.NewString()
 	}
+	if HasOperationalCostScope(ctx) {
+		ctx = WithOperationalCostScope(ctx, OperationalCostScope{Model: model, RequestID: requestID})
+	}
 	for name := range headers {
 		if strings.EqualFold(name, "X-Client-Request-ID") || (managedLocal && strings.EqualFold(name, "X-Request-ID")) {
 			delete(headers, name)
@@ -891,7 +894,7 @@ func postRawJSON(ctx context.Context, fullURL string, payload []byte, headers ma
 		req.Header.Set(k, v)
 	}
 
-	resp, err := monitorHTTPClient.Do(req)
+	resp, err := ObserveOperationalHTTPRequest(req, monitorHTTPClient.Do)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("do request: %w", err)
 	}
@@ -925,7 +928,7 @@ func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, h
 		req.Header.Set(k, v)
 	}
 	requestStartedAt := time.Now()
-	resp, err := monitorHTTPClient.Do(req)
+	resp, err := ObserveOperationalHTTPRequest(req, monitorHTTPClient.Do)
 	if err != nil {
 		return result, 0, 0, fmt.Errorf("do request: %w", err)
 	}

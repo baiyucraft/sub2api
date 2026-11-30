@@ -1354,6 +1354,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
 			restoreTTFTResponseContext()
 			if err != nil {
+				if streamResult != nil {
+					noteDiscardedResponsesCost(ctx, c, account, upstreamModel, resp, err, streamResult.usage)
+				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
@@ -1410,6 +1413,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			restoreTTFTResponseContext()
 			if err != nil && (!forceUpstreamStream || nonStreamResult == nil) {
+				if nonStreamResult != nil {
+					noteDiscardedResponsesCost(ctx, c, account, upstreamModel, resp, err, nonStreamResult.usage)
+				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,

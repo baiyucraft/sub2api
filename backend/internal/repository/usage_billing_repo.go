@@ -63,10 +63,10 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 }
 
 func (r *usageBillingRepository) claimUsageBillingKey(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) (bool, error) {
-	return r.claimUsageBillingRequest(ctx, tx, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint)
+	return claimUsageBillingRequest(ctx, tx, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint)
 }
 
-func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, tx *sql.Tx, requestID string, apiKeyID int64, requestFingerprint string) (bool, error) {
+func claimUsageBillingRequest(ctx context.Context, tx *sql.Tx, requestID string, apiKeyID int64, requestFingerprint string) (bool, error) {
 	var id int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO usage_billing_dedup (request_id, api_key_id, request_fingerprint)
@@ -101,6 +101,10 @@ func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, t
 		if strings.TrimSpace(archivedFingerprint) != strings.TrimSpace(requestFingerprint) {
 			return false, service.ErrUsageBillingRequestConflict
 		}
+		// A caller may commit other work while reusing a previously applied claim.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM usage_billing_dedup WHERE id = $1`, id); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -132,8 +136,7 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 	if r == nil || r.db == nil {
 		return nil, errors.New("usage billing repository db is nil")
 	}
-	cmd.Normalize()
-	if cmd.RequestID == "" {
+	if strings.TrimSpace(cmd.RequestID) == "" {
 		return nil, service.ErrUsageBillingRequestIDRequired
 	}
 
@@ -147,7 +150,28 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 		}
 	}()
 
-	applied, err := r.claimUsageBillingRequest(ctx, tx, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint)
+	result, err := applyBatchImageBalanceHoldTx(ctx, tx, cmd, apply)
+	if err != nil || !result.Applied {
+		return result, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	tx = nil
+	return result, nil
+}
+
+func applyBatchImageBalanceHoldTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	cmd *service.BatchImageBalanceHoldCommand,
+	apply func(context.Context, *sql.Tx, *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error),
+) (*service.BatchImageBalanceHoldResult, error) {
+	cmd.Normalize()
+	if cmd.RequestID == "" {
+		return nil, service.ErrUsageBillingRequestIDRequired
+	}
+	applied, err := claimUsageBillingRequest(ctx, tx, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint)
 	if err != nil {
 		return nil, err
 	}
@@ -163,11 +187,6 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 		result = &service.BatchImageBalanceHoldResult{}
 	}
 	result.Applied = true
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	tx = nil
 	return result, nil
 }
 

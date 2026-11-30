@@ -380,22 +380,26 @@ func (p *fakeProcessorProvider) Cleanup(context.Context, *BatchImageJob, *Accoun
 }
 
 type fakeBatchImageRepository struct {
-	jobs          map[string]*BatchImageJob
-	items         map[string][]CreateBatchImageItemParams
-	counts        map[string]BatchImageCounts
-	transitions   map[string][]string
-	events        map[string][]string
-	transitionErr error
-	replaceCalls  int
+	jobs              map[string]*BatchImageJob
+	items             map[string][]CreateBatchImageItemParams
+	counts            map[string]BatchImageCounts
+	transitions       map[string][]string
+	events            map[string][]string
+	transitionErr     error
+	settlementErr     error
+	settlementBilling UsageBillingRepository
+	settlementLogs    map[string]*UsageLog
+	replaceCalls      int
 }
 
 func newFakeBatchImageRepository() *fakeBatchImageRepository {
 	return &fakeBatchImageRepository{
-		jobs:        make(map[string]*BatchImageJob),
-		items:       make(map[string][]CreateBatchImageItemParams),
-		counts:      make(map[string]BatchImageCounts),
-		transitions: make(map[string][]string),
-		events:      make(map[string][]string),
+		jobs:           make(map[string]*BatchImageJob),
+		items:          make(map[string][]CreateBatchImageItemParams),
+		counts:         make(map[string]BatchImageCounts),
+		transitions:    make(map[string][]string),
+		events:         make(map[string][]string),
+		settlementLogs: make(map[string]*UsageLog),
 	}
 }
 
@@ -419,6 +423,7 @@ func (r *fakeBatchImageRepository) CreateBatchImageJob(_ context.Context, params
 		HoldAmount:              params.HoldAmount,
 		HoldID:                  params.HoldID,
 		BaseUnitPrice:           params.BaseUnitPrice,
+		UpstreamUnitPrice:       params.UpstreamUnitPrice,
 		GroupRateMultiplier:     params.GroupRateMultiplier,
 		AccountRateMultiplier:   params.AccountRateMultiplier,
 		BatchDiscountMultiplier: params.BatchDiscountMultiplier,
@@ -617,7 +622,12 @@ func (r *fakeBatchImageRepository) RecordBatchImageJobSubmitFailure(_ context.Co
 	return nil
 }
 
-func (r *fakeBatchImageRepository) MarkBatchImageJobSettled(_ context.Context, params MarkBatchImageJobSettledParams) error {
+func (r *fakeBatchImageRepository) withSettlementBilling(billing UsageBillingRepository) *fakeBatchImageRepository {
+	r.settlementBilling = billing
+	return r
+}
+
+func (r *fakeBatchImageRepository) MarkBatchImageJobSettled(ctx context.Context, params MarkBatchImageJobSettledParams) error {
 	job, ok := r.jobs[params.BatchID]
 	if !ok {
 		return ErrBatchImageJobNotFound
@@ -631,6 +641,15 @@ func (r *fakeBatchImageRepository) MarkBatchImageJobSettled(_ context.Context, p
 	if batchImageDerefString(job.ManifestHash) != "" && batchImageDerefString(job.ManifestHash) != params.ManifestHash {
 		return ErrBatchImageSettlementManifestConflict
 	}
+	if r.settlementErr != nil {
+		return r.settlementErr
+	}
+	if r.settlementBilling != nil && params.BalanceCapture != nil {
+		if _, err := r.settlementBilling.CaptureBatchImageBalance(ctx, params.BalanceCapture); err != nil {
+			return ErrBatchImageSettlementBillingFailed.WithCause(err)
+		}
+	}
+	r.settlementLogs[params.BatchID] = params.UsageLog
 	now := time.Now()
 	job.Status = BatchImageJobStatusCompleted
 	job.ActualCost = &params.ActualCost
@@ -641,6 +660,10 @@ func (r *fakeBatchImageRepository) MarkBatchImageJobSettled(_ context.Context, p
 	}
 	r.transitions[params.BatchID] = append(r.transitions[params.BatchID], BatchImageJobStatusCompleted)
 	r.events[params.BatchID] = append(r.events[params.BatchID], "settlement_completed")
+	return nil
+}
+
+func (r *fakeBatchImageRepository) FlushBatchImageUsageOutbox(context.Context, int) error {
 	return nil
 }
 

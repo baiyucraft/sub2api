@@ -1935,6 +1935,10 @@ func (s *ContentModerationService) callModerationOnceWithInput(ctx context.Conte
 	timeout := time.Duration(cfg.TimeoutMS) * time.Millisecond
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	reqCtx = WithOperationalCostScope(reqCtx, OperationalCostScope{
+		Source: OperationalCostSourceExternalModeration, Provider: ContentModerationEngineOpenAI,
+		Model: cfg.Model, Protocol: "moderations",
+	})
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
@@ -1947,7 +1951,7 @@ func (s *ContentModerationService) callModerationOnceWithInput(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := ObserveOperationalHTTPRequest(req, client.Do)
 	if err != nil {
 		return nil, err
 	}

@@ -114,6 +114,50 @@ func (h *UpstreamConfigHandler) DashboardDetail(c *gin.Context) {
 	response.Success(c, result)
 }
 
+func (h *UpstreamConfigHandler) ListOperationalCosts(c *gin.Context) {
+	var query struct {
+		Window          service.UpstreamDashboardWindow `form:"window" binding:"omitempty,oneof=1h 24h today 7d 15d 30d"`
+		ConfigID        int64                           `form:"upstream_config_id" binding:"omitempty,gt=0"`
+		AccountID       int64                           `form:"account_id" binding:"omitempty,gt=0"`
+		Source          string                          `form:"source" binding:"max=128"`
+		Status          string                          `form:"status" binding:"omitempty,oneof=estimated billed unknown quota_only"`
+		Limit           int                             `form:"limit" binding:"omitempty,min=1,max=100"`
+		EndAt           string                          `form:"end_at"`
+		BeforeAt        string                          `form:"before_at" binding:"required_with=BeforeAttemptID"`
+		BeforeAttemptID string                          `form:"before_attempt_id" binding:"required_with=BeforeAt,max=256"`
+	}
+	if err := c.ShouldBindQuery(&query); err != nil {
+		response.BadRequest(c, "Invalid operational cost query: "+err.Error())
+		return
+	}
+	filter := service.UpstreamOperationalCostFilter{
+		Window: query.Window, Now: time.Now().UTC(), ConfigID: query.ConfigID,
+		AccountID: query.AccountID, Source: query.Source, Status: query.Status, Limit: query.Limit,
+	}
+	if query.EndAt != "" {
+		end, err := time.Parse(time.RFC3339Nano, query.EndAt)
+		if err != nil || end.After(filter.Now) {
+			response.BadRequest(c, "end_at must be an RFC3339 timestamp at or before now")
+			return
+		}
+		filter.Now = end
+	}
+	if query.BeforeAt != "" {
+		before, err := time.Parse(time.RFC3339Nano, query.BeforeAt)
+		if err != nil || !before.Before(filter.Now) {
+			response.BadRequest(c, "before_at must be an RFC3339 timestamp before the window end")
+			return
+		}
+		filter.Before = &service.UpstreamOperationalCostCursor{OccurredAt: before, AttemptID: query.BeforeAttemptID}
+	}
+	result, err := h.service.ListUpstreamOperationalCosts(c.Request.Context(), filter)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
 func (h *UpstreamConfigHandler) List(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
 	threshold := h.upstreamBalanceThreshold(c)
@@ -388,7 +432,7 @@ func upstreamSyncRunDTO(run service.UpstreamSyncRun) upstreamSyncRunResponse {
 	out := upstreamSyncRunResponse{UpstreamSyncRun: run}
 	for _, record := range run.Results {
 		result := upstreamSyncRecordResponse{UpstreamSyncRecord: record}
-	if service.IsSub2APIUpstreamProvider(record.Provider) {
+		if service.IsSub2APIUpstreamProvider(record.Provider) {
 			result.CredentialMissingCount = syncRecordWarningCount(record.Warnings, "sub2api credentials missing: ")
 			result.CredentialRotatedCount = syncRecordWarningCount(record.Warnings, "sub2api credentials rotated: ")
 			result.BillingAuthFailedCount = syncRecordWarningCount(record.Warnings, "sub2api billing authentication failures: ")

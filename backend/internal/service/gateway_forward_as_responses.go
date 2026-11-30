@@ -145,6 +145,7 @@ func (s *GatewayService) ForwardAsResponses(
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
 		s.countLegacyAnthropicRPM(ctx, account)
+		SetOpsUpstreamModel(c, mappedModel)
 		if err := beginGatewaySchedulingProtectionSend(upstreamReq.Context(), account, mappedModel, "anthropic"); err != nil {
 			return nil, err
 		}
@@ -225,7 +226,7 @@ func (s *GatewayService) ForwardAsResponses(
 		var sseErr *sseStreamErrorEventError
 		switch {
 		case errors.As(handleErr, &sseErr):
-			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, mappedModel, c.Writer.Size() != writerSizeBeforeStream)
+			return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr, mappedModel, c.Writer.Size() != writerSizeBeforeStream)
 		case errors.Is(handleErr, errAnthropicNativeStreamIdle) && s.rateLimitService != nil:
 			s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 		}

@@ -57,7 +57,7 @@ func (e *ExaProvider) Search(ctx context.Context, req SearchRequest) (*SearchRes
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("x-api-key", e.apiKey)
 
-	resp, err := e.httpClient.Do(httpReq)
+	resp, err := req.send(e.Name(), httpReq, e.httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("exa: request failed: %w", err)
 	}

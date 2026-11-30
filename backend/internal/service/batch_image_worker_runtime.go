@@ -3,13 +3,17 @@ package service
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"go.uber.org/zap"
 )
 
 type BatchImageWorkerRuntime struct {
 	worker          *BatchImageWorker
 	billingRecovery *BatchImageBillingRecoveryService
+	usageOutbox     BatchImageRepository
 	cfg             *config.Config
 
 	mu     sync.Mutex
@@ -26,7 +30,6 @@ func ProvideBatchImageWorkerRuntime(
 	accountRepo AccountRepository,
 	queue BatchImageQueue,
 	billingRepo UsageBillingRepository,
-	usageLogRepo UsageLogRepository,
 	pricing *BatchImageModelPricingResolver,
 	authCache APIKeyAuthCacheInvalidator,
 	cfg *config.Config,
@@ -40,15 +43,15 @@ func ProvideBatchImageWorkerRuntime(
 			AuthCache:        authCache,
 		},
 		SettlementService: &BatchImageSettlementService{
-			Repo:         repo,
-			BillingRepo:  billingRepo,
-			UsageLogRepo: usageLogRepo,
-			Pricing:      pricing,
-			AuthCache:    authCache,
-			Config:       cfg,
+			Repo:        repo,
+			BillingRepo: billingRepo,
+			Pricing:     pricing,
+			AuthCache:   authCache,
+			Config:      cfg,
 		},
 	}
 	runtime := NewBatchImageWorkerRuntime(NewBatchImageWorker(queue, processor, NewBatchImageWorkerOptionsFromConfig(cfg)), cfg)
+	runtime.usageOutbox = repo
 	runtime.billingRecovery = &BatchImageBillingRecoveryService{
 		Repo:       repo,
 		Billing:    billingRepo,
@@ -62,7 +65,7 @@ func ProvideBatchImageWorkerRuntime(
 }
 
 func (r *BatchImageWorkerRuntime) Start() {
-	if r == nil || r.worker == nil || r.cfg == nil || !r.cfg.BatchImage.QueueEnabled {
+	if r == nil || r.worker == nil || r.cfg == nil || (!r.cfg.BatchImage.QueueEnabled && r.usageOutbox == nil) {
 		return
 	}
 	r.mu.Lock()
@@ -77,27 +80,28 @@ func (r *BatchImageWorkerRuntime) Start() {
 	r.done = done
 
 	var wg sync.WaitGroup
-	wg.Add(4)
-	go func() {
-		defer wg.Done()
-		r.worker.Run(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		r.worker.RunDelayedMover(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		r.worker.RunStaleActiveRecovery(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		r.runBillingRecovery(ctx)
-	}()
+	if r.cfg.BatchImage.QueueEnabled {
+		wg.Go(func() { r.worker.Run(ctx) })
+		wg.Go(func() { r.worker.RunDelayedMover(ctx) })
+		wg.Go(func() { r.worker.RunStaleActiveRecovery(ctx) })
+		wg.Go(func() { r.runBillingRecovery(ctx) })
+	}
+	if r.usageOutbox != nil {
+		wg.Go(func() { r.runUsageOutbox(ctx) })
+	}
 	go func() {
 		wg.Wait()
 		close(done)
 	}()
+}
+
+func (r *BatchImageWorkerRuntime) runUsageOutbox(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := r.usageOutbox.FlushBatchImageUsageOutbox(ctx, r.worker.opts.RecoverLimit); err != nil && ctx.Err() == nil {
+			logger.L().Warn("batch_image.usage_outbox_failed", zap.Error(err))
+		}
+		sleepOrDone(ctx, time.Minute)
+	}
 }
 
 func (r *BatchImageWorkerRuntime) runBillingRecovery(ctx context.Context) {

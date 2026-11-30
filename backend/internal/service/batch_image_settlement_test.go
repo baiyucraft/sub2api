@@ -21,10 +21,8 @@ func TestBatchImageSettlementService_SettlesAndChargesSuccessfulImagesOnly(t *te
 	job.SessionID = batchImageStringPtr("batch-settlement-session")
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	usageLogs := &openAIRecordUsageLogRepoStub{}
 	svc := &BatchImageSettlementService{
-		Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25},
-		UsageLogRepo: usageLogs,
+		Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25},
 	}
 
 	result, err := svc.Settle(context.Background(), job.BatchID)
@@ -37,7 +35,7 @@ func TestBatchImageSettlementService_SettlesAndChargesSuccessfulImagesOnly(t *te
 	require.Equal(t, 0.75, *repo.jobs[job.BatchID].ActualCost)
 	require.NotEmpty(t, batchImageDerefString(repo.jobs[job.BatchID].ManifestHash))
 	require.NotNil(t, repo.jobs[job.BatchID].SettledAt)
-	require.Equal(t, "batch-settlement-session", batchImageDerefString(usageLogs.lastLog.SessionID))
+	require.Equal(t, "batch-settlement-session", batchImageDerefString(repo.settlementLogs[job.BatchID].SessionID))
 	require.Len(t, billing.captures, 1)
 	require.Equal(t, int64(321), billing.captures[0].APIKeyID)
 	require.Equal(t, job.UserID, billing.captures[0].UserID)
@@ -61,38 +59,64 @@ func TestBatchImageSettlementService_UsageLogUsesJobUpstreamSnapshot(t *testing.
 	job.UpstreamCostCurrency = &currency
 	job.UpstreamCostToCNYRate = &rate
 	repo.jobs[job.BatchID] = job
-	usageRepo := &batchImageUsageLogRepoStub{}
 	svc := &BatchImageSettlementService{
-		Repo: repo, BillingRepo: &fakeBatchImageBillingRepo{}, UsageLogRepo: usageRepo,
+		Repo: repo, BillingRepo: &fakeBatchImageBillingRepo{},
 		Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25},
 	}
 
 	_, err := svc.Settle(context.Background(), job.BatchID)
 	require.NoError(t, err)
-	require.NotNil(t, usageRepo.lastLog)
-	require.Equal(t, configID, *usageRepo.lastLog.UpstreamConfigID)
-	require.Equal(t, keyID, *usageRepo.lastLog.UpstreamKeyID)
-	require.Equal(t, currency, *usageRepo.lastLog.UpstreamCostCurrency)
-	require.Equal(t, rate, *usageRepo.lastLog.UpstreamCostToCNYRate)
+	usageLog := repo.settlementLogs[job.BatchID]
+	require.NotNil(t, usageLog)
+	require.Equal(t, configID, *usageLog.UpstreamConfigID)
+	require.Equal(t, keyID, *usageLog.UpstreamKeyID)
+	require.Equal(t, currency, *usageLog.UpstreamCostCurrency)
+	require.Equal(t, rate, *usageLog.UpstreamCostToCNYRate)
 }
 
 func TestBatchImageSettlementService_LegacyJobKeepsUpstreamAttributionEmpty(t *testing.T) {
 	repo := newFakeBatchImageRepository()
 	job := testSettlingBatchImageJob("imgbatch_upstream_legacy")
 	repo.jobs[job.BatchID] = job
-	usageRepo := &batchImageUsageLogRepoStub{}
 	svc := &BatchImageSettlementService{
-		Repo: repo, BillingRepo: &fakeBatchImageBillingRepo{}, UsageLogRepo: usageRepo,
+		Repo: repo, BillingRepo: &fakeBatchImageBillingRepo{},
 		Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25},
 	}
 
 	_, err := svc.Settle(context.Background(), job.BatchID)
 	require.NoError(t, err)
-	require.NotNil(t, usageRepo.lastLog)
-	require.Nil(t, usageRepo.lastLog.UpstreamConfigID)
-	require.Nil(t, usageRepo.lastLog.UpstreamKeyID)
-	require.Nil(t, usageRepo.lastLog.UpstreamCostCurrency)
-	require.Nil(t, usageRepo.lastLog.UpstreamCostToCNYRate)
+	usageLog := repo.settlementLogs[job.BatchID]
+	require.NotNil(t, usageLog)
+	require.Nil(t, usageLog.UpstreamConfigID)
+	require.Nil(t, usageLog.UpstreamKeyID)
+	require.Nil(t, usageLog.UpstreamCostCurrency)
+	require.Nil(t, usageLog.UpstreamCostToCNYRate)
+	require.Nil(t, usageLog.AccountStatsCost)
+}
+
+func TestBatchImageSettlementService_OutboxStagingFailureRetriesSameCapture(t *testing.T) {
+	repo := newFakeBatchImageRepository()
+	job := testSettlingBatchImageJob("imgbatch_stats_retry")
+	repo.jobs[job.BatchID] = job
+	billing := &fakeBatchImageBillingRepo{}
+	settlement := &BatchImageSettlementService{
+		Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25},
+	}
+	ctx := context.Background()
+	repo.settlementErr = errors.New("temporary write failure")
+	_, err := settlement.Settle(ctx, job.BatchID)
+	require.ErrorIs(t, err, ErrBatchImageSettlementBillingFailed)
+	require.Equal(t, BatchImageJobStatusSettling, job.Status)
+	require.Empty(t, repo.settlementLogs)
+
+	repo.settlementErr = nil
+	result, err := settlement.Settle(ctx, job.BatchID)
+	require.NoError(t, err)
+	require.Equal(t, BatchImageJobStatusCompleted, job.Status)
+	require.Len(t, billing.captures, 1)
+	require.Equal(t, result.RequestID, billing.captures[0].RequestID)
+	require.Len(t, billing.seen, 1)
+	require.Equal(t, result.RequestID, repo.settlementLogs[job.BatchID].RequestID)
 }
 
 func TestBatchImageSettlementService_ZeroSuccessCanComplete(t *testing.T) {
@@ -103,7 +127,7 @@ func TestBatchImageSettlementService_ZeroSuccessCanComplete(t *testing.T) {
 	job.ItemCount = 4
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	result, err := svc.Settle(context.Background(), job.BatchID)
 	require.NoError(t, err)
@@ -121,7 +145,7 @@ func TestBatchImageSettlementService_CompletedJobReturnsAlreadySettledWithoutBil
 	job.ActualCost = &cost
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	result, err := svc.Settle(context.Background(), job.BatchID)
 	require.NoError(t, err)
@@ -135,7 +159,7 @@ func TestBatchImageSettlementService_IdempotentAfterBillingCrash(t *testing.T) {
 	job := testSettlingBatchImageJob("imgbatch_crash")
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{alreadyApplied: map[string]bool{BatchImageCaptureRequestID(job.BatchID): true}}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	result, err := svc.Settle(context.Background(), job.BatchID)
 	require.NoError(t, err)
@@ -174,7 +198,7 @@ func TestBatchImageSettlementService_ValidationErrors(t *testing.T) {
 				pricing = &fakeBatchImagePricingResolver{unitPrice: 0.25}
 			}
 			billing := &fakeBatchImageBillingRepo{}
-			svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: pricing}
+			svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: pricing}
 
 			_, err := svc.Settle(context.Background(), job.BatchID)
 			require.ErrorIs(t, err, tt.want)
@@ -195,7 +219,7 @@ func TestBatchImageSettlementService_CostExceedingHoldDoesNotCharge(t *testing.T
 	job.EstimatedCost = holdAmount
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50}}
 
 	_, err := svc.Settle(context.Background(), job.BatchID)
 	require.ErrorIs(t, err, ErrBatchImageSettlementCostExceedsHold)
@@ -223,7 +247,7 @@ func TestBatchImageSettlementService_UsesSubmittedPricingSnapshot(t *testing.T) 
 	job.EstimatedCost = 0.5
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50}}
 
 	result, err := svc.Settle(context.Background(), job.BatchID)
 	require.NoError(t, err)
@@ -252,9 +276,8 @@ func TestBatchImageSettlementService_ExplicitZeroRateDoesNotChargeButKeepsRawUsa
 	job.HoldAmount = &holdAmount
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	usageLogs := &batchImageUsageLogRepoStub{}
 	svc := &BatchImageSettlementService{
-		Repo: repo, BillingRepo: billing, UsageLogRepo: usageLogs,
+		Repo: repo.withSettlementBilling(billing), BillingRepo: billing,
 		Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50},
 	}
 
@@ -264,11 +287,12 @@ func TestBatchImageSettlementService_ExplicitZeroRateDoesNotChargeButKeepsRawUsa
 	require.Len(t, billing.captures, 1)
 	require.Zero(t, billing.captures[0].ActualAmount)
 	require.Zero(t, billing.captures[0].HoldAmount)
-	require.NotNil(t, usageLogs.lastLog)
+	usageLog := repo.settlementLogs[job.BatchID]
+	require.NotNil(t, usageLog)
 	// 用户消费为 0，但 usage log 保留未应用用户倍率的原始图片成本。
-	require.Zero(t, usageLogs.lastLog.ActualCost)
-	require.Equal(t, 0.5, usageLogs.lastLog.TotalCost)
-	require.Equal(t, 0.5, usageLogs.lastLog.ImageOutputCost)
+	require.Zero(t, usageLog.ActualCost)
+	require.Equal(t, 0.5, usageLog.TotalCost)
+	require.Equal(t, 0.5, usageLog.ImageOutputCost)
 }
 
 func TestBatchImageSettlementService_BillingFailureLeavesSettlingAndRecordsError(t *testing.T) {
@@ -276,7 +300,7 @@ func TestBatchImageSettlementService_BillingFailureLeavesSettlingAndRecordsError
 	job := testSettlingBatchImageJob("imgbatch_billing_fail")
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{err: errors.New("temporary billing timeout with gs://hidden-output")}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	_, err := svc.Settle(context.Background(), job.BatchID)
 	require.ErrorIs(t, err, ErrBatchImageSettlementBillingFailed)
@@ -291,7 +315,7 @@ func TestBatchImagePipelineProcessor_SettlesQueuedSettlingJob(t *testing.T) {
 	job := testSettlingBatchImageJob("imgbatch_pipeline")
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	settlement := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	settlement := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 	processor := &BatchImagePipelineProcessor{
 		ProviderProcessor: &BatchImageProviderProcessor{Repo: repo, ProviderRegistry: NewBatchImageProviderRegistry(&fakeProcessorProvider{}), AccountResolver: &fakeBatchImageAccountResolver{account: &Account{}}},
 		SettlementService: settlement,
@@ -308,7 +332,8 @@ func TestBatchImagePipelineProcessor_RequeuesTransientSettlementFailure(t *testi
 	repo := newFakeBatchImageRepository()
 	job := testSettlingBatchImageJob("imgbatch_pipeline_retry")
 	repo.jobs[job.BatchID] = job
-	settlement := &BatchImageSettlementService{Repo: repo, BillingRepo: &fakeBatchImageBillingRepo{err: errors.New("temporary")}, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	billing := &fakeBatchImageBillingRepo{err: errors.New("temporary")}
+	settlement := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 	processor := &BatchImagePipelineProcessor{
 		ProviderProcessor: &BatchImageProviderProcessor{Repo: repo, ProviderRegistry: NewBatchImageProviderRegistry(&fakeProcessorProvider{}), AccountResolver: &fakeBatchImageAccountResolver{account: &Account{}}},
 		SettlementService: settlement,
@@ -327,7 +352,7 @@ func TestBatchImagePipelineProcessor_FailsAndReleasesAfterSettlementRetryLimit(t
 	job.RetryCount = batchImageSettlementMaxRetries - 1
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{captureErr: errors.New("temporary billing timeout")}
-	settlement := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	settlement := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 	processor := &BatchImagePipelineProcessor{
 		ProviderProcessor: &BatchImageProviderProcessor{Repo: repo, ProviderRegistry: NewBatchImageProviderRegistry(&fakeProcessorProvider{}), AccountResolver: &fakeBatchImageAccountResolver{account: &Account{}}},
 		SettlementService: settlement,
@@ -351,7 +376,7 @@ func TestBatchImageSettlementRetryExhaustedReleaseIsIdempotentAfterTransitionFai
 	repo.jobs[job.BatchID] = job
 	repo.transitionErr = errors.New("temporary transition failure")
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	_, err := svc.Settle(context.Background(), job.BatchID)
 	require.ErrorContains(t, err, "temporary transition failure")
@@ -381,7 +406,7 @@ func TestBatchImageSettlementService_CostExceedsHoldExhaustsAndReleases(t *testi
 	job.RequestHash = &requestHash
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.50}}
 
 	// 前 N-1 次：记录失败并返回错误（等待 worker 重试）。
 	for i := 0; i < batchImageSettlementMaxRetries-1; i++ {
@@ -411,7 +436,7 @@ func TestBatchImageSettlementService_InvalidCountsExhaustsAndReleases(t *testing
 	job.RequestHash = &requestHash
 	repo.jobs[job.BatchID] = job
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	for i := 0; i < batchImageSettlementMaxRetries-1; i++ {
 		_, err := svc.Settle(context.Background(), job.BatchID)
@@ -457,7 +482,7 @@ func TestBatchImageSettlementBillingRequestIDs(t *testing.T) {
 	repo.jobs[first.BatchID] = first
 	repo.jobs[second.BatchID] = second
 	billing := &fakeBatchImageBillingRepo{}
-	svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
+	svc := &BatchImageSettlementService{Repo: repo.withSettlementBilling(billing), BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}}
 
 	_, err := svc.Settle(context.Background(), first.BatchID)
 	require.NoError(t, err)
@@ -526,16 +551,6 @@ type fakeBatchImageBillingRepo struct {
 	reserveErr     error
 	captureErr     error
 	releaseErr     error
-}
-
-type batchImageUsageLogRepoStub struct {
-	UsageLogRepository
-	lastLog *UsageLog
-}
-
-func (r *batchImageUsageLogRepoStub) Create(_ context.Context, log *UsageLog) (bool, error) {
-	r.lastLog = log
-	return true, nil
 }
 
 func (r *fakeBatchImageBillingRepo) Apply(_ context.Context, cmd *UsageBillingCommand) (*UsageBillingApplyResult, error) {

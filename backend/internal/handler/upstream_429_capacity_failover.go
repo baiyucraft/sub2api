@@ -9,6 +9,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -65,6 +66,11 @@ func bindUpstreamFailoverAccount(c *gin.Context, account *service.Account, failo
 		return
 	}
 	failoverErr.BindOriginAccount(account)
+	if c != nil && c.Request != nil && service.GetOpsCyberPolicy(c) == nil {
+		key, _ := middleware.GetAPIKeyFromContext(c)
+		model := c.GetString(service.OpsUpstreamModelKey)
+		service.RecordBusinessFailoverCost(c.Request.Context(), account, key, model, GetUpstreamEndpoint(c, account.Platform), failoverErr)
+	}
 	if !failoverErr.IsUpstreamBoundRateLimit() {
 		return
 	}

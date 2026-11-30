@@ -64,6 +64,9 @@ func TestBatchImagePublicService_Submit(t *testing.T) {
 		accountRepo.accounts[1].UpstreamConfigID = &configID
 		accountRepo.accounts[1].UpstreamKeyID = &keyID
 		req := validBatchImageSubmitRequest()
+		accountRepo.accounts[1].Extra = map[string]any{
+			"batch_image_upstream_unit_prices": map[string]any{req.Model: 0.07, "other-model": 0.50},
+		}
 		req.SessionID = batchImageStringPtr("batch-session-123")
 
 		got, err := svc.Submit(ctx, testBatchImageOwner(), req, "")
@@ -97,6 +100,8 @@ func TestBatchImagePublicService_Submit(t *testing.T) {
 		require.Equal(t, 1.0, *job.UpstreamCostToCNYRate)
 		require.Equal(t, 1, job.PricingSnapshotVersion)
 		require.InDelta(t, 0.25, job.BaseUnitPrice, 1e-12)
+		require.NotNil(t, job.UpstreamUnitPrice)
+		require.InDelta(t, 0.07, *job.UpstreamUnitPrice, 1e-12)
 		require.InDelta(t, 1.0, job.GroupRateMultiplier, 1e-12)
 		require.InDelta(t, 1.0, job.AccountRateMultiplier, 1e-12)
 		require.InDelta(t, 0.5, job.BatchDiscountMultiplier, 1e-12)
@@ -158,6 +163,7 @@ func TestBatchImagePublicService_Submit(t *testing.T) {
 
 		job := repo.jobs[got.ID]
 		require.InDelta(t, 0.25, job.BaseUnitPrice, 1e-12)
+		require.Nil(t, job.UpstreamUnitPrice)
 		require.InDelta(t, 0.5, job.GroupRateMultiplier, 1e-12)
 		require.InDelta(t, 1.25, job.AccountRateMultiplier, 1e-12)
 		require.InDelta(t, 0.8, job.BatchDiscountMultiplier, 1e-12)
@@ -167,6 +173,21 @@ func TestBatchImagePublicService_Submit(t *testing.T) {
 		require.InDelta(t, 0.125, job.BillableUnitPrice, 1e-12)
 		require.InDelta(t, 0.125, job.HoldUnitPrice, 1e-12)
 		require.InDelta(t, 0.25, *job.HoldAmount, 1e-12)
+	})
+
+	t.Run("preserves an explicitly zero upstream price", func(t *testing.T) {
+		svc, repo, _, _, _ := newTestBatchImagePublicService(true)
+		req := validBatchImageSubmitRequest()
+		accountRepo := svc.AccountRepo.(*publicBatchImageAccountRepo)
+		accountRepo.accounts[0].Extra = map[string]any{
+			"batch_image_upstream_unit_prices": map[string]any{req.Model: float64(0)},
+		}
+
+		got, err := svc.Submit(ctx, testBatchImageOwner(), req, "")
+		require.NoError(t, err)
+		job := repo.jobs[got.ID]
+		require.NotNil(t, job.UpstreamUnitPrice)
+		require.Zero(t, *job.UpstreamUnitPrice)
 	})
 
 	t.Run("uses configured group 1k image price for batch image base price", func(t *testing.T) {

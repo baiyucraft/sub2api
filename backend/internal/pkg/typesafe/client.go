@@ -130,6 +130,10 @@ func systemOneTokenCount(raw json.RawMessage) int {
 
 // Evaluate performs one attempt. The caller owns timeouts, retries and key rotation.
 func Evaluate(ctx context.Context, client *http.Client, baseURL, key string, input Request) (*Result, int, error) {
+	return EvaluateWithSender(ctx, client.Do, baseURL, key, input)
+}
+
+func EvaluateWithSender(ctx context.Context, send func(*http.Request) (*http.Response, error), baseURL, key string, input Request) (*Result, int, error) {
 	body, err := json.Marshal(input)
 	if err != nil {
 		return nil, 0, errors.New("typesafe invalid request")
@@ -138,7 +142,7 @@ func Evaluate(ctx context.Context, client *http.Client, baseURL, key string, inp
 	if err != nil {
 		return nil, 0, err
 	}
-	resp, err := client.Do(req)
+	resp, err := send(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()

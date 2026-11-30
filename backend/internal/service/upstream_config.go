@@ -1749,7 +1749,12 @@ func (s *UpstreamConfigService) probeKeyUnlocked(ctx context.Context, keyID int6
 		}
 	}
 
-	probeCtx, cancel := context.WithTimeout(withUpstreamHealthChallenge(ctx), 30*time.Second)
+	source := OperationalCostSourceManualHealthProbe
+	if background {
+		source = OperationalCostSourceHealthProbe
+	}
+	ctxWithScope := WithOperationalCostScope(ctx, OperationalCostScope{Source: source, Account: &account, Model: model})
+	probeCtx, cancel := context.WithTimeout(withUpstreamHealthChallenge(ctxWithScope), 30*time.Second)
 	result, probeErr := s.accountProber.RunUpstreamHealthProbe(probeCtx, &account, model)
 	cancel()
 	if err := ctx.Err(); err != nil {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -276,6 +279,9 @@ WHERE batch_id = $1`, batchID, code, message, now)
 
 func (r *batchImageRepository) MarkBatchImageJobSettled(ctx context.Context, params service.MarkBatchImageJobSettledParams) error {
 	if r.db == nil {
+		if params.BalanceCapture != nil {
+			return errors.New("batch image balance capture requires a database transaction")
+		}
 		return r.markBatchImageJobSettledWithSQL(ctx, r.sql, params)
 	}
 
@@ -289,6 +295,12 @@ func (r *batchImageRepository) MarkBatchImageJobSettled(ctx context.Context, par
 
 	if err := r.markBatchImageJobSettledWithSQL(ctx, tx, params); err != nil {
 		return err
+	}
+	if capture := params.BalanceCapture; capture != nil {
+		captureCommand := *capture
+		if _, err := applyBatchImageBalanceHoldTx(ctx, tx, &captureCommand, captureUsageBillingBatchImageBalance); err != nil {
+			return service.ErrBatchImageSettlementBillingFailed.WithCause(err)
+		}
 	}
 	return tx.Commit()
 }
@@ -333,7 +345,103 @@ WHERE batch_id = $1
 		}
 		return service.ErrBatchImageSettlementManifestConflict
 	}
+	if params.UsageLog != nil {
+		usageLog := *params.UsageLog
+		if params.UpstreamUnitPrice != nil {
+			var indexedCount, imageCount int64
+			err := sqlq.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(SUM(image_count), 0)
+FROM batch_image_items
+WHERE job_id = $1 AND status = 'success' AND image_count > 0`, params.BatchID).Scan(&indexedCount, &imageCount)
+			if err != nil {
+				return fmt.Errorf("read batch image output count: %w", err)
+			}
+			if indexedCount > 0 && indexedCount == int64(usageLog.ImageCount) {
+				amount := float64(imageCount) * *params.UpstreamUnitPrice
+				if amount >= 0 && amount < 1e10 && !math.IsNaN(amount) {
+					usageLog.AccountStatsCost = &amount
+				}
+			}
+		}
+		usageLog.UpstreamCostUnknown = usageLog.AccountStatsCost == nil
+		payload, err := json.Marshal(&usageLog)
+		if err != nil {
+			return fmt.Errorf("encode batch image settlement usage: %w", err)
+		}
+		if _, err := sqlq.ExecContext(ctx, `INSERT INTO batch_image_usage_outbox (batch_id, payload) VALUES ($1, $2)`, params.BatchID, string(payload)); err != nil {
+			return fmt.Errorf("stage batch image settlement usage: %w", err)
+		}
+	}
 	return appendBatchImageEventWithSQL(ctx, sqlq, params.BatchID, "settlement_completed", params.EventPayload)
+}
+
+func (r *batchImageRepository) FlushBatchImageUsageOutbox(ctx context.Context, limit int) error {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT batch_id FROM batch_image_usage_outbox
+WHERE next_attempt_at <= NOW()
+ORDER BY next_attempt_at, batch_id LIMIT $1`, limit)
+	if err != nil {
+		return err
+	}
+	var batchIDs []string
+	for rows.Next() {
+		var batchID string
+		if err := rows.Scan(&batchID); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		batchIDs = append(batchIDs, batchID)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var flushErr error
+	for _, batchID := range batchIDs {
+		if ctx.Err() != nil {
+			return errors.Join(flushErr, ctx.Err())
+		}
+		if err := r.flushBatchImageUsage(ctx, batchID); err != nil {
+			flushErr = errors.Join(flushErr, fmt.Errorf("batch %s: %w", batchID, err))
+			// Delay individual failed rows so they cannot hold up other batches.
+			_, retryErr := r.db.ExecContext(ctx, `
+UPDATE batch_image_usage_outbox SET next_attempt_at = NOW() + INTERVAL '1 minute'
+WHERE batch_id = $1 AND next_attempt_at <= NOW()`, batchID)
+			flushErr = errors.Join(flushErr, retryErr)
+		}
+	}
+	return flushErr
+}
+
+func (r *batchImageRepository) flushBatchImageUsage(ctx context.Context, batchID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var payload []byte
+	err = tx.QueryRowContext(ctx, `
+SELECT payload FROM batch_image_usage_outbox
+WHERE batch_id = $1 AND next_attempt_at <= NOW()
+FOR UPDATE SKIP LOCKED`, batchID).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var usageLog service.UsageLog
+	if err := json.Unmarshal(payload, &usageLog); err != nil {
+		return err
+	}
+	if _, err := (&usageLogRepository{}).createSingle(ctx, tx, &usageLog); err != nil {
+		return fmt.Errorf("insert settlement usage: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM batch_image_usage_outbox WHERE batch_id = $1`, batchID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *batchImageRepository) SetBatchImageJobSettlementFailed(ctx context.Context, batchID, code, message string) (int, error) {
@@ -752,7 +860,7 @@ INSERT INTO batch_image_jobs (
     batch_discount_multiplier, hold_multiplier, billable_unit_price, hold_unit_price,
     pricing_snapshot_version,
     currency, hold_id,
-    idempotency_key, request_hash, manifest_hash, retry_count, session_id, output_expires_at
+    idempotency_key, request_hash, manifest_hash, retry_count, session_id, output_expires_at, upstream_unit_price
 ) VALUES (
     $1, $2, $3, $4,
     $5, $6, $7, $8,
@@ -764,7 +872,7 @@ INSERT INTO batch_image_jobs (
     $29, $30, $31, $32,
     $33,
     $34, $35,
-    $36, $37, $38, $39, $40, $41
+    $36, $37, $38, $39, $40, $41, $42
 )
 RETURNING `+batchImageJobColumns,
 		params.BatchID, params.UserID, params.APIKeyID, params.AccountID,
@@ -777,7 +885,7 @@ RETURNING `+batchImageJobColumns,
 		params.BatchDiscountMultiplier, params.HoldMultiplier, params.BillableUnitPrice, params.HoldUnitPrice,
 		params.PricingSnapshotVersion,
 		params.Currency, params.HoldID,
-		params.IdempotencyKey, params.RequestHash, params.ManifestHash, params.RetryCount, params.SessionID, params.OutputExpiresAt,
+		params.IdempotencyKey, params.RequestHash, params.ManifestHash, params.RetryCount, params.SessionID, params.OutputExpiresAt, params.UpstreamUnitPrice,
 	))
 }
 
@@ -835,7 +943,7 @@ currency, hold_id,
 idempotency_key, request_hash, manifest_hash,
 retry_count, version, session_id, output_expires_at, input_deleted_at, output_deleted_at, downloaded_at, user_deleted_at,
 last_error_code, last_error_message,
-created_at, updated_at, submitted_at, started_at, finished_at, settled_at`
+created_at, updated_at, submitted_at, started_at, finished_at, settled_at, upstream_unit_price`
 
 const batchImageJobSelectSQL = `SELECT ` + batchImageJobColumns + ` FROM batch_image_jobs`
 
@@ -847,6 +955,7 @@ func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 	var providerJobName, providerInputRef, providerOutputRef, gcsInputURI, gcsOutputURI sql.NullString
 	var parentBatchID sql.NullString
 	var holdAmount, actualCost sql.NullFloat64
+	var upstreamUnitPrice sql.NullFloat64
 	var holdID, idempotencyKey, requestHash, manifestHash sql.NullString
 	var sessionID sql.NullString
 	var outputExpiresAt, inputDeletedAt, outputDeletedAt, downloadedAt, userDeletedAt sql.NullTime
@@ -868,6 +977,7 @@ func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 		&job.RetryCount, &job.Version, &sessionID, &outputExpiresAt, &inputDeletedAt, &outputDeletedAt, &downloadedAt, &userDeletedAt,
 		&lastErrorCode, &lastErrorMessage,
 		&job.CreatedAt, &job.UpdatedAt, &submittedAt, &startedAt, &finishedAt, &settledAt,
+		&upstreamUnitPrice,
 	)
 	if err != nil {
 		return nil, err
@@ -879,6 +989,7 @@ func scanBatchImageJob(row rowScanner) (*service.BatchImageJob, error) {
 	job.UpstreamKeyID = batchImageNullInt64Ptr(upstreamKeyID)
 	job.UpstreamCostCurrency = batchImageNullStringPtr(upstreamCostCurrency)
 	job.UpstreamCostToCNYRate = batchImageNullFloat64Ptr(upstreamCostToCNYRate)
+	job.UpstreamUnitPrice = batchImageNullFloat64Ptr(upstreamUnitPrice)
 	job.ProviderJobName = batchImageNullStringPtr(providerJobName)
 	job.ProviderInputRef = batchImageNullStringPtr(providerInputRef)
 	job.ProviderOutputRef = batchImageNullStringPtr(providerOutputRef)

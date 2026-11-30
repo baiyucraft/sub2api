@@ -284,9 +284,11 @@ func TestWebSearch(ctx context.Context, query string) (*WebSearchTestResult, err
 	}
 	testCtx, cancel := context.WithTimeout(ctx, testSearchTimeout)
 	defer cancel()
+	testCtx = WithOperationalCostScope(testCtx, OperationalCostScope{Source: OperationalCostSourceExternalSearchTest, Protocol: "search"})
 	resp, providerName, err := mgr.TestSearch(testCtx, websearch.SearchRequest{
-		Query:      query,
-		MaxResults: webSearchDefaultMaxResults,
+		Query:          query,
+		MaxResults:     webSearchDefaultMaxResults,
+		ObserveRequest: observeWebSearchRequest,
 	})
 	if err != nil {
 		return nil, err

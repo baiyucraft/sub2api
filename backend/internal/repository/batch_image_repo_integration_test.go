@@ -330,6 +330,10 @@ func TestBatchImageRepository_MarkBatchImageJobSettled(t *testing.T) {
 	require.Equal(t, 1, eventCount)
 }
 
+func TestBatchImageRepository_SettlementUsageOutbox(t *testing.T) {
+	testBatchImageSettlementUsageOutbox(t, integrationDB)
+}
+
 func TestBatchImageRepository_SetBatchImageJobSettlementFailed(t *testing.T) {
 	ctx := context.Background()
 	tx := testTx(t)

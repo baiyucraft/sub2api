@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 )
 
 type UpstreamDashboardWindow string
@@ -43,32 +45,33 @@ type UpstreamDashboardSummary struct {
 }
 
 type UpstreamDashboardCard struct {
-	ID                       int64    `json:"id"`
-	Name                     string   `json:"name"`
-	Provider                 string   `json:"provider"`
-	SiteURL                  string   `json:"site_url"`
-	Enabled                  bool     `json:"enabled"`
-	ConfigStatus             string   `json:"config_status"`
-	OverallStatus            string   `json:"overall_status"`
-	Requests                 int64    `json:"requests"`
-	CompletedRequests        int64    `json:"completed_requests"`
-	FailedRequests           int64    `json:"failed_requests"`
-	SuccessRate              *float64 `json:"success_rate"`
-	Error429                 int64    `json:"error_429"`
-	Error5xx                 int64    `json:"error_5xx"`
-	Timeouts                 int64    `json:"timeouts"`
-	AuthConfigErrors         int64    `json:"auth_config_errors"`
-	P50TTFTMs                *int64   `json:"p50_ttft_ms"`
-	P95TTFTMs                *int64   `json:"p95_ttft_ms"`
-	P50LatencyMs             *int64   `json:"p50_latency_ms"`
-	P95LatencyMs             *int64   `json:"p95_latency_ms"`
-	AccountCount             int64    `json:"account_count"`
-	SchedulableAccountCount  int64    `json:"schedulable_account_count"`
-	TempUnschedulableCount   int64    `json:"temp_unschedulable_count"`
-	Revenue                  *float64 `json:"revenue"`
-	UpstreamCost             *float64 `json:"upstream_cost"`
-	EstimatedGrossProfit     *float64 `json:"estimated_gross_profit"`
-	EstimatedGrossProfitRate *float64 `json:"estimated_gross_profit_rate"`
+	ID                       int64                             `json:"id"`
+	Name                     string                            `json:"name"`
+	Provider                 string                            `json:"provider"`
+	SiteURL                  string                            `json:"site_url"`
+	Enabled                  bool                              `json:"enabled"`
+	ConfigStatus             string                            `json:"config_status"`
+	OverallStatus            string                            `json:"overall_status"`
+	Requests                 int64                             `json:"requests"`
+	CompletedRequests        int64                             `json:"completed_requests"`
+	FailedRequests           int64                             `json:"failed_requests"`
+	SuccessRate              *float64                          `json:"success_rate"`
+	Error429                 int64                             `json:"error_429"`
+	Error5xx                 int64                             `json:"error_5xx"`
+	Timeouts                 int64                             `json:"timeouts"`
+	AuthConfigErrors         int64                             `json:"auth_config_errors"`
+	P50TTFTMs                *int64                            `json:"p50_ttft_ms"`
+	P95TTFTMs                *int64                            `json:"p95_ttft_ms"`
+	P50LatencyMs             *int64                            `json:"p50_latency_ms"`
+	P95LatencyMs             *int64                            `json:"p95_latency_ms"`
+	AccountCount             int64                             `json:"account_count"`
+	SchedulableAccountCount  int64                             `json:"schedulable_account_count"`
+	TempUnschedulableCount   int64                             `json:"temp_unschedulable_count"`
+	Revenue                  *float64                          `json:"revenue"`
+	UpstreamCost             *float64                          `json:"upstream_cost"`
+	EstimatedGrossProfit     *float64                          `json:"estimated_gross_profit"`
+	EstimatedGrossProfitRate *float64                          `json:"estimated_gross_profit_rate"`
+	Costs                    *usagestats.UpstreamCostBreakdown `json:"costs,omitempty"`
 	// BalanceCNY is the latest persisted balance converted to CNY. A nil value
 	// is intentionally preserved when no snapshot exists or conversion data is
 	// unavailable; BalanceAvailable/BalanceUnavailableReason explain the case.
@@ -92,12 +95,71 @@ type UpstreamDashboardCard struct {
 // bounded while the drawer can request richer data on demand.
 type UpstreamDashboardDetail struct {
 	UpstreamDashboardCard
-	Traffic           UpstreamDashboardTraffic      `json:"traffic"`
-	Errors            []UpstreamDashboardError      `json:"recent_errors"`
-	RecentIncidents   []UpstreamDashboardIncident   `json:"recent_incidents,omitempty"`
-	RecentRateChanges []UpstreamDashboardRateChange `json:"recent_rate_changes,omitempty"`
-	ProfitUnavailable bool                          `json:"profit_unavailable"`
-	ProfitReason      string                        `json:"profit_reason,omitempty"`
+	Traffic                UpstreamDashboardTraffic        `json:"traffic"`
+	Errors                 []UpstreamDashboardError        `json:"recent_errors"`
+	RecentIncidents        []UpstreamDashboardIncident     `json:"recent_incidents,omitempty"`
+	RecentRateChanges      []UpstreamDashboardRateChange   `json:"recent_rate_changes,omitempty"`
+	ProfitUnavailable      bool                            `json:"profit_unavailable"`
+	ProfitReason           string                          `json:"profit_reason,omitempty"`
+	RecentOperationalCosts []UpstreamOperationalCostDetail `json:"recent_operational_costs,omitempty"`
+}
+
+type UpstreamOperationalCostDetail struct {
+	AttemptID             string               `json:"attempt_id"`
+	RoundID               string               `json:"round_id"`
+	OccurredAt            time.Time            `json:"occurred_at"`
+	Source                string               `json:"source"`
+	AccountID             *int64               `json:"account_id,omitempty"`
+	UpstreamConfigID      *int64               `json:"upstream_config_id,omitempty"`
+	UpstreamKeyID         *int64               `json:"upstream_key_id,omitempty"`
+	MonitorID             *int64               `json:"monitor_id,omitempty"`
+	GroupID               *int64               `json:"group_id,omitempty"`
+	Provider              string               `json:"provider,omitempty"`
+	Model                 string               `json:"model"`
+	Protocol              string               `json:"protocol"`
+	Usage                 OperationalCostUsage `json:"usage"`
+	Status                string               `json:"status"`
+	Reason                string               `json:"reason,omitempty"`
+	CostCNY               *float64             `json:"cost_cny"`
+	BaseCost              *float64             `json:"base_cost,omitempty"`
+	AccountRateMultiplier *float64             `json:"account_rate_multiplier,omitempty"`
+	Currency              string               `json:"currency,omitempty"`
+	ToCNYRate             *float64             `json:"to_cny_rate,omitempty"`
+	HTTPStatus            *int                 `json:"http_status,omitempty"`
+	RequestID             string               `json:"request_id,omitempty"`
+}
+
+type UpstreamOperationalCostFilter struct {
+	ConfigID, AccountID int64
+	Source, Status      string
+	Window              UpstreamDashboardWindow
+	Now                 time.Time
+	Before              *UpstreamOperationalCostCursor
+	Limit               int
+}
+
+type UpstreamOperationalCostCursor struct {
+	OccurredAt time.Time `json:"occurred_at"`
+	AttemptID  string    `json:"attempt_id"`
+}
+
+type UpstreamOperationalCostPage struct {
+	Window     string                          `json:"window"`
+	StartAt    time.Time                       `json:"start_at"`
+	EndAt      time.Time                       `json:"end_at"`
+	Items      []UpstreamOperationalCostDetail `json:"items"`
+	NextCursor *UpstreamOperationalCostCursor  `json:"next_cursor,omitempty"`
+}
+
+type upstreamOperationalCostReader interface {
+	ListUpstreamOperationalCosts(context.Context, UpstreamOperationalCostFilter) (*UpstreamOperationalCostPage, error)
+}
+
+func (s *UpstreamConfigService) ListUpstreamOperationalCosts(ctx context.Context, filter UpstreamOperationalCostFilter) (*UpstreamOperationalCostPage, error) {
+	if repo, ok := s.repo.(upstreamOperationalCostReader); ok {
+		return repo.ListUpstreamOperationalCosts(ctx, filter)
+	}
+	return &UpstreamOperationalCostPage{Items: []UpstreamOperationalCostDetail{}}, nil
 }
 
 type UpstreamDashboardIncident struct {
@@ -152,11 +214,12 @@ type UpstreamDashboardProbeSummary struct {
 }
 
 type UpstreamDashboardTrendPoint struct {
-	Bucket       time.Time `json:"bucket"`
-	Requests     int64     `json:"requests"`
-	Errors       int64     `json:"errors"`
-	Revenue      float64   `json:"revenue"`
-	UpstreamCost float64   `json:"upstream_cost"`
+	Bucket       time.Time                         `json:"bucket"`
+	Requests     int64                             `json:"requests"`
+	Errors       int64                             `json:"errors"`
+	Revenue      float64                           `json:"revenue"`
+	UpstreamCost float64                           `json:"upstream_cost"`
+	Costs        *usagestats.UpstreamCostBreakdown `json:"costs,omitempty"`
 }
 
 type UpstreamDashboardRepository interface {

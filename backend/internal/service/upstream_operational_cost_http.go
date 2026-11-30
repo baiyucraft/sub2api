@@ -1,0 +1,388 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math"
+	"mime"
+	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
+)
+
+const operationalUsageBodyLimit = 512 << 10
+const maxOperationalTokenCount = 1 << 40
+
+// ObserveOperationalHTTPRequest records usage from bytes that the caller was
+// already going to read. It never drains, retries, or extends an HTTP attempt.
+func ObserveOperationalHTTPRequest(req *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	r := operationalCosts.Load()
+	if r == nil || req == nil || req.Context().Err() != nil {
+		return send(req)
+	}
+	scope, ok := req.Context().Value(operationalCostScopeKey{}).(OperationalCostScope)
+	protocol := operationalHTTPProtocol(req, scope)
+	if !ok || scope.Source == "" || protocol == "" {
+		return send(req)
+	}
+	entry := OperationalCostEntry{Model: operationalHTTPModel(req), Protocol: protocol}
+	entry.Usage.Requests = 1
+	mergeOperationalCostScope(&entry, scope)
+	price := operationalCostPricing(r.billing, entry.Model, scope.Account, entry.OccurredAt)
+	var sent atomic.Bool
+	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteHeaders: func() { sent.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				sent.Store(true)
+			}
+		},
+	})
+	resp, err := send(req.WithContext(ctx))
+	if resp != nil {
+		entry.HTTPStatus = resp.StatusCode
+		if id := operationalUpstreamRequestID(resp.Header); id != "" && len(id) <= 128 {
+			entry.RequestID = id
+		}
+		if scope.Source == OperationalCostSourceLive && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if id, parseErr := liveCallIDFromLocation(resp.Header.Get("Location")); parseErr == nil {
+				entry.RequestID = hashLiveCallID(id)
+			}
+		}
+	}
+	if scope.Source == OperationalCostSourceChannelMonitor && (scope.LocalMonitor || !scope.VerifiedExternalMonitor) {
+		entry.Status, entry.Reason = "unknown", "monitor_attribution_unverified"
+		if scope.LocalMonitor && resp != nil {
+			if id, parseErr := uuid.Parse(resp.Header.Get("X-Client-Request-ID")); parseErr == nil && id != uuid.Nil {
+				entry.RequestID = "client:" + id.String()
+				entry.Reason = "local_gateway_usage_pending"
+			}
+		}
+	}
+	capture := &operationalUsageReader{
+		recorder: r, entry: entry, price: price,
+		quotaOnly: scope.Account != nil && scope.Account.IsCodingPlan(),
+	}
+	if resp == nil || resp.Body == nil || err != nil {
+		if sent.Load() || resp != nil {
+			capture.finish(err)
+		}
+		return resp, err
+	}
+	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if contentType != "" && contentType != "text/event-stream" && contentType != "application/json" &&
+		!strings.HasSuffix(contentType, "+json") && contentType != "text/plain" && contentType != "application/octet-stream" {
+		capture.finish(nil)
+		return resp, err
+	}
+	capture.ReadCloser = resp.Body
+	capture.streaming = contentType == "text/event-stream"
+	resp.Body = capture
+	return resp, err
+}
+
+func operationalUpstreamRequestID(header http.Header) string {
+	return strings.TrimSpace(firstNonEmpty(header.Get("X-Request-ID"), header.Get("Request-ID"), header.Get("Xai-Request-ID")))
+}
+
+func operationalHTTPProtocol(req *http.Request, scope OperationalCostScope) string {
+	if req.URL == nil {
+		return ""
+	}
+	path := strings.ToLower(strings.TrimRight(req.URL.Path, "/"))
+	if (scope.Source == OperationalCostSourceExternalSearch || scope.Source == OperationalCostSourceExternalSearchTest) &&
+		scope.Protocol == "search" && strings.HasSuffix(path, "/search") &&
+		(req.Method == http.MethodPost || req.Method == http.MethodGet) {
+		return scope.Protocol
+	}
+	if req.Method != http.MethodPost {
+		return ""
+	}
+	switch {
+	case scope.Source == OperationalCostSourceLive && scope.Protocol == "codex_live" && strings.HasSuffix(path, "/realtime/calls"):
+		return scope.Protocol
+	case strings.HasSuffix(path, "/chat/completions"):
+		return "chat_completions"
+	case strings.HasSuffix(path, "/responses"), strings.HasSuffix(path, "/responses/compact"):
+		return "responses"
+	case strings.HasSuffix(path, "/messages"):
+		return "anthropic"
+	case strings.HasSuffix(path, ":streamgeneratecontent"), strings.HasSuffix(path, ":generatecontent"):
+		return "gemini"
+	case strings.HasSuffix(path, "/images/generations"), strings.HasSuffix(path, "/images/edits"):
+		return "images"
+	case strings.HasSuffix(path, "/videos/generations"), strings.HasSuffix(path, "/videos"):
+		return "video"
+	case strings.HasSuffix(path, "/tts"), strings.HasSuffix(path, "/stt"), strings.HasSuffix(path, "/audio/speech"),
+		strings.HasSuffix(path, "/audio/transcriptions"), strings.HasSuffix(path, "/custom-voices"):
+		return "audio"
+	case strings.HasSuffix(path, "/moderations"):
+		return "moderations"
+	case strings.HasSuffix(path, "/systemone"):
+		return "typesafe_systemone"
+	default:
+		return ""
+	}
+}
+
+func operationalHTTPModel(req *http.Request) string {
+	if req.URL != nil {
+		if _, after, ok := strings.Cut(req.URL.Path, "/models/"); ok {
+			if model, _, ok := strings.Cut(after, ":"); ok {
+				return model
+			}
+		}
+	}
+	if req.GetBody == nil || req.ContentLength > 128<<10 {
+		return ""
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return ""
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, 128<<10))
+	if err != nil {
+		return ""
+	}
+	return firstNonEmpty(gjson.GetBytes(data, "model").String(), gjson.GetBytes(data, "request.model").String())
+}
+
+type operationalUsageReader struct {
+	io.ReadCloser
+	recorder    *operationalCostRecorder
+	entry       OperationalCostEntry
+	price       *ResolvedPricing
+	quotaOnly   bool
+	mu          sync.Mutex
+	once        sync.Once
+	body        []byte
+	streaming   bool
+	droppedLine bool
+	droppedBody bool
+	finished    bool
+	inputSeen   bool
+	serviceTier string
+}
+
+func (r *operationalUsageReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n != 0 {
+		r.mu.Lock()
+		if !r.finished {
+			r.capture(p[:n])
+		}
+		r.mu.Unlock()
+	}
+	if err != nil {
+		r.finish(err)
+	}
+	return n, err
+}
+
+func (r *operationalUsageReader) Close() error {
+	err := r.ReadCloser.Close()
+	r.finish(err)
+	return err
+}
+
+func (r *operationalUsageReader) capture(data []byte) {
+	if r.droppedBody {
+		return
+	}
+	if !r.streaming && len(r.body)+len(data) <= operationalUsageBodyLimit {
+		r.body = append(r.body, data...)
+		head := bytes.TrimSpace(r.body)
+		if bytes.HasPrefix(head, []byte("data:")) || bytes.HasPrefix(head, []byte("event:")) || bytes.HasPrefix(head, []byte(":")) {
+			r.streaming = true
+			data, r.body = r.body, nil
+		} else {
+			return
+		}
+	}
+	if !r.streaming {
+		r.body = nil
+		r.droppedBody = true
+		return
+	}
+	for len(data) != 0 {
+		line, rest, complete := bytes.Cut(data, []byte("\n"))
+		if !r.droppedLine && len(r.body)+len(line) <= operationalUsageBodyLimit {
+			r.body = append(r.body, line...)
+		} else {
+			r.droppedLine = true
+		}
+		if !complete {
+			return
+		}
+		if !r.droppedLine {
+			r.captureLine(r.body)
+		}
+		r.body = r.body[:0]
+		r.droppedLine = false
+		data = rest
+	}
+}
+
+func (r *operationalUsageReader) captureLine(line []byte) {
+	line, ok := bytes.CutPrefix(line, []byte("data:"))
+	if ok {
+		r.captureJSON(bytes.TrimSpace(line))
+	}
+}
+
+func (r *operationalUsageReader) captureJSON(data []byte) {
+	if !gjson.ValidBytes(data) {
+		return
+	}
+	value := gjson.ParseBytes(data)
+	if value.IsArray() {
+		value.ForEach(func(_ gjson.Result, chunk gjson.Result) bool {
+			r.captureValue(chunk)
+			return true
+		})
+		return
+	}
+	r.captureValue(value)
+}
+
+func (r *operationalUsageReader) captureValue(value gjson.Result) {
+	protocol := r.entry.Protocol
+	usage := r.entry.Usage
+	var complete bool
+	switch protocol {
+	case "responses", "chat_completions", "images", "moderations", "typesafe_systemone":
+		response := value.Get("response")
+		if !response.Exists() {
+			response = value
+		}
+		u := response.Get("usage")
+		updateOperationalToken(&usage.Tokens.InputTokens, u, "input_tokens", "prompt_tokens")
+		updateOperationalToken(&usage.Tokens.OutputTokens, u, "output_tokens", "completion_tokens")
+		updateOperationalToken(&usage.Tokens.CacheReadTokens, u, "input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens")
+		updateOperationalToken(&usage.Tokens.ImageInputTokens, u, "input_tokens_details.image_tokens")
+		updateOperationalToken(&usage.Tokens.ImageOutputTokens, u, "output_tokens_details.image_tokens")
+		updateOperationalToken(&usage.ReasoningTokens, u, "output_tokens_details.reasoning_tokens", "completion_tokens_details.reasoning_tokens")
+		complete = operationalHasCount(u, "input_tokens", "prompt_tokens") && operationalHasCount(u, "output_tokens", "completion_tokens")
+		r.serviceTier = firstNonEmpty(response.Get("service_tier").String(), r.serviceTier)
+		if r.entry.Source == OperationalCostSourceExternalModeration && response.Get("model").Type == gjson.String {
+			r.entry.Model = firstNonEmpty(response.Get("model").String(), r.entry.Model)
+		}
+	case "anthropic":
+		u := value.Get("usage")
+		if message := value.Get("message.usage"); message.Exists() {
+			u = message
+		}
+		updateOperationalToken(&usage.Tokens.InputTokens, u, "input_tokens")
+		updateOperationalToken(&usage.Tokens.OutputTokens, u, "output_tokens")
+		updateOperationalToken(&usage.Tokens.CacheCreationTokens, u, "cache_creation_input_tokens")
+		updateOperationalToken(&usage.Tokens.CacheReadTokens, u, "cache_read_input_tokens")
+		updateOperationalToken(&usage.Tokens.CacheCreation5mTokens, u, "cache_creation.ephemeral_5m_input_tokens")
+		updateOperationalToken(&usage.Tokens.CacheCreation1hTokens, u, "cache_creation.ephemeral_1h_input_tokens")
+		// Streaming Messages splits input/cache on message_start and final
+		// output on message_delta. Neither message_start alone nor a stop
+		// event without usage proves all chargeable usage.
+		evt := value.Get("type").String()
+		if operationalHasCount(u, "input_tokens") {
+			r.inputSeen = true
+		}
+		complete = r.inputSeen && operationalHasCount(u, "output_tokens") && (evt == "message_delta" || evt == "message" || !r.streaming)
+	case "gemini":
+		u := value.Get("usageMetadata")
+		if !u.Exists() {
+			u = value.Get("response.usageMetadata")
+		}
+		if !u.Exists() {
+			return
+		}
+		updateOperationalToken(&usage.Tokens.InputTokens, u, "promptTokenCount")
+		updateOperationalToken(&usage.Tokens.CacheReadTokens, u, "cachedContentTokenCount")
+		updateOperationalToken(&usage.Tokens.OutputTokens, u, "candidatesTokenCount")
+		updateOperationalToken(&usage.ReasoningTokens, u, "thoughtsTokenCount")
+		if geminiOperationalUsageComplete(u) && !operationalHasCount(u, "candidatesTokenCount") {
+			usage.Tokens.OutputTokens = max(0, int(u.Get("totalTokenCount").Int())-usage.Tokens.InputTokens-usage.ReasoningTokens)
+		}
+		complete = geminiOperationalUsageComplete(u)
+	case "search":
+		switch r.entry.Provider {
+		case "tavily":
+			if credits := value.Get("usage.credits"); credits.Type == gjson.Number && credits.Num >= 0 && !math.IsInf(credits.Num, 0) {
+				usage.Units, usage.Unit = credits.Num, "credits"
+				complete = true
+			}
+		case "exa":
+			if cost := value.Get("costDollars.total"); cost.Type == gjson.Number && validOperationalAmount(cost.Num) {
+				r.entry.BaseCost, r.entry.Currency = &cost.Num, "USD"
+				complete = true
+			}
+		}
+	}
+	usage.Complete = usage.Complete || complete
+	r.entry.Usage = usage
+}
+
+func operationalHasCount(value gjson.Result, paths ...string) bool {
+	for _, path := range paths {
+		if validOperationalCount(value.Get(path)) {
+			return true
+		}
+	}
+	return false
+}
+
+func geminiOperationalUsageComplete(usage gjson.Result) bool {
+	return operationalHasCount(usage, "promptTokenCount") && operationalHasCount(usage, "totalTokenCount", "candidatesTokenCount")
+}
+
+func updateOperationalToken(target *int, value gjson.Result, paths ...string) {
+	for _, path := range paths {
+		count := value.Get(path)
+		if validOperationalCount(count) {
+			*target = int(count.Int())
+			return
+		}
+	}
+}
+
+func validOperationalCount(count gjson.Result) bool {
+	return count.Type == gjson.Number && count.Num >= 0 && count.Num <= maxOperationalTokenCount && math.Trunc(count.Num) == count.Num
+}
+
+func (r *operationalUsageReader) finish(err error) {
+	r.once.Do(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.finished = true
+		if r.streaming {
+			if !r.droppedLine {
+				r.captureLine(r.body)
+			}
+		} else {
+			r.captureJSON(bytes.TrimSpace(r.body))
+		}
+		r.body = nil
+		tokens := &r.entry.Usage.Tokens
+		switch r.entry.Protocol {
+		case "chat_completions", "responses", "gemini":
+			tokens.InputTokens = max(0, tokens.InputTokens-tokens.CacheReadTokens)
+		}
+		if r.entry.Protocol == "gemini" {
+			tokens.OutputTokens += r.entry.Usage.ReasoningTokens
+		}
+		if r.entry.Status == "" && err != nil && !errors.Is(err, io.EOF) {
+			r.entry.Reason = "response_interrupted"
+			if errors.Is(err, context.DeadlineExceeded) {
+				r.entry.Reason = "response_timeout"
+			}
+		}
+		priceOperationalCost(r.recorder, &r.entry, r.price, r.serviceTier, "", r.quotaOnly)
+		r.recorder.submit(r.entry)
+	})
+}

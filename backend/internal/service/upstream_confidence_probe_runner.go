@@ -253,7 +253,8 @@ func (s *UpstreamConfigService) probeDueConfidenceKey(ctx context.Context, keyID
 }
 
 func (s *UpstreamConfigService) runClaimedConfidenceProbe(ctx context.Context, repo upstreamConfidenceProbeRepository, keyID int64, account *Account, model string, identity ConfidenceFingerprintIdentity, protocol string, distribution bool, attempt *ConfidenceFingerprintAttempt, timeout time.Duration) error {
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	ctxWithScope := WithOperationalCostScope(ctx, OperationalCostScope{Source: OperationalCostSourceConfidenceProbe, Account: account, Model: identity.Model, Protocol: protocol})
+	probeCtx, cancel := context.WithTimeout(ctxWithScope, timeout)
 	probeCtx = withUpstreamConfidenceProtocol(probeCtx, protocol)
 	probeCtx = context.WithValue(probeCtx, confidenceFingerprintAttemptContextKey{}, attempt)
 	var collector UpstreamConfidenceDistributionRepository

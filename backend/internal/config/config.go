@@ -761,6 +761,14 @@ type PricingConfig struct {
 	UpdateIntervalHours int `mapstructure:"update_interval_hours"`
 	// 哈希校验间隔（分钟）
 	HashCheckIntervalMinutes int `mapstructure:"hash_check_interval_minutes"`
+	// Supplier rates are independent of group pricing and apply only to measured usage.
+	OperationalSuppliers map[string]OperationalSupplierPricing `mapstructure:"operational_suppliers"`
+}
+
+type OperationalSupplierPricing struct {
+	Currency  string             `mapstructure:"currency"`
+	ToCNYRate *float64           `mapstructure:"to_cny_rate"`
+	UnitPrice map[string]float64 `mapstructure:"unit_price"`
 }
 
 type ServerConfig struct {
@@ -2837,6 +2845,9 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if err := validateOperationalSupplierPricing(c.Pricing.OperationalSuppliers); err != nil {
+		return err
+	}
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
 	}

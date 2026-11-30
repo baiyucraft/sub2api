@@ -4,6 +4,7 @@
  */
 
 import { apiClient } from '../client'
+import type { UpstreamCostBreakdown } from './upstreamConfigs'
 import type {
   DashboardStats,
   TrendDataPoint,
@@ -148,6 +149,7 @@ export interface DashboardSnapshotV2Response {
   end_date: string
   granularity: string
   stats?: DashboardSnapshotV2Stats
+  upstream_costs?: UpstreamCostBreakdown
   trend?: TrendDataPoint[]
   models?: ModelStat[]
   groups?: GroupStat[]

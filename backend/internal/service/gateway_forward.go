@@ -432,6 +432,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		// 发送请求
 		s.countLegacyAnthropicRPM(ctx, account)
+		SetOpsUpstreamModel(c, reqModel)
 		if err := beginGatewaySchedulingProtectionSend(upstreamReq.Context(), account, reqModel, "anthropic"); err != nil {
 			return nil, err
 		}
@@ -872,7 +873,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
-				return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, c.Writer.Size() != writerSizeBeforeStream)
+				return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr, reqModel, c.Writer.Size() != writerSizeBeforeStream)
 			}
 			// 流中断（缺失 terminal 事件、读错误、数据间隔超时等）时保留已观测到的
 			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
@@ -1073,7 +1074,8 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 // sseStreamErrorEventFailover 把上游 HTTP 200 + SSE 流体内的 event:error 帧转为
 // UpstreamFailoverError：尚未向客户端写出内容且错误类型为 overloaded_error 时按 529
 // 处理并触发账号侧副作用，其余按 403；同时登记 stream_error 运维记录。
-func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
+func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, streamErr *sseStreamErrorEventError, model string, outputStarted bool) *UpstreamFailoverError {
+	rawData := streamErr.RawData
 	body := []byte(rawData)
 	semanticStatus := http.StatusForbidden
 	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
@@ -1118,8 +1120,9 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		truncateString(rawData, 1000),
 	)
 
+	SetOpsUpstreamModel(c, model)
 	return &UpstreamFailoverError{
-		StatusCode:   semanticStatus,
-		ResponseBody: body,
+		StatusCode: semanticStatus, ResponseBody: body, ResponseHeaders: resp.Header,
+		costUsage: streamErr.usage, costHTTPStatus: resp.StatusCode, costProtocol: "anthropic",
 	}
 }

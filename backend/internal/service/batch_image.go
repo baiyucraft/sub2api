@@ -128,6 +128,7 @@ type BatchImageJob struct {
 	HoldAmount              *float64
 	ActualCost              *float64
 	BaseUnitPrice           float64
+	UpstreamUnitPrice       *float64
 	GroupRateMultiplier     float64
 	AccountRateMultiplier   float64
 	BatchDiscountMultiplier float64
@@ -192,6 +193,7 @@ type CreateBatchImageJobParams struct {
 	HoldAmount              *float64
 	ActualCost              *float64
 	BaseUnitPrice           float64
+	UpstreamUnitPrice       *float64
 	GroupRateMultiplier     float64
 	AccountRateMultiplier   float64
 	BatchDiscountMultiplier float64
@@ -293,12 +295,15 @@ type BatchImageTransitionOptions struct {
 }
 
 type MarkBatchImageJobSettledParams struct {
-	BatchID         string
-	ActualCost      float64
-	ManifestHash    string
-	EventPayload    any
-	Now             *time.Time
-	OutputExpiresAt *time.Time
+	BatchID           string
+	ActualCost        float64
+	ManifestHash      string
+	EventPayload      any
+	Now               *time.Time
+	OutputExpiresAt   *time.Time
+	UsageLog          *UsageLog
+	UpstreamUnitPrice *float64
+	BalanceCapture    *BatchImageBalanceHoldCommand
 }
 
 type BatchImageEvent struct {
@@ -329,6 +334,7 @@ type BatchImageRepository interface {
 	UpdateBatchImageJobProviderSubmit(ctx context.Context, params UpdateBatchImageJobProviderSubmitParams) error
 	RecordBatchImageJobSubmitFailure(ctx context.Context, batchID, code, message string, markFailed bool) error
 	MarkBatchImageJobSettled(ctx context.Context, params MarkBatchImageJobSettledParams) error
+	FlushBatchImageUsageOutbox(ctx context.Context, limit int) error
 	SetBatchImageJobSettlementFailed(ctx context.Context, batchID, code, message string) (int, error)
 	CreateBatchImageItem(ctx context.Context, params CreateBatchImageItemParams) (*BatchImageItem, error)
 	BulkCreateBatchImageItems(ctx context.Context, params []CreateBatchImageItemParams) error

@@ -790,6 +790,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		}
 		requestIDHeader = idHeader
 
+		SetOpsUpstreamModel(c, mappedModel)
 		if err := beginGatewaySchedulingProtectionSend(upstreamReq.Context(), account, mappedModel, "gemini"); err != nil {
 			return nil, err
 		}
@@ -1355,6 +1356,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 		requestIDHeader = idHeader
 
+		SetOpsUpstreamModel(c, mappedModel)
 		if err := beginGatewaySchedulingProtectionSend(upstreamReq.Context(), account, mappedModel, "gemini"); err != nil {
 			return nil, err
 		}

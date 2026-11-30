@@ -55,12 +55,11 @@ func (r *BatchImageModelPricingResolver) BatchImageUnitPrice(ctx context.Context
 }
 
 type BatchImageSettlementService struct {
-	Repo         BatchImageRepository
-	BillingRepo  UsageBillingRepository
-	UsageLogRepo UsageLogRepository
-	Pricing      BatchImagePricingResolver
-	AuthCache    APIKeyAuthCacheInvalidator
-	Config       *config.Config
+	Repo        BatchImageRepository
+	BillingRepo UsageBillingRepository
+	Pricing     BatchImagePricingResolver
+	AuthCache   APIKeyAuthCacheInvalidator
+	Config      *config.Config
 }
 
 type BatchImageSettlementResult struct {
@@ -149,23 +148,22 @@ func (s *BatchImageSettlementService) Settle(ctx context.Context, batchID string
 		return nil, ErrBatchImageSettlementCostExceedsHold
 	}
 
-	if err := captureBatchImageBalanceHold(ctx, s.BillingRepo, job, actualCost, manifestHash); err != nil {
-		msg := truncateBatchImageMessage(err.Error(), batchImageMaxErrorMessageLength)
-		if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", msg); failErr != nil {
-			return nil, failErr
-		}
+	capture, err := buildBatchImageHoldCommand(job, result.RequestID, actualCost, manifestHash)
+	if err != nil {
 		return nil, err
 	}
-	s.invalidateAuthCache(ctx, job.UserID)
 
 	now := time.Now()
 	outputExpiresAt := now.Add(s.outputRetentionAfterTerminal())
 	if err := s.Repo.MarkBatchImageJobSettled(ctx, MarkBatchImageJobSettledParams{
-		BatchID:         job.BatchID,
-		ActualCost:      actualCost,
-		ManifestHash:    manifestHash,
-		Now:             &now,
-		OutputExpiresAt: &outputExpiresAt,
+		BatchID:           job.BatchID,
+		ActualCost:        actualCost,
+		ManifestHash:      manifestHash,
+		Now:               &now,
+		OutputExpiresAt:   &outputExpiresAt,
+		UsageLog:          batchImageSettlementUsageLog(job, actualCost, result.RequestID, now),
+		UpstreamUnitPrice: job.UpstreamUnitPrice,
+		BalanceCapture:    capture,
 		EventPayload: map[string]any{
 			"batch_id":      job.BatchID,
 			"request_id":    result.RequestID,
@@ -175,9 +173,19 @@ func (s *BatchImageSettlementService) Settle(ctx context.Context, batchID string
 			"manifest_hash": manifestHash,
 		},
 	}); err != nil {
-		return nil, err
+		if errors.Is(err, ErrBatchImageAlreadySettled) {
+			result.AlreadySettled = true
+			return result, nil
+		}
+		if errors.Is(err, ErrBatchImageSettlementBillingFailed) {
+			if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", err.Error()); failErr != nil {
+				return nil, failErr
+			}
+			return nil, err
+		}
+		return nil, ErrBatchImageSettlementBillingFailed.WithCause(err)
 	}
-	s.recordUsageLog(ctx, job, actualCost, result.RequestID, now)
+	s.invalidateAuthCache(ctx, job.UserID)
 
 	return result, nil
 }
@@ -249,14 +257,14 @@ func (s *BatchImageSettlementService) failExhaustedSettlement(ctx context.Contex
 	return ErrBatchImageSettlementBillingFailed
 }
 
-func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *BatchImageJob, actualCost float64, requestID string, createdAt time.Time) {
-	if s == nil || s.UsageLogRepo == nil || job == nil || job.APIKeyID == nil || job.AccountID == nil {
-		return
-	}
+func batchImageSettlementUsageLog(job *BatchImageJob, actualCost float64, requestID string, createdAt time.Time) *UsageLog {
 	billingMode := string(BillingModeImage)
 	accountRateMultiplier := job.AccountRateMultiplier
 	inboundEndpoint := "/v1/images/batches"
 	upstreamEndpoint := "vertex:batchPredictionJobs"
+	if job.Provider == BatchImageProviderGeminiAPI {
+		upstreamEndpoint = "gemini:batchGenerateContent"
+	}
 	imageSize := "1K"
 	totalCost := actualCost
 	if job.PricingSnapshotVersion >= 1 && job.GroupRateMultiplier == 0 {
@@ -264,7 +272,7 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 		// 的图片原始成本，供请求/Token/账号成本等统计使用。
 		totalCost = float64(job.SuccessCount) * job.BaseUnitPrice
 	}
-	usageLog := &UsageLog{
+	return &UsageLog{
 		UserID:                job.UserID,
 		APIKeyID:              *job.APIKeyID,
 		AccountID:             *job.AccountID,
@@ -290,7 +298,6 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 		SessionID:             job.SessionID,
 		CreatedAt:             createdAt,
 	}
-	writeUsageLogBestEffort(ctx, s.UsageLogRepo, usageLog, "service.batch_image_settlement")
 }
 
 func (s *BatchImageSettlementService) invalidateAuthCache(ctx context.Context, userID int64) {

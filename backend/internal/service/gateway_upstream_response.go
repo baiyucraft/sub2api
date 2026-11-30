@@ -1236,6 +1236,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 					}
 					flushCarry()
+					if eventErr, ok := err.(*sseStreamErrorEventError); ok {
+						eventErr.usage = usage.billingUsageTokens()
+					}
 					return nil, err
 				}
 

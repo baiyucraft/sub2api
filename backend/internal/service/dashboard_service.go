@@ -132,6 +132,26 @@ func (s *DashboardService) GetUsageTrendWithFilters(ctx context.Context, startTi
 	return trend, nil
 }
 
+func (s *DashboardService) GetUpstreamCostTrend(ctx context.Context, start, end time.Time, granularity string) ([]usagestats.TrendDataPoint, error) {
+	type costTrendRepository interface {
+		GetUpstreamCostTrend(context.Context, time.Time, time.Time, string) ([]usagestats.TrendDataPoint, error)
+	}
+	if repo, ok := s.usageRepo.(costTrendRepository); ok {
+		return repo.GetUpstreamCostTrend(ctx, start, end, granularity)
+	}
+	return nil, nil
+}
+
+func (s *DashboardService) GetUpstreamCostBreakdown(ctx context.Context, start, end time.Time) (*usagestats.UpstreamCostBreakdown, error) {
+	type costBreakdownRepository interface {
+		GetUpstreamCostBreakdown(context.Context, time.Time, time.Time) (*usagestats.UpstreamCostBreakdown, error)
+	}
+	if repo, ok := s.usageRepo.(costBreakdownRepository); ok {
+		return repo.GetUpstreamCostBreakdown(ctx, start, end)
+	}
+	return nil, nil
+}
+
 func (s *DashboardService) GetUsageTrendWithUsageFilters(ctx context.Context, startTime, endTime time.Time, granularity string, filters usagestats.UsageLogFilters) ([]usagestats.TrendDataPoint, error) {
 	type usageTrendWithFiltersRepo interface {
 		GetUsageTrendWithUsageFilters(context.Context, time.Time, time.Time, string, usagestats.UsageLogFilters) ([]usagestats.TrendDataPoint, error)

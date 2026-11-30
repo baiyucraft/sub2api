@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -61,8 +62,11 @@ func (r *upstreamConfigRepository) GetUpstreamDashboard(ctx context.Context, fil
 		where = append(where, fmt.Sprintf("c.id = $%d", len(args)))
 	}
 	query := fmt.Sprintf(`
-WITH usage AS (
-  SELECT COALESCE(ul.upstream_config_id, a.upstream_config_id) config_id,
+WITH %s, financials AS (
+  SELECT config_id, SUM(revenue) revenue, %s FROM cost_rows
+   WHERE config_id IS NOT NULL GROUP BY config_id
+), usage AS (
+  SELECT CASE WHEN %s THEN ul.upstream_config_id ELSE COALESCE(ul.upstream_config_id, a.upstream_config_id) END config_id,
          COUNT(DISTINCT ul.request_id) requests,
          COALESCE(SUM(ul.actual_cost),0) revenue,
          CASE WHEN COUNT(*) FILTER (WHERE ul.upstream_cost_to_cny_rate IS NULL OR ul.upstream_cost_to_cny_rate <= 0) > 0 THEN NULL
@@ -71,9 +75,10 @@ WITH usage AS (
          percentile_cont(0.95) WITHIN GROUP (ORDER BY NULLIF(ul.first_token_ms,0)) FILTER (WHERE ul.first_token_ms > 0) p95_ttft,
          percentile_cont(0.5) WITHIN GROUP (ORDER BY NULLIF(ul.duration_ms,0)) FILTER (WHERE ul.duration_ms > 0) p50_latency,
          percentile_cont(0.95) WITHIN GROUP (ORDER BY NULLIF(ul.duration_ms,0)) FILTER (WHERE ul.duration_ms > 0) p95_latency
-    FROM usage_logs ul LEFT JOIN accounts a ON a.id = ul.account_id
+    FROM usage_logs ul LEFT JOIN accounts a ON a.id = ul.account_id %s
    WHERE ul.created_at >= $1 AND ul.created_at < $2
-   GROUP BY COALESCE(ul.upstream_config_id, a.upstream_config_id)
+     AND (NOT %s OR NOT (%s))
+   GROUP BY 1
 ), usage_requests AS (
   SELECT DISTINCT ul.request_id FROM usage_logs ul WHERE ul.created_at >= $1 AND ul.created_at < $2 AND ul.request_id IS NOT NULL
 ), error_rows AS (
@@ -89,7 +94,9 @@ WITH usage AS (
          COUNT(*) FILTER (WHERE e.error_type ILIKE '%%timeout%%' OR e.network_error_type ILIKE '%%timeout%%') timeouts,
          COUNT(*) FILTER (WHERE e.error_type ILIKE '%%auth%%' OR e.error_type ILIKE '%%config%%' OR COALESCE(e.upstream_status_code,e.status_code) IN (401,403)) auth_errors
     FROM error_rows e LEFT JOIN usage_requests ur ON ur.request_id = e.request_id
-   WHERE ur.request_id IS NULL GROUP BY COALESCE(e.account_id,0)
+   WHERE ur.request_id IS NULL
+     AND (NOT %s OR NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.id = e.api_key_id AND k.purpose = 'managed_monitor'))
+   GROUP BY COALESCE(e.account_id,0)
 ), account_errors AS (
   SELECT a.upstream_config_id config_id, SUM(e.failed) failed, SUM(e.err429) err429, SUM(e.err5xx) err5xx,
          SUM(e.timeouts) timeouts, SUM(e.auth_errors) auth_errors
@@ -144,11 +151,18 @@ WITH usage AS (
 	       COALESCE(ac.account_count,0),COALESCE(ac.schedulable_count,0),COALESCE(ac.temp_unschedulable_count,0),
 	       bl.balance_cny,bl.observed_at,COALESCE(bl.unavailable_reason,'no_snapshot'),bs.threshold_cny,
 	       COALESCE(inc.open_count,0),rc.occurred_at,rc.old_rate,rc.new_rate,
-	       COALESCE(p.samples,0),COALESCE(p.healthy_samples,0),%s
+	       COALESCE(p.samples,0),COALESCE(p.healthy_samples,0),%s,
+	       COALESCE(f.revenue,0),COALESCE(f.business_cost,0),COALESCE(f.operational_cost,0),
+	       COALESCE(f.operational_attempts,0),COALESCE(f.business_unpriced,0),COALESCE(f.operational_unpriced,0),
+	       COALESCE(f.quota_only_count,0),COALESCE(f.unattributed_count,0),
+	       COALESCE(f.business_retry_cost,0),COALESCE(f.business_retry_unpriced,0),%s,%s
 	  FROM upstream_configs c CROSS JOIN balance_settings bs
+	  LEFT JOIN financials f(config_id,revenue,business_cost,operational_cost,operational_attempts,business_unpriced,operational_unpriced,quota_only_count,unattributed_count,business_retry_cost,business_retry_unpriced) ON f.config_id=c.id
 	  LEFT JOIN usage u ON u.config_id=c.id LEFT JOIN account_errors ae ON ae.config_id=c.id LEFT JOIN account_counts ac ON ac.config_id=c.id LEFT JOIN probes p ON p.config_id=c.id
 	  LEFT JOIN balance_latest bl ON bl.config_id=c.id LEFT JOIN incidents inc ON inc.config_id=c.id LEFT JOIN rate_changes rc ON rc.config_id=c.id
- WHERE %s ORDER BY c.name,c.id`, dashboardUpstreamCostExpression, dashboardProbeNullableSelect, strings.Join(where, " AND "))
+ WHERE %s ORDER BY c.name,c.id`, upstreamCostRows, upstreamCostBreakdownProjection, upstreamCostReportsEnabledSQL, dashboardUpstreamCostExpression,
+		managedMonitorUsageJoin, upstreamCostReportsEnabledSQL, managedMonitorUsage, upstreamCostReportsEnabledSQL,
+		dashboardProbeNullableSelect, upstreamCostCoverageSQL, upstreamCostReportsEnabledSQL, strings.Join(where, " AND "))
 
 	rows, err := r.client.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -172,8 +186,23 @@ WITH usage AS (
 		var openIncidents int64
 		var rateChangeAt sql.NullTime
 		var oldRate, newRate sql.NullFloat64
-		if err := rows.Scan(&c.ID, &c.Name, &c.Provider, &c.SiteURL, &enabled, &configStatus, &c.Requests, &c.FailedRequests, &c.Error429, &c.Error5xx, &c.Timeouts, &c.AuthConfigErrors, &revenue, &cost, &p50ttft, &p95ttft, &p50lat, &p95lat, &c.AccountCount, &c.SchedulableAccountCount, &c.TempUnschedulableCount, &balance, &balanceAt, &balanceReason, &balanceThreshold, &openIncidents, &rateChangeAt, &oldRate, &newRate, &samples, &healthy, &c.Probe.LatestState, &c.Probe.LatestReason, &latestAt, &avgTTFT, &avgDuration, &confidence, &c.Probe.ConfidenceStatus); err != nil {
+		var financeRevenue float64
+		var coverage sql.NullTime
+		costs := &usagestats.UpstreamCostBreakdown{}
+		dest := []any{&c.ID, &c.Name, &c.Provider, &c.SiteURL, &enabled, &configStatus, &c.Requests, &c.FailedRequests, &c.Error429, &c.Error5xx, &c.Timeouts, &c.AuthConfigErrors, &revenue, &cost, &p50ttft, &p95ttft, &p50lat, &p95lat, &c.AccountCount, &c.SchedulableAccountCount, &c.TempUnschedulableCount, &balance, &balanceAt, &balanceReason, &balanceThreshold, &openIncidents, &rateChangeAt, &oldRate, &newRate, &samples, &healthy, &c.Probe.LatestState, &c.Probe.LatestReason, &latestAt, &avgTTFT, &avgDuration, &confidence, &c.Probe.ConfidenceStatus, &financeRevenue}
+		dest = append(dest, costBreakdownDestinations(costs)...)
+		dest = append(dest, &coverage, &costs.ReportsEnabled)
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
+		}
+		costs.Finalize(financeRevenue)
+		if coverage.Valid {
+			costs.CoverageStartedAt = &coverage.Time
+		}
+		c.Costs = costs
+		if costs.ReportsEnabled {
+			revenue = sql.NullFloat64{Float64: financeRevenue, Valid: true}
+			cost = sql.NullFloat64{Float64: costs.KnownTotalCost, Valid: true}
 		}
 		c.Enabled, c.ConfigStatus = enabled, configStatus
 		c.OpenIncidentCount = openIncidents
@@ -228,8 +257,12 @@ WITH usage AS (
 			v := cost.Float64
 			c.UpstreamCost = &v
 		}
-		if c.Revenue != nil && c.UpstreamCost != nil {
-			gp := *c.Revenue - *c.UpstreamCost
+		if c.Revenue != nil && c.UpstreamCost != nil && (!costs.ReportsEnabled || costs.BusinessUnpricedCount == 0) {
+			businessCost := *c.UpstreamCost
+			if costs.ReportsEnabled {
+				businessCost = costs.BusinessCost
+			}
+			gp := *c.Revenue - businessCost
 			c.EstimatedGrossProfit = &gp
 			if *c.Revenue != 0 {
 				r := gp / *c.Revenue
@@ -283,13 +316,19 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 	detail := &service.UpstreamDashboardDetail{UpstreamDashboardCard: result.Items[0]}
 
 	// Keep drill-down queries bounded and independent from the list aggregate.
-	trendQuery := `SELECT date_trunc('hour', ul.created_at), COUNT(DISTINCT ul.request_id),
-        0::bigint, COALESCE(SUM(ul.actual_cost),0),
-        COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1) * ul.upstream_cost_to_cny_rate),0)
-      FROM usage_logs ul
-      WHERE ul.upstream_config_id=$1 AND ul.created_at >= $2 AND ul.created_at < $3
-      GROUP BY 1 ORDER BY 1`
-	trendRows, err := r.client.QueryContext(ctx, trendQuery, id, result.StartAt, result.EndAt)
+	trendQuery := `WITH ` + upstreamCostRows + `
+      SELECT date_trunc('hour', occurred_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+        COUNT(DISTINCT request_id) FILTER (WHERE usage_row AND source = 'business'),
+        COALESCE(SUM(revenue), 0), ` + upstreamCostBreakdownProjection + `
+      FROM cost_rows WHERE config_id = $3 GROUP BY 1 ORDER BY 1`
+	if !detail.Costs.ReportsEnabled {
+		trendQuery = `SELECT date_trunc('hour', ul.created_at), COUNT(DISTINCT ul.request_id),
+          COALESCE(SUM(ul.actual_cost),0), COALESCE(SUM(` + dashboardUpstreamCostExpression + `),0),
+          0, 0, 0, 0, 0, 0, 0, 0
+        FROM usage_logs ul WHERE ul.upstream_config_id = $3 AND ul.created_at >= $1 AND ul.created_at < $2
+        GROUP BY 1 ORDER BY 1`
+	}
+	trendRows, err := r.client.QueryContext(ctx, trendQuery, result.StartAt, result.EndAt, id)
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +336,17 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 	for trendRows.Next() {
 		var point service.UpstreamDashboardTrendPoint
 		var bucket time.Time
-		if err := trendRows.Scan(&bucket, &point.Requests, &point.Errors, &point.Revenue, &point.UpstreamCost); err != nil {
+		costs := &usagestats.UpstreamCostBreakdown{
+			ReportsEnabled: detail.Costs.ReportsEnabled, CoverageStartedAt: detail.Costs.CoverageStartedAt,
+		}
+		dest := append([]any{&bucket, &point.Requests, &point.Revenue}, costBreakdownDestinations(costs)...)
+		if err := trendRows.Scan(dest...); err != nil {
 			return nil, err
+		}
+		costs.Finalize(point.Revenue)
+		point.UpstreamCost = costs.KnownTotalCost
+		if costs.ReportsEnabled {
+			point.Costs = costs
 		}
 		point.Bucket = bucket.UTC()
 		detail.Trend = append(detail.Trend, point)
@@ -307,9 +355,10 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 		return nil, err
 	}
 
-	modelRows, err := r.client.QueryContext(ctx, `SELECT COALESCE(NULLIF(TRIM(requested_model),''), NULLIF(TRIM(model),''), '-') model, COUNT(DISTINCT request_id)
-      FROM usage_logs WHERE upstream_config_id=$1 AND created_at >= $2 AND created_at < $3
-      GROUP BY 1 ORDER BY 2 DESC LIMIT 20`, id, result.StartAt, result.EndAt)
+	modelRows, err := r.client.QueryContext(ctx, `SELECT COALESCE(NULLIF(TRIM(ul.requested_model),''), NULLIF(TRIM(ul.model),''), '-') model, COUNT(DISTINCT ul.request_id)
+      FROM usage_logs ul `+managedMonitorUsageJoin+` WHERE ul.upstream_config_id=$1 AND ul.created_at >= $2 AND ul.created_at < $3
+        AND (NOT $4::boolean OR NOT (`+managedMonitorUsage+`))
+      GROUP BY 1 ORDER BY 2 DESC LIMIT 20`, id, result.StartAt, result.EndAt, detail.Costs.ReportsEnabled)
 	if err != nil {
 		return nil, err
 	}
@@ -322,6 +371,10 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 		detail.Traffic.Models = append(detail.Traffic.Models, stat)
 	}
 	if err := modelRows.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := r.loadRecentOperationalCosts(ctx, detail, result.StartAt, result.EndAt); err != nil {
 		return nil, err
 	}
 
@@ -423,9 +476,18 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 	if err := rateRows.Err(); err != nil {
 		return nil, err
 	}
-	if detail.Revenue == nil || detail.UpstreamCost == nil {
+	if detail.Revenue == nil || detail.UpstreamCost == nil || (detail.Costs.ReportsEnabled && detail.Costs.BusinessUnpricedCount > 0) {
 		detail.ProfitUnavailable = true
 		detail.ProfitReason = "cost_or_currency_data_missing"
 	}
 	return detail, nil
+}
+
+func (r *upstreamConfigRepository) loadRecentOperationalCosts(ctx context.Context, detail *service.UpstreamDashboardDetail, start, end time.Time) error {
+	page, err := r.listUpstreamOperationalCosts(ctx, service.UpstreamOperationalCostFilter{ConfigID: detail.ID}, start, end)
+	if err != nil {
+		return err
+	}
+	detail.RecentOperationalCosts = page.Items
+	return nil
 }

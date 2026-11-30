@@ -937,6 +937,16 @@ func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *Chan
 		monitorID:        m.ID,
 		managedLocal:     m.CredentialMode == ChannelMonitorCredentialManagedLocal,
 	}
+	var localBase string
+	if !opts.managedLocal && s.managedSettings != nil {
+		localBase = s.managedSettings.GetAPIBaseURL(ctx)
+	}
+	local := opts.managedLocal || sameMonitorOrigin(m.Endpoint, localBase)
+	ctx = WithOperationalCostScope(ctx, OperationalCostScope{
+		Source: OperationalCostSourceChannelMonitor, Provider: m.Provider, MonitorID: m.ID,
+		GroupID: derefGroupID(m.GroupID), LocalMonitor: local,
+		VerifiedExternalMonitor: !local && isKnownExternalMonitorOrigin(m.Endpoint),
+	})
 
 	var eg errgroup.Group
 	var mu sync.Mutex
@@ -963,6 +973,28 @@ func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *Chan
 	}
 	_ = eg.Wait()
 	return results
+}
+
+func sameMonitorOrigin(endpoint, base string) bool {
+	target, targetErr := url.Parse(endpoint)
+	origin, originErr := url.Parse(base)
+	if targetErr != nil || originErr != nil || origin.Host == "" {
+		return false
+	}
+	return strings.EqualFold(origin.Scheme, target.Scheme) && strings.EqualFold(origin.Host, target.Host)
+}
+
+func isKnownExternalMonitorOrigin(endpoint string) bool {
+	for _, origin := range []string{
+		"https://api.openai.com", "https://api.anthropic.com", "https://generativelanguage.googleapis.com",
+		"https://api.deepseek.com", "https://api.moonshot.cn", "https://api.moonshot.ai",
+		"https://open.bigmodel.cn", "https://api.x.ai",
+	} {
+		if sameMonitorOrigin(endpoint, origin) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------- 调度器协作 ----------

@@ -282,6 +282,24 @@ export interface UpstreamBalanceSnapshot {
   observed_at: string
 }
 
+export interface UpstreamCostBreakdown {
+  reports_enabled: boolean
+  business_revenue: number
+  business_cost: number
+  business_retry_cost: number
+  business_retry_unpriced_count: number
+  operational_cost: number
+  known_total_cost: number
+  operational_attempts: number
+  business_unpriced_count: number
+  operational_unpriced_count: number
+  unpriced_count: number
+  quota_only_count: number
+  unattributed_count: number
+  coverage_started_at?: string
+  profit_after_operations: number | null
+}
+
 export interface UpstreamUsageTrendPoint {
   bucket: string
   requests: number
@@ -289,11 +307,14 @@ export interface UpstreamUsageTrendPoint {
   billed_cost: number
   gross_profit: number
   unconverted_cost: number
+  costs?: UpstreamCostBreakdown
 }
 
 export interface UpstreamUsageTrend {
   range: UpstreamTrendRange
   currency: string
+  start_at?: string
+  end_at?: string
   legacy_attributed_requests: number
   points: UpstreamUsageTrendPoint[]
 }
@@ -352,6 +373,7 @@ export interface UpstreamDashboardCard {
   probe: UpstreamDashboardProbeSummary
   data_quality: 'sufficient' | 'insufficient'
   trend?: UpstreamDashboardTrendPoint[]
+  costs?: UpstreamCostBreakdown
 }
 export interface UpstreamDashboardTrendPoint {
   bucket: string
@@ -359,6 +381,7 @@ export interface UpstreamDashboardTrendPoint {
   errors: number
   revenue: number
   upstream_cost: number
+  costs?: UpstreamCostBreakdown
 }
 export interface UpstreamDashboardIncident {
   id: number
@@ -382,6 +405,39 @@ export interface UpstreamDashboardDetail extends UpstreamDashboardCard {
   recent_rate_changes?: UpstreamKeyRateChange[]
   profit_unavailable?: boolean
   profit_reason?: string
+  recent_operational_costs?: UpstreamOperationalCostDetail[]
+}
+export interface UpstreamOperationalCostDetail {
+  attempt_id: string
+  round_id: string
+  occurred_at: string
+  source: string
+  account_id?: number
+  upstream_config_id?: number
+  upstream_key_id?: number
+  monitor_id?: number
+  group_id?: number
+  provider?: string
+  model: string
+  protocol: string
+  usage: {
+    tokens: Record<string, number>
+    reasoning_tokens?: number
+    requests?: number
+    units?: number
+    unit?: string
+    complete: boolean
+    pricing?: { basis: string; unit_price?: Record<string, number> }
+  }
+  status: 'estimated' | 'billed' | 'unknown' | 'quota_only'
+  reason?: string
+  cost_cny: number | null
+  base_cost?: number
+  account_rate_multiplier?: number
+  currency?: string
+  to_cny_rate?: number
+  http_status?: number
+  request_id?: string
 }
 export interface UpstreamDashboardResponse {
   window: UpstreamDashboardWindow

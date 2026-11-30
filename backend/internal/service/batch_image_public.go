@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,6 +97,7 @@ type BatchImagePublicService struct {
 
 type BatchImagePricingSnapshot struct {
 	BaseUnitPrice           float64
+	UpstreamUnitPrice       *float64
 	GroupRateMultiplier     float64
 	AccountRateMultiplier   float64
 	BatchDiscountMultiplier float64
@@ -276,6 +278,7 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 		EstimatedCost:           pricingSnapshot.EstimatedCost,
 		HoldAmount:              &holdAmount,
 		BaseUnitPrice:           pricingSnapshot.BaseUnitPrice,
+		UpstreamUnitPrice:       pricingSnapshot.UpstreamUnitPrice,
 		GroupRateMultiplier:     pricingSnapshot.GroupRateMultiplier,
 		AccountRateMultiplier:   pricingSnapshot.AccountRateMultiplier,
 		BatchDiscountMultiplier: pricingSnapshot.BatchDiscountMultiplier,
@@ -1086,6 +1089,7 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 	holdUnitPrice := standardUnitPrice * holdMultiplier
 	return &BatchImagePricingSnapshot{
 		BaseUnitPrice:           unit,
+		UpstreamUnitPrice:       batchImageUpstreamUnitPrice(account, req.Model),
 		GroupRateMultiplier:     groupMultiplier,
 		AccountRateMultiplier:   accountMultiplier,
 		BatchDiscountMultiplier: discountMultiplier,
@@ -1095,6 +1099,32 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		EstimatedCost:           billableUnitPrice * float64(len(req.Items)),
 		HoldAmount:              holdUnitPrice * float64(len(req.Items)),
 	}, nil
+}
+
+// Batch-image tariffs use the account's explicit upstream contract, per output
+// image before applying the captured account multiplier.
+func batchImageUpstreamUnitPrice(account *Account, model string) *float64 {
+	if account == nil {
+		return nil
+	}
+	prices, _ := account.Extra["batch_image_upstream_unit_prices"].(map[string]any)
+	var price float64
+	switch value := prices[model].(type) {
+	case float64:
+		price = value
+	case json.Number:
+		var err error
+		price, err = value.Float64()
+		if err != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	if price < 0 || price >= 1e9 || math.IsNaN(price) || math.IsInf(price, 0) {
+		return nil
+	}
+	return &price
 }
 
 func (s *BatchImagePublicService) enabled() bool {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
 
@@ -122,18 +123,21 @@ type UpstreamBalanceSnapshot struct {
 }
 
 type UpstreamUsageTrendPoint struct {
-	Bucket           string  `json:"bucket"`
-	Requests         int64   `json:"requests"`
-	UpstreamBaseCost float64 `json:"-"`
-	UpstreamCost     float64 `json:"upstream_cost"`
-	BilledCost       float64 `json:"billed_cost"`
-	GrossProfit      float64 `json:"gross_profit"`
-	UnconvertedCost  float64 `json:"unconverted_cost"`
+	Bucket           string                            `json:"bucket"`
+	Requests         int64                             `json:"requests"`
+	UpstreamBaseCost float64                           `json:"-"`
+	UpstreamCost     float64                           `json:"upstream_cost"`
+	BilledCost       float64                           `json:"billed_cost"`
+	GrossProfit      float64                           `json:"gross_profit"`
+	UnconvertedCost  float64                           `json:"unconverted_cost"`
+	Costs            *usagestats.UpstreamCostBreakdown `json:"costs,omitempty"`
 }
 
 type UpstreamUsageTrend struct {
 	Range                    string                    `json:"range"`
 	Currency                 string                    `json:"currency"`
+	StartAt                  time.Time                 `json:"start_at"`
+	EndAt                    time.Time                 `json:"end_at"`
 	LegacyAttributedRequests int64                     `json:"legacy_attributed_requests"`
 	Points                   []UpstreamUsageTrendPoint `json:"points"`
 }

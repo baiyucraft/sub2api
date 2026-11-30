@@ -20,9 +20,8 @@ import (
 //  1. prepareUsageLogInsert().args
 //  2. every INSERT/CTE VALUES column list in this file
 //  3. execUsageLogInsertNoResult placeholder positions
-//  4. scanUsageLog selected column order (via usageLogSelectColumns)
 //
-// When adding a usage_logs column, update all of those call sites together.
+// Also update the select projection and scanner if the field is read as a UsageLog.
 var usageLogInsertArgTypes = [...]string{
 	"bigint",      // user_id
 	"bigint",      // api_key_id
@@ -91,6 +90,8 @@ var usageLogInsertArgTypes = [...]string{
 	"boolean",     // native_compaction_v2
 	"integer",     // cache_creation_30m_tokens
 	"integer",     // cache_creation_12h_tokens
+	"bigint",      // operational_monitor_id
+	"boolean",     // upstream_cost_unknown
 	"timestamptz", // created_at
 }
 
@@ -298,6 +299,8 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
 			cache_creation_12h_tokens,
+			operational_monitor_id,
+			upstream_cost_unknown,
 			created_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
@@ -306,7 +309,7 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			$31, $32, $33, $34, $35, $36, $37, $38, $39, $40,
 			$41, $42, $43, $44, $45, $46, $47, $48, $49, $50,
 			$51, $52, $53, $54, $55, $56, $57, $58, $59, $60,
-			$61, $62, $63, $64, $65, $66, $67, $68
+			$61, $62, $63, $64, $65, $66, $67, $68, $69, $70
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 		RETURNING id, created_at
@@ -765,6 +768,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			native_compaction_v2,
 			cache_creation_30m_tokens,
 			cache_creation_12h_tokens,
+			operational_monitor_id,
+			upstream_cost_unknown,
 			created_at
 		) AS (VALUES `)
 	args := make([]any, 0, len(keys)*(len(usageLogInsertArgTypes)+1))
@@ -863,6 +868,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				native_compaction_v2,
 				cache_creation_30m_tokens,
 				cache_creation_12h_tokens,
+				operational_monitor_id,
+				upstream_cost_unknown,
 				created_at
 			)
 			SELECT
@@ -933,6 +940,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				native_compaction_v2,
 				cache_creation_30m_tokens,
 				cache_creation_12h_tokens,
+				operational_monitor_id,
+				upstream_cost_unknown,
 				created_at
 			FROM input
 			ON CONFLICT (request_id, api_key_id) DO NOTHING
@@ -1043,6 +1052,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			native_compaction_v2,
 			cache_creation_30m_tokens,
 			cache_creation_12h_tokens,
+			operational_monitor_id,
+			upstream_cost_unknown,
 			created_at
 		) AS (VALUES `)
 	args := make([]any, 0, len(preparedList)*len(usageLogInsertArgTypes))
@@ -1138,6 +1149,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			native_compaction_v2,
 			cache_creation_30m_tokens,
 			cache_creation_12h_tokens,
+			operational_monitor_id,
+			upstream_cost_unknown,
 			created_at
 		)
 		SELECT
@@ -1208,6 +1221,8 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			native_compaction_v2,
 			cache_creation_30m_tokens,
 			cache_creation_12h_tokens,
+			operational_monitor_id,
+			upstream_cost_unknown,
 			created_at
 		FROM input
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
@@ -1286,6 +1301,8 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			native_compaction_v2,
 			cache_creation_30m_tokens,
 			cache_creation_12h_tokens,
+			operational_monitor_id,
+			upstream_cost_unknown,
 			created_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
@@ -1294,7 +1311,7 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			$31, $32, $33, $34, $35, $36, $37, $38, $39, $40,
 			$41, $42, $43, $44, $45, $46, $47, $48, $49, $50,
 			$51, $52, $53, $54, $55, $56, $57, $58, $59, $60,
-			$61, $62, $63, $64, $65, $66, $67, $68
+			$61, $62, $63, $64, $65, $66, $67, $68, $69, $70
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`, prepared.args...)
@@ -1427,6 +1444,8 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			log.NativeCompactionV2,
 			log.CacheCreation30mTokens,
 			log.CacheCreation12hTokens,
+			nullInt64(log.OperationalMonitorID),
+			log.UpstreamCostUnknown,
 			createdAt,
 		},
 	}

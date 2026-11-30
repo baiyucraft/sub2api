@@ -18,6 +18,12 @@
       "parent": "288",
       "version": "0.2.26-baiyu",
       "new_migrations": []
+    },
+    {
+      "profile": "290",
+      "parent": "289",
+      "version": "0.2.26-baiyu",
+      "new_migrations": ["314_upstream_operational_costs.sql"]
     }
   ]
 }

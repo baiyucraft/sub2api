@@ -180,7 +180,9 @@ type UsageLog struct {
 	UpstreamCostCurrency  *string
 	UpstreamCostToCNYRate *float64
 	// AccountStatsCost 账号统计定价预计算费用（nil = 使用默认公式 total_cost × account_rate_multiplier）
-	AccountStatsCost *float64
+	AccountStatsCost     *float64
+	OperationalMonitorID *int64
+	UpstreamCostUnknown  bool
 
 	BillingType        int8
 	RequestType        RequestType
@@ -229,6 +231,12 @@ type UsageLog struct {
 // ApplyUpstreamUsageSnapshot records the request-time upstream binding and
 // cost denomination. Partial bindings are deliberately treated as unbound so
 // usage rows never claim a precise upstream attribution they cannot prove.
+func applyOperationalMonitorUsageSnapshot(log *UsageLog, key *APIKey) {
+	if key.Purpose == APIKeyPurposeManagedMonitor {
+		log.OperationalMonitorID = key.ManagedMonitorID
+	}
+}
+
 func ApplyUpstreamUsageSnapshot(log *UsageLog, account *Account) {
 	if log == nil {
 		return

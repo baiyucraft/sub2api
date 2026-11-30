@@ -58,7 +58,7 @@ func (b *BraveProvider) Search(ctx context.Context, req SearchRequest) (*SearchR
 	httpReq.Header.Set("X-Subscription-Token", b.apiKey)
 	httpReq.Header.Set("Accept", "application/json")
 
-	resp, err := b.httpClient.Do(httpReq)
+	resp, err := req.send(b.Name(), httpReq, b.httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("brave: request failed: %w", err)
 	}

@@ -56,7 +56,7 @@ func (t *TavilyProvider) Search(ctx context.Context, req SearchRequest) (*Search
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := t.httpClient.Do(httpReq)
+	resp, err := req.send(t.Name(), httpReq, t.httpClient)
 	if err != nil {
 		return nil, fmt.Errorf("tavily: request failed: %w", err)
 	}

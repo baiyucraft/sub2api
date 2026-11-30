@@ -193,7 +193,10 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			return nil, ErrLiveConcurrencyFull
 		}
 
-		created, createErr := s.createUpstreamLiveCall(ctx, account, request, attestation)
+		liveCostCtx := WithOperationalCostScope(ctx, OperationalCostScope{
+			Source: OperationalCostSourceLive, GroupID: derefGroupID(identity.GroupID),
+		})
+		created, createErr := s.createUpstreamLiveCall(liveCostCtx, account, request, attestation)
 		selection.ReleaseFunc()
 		if createErr != nil {
 			s.releaseLiveTargetLease(concurrencyTarget, account.ID, identity.UserID, identity.APIKeyID, leaseID)
@@ -292,6 +295,10 @@ func (s *OpenAIGatewayService) createUpstreamLiveCall(
 		return nil, err
 	}
 	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI))
+	reqCtx = WithOperationalCostScope(reqCtx, OperationalCostScope{
+		Source: OperationalCostSourceLive, Account: account,
+		Model: firstNonEmpty(openAILivePluginModel(request.Session), "gpt-live"), Protocol: "codex_live",
+	})
 	upstreamReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, chatGPTLiveCallsURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
