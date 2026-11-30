@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/upstreamcacheusage"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -1260,7 +1261,18 @@ func TestGeminiStreamsRetainUsageAfterEmptyMetadata(t *testing.T) {
 
 	const model = "gemini-2.5-flash"
 	const measured = `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":13,"cachedContentTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":1}}` + "\n\n"
-	want := ClaudeUsage{InputTokens: 10, OutputTokens: 5, CacheReadInputTokens: 3}
+	want := ClaudeUsage{
+		InputTokens:          10,
+		OutputTokens:         5,
+		CacheReadInputTokens: 3,
+		CacheUsageEvidence: &UpstreamCacheUsageEvidence{
+			Status:           upstreamcacheusage.Known,
+			Protocol:         "gemini",
+			TotalInputTokens: 13,
+			CacheReadTokens:  3,
+			Source:           "usageMetadata",
+		},
+	}
 
 	for _, trailer := range []struct{ name, payload string }{
 		{"empty object", `{"usageMetadata":{}}`},
