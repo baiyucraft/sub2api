@@ -61,6 +61,7 @@ type CyberPolicyUsageInput struct {
 	Stream       bool
 	InputTokens  int
 	OutputTokens int
+	PricingAt    time.Time
 	// 渠道归因与请求级 meta，使 cyber 计费行与正常 RecordUsage 行口径一致
 	// （否则 cyber 行 channel_id 等为空，渠道维度统计会遗漏 cyber 命中）。
 	InboundEndpoint    string
@@ -99,6 +100,7 @@ func (s *OpenAIGatewayService) RecordCyberPolicyUsageLog(ctx context.Context, in
 		User:               in.APIKey.User,
 		Account:            in.Account,
 		Subscription:       in.Subscription,
+		PricingAt:          in.PricingAt,
 		InboundEndpoint:    in.InboundEndpoint,
 		UpstreamEndpoint:   in.UpstreamEndpoint,
 		UserAgent:          in.UserAgent,
@@ -121,6 +123,9 @@ func (s *OpenAIGatewayService) ResolveUserGroupRateMultiplier(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) resolveUserGroupRateMultiplierWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
+	if rate, ok := BillingRateSnapshotFromContext(ctx); ok && rate.Matches(userID, groupID) {
+		return rate.Multiplier, rate.ExplicitZero
+	}
 	if s == nil {
 		return groupDefaultMultiplier, false
 	}
@@ -199,6 +204,9 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	subscription := input.Subscription
 	apiKey = ChannelCustomizationBillingAPIKey(ctx, apiKey)
 	subscription = ChannelCustomizationBillingSubscription(ctx, subscription)
+	if err := s.billingCacheService.validateSettlementRate(ctx, user, apiKey, result.RequestID); err != nil {
+		return err
+	}
 	if account != nil {
 		MaybeAutoDisableOpenAIOAuthModel(ctx, s.settingService, s.accountRepo, account, result.Model, upstreamSentModel(result.Model, result.UpstreamModel), result.UpstreamResponseModel, result.UpstreamResponseModelConflict)
 	}
@@ -228,6 +236,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	if apiKey.GroupID != nil && apiKey.Group != nil {
 		multiplier, zeroRate = s.resolveUserGroupRateMultiplierWithExplicitZero(ctx, user.ID, *apiKey.GroupID, apiKey.Group.RateMultiplier)
+	} else if rate, ok := BillingRateSnapshotFromContext(ctx); ok && rate.Matches(user.ID, 0) {
+		multiplier = rate.Multiplier
 	}
 	// token 倍率叠加高峰因子（token 计费含图片 token，图片按次倍率不受影响）。
 	// 高峰因子按请求级 PricingAt 现算（与利润门 D 同源同刻，跨峰谷请求不中途

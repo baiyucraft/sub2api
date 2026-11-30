@@ -66,6 +66,26 @@ func TestUserGroupRateRepositoryRuntimeLookupIncludesUserDefault(t *testing.T) {
 	}
 }
 
+func TestUserGroupRateRepositoryStrictLookupDistinguishesMissingIdentity(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	repo := &userGroupRateRepository{sql: db}
+	query := `SELECT COALESCE\(ugr.rate_percent,[\s\S]+JOIN groups g ON g.id = \$2 AND g.deleted_at IS NULL[\s\S]+WHERE u.id = \$1 AND u.deleted_at IS NULL`
+	mock.ExpectQuery(query).WithArgs(int64(135), int64(8)).
+		WillReturnRows(sqlmock.NewRows([]string{"percent"}).AddRow(nil))
+	mock.ExpectQuery(query).WithArgs(int64(135), int64(9)).
+		WillReturnRows(sqlmock.NewRows([]string{"percent"}))
+
+	percent, err := repo.GetPercentByUserAndGroupStrict(context.Background(), 135, 8)
+	require.NoError(t, err)
+	require.Nil(t, percent)
+	percent, err = repo.GetPercentByUserAndGroupStrict(context.Background(), 135, 9)
+	require.ErrorIs(t, err, service.ErrUserGroupRateIdentityMissing)
+	require.Nil(t, percent)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestUserGroupRateRepositoryEffectiveUserMapIncludesInheritedAndExplicitZero(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)

@@ -199,6 +199,10 @@ func WithInflightReservation(ctx context.Context, r *InflightReservation) contex
 	return context.WithValue(ctx, inflightReservationCtxKey{}, r)
 }
 
+func WithoutInflightReservation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, inflightReservationCtxKey{}, (*InflightReservation)(nil))
+}
+
 // InflightReservationFromContext 读取 context 中的预留句柄（可能为 nil）。
 func InflightReservationFromContext(ctx context.Context) *InflightReservation {
 	if ctx == nil {
@@ -503,7 +507,14 @@ func (d inflightEstimateDeps) rates(ctx context.Context, apiKey *APIKey) (text, 
 			rate, explicitZero = d.userGroupRate(ctx, apiKey.User.ID, *apiKey.GroupID, rate)
 		}
 	}
-	return computePeakAwareMultipliersForUser(apiKey, rate, timezone.Now(), explicitZero)
+	pricingAt := OpenAIPricingAtFromContext(ctx)
+	if pricingAt.IsZero() {
+		pricingAt = GatewayTokenRequestPricingAtFromContext(ctx)
+	}
+	if pricingAt.IsZero() {
+		pricingAt = timezone.Now()
+	}
+	return computePeakAwareMultipliersForUser(apiKey, rate, pricingAt, explicitZero)
 }
 
 func tokenCounts(cfg config.InflightReservationConfig, bodyBytes, maxTokens int) (int, int) {

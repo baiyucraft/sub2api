@@ -6,10 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
 
 type grokMediaEligibilityProberStub struct {
@@ -85,26 +83,6 @@ func TestShouldRecordGrokMediaUsage(t *testing.T) {
 			require.False(t, shouldRecordGrokMediaUsage(tt.endpoint, tt.model, empty))
 		})
 	}
-}
-
-func TestPrepareGrokVideoCompletionBillingDoesNotRequireEphemeralClaim(t *testing.T) {
-	result := prepareGrokVideoCompletionBilling(
-		context.Background(),
-		&OpenAIGatewayHandler{gatewayService: &service.OpenAIGatewayService{}},
-		zap.NewNop(),
-		&service.APIKey{ID: 22},
-		middleware2.AuthSubject{UserID: 11},
-		"video-task-1",
-		&service.OpenAIForwardResult{
-			ResponseID:           "video-task-1",
-			Model:                "grok-imagine-video-1.5",
-			VideoCount:           1,
-			VideoDurationSeconds: 8,
-		},
-	)
-	require.NotNil(t, result)
-	require.Equal(t, service.StableGrokVideoBillingRequestID("video-task-1"), result.RequestID)
-	require.Equal(t, 1, result.VideoCount)
 }
 
 func TestGrokMediaRequiredCapability(t *testing.T) {

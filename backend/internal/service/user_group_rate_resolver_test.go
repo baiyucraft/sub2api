@@ -45,6 +45,10 @@ func (s *blockedUserGroupRateRepo) GetPercentByUserAndGroup(ctx context.Context,
 	return &percent, nil
 }
 
+func (s *blockedUserGroupRateRepo) GetPercentByUserAndGroupStrict(ctx context.Context, userID, groupID int64) (*float64, error) {
+	return s.GetPercentByUserAndGroup(ctx, userID, groupID)
+}
+
 func TestUserGroupRateResolverInvalidationPreventsInflightStaleRefill(t *testing.T) {
 	for _, mode := range []string{"pair", "user", "group", "reconnect"} {
 		for _, missing := range []bool{false, true} {
@@ -100,6 +104,70 @@ func (s *userGroupRateResolverRepoStub) GetPercentByUserAndGroup(ctx context.Con
 		return nil, s.err
 	}
 	return s.percent, nil
+}
+
+func (s *userGroupRateResolverRepoStub) GetPercentByUserAndGroupStrict(ctx context.Context, userID, groupID int64) (*float64, error) {
+	return s.GetPercentByUserAndGroup(ctx, userID, groupID)
+}
+
+func TestUserGroupRateResolverStrictRejectsUnresolvedRate(t *testing.T) {
+	repo := &userGroupRateResolverRepoStub{err: context.DeadlineExceeded}
+	resolver := newUserGroupRateResolver(repo, nil, time.Minute, nil, "service.test")
+	ctx := context.Background()
+
+	_, _, err := resolver.ResolveStrict(ctx, 101, 202, 1.5)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	repo.err = ErrUserGroupRateIdentityMissing
+	_, _, err = resolver.ResolveStrict(ctx, 101, 202, 1.5)
+	require.ErrorIs(t, err, ErrUserGroupRateIdentityMissing)
+	repo.err = nil
+	rate, zero, err := resolver.ResolveStrict(ctx, 101, 202, 1.5)
+	require.NoError(t, err)
+	require.Equal(t, 1.5, rate)
+	require.False(t, zero)
+	require.Equal(t, 3, repo.calls)
+	rate, zero, err = resolver.ResolveStrict(ctx, 101, 202, 2.5)
+	require.NoError(t, err)
+	require.Equal(t, 2.5, rate)
+	require.False(t, zero)
+	require.Equal(t, 3, repo.calls)
+}
+
+func TestUserGroupRateResolverStrictFirstWaiterCancellation(t *testing.T) {
+	explicitZero := 0.0
+	repo := &blockedUserGroupRateRepo{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		first:   &explicitZero,
+	}
+	resolver := newUserGroupRateResolver(repo, nil, time.Minute, nil, "service.test")
+	ctx, cancel := context.WithTimeout(context.Background(), userGroupRateLoadTimeout)
+	defer cancel()
+	first, cancelFirst := context.WithCancel(ctx)
+	defer cancelFirst()
+	firstErr := make(chan error, 1)
+	go func() {
+		_, _, err := resolver.ResolveStrict(first, 101, 202, 1.5)
+		firstErr <- err
+	}()
+	select {
+	case <-repo.entered:
+	case <-ctx.Done():
+		t.Fatal("shared lookup did not start")
+	}
+	cancelFirst()
+	select {
+	case err := <-firstErr:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("canceled waiter still blocked on lookup")
+	}
+	close(repo.release)
+	rate, zero, err := resolver.ResolveStrict(ctx, 101, 202, 1.5)
+	require.NoError(t, err)
+	require.Zero(t, rate)
+	require.True(t, zero)
+	require.Equal(t, int64(1), repo.calls.Load())
 }
 
 func TestNewUserGroupRateResolver_Defaults(t *testing.T) {

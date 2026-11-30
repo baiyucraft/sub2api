@@ -21,6 +21,9 @@ func (s *GatewayService) getUserGroupRateMultiplier(ctx context.Context, userID,
 }
 
 func (s *GatewayService) resolveUserGroupRateMultiplierWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
+	if rate, ok := BillingRateSnapshotFromContext(ctx); ok && rate.Matches(userID, groupID) {
+		return rate.Multiplier, rate.ExplicitZero
+	}
 	if s == nil {
 		return groupDefaultMultiplier, false
 	}
@@ -390,11 +393,14 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	}
 
 	applyCtx, cancelApply := detachedBillingContext(ctx)
+	start := time.Now()
 	result, err := repo.Apply(applyCtx, cmd)
 	cancelApply()
 	if err != nil {
+		slog.Warn("billing.settlement_failed", "request_id", requestID, "elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		return false, err
 	}
+	slog.Debug("billing.settlement_completed", "request_id", requestID, "elapsed_ms", time.Since(start).Milliseconds())
 
 	if result == nil || !result.Applied {
 		deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
@@ -811,6 +817,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
+	if err := s.billingCacheService.validateSettlementRate(ctx, user, apiKey, result.RequestID); err != nil {
+		return err
+	}
 	if account != nil && result != nil {
 		MaybeAutoDisableOpenAIOAuthModel(ctx, s.settingService, s.accountRepo, account, result.Model, upstreamSentModel(result.Model, result.UpstreamModel), result.UpstreamResponseModel, result.UpstreamResponseModelConflict)
 	}
@@ -953,6 +962,11 @@ func (s *GatewayService) recordUsageMultipliers(ctx context.Context, apiKey *API
 		multiplier = apiKey.Group.RateMultiplier
 		if user != nil {
 			multiplier, zeroRate = s.resolveUserGroupRateMultiplierWithExplicitZero(ctx, user.ID, *apiKey.GroupID, multiplier)
+		}
+	}
+	if user != nil && apiKey.GroupID == nil {
+		if rate, ok := BillingRateSnapshotFromContext(ctx); ok && rate.Matches(user.ID, 0) {
+			multiplier = rate.Multiplier
 		}
 	}
 	// 高峰因子按请求时刻现算，不并入 getUserGroupRateMultiplier，以免污染 user:group 倍率缓存。

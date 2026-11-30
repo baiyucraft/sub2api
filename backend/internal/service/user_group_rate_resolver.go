@@ -23,7 +23,13 @@ type userGroupRateResolver struct {
 	epoch        uint64
 }
 
-var errUserGroupRateLoadInvalidated = errors.New("user group rate changed during lookup")
+const userGroupRateLoadTimeout = 3 * time.Second
+
+var (
+	ErrUserGroupRateIdentityMissing   = errors.New("user or group missing during rate lookup")
+	errUserGroupRateLoadInvalidated   = errors.New("user group rate changed during lookup")
+	errUserGroupRateReaderUnavailable = errors.New("user group rate reader unavailable")
+)
 
 // cachedUserGroupRate caches the persisted percentage rather than an effective
 // multiplier. The effective value is recalculated from the caller's current
@@ -33,6 +39,7 @@ type cachedUserGroupRate struct {
 	legacyMultiplier     float64
 	hasOverride          bool
 	usesLegacyMultiplier bool
+	identityConfirmed    bool
 }
 
 func (e cachedUserGroupRate) resolve(groupDefaultMultiplier float64) (float64, bool) {
@@ -88,90 +95,81 @@ func (r *userGroupRateResolver) Resolve(ctx context.Context, userID, groupID int
 // reports whether the stored value was explicitly zero. Both values come from
 // the same cache/repository lookup so callers do not perform a second query.
 func (r *userGroupRateResolver) ResolveWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
-	return r.resolveWithExplicitZero(ctx, userID, groupID, groupDefaultMultiplier)
-}
-
-func (r *userGroupRateResolver) resolveWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
 	if r == nil || userID <= 0 || groupID <= 0 {
 		return groupDefaultMultiplier, false
 	}
+	rate, err := r.loadRate(ctx, userID, groupID)
+	if err != nil {
+		if err == errUserGroupRateReaderUnavailable {
+			return groupDefaultMultiplier, false
+		}
+		userGroupRateCacheFallbackTotal.Add(1)
+		logger.LegacyPrintf(r.logComponent, "get user group rate failed, fallback to group default: user=%d group=%d err=%v", userID, groupID, err)
+		return groupDefaultMultiplier, false
+	}
+	return rate.resolve(groupDefaultMultiplier)
+}
 
+// ResolveStrict allows the group default only after a successful rate lookup.
+func (r *userGroupRateResolver) ResolveStrict(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool, error) {
+	if userID <= 0 || groupID <= 0 {
+		return 0, false, ErrUserGroupRateIdentityMissing
+	}
+	if r == nil {
+		return 0, false, errUserGroupRateReaderUnavailable
+	}
+	rate, err := r.loadRate(ctx, userID, groupID)
+	if err != nil {
+		return 0, false, err
+	}
+	if !rate.hasOverride && !rate.identityConfirmed {
+		return 0, false, errUserGroupRateReaderUnavailable
+	}
+	multiplier, explicitZero := rate.resolve(groupDefaultMultiplier)
+	return multiplier, explicitZero, nil
+}
+
+func (r *userGroupRateResolver) loadRate(ctx context.Context, userID, groupID int64) (cachedUserGroupRate, error) {
+	key := fmt.Sprintf("%d:%d", userID, groupID)
 	for {
-		key := fmt.Sprintf("%d:%d", userID, groupID)
+		if err := ctx.Err(); err != nil {
+			return cachedUserGroupRate{}, err
+		}
 		// A generation separates post-invalidation lookups from an older in-flight
 		// singleflight, and the same lock makes cache fill atomic with invalidation.
 		r.mu.RLock()
 		epoch := r.epoch
-		if r.cache != nil {
-			if cached, ok := r.cache.Get(key); ok {
-				if entry, castOK := cached.(cachedUserGroupRate); castOK {
-					userGroupRateCacheHitTotal.Add(1)
-					r.mu.RUnlock()
-					return entry.resolve(groupDefaultMultiplier)
-				}
-				// Compatibility with entries written by older in-process code before
-				// the cache started preserving override presence.
-				if multiplier, castOK := cached.(float64); castOK {
-					userGroupRateCacheHitTotal.Add(1)
-					r.mu.RUnlock()
-					return multiplier, multiplier == 0
-				}
-			}
-		}
+		rate, cached := r.getCachedRate(key)
 		r.mu.RUnlock()
+		if cached {
+			return rate, nil
+		}
 		if r.repo == nil {
-			return groupDefaultMultiplier, false
+			return cachedUserGroupRate{}, errUserGroupRateReaderUnavailable
 		}
 		userGroupRateCacheMissTotal.Add(1)
 
 		flightKey := fmt.Sprintf("%s@%d", key, epoch)
-		value, err, shared := r.sf.Do(flightKey, func() (any, error) {
+		result := r.sf.DoChan(flightKey, func() (any, error) {
 			r.mu.RLock()
 			if r.epoch != epoch {
 				r.mu.RUnlock()
 				return nil, errUserGroupRateLoadInvalidated
 			}
-			if r.cache != nil {
-				if cached, ok := r.cache.Get(key); ok {
-					if entry, castOK := cached.(cachedUserGroupRate); castOK {
-						userGroupRateCacheHitTotal.Add(1)
-						r.mu.RUnlock()
-						return entry, nil
-					}
-					if multiplier, castOK := cached.(float64); castOK {
-						userGroupRateCacheHitTotal.Add(1)
-						r.mu.RUnlock()
-						return cachedUserGroupRate{
-							legacyMultiplier:     multiplier,
-							hasOverride:          true,
-							usesLegacyMultiplier: true,
-						}, nil
-					}
-				}
-			}
+			rate, cached := r.getCachedRate(key)
 			r.mu.RUnlock()
-
-			userGroupRateCacheLoadTotal.Add(1)
-			entry := cachedUserGroupRate{}
-			if percentReader, ok := r.repo.(UserGroupRatePercentReader); ok {
-				percent, repoErr := percentReader.GetPercentByUserAndGroup(ctx, userID, groupID)
-				if repoErr != nil {
-					return nil, repoErr
-				}
-				if percent != nil {
-					entry.percent = *percent
-					entry.hasOverride = true
-				}
-			} else {
-				userRate, repoErr := r.repo.GetByUserAndGroup(ctx, userID, groupID)
-				if repoErr != nil {
-					return nil, repoErr
-				}
-				if userRate != nil {
-					entry.legacyMultiplier = *userRate
-					entry.hasOverride = true
-					entry.usesLegacyMultiplier = true
-				}
+			if cached {
+				return rate, nil
+			}
+			// The first waiter can leave without canceling this shared database lookup.
+			loadCtx, cancel := context.WithTimeout(context.Background(), userGroupRateLoadTimeout)
+			defer cancel()
+			rate, err := r.readRate(loadCtx, userID, groupID)
+			if err != nil {
+				return nil, err
+			}
+			if err := loadCtx.Err(); err != nil {
+				return nil, err
 			}
 			r.mu.RLock()
 			defer r.mu.RUnlock()
@@ -179,29 +177,81 @@ func (r *userGroupRateResolver) resolveWithExplicitZero(ctx context.Context, use
 				return nil, errUserGroupRateLoadInvalidated
 			}
 			if r.cache != nil {
-				r.cache.Set(key, entry, r.cacheTTL)
+				r.cache.Set(key, rate, r.cacheTTL)
 			}
-			return entry, nil
+			return rate, nil
 		})
-		if shared {
-			userGroupRateCacheSFSharedTotal.Add(1)
+		select {
+		case <-ctx.Done():
+			return cachedUserGroupRate{}, ctx.Err()
+		case loaded := <-result:
+			if loaded.Shared {
+				userGroupRateCacheSFSharedTotal.Add(1)
+			}
+			if errors.Is(loaded.Err, errUserGroupRateLoadInvalidated) {
+				continue
+			}
+			if loaded.Err != nil {
+				return cachedUserGroupRate{}, loaded.Err
+			}
+			if err := ctx.Err(); err != nil {
+				return cachedUserGroupRate{}, err
+			}
+			r.mu.RLock()
+			current := r.epoch == epoch
+			r.mu.RUnlock()
+			if current {
+				return loaded.Val.(cachedUserGroupRate), nil
+			}
 		}
-		if errors.Is(err, errUserGroupRateLoadInvalidated) && ctx.Err() == nil {
-			continue
-		}
-		if err != nil {
-			userGroupRateCacheFallbackTotal.Add(1)
-			logger.LegacyPrintf(r.logComponent, "get user group rate failed, fallback to group default: user=%d group=%d err=%v", userID, groupID, err)
-			return groupDefaultMultiplier, false
-		}
-
-		entry, ok := value.(cachedUserGroupRate)
-		if !ok {
-			userGroupRateCacheFallbackTotal.Add(1)
-			return groupDefaultMultiplier, false
-		}
-		return entry.resolve(groupDefaultMultiplier)
 	}
+}
+
+func (r *userGroupRateResolver) getCachedRate(key string) (cachedUserGroupRate, bool) {
+	if r.cache == nil {
+		return cachedUserGroupRate{}, false
+	}
+	value, found := r.cache.Get(key)
+	if !found {
+		return cachedUserGroupRate{}, false
+	}
+	switch rate := value.(type) {
+	case cachedUserGroupRate:
+		userGroupRateCacheHitTotal.Add(1)
+		return rate, true
+	case float64:
+		// Compatibility with legacy in-process entries holding an effective rate.
+		userGroupRateCacheHitTotal.Add(1)
+		return cachedUserGroupRate{legacyMultiplier: rate, hasOverride: true, usesLegacyMultiplier: true}, true
+	default:
+		return cachedUserGroupRate{}, false
+	}
+}
+
+func (r *userGroupRateResolver) readRate(ctx context.Context, userID, groupID int64) (cachedUserGroupRate, error) {
+	userGroupRateCacheLoadTotal.Add(1)
+	if reader, ok := r.repo.(UserGroupRateStrictPercentReader); ok {
+		percent, err := reader.GetPercentByUserAndGroupStrict(ctx, userID, groupID)
+		rate := cachedUserGroupRate{identityConfirmed: err == nil}
+		if percent != nil {
+			rate.percent, rate.hasOverride = *percent, true
+		}
+		return rate, err
+	}
+	if reader, ok := r.repo.(UserGroupRatePercentReader); ok {
+		percent, err := reader.GetPercentByUserAndGroup(ctx, userID, groupID)
+		rate := cachedUserGroupRate{}
+		if percent != nil {
+			rate.percent, rate.hasOverride = *percent, true
+		}
+		return rate, err
+	}
+	multiplier, err := r.repo.GetByUserAndGroup(ctx, userID, groupID)
+	rate := cachedUserGroupRate{}
+	if multiplier != nil {
+		rate.legacyMultiplier, rate.hasOverride, rate.usesLegacyMultiplier = *multiplier, true, true
+	}
+	return rate, err
 }
 
 // IsExplicitZero reports whether a user has explicitly configured a zero rate

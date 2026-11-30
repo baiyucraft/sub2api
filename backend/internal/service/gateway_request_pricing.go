@@ -43,6 +43,11 @@ func GatewayTokenRequestPricingAtFromContext(ctx context.Context) time.Time {
 	return pricingAt
 }
 
+// WithGatewayTokenRequestBillingGroup updates the billing identity after an actual group change.
+func WithGatewayTokenRequestBillingGroup(ctx context.Context, group *Group) context.Context {
+	return context.WithValue(ctx, gatewayTokenRequestBillingGroupCtxKey{}, group)
+}
+
 func gatewayTokenRequestBillingGroupFromContext(ctx context.Context) *Group {
 	if ctx == nil {
 		return nil

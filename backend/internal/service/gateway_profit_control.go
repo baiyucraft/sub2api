@@ -37,16 +37,7 @@ func (s *GatewayService) withGatewayProfitControlGate(ctx context.Context, group
 		}
 	}
 
-	downstream := billingGroup.RateMultiplier
-	zeroRateExempt := false
-	if userID, _ := ctx.Value(ctxkey.UserID).(int64); userID > 0 {
-		if s.userGroupRateResolver != nil {
-			downstream, zeroRateExempt = s.userGroupRateResolver.ResolveWithExplicitZero(ctx, userID, billingGroup.ID, billingGroup.RateMultiplier)
-		} else {
-			downstream = s.ResolveUserGroupRateMultiplier(ctx, userID, billingGroup.ID, billingGroup.RateMultiplier)
-		}
-	}
-	downstream *= billingGroup.PeakMultiplierAt(pricingAt)
+	downstream, zeroRateExempt := profitControlBillingRate(ctx, billingGroup, pricingAt, s.resolveUserGroupRateMultiplierWithExplicitZero)
 	threshold := clampProfitControlThreshold(downstream * (1 - group.ProfitMinMargin - group.ProfitSafetyBuffer))
 
 	gate := &openAIProfitControlGate{

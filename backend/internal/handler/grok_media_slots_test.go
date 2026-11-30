@@ -409,10 +409,72 @@ func TestGrokMediaVideoCompletionUsesStableDurableBillingID(t *testing.T) {
 	subject := middleware2.AuthSubject{UserID: 10, Concurrency: 5}
 	result := &service.OpenAIForwardResult{ResponseID: "task", Model: "grok-imagine-video",
 		VideoCount: 1, VideoDurationSeconds: 6}
+	savedRate := service.BillingRateSnapshot{UserID: subject.UserID, GroupID: *key.GroupID, ExplicitZero: true}
+	require.NoError(t, h.gatewayService.StoreGrokVideoPendingBilling(context.Background(), "task", subject.UserID, key.ID, service.GrokVideoPendingBilling{
+		Rate: &savedRate,
+	}))
 	for i := range 20 {
-		bill := prepareGrokVideoCompletionBilling(c.Request.Context(), h, zap.NewNop(), key, subject, "task", result)
+		pollCtx := service.WithBillingRateSnapshot(c.Request.Context(), service.BillingRateSnapshot{
+			UserID: subject.UserID, GroupID: *key.GroupID, Multiplier: 2,
+		})
+		bill, rate := prepareGrokVideoCompletionBilling(pollCtx, h, zap.NewNop(), key, subject, "task", result)
 		require.NotNil(t, bill, "observation %d", i)
 		require.Equal(t, service.StableGrokVideoBillingRequestID("task"), bill.RequestID)
+		require.Equal(t, savedRate, rate)
 	}
 	require.Empty(t, bindings.billed, "ephemeral Redis claims must not precede durable database billing")
+}
+
+func TestGrokMediaVideoCompletionSkipsMissingBillingSnapshot(t *testing.T) {
+	h, _, bindings, _ := newGrokMediaSlotHandler(t, false, false)
+	c, _ := grokMediaSlotContext(context.Background(), false)
+	key, ok := middleware2.GetAPIKeyFromContext(c)
+	require.True(t, ok)
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	require.True(t, ok)
+	result := &service.OpenAIForwardResult{ResponseID: "task", VideoCount: 1, VideoDurationSeconds: 8}
+	bill, _ := prepareGrokVideoCompletionBilling(c.Request.Context(), h, zap.NewNop(), key, subject, "task", result)
+	require.Nil(t, bill)
+	require.Empty(t, bindings.billed)
+}
+
+type grokVideoRateRepo struct {
+	service.UserGroupRateRepository
+	err error
+}
+
+func (r *grokVideoRateRepo) GetPercentByUserAndGroupStrict(context.Context, int64, int64) (*float64, error) {
+	zero := float64(0)
+	return &zero, r.err
+}
+
+func TestGrokMediaLegacyVideoRateFailureCanRetry(t *testing.T) {
+	h, _, bindings, upstream := newGrokMediaSlotHandler(t, false, false)
+	repo := &grokVideoRateRepo{err: context.DeadlineExceeded}
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, repo, &config.Config{}, nil)
+	t.Cleanup(billing.Stop)
+	h.billingCacheService = billing
+	c, w := grokMediaSlotContext(context.Background(), false)
+	key, ok := middleware2.GetAPIKeyFromContext(c)
+	require.True(t, ok)
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	require.True(t, ok)
+	require.NoError(t, h.gatewayService.StoreGrokVideoPendingBilling(context.Background(), "task", subject.UserID, key.ID, service.GrokVideoPendingBilling{
+		VideoDurationSeconds: 6,
+	}))
+	upstream.call = func(*http.Request, int64) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"request_id":"task","status":"done","video":{"url":"https://example.com/video.mp4","duration":6}}`))}, nil
+	}
+	h.GrokVideoStatus(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "/v1/videos/task/content")
+	require.Empty(t, bindings.billed)
+
+	repo.err = nil
+	result := &service.OpenAIForwardResult{ResponseID: "task", VideoCount: 1}
+	bill, rate := prepareGrokVideoCompletionBilling(c.Request.Context(), h, zap.NewNop(), key, subject, "task", result)
+	require.NotNil(t, bill)
+	require.True(t, rate.ExplicitZero)
+	require.Empty(t, bindings.billed)
 }

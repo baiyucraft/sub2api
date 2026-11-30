@@ -185,12 +185,19 @@ func TestWrapUsageRecordTaskContext_HandsReservationToBillingTask(t *testing.T) 
 	apiKey := &service.APIKey{User: &service.User{ID: 5}}
 
 	c := newInflightTestGinContext()
+	rate := service.BillingRateSnapshot{UserID: 5, GroupID: 9, ExplicitZero: true}
+	c.Request = c.Request.WithContext(service.WithBillingRateSnapshot(c.Request.Context(), rate))
 	done, err := reserveInflightBalance(c, billing, &countingEstimator{cost: 0.9, priced: true}, apiKey, nil, tokenInflightEstimate("m", nil))
 	require.NoError(t, err)
 	require.Equal(t, 1, cache.count())
 
 	ran := false
-	task, abandon := wrapUsageRecordTaskContext(c.Request.Context(), func(context.Context) { ran = true })
+	task, abandon := wrapUsageRecordTaskContext(c.Request.Context(), func(ctx context.Context) {
+		ran = true
+		got, ok := service.BillingRateSnapshotFromContext(ctx)
+		require.True(t, ok)
+		require.Equal(t, rate, got)
+	})
 	done() // handler returns; billing still pending
 	require.Equal(t, 1, cache.count(), "reservation held until the billing task finishes")
 	task(context.Background())

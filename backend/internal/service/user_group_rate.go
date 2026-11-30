@@ -32,6 +32,12 @@ type UserGroupRatePercentReader interface {
 	GetPercentByUserAndGroup(ctx context.Context, userID, groupID int64) (*float64, error)
 }
 
+// UserGroupRateStrictPercentReader distinguishes an existing user and group with
+// no configured rate (nil, nil) from a missing billing identity (an error).
+type UserGroupRateStrictPercentReader interface {
+	GetPercentByUserAndGroupStrict(ctx context.Context, userID, groupID int64) (*float64, error)
+}
+
 // UserGroupEffectiveRatesReader exposes runtime/display rates without turning
 // inherited defaults into explicit administrative group overrides.
 type UserGroupEffectiveRatesReader interface {

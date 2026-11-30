@@ -385,17 +385,26 @@ func (s *OpenAIGatewayService) SelectMediaVideoRequestAccount(
 // first observes a completed video URL. Status may omit model/duration; we fall
 // back to this snapshot, then defaults.
 type GrokVideoPendingBilling struct {
-	Model                string `json:"model"`
-	BillingModel         string `json:"billing_model,omitempty"`
-	UpstreamModel        string `json:"upstream_model,omitempty"`
-	VideoResolution      string `json:"video_resolution,omitempty"`
-	VideoDurationSeconds int    `json:"video_duration_seconds,omitempty"`
-	OriginalModel        string `json:"original_model,omitempty"`
+	Model                string               `json:"model"`
+	BillingModel         string               `json:"billing_model,omitempty"`
+	UpstreamModel        string               `json:"upstream_model,omitempty"`
+	VideoResolution      string               `json:"video_resolution,omitempty"`
+	VideoDurationSeconds int                  `json:"video_duration_seconds,omitempty"`
+	OriginalModel        string               `json:"original_model,omitempty"`
+	Rate                 *BillingRateSnapshot `json:"rate,omitempty"`
 	// CreatedAt is when the gateway accepted the async create (RFC3339Nano UTC).
 	// duration_ms for deferred billing is measured from this instant until the
 	// first official done+video.url observation (status poll or content download),
 	// not the latency of that single discovery request alone.
 	CreatedAt string `json:"created_at,omitempty"`
+}
+
+// CheckMediaLookupEligibility applies the request limits for accessing an
+// existing task. Its charge is determined from the task's billing snapshot.
+func (s *BillingCacheService) CheckMediaLookupEligibility(ctx context.Context, apiKey *APIKey, subscription *UserSubscription, platform string) error {
+	apiKey = ChannelCustomizationBillingAPIKey(ctx, apiKey)
+	subscription = ChannelCustomizationBillingSubscription(ctx, subscription)
+	return s.checkBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, platform, true)
 }
 
 // GrokVideoPendingCreatedAtNow formats a create-accept timestamp for pending billing.

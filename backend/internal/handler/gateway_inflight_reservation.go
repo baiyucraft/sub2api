@@ -35,6 +35,16 @@ func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRe
 
 func inflightNoop() {}
 
+func checkBillingEligibilityForRequest(c *gin.Context, billing *service.BillingCacheService, apiKey *service.APIKey, subscription *service.UserSubscription, platform string) error {
+	ctx := c.Request.Context()
+	rate, err := billing.CheckBillingEligibilityWithRate(ctx, apiKey.User, apiKey, apiKey.Group, subscription, platform)
+	if err != nil {
+		return err
+	}
+	c.Request = c.Request.WithContext(service.WithBillingRateSnapshot(ctx, rate))
+	return nil
+}
+
 // reserveInflightBalance 在 CheckBillingEligibility 之后为余额模式请求登记在途预留。
 //
 // 成功时把预留句柄挂到 c.Request 的 context 上：之后通过 submit*UsageRecordTask 提交的

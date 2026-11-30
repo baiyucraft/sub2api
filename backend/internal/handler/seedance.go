@@ -9,6 +9,7 @@ import (
 	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // SeedanceTasks exposes Ark's native asynchronous video task protocol.
@@ -40,17 +41,21 @@ func (h *OpenAIGatewayHandler) SeedanceTasks(c *gin.Context) {
 
 // Ark reports actual completion tokens. Never infer tokens from duration or use
 // Grok's per-second video tariff. Repeated polls share the durable task dedup key.
-func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandler, key *service.APIKey, subject middleware.AuthSubject, taskID string, result *service.OpenAIForwardResult) *service.OpenAIForwardResult {
+func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandler, reqLog *zap.Logger, key *service.APIKey, subject middleware.AuthSubject, taskID string, result *service.OpenAIForwardResult) (*service.OpenAIForwardResult, service.BillingRateSnapshot) {
 	if result == nil || result.Usage.OutputTokens <= 0 {
-		return nil
+		return nil, service.BillingRateSnapshot{}
 	}
 	pending, err := h.gatewayService.LoadGrokVideoPendingBilling(ctx, taskID, subject.UserID, key.ID)
 	if err != nil || pending == nil {
-		return nil
+		return nil, service.BillingRateSnapshot{}
+	}
+	rate, ok := resolvePendingMediaRate(ctx, h, reqLog, key, subject.UserID, taskID, pending)
+	if !ok {
+		return nil, service.BillingRateSnapshot{}
 	}
 	claimed, err := h.gatewayService.ClaimGrokVideoBilling(ctx, taskID, subject.UserID, key.ID)
 	if err != nil || !claimed {
-		return nil
+		return nil, service.BillingRateSnapshot{}
 	}
 	merged := *result
 	merged.Model = pending.Model
@@ -59,5 +64,5 @@ func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandl
 	merged.RequestID = service.StableGrokVideoBillingRequestID(taskID)
 	merged.ResponseID = taskID
 	merged.Duration = service.GrokVideoE2EDuration(pending.CreatedAt, time.Now())
-	return &merged
+	return &merged, rate
 }

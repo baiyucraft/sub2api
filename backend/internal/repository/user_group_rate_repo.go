@@ -387,6 +387,14 @@ func (r *userGroupRateRepository) GetByUserAndGroup(ctx context.Context, userID,
 // GetPercentByUserAndGroup returns the explicit group percentage or inherited
 // user default. Administrative map readers intentionally remain explicit-only.
 func (r *userGroupRateRepository) GetPercentByUserAndGroup(ctx context.Context, userID, groupID int64) (*float64, error) {
+	percent, err := r.GetPercentByUserAndGroupStrict(ctx, userID, groupID)
+	if err == service.ErrUserGroupRateIdentityMissing {
+		return nil, nil
+	}
+	return percent, err
+}
+
+func (r *userGroupRateRepository) GetPercentByUserAndGroupStrict(ctx context.Context, userID, groupID int64) (*float64, error) {
 	query := `
 		SELECT COALESCE(ugr.rate_percent,
 		                CASE WHEN ugr.rate_multiplier = 0 THEN 0
@@ -400,7 +408,7 @@ func (r *userGroupRateRepository) GetPercentByUserAndGroup(ctx context.Context, 
 	var percent sql.NullFloat64
 	err := scanSingleRow(ctx, r.sql, query, []any{userID, groupID}, &percent)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return nil, service.ErrUserGroupRateIdentityMissing
 	}
 	if err != nil {
 		return nil, err

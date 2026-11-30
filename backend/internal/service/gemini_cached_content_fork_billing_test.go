@@ -15,24 +15,31 @@ import (
 func TestGeminiCachedContentQuoteExplicitZeroKeepsQuotaMeter(t *testing.T) {
 	svc, usageRepo := newGeminiCacheBillingGatewayForTest(t)
 	zero := 0.0
-	svc.userGroupRateResolver = newUserGroupRateResolver(&userGroupRateResolverRepoStub{percent: &zero}, nil, 0, nil, "test")
+	rateRepo := &userGroupRateResolverRepoStub{percent: &zero}
+	admission := NewBillingCacheService(nil, nil, nil, nil, nil, rateRepo, &config.Config{}, nil)
+	t.Cleanup(admission.Stop)
+	svc.billingCacheService = admission
 	groupID := int64(33)
 	apiKey := &APIKey{ID: 821, GroupID: &groupID, User: &User{ID: 621},
 		Group: &Group{ID: groupID, Platform: PlatformGemini, RateMultiplier: 2, Hydrated: true}}
+	rate, err := admission.CheckBillingEligibilityWithRate(context.Background(), apiKey.User, apiKey, apiKey.Group, nil, "")
+	require.NoError(t, err)
+	ctx := WithBillingRateSnapshot(context.Background(), rate)
 	for _, tokens := range []int{0, 1000} {
 		input := &RecordUsageInput{
 			Result: &ForwardResult{RequestID: GeminiCachedContentCreateUsageRequestID("zero"), Model: "gemini-2.5-pro",
 				Usage: ClaudeUsage{InputTokens: tokens}, CacheStorageTokenHours: 1000},
 			APIKey: apiKey, User: apiKey.User, Account: &Account{ID: 713, Platform: PlatformGemini},
 		}
-		quote := svc.QuoteUsageCosts(context.Background(), input)
+		quote := svc.QuoteUsageCosts(ctx, input)
 		require.NotNil(t, quote)
 		require.Zero(t, quote.ActualCost)
 		require.True(t, quote.QuotaMeterCostSet)
 		require.InDelta(t, (float64(tokens)*0.00000125+1000*0.0000045)*2, quote.QuotaMeterCost, 1e-12)
-		require.NoError(t, svc.RecordUsage(context.Background(), input))
+		require.NoError(t, svc.RecordUsage(ctx, input))
 		require.Zero(t, usageRepo.lastLog.ActualCost, "缓存创建和仅存储延期都不能向零倍率用户收费")
 	}
+	require.Equal(t, 1, rateRepo.calls)
 }
 
 func TestGeminiCachedContentQuoteUsesOriginalBillingIdentity(t *testing.T) {

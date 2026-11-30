@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestSeedanceHandlerLifecycleAndOwnership(t *testing.T) {
@@ -83,12 +84,13 @@ func TestSeedanceHandlerLifecycleAndOwnership(t *testing.T) {
 	subject, _ := middleware.GetAuthSubjectFromContext(c)
 	result := &service.OpenAIForwardResult{Usage: service.OpenAIUsage{OutputTokens: 12345}, ResponseID: "seedance:task-ark"}
 	for i := range 20 {
-		billed := prepareSeedanceCompletionBilling(context.Background(), h, key, subject, result.ResponseID, result)
+		billed, rate := prepareSeedanceCompletionBilling(context.Background(), h, zap.NewNop(), key, subject, result.ResponseID, result)
 		if i == 0 {
 			require.NotNil(t, billed)
 			require.Equal(t, "doubao-seedance", billed.BillingModel)
 			require.Equal(t, 12345, billed.Usage.OutputTokens)
 			require.Zero(t, billed.VideoCount)
+			require.True(t, rate.Matches(subject.UserID, *key.GroupID))
 		} else {
 			require.Nil(t, billed)
 		}

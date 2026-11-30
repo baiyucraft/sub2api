@@ -31,12 +31,14 @@ func TestGrokVoiceRequestBodyMemoryOverload(t *testing.T) {
 	}
 	for _, endpoint := range []string{"tts", "stt", "custom-voices"} {
 		t.Run(endpoint, func(t *testing.T) {
+			groupID := int64(9)
 			router := gin.New()
 			router.Use(middleware.RequestBodyLimit(1024, pkghttputil.NewBodyMemoryBudget(1)))
 			router.Use(func(c *gin.Context) {
 				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
-					Group: &service.Group{Platform: service.PlatformGrok},
-					User:  &service.User{ID: 1},
+					GroupID: &groupID,
+					Group:   &service.Group{ID: groupID, Platform: service.PlatformGrok},
+					User:    &service.User{ID: 1},
 				})
 				c.Next()
 			})
@@ -82,11 +84,13 @@ func TestGrokVoiceRequestBodyReadFailures(t *testing.T) {
 		{"missing", nil, http.StatusBadRequest, "request body is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			groupID := int64(9)
 			router := gin.New()
 			router.Use(func(c *gin.Context) {
 				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
-					Group: &service.Group{Platform: service.PlatformGrok},
-					User:  &service.User{ID: 1},
+					GroupID: &groupID,
+					Group:   &service.Group{ID: groupID, Platform: service.PlatformGrok},
+					User:    &service.User{ID: 1},
 				})
 				c.Next()
 			})

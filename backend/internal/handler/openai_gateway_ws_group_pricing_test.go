@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -94,6 +95,51 @@ func (s *wsGroupPricingAPIKeyRepoStub) lookupCount() int {
 
 func newWSGroupPricingAPIKeyService(repo *wsGroupPricingAPIKeyRepoStub) *service.APIKeyService {
 	return service.NewAPIKeyService(repo, nil, nil, nil, nil, nil, &config.Config{})
+}
+
+type wsUserRateRepo struct {
+	service.UserGroupRateRepository
+	mu   sync.Mutex
+	rate float64
+	err  error
+}
+
+func (r *wsUserRateRepo) GetPercentByUserAndGroupStrict(context.Context, int64, int64) (*float64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rate := r.rate
+	return &rate, r.err
+}
+
+func (*wsUserRateRepo) GetRPMOverrideByUserAndGroup(context.Context, int64, int64) (*int, error) {
+	return nil, nil
+}
+
+func TestOpenAIResponsesWebSocket_UnconfirmedRateClosesBeforeNextTurn(t *testing.T) {
+	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeCtxPool} {
+		t.Run(mode, func(t *testing.T) {
+			repo := newWSGroupPricingAPIKeyRepoStub(1)
+			rateRepo := &wsUserRateRepo{rate: 0}
+			runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				firstPayload:            wsGroupPricingFirst,
+				secondPayload:           wsGroupPricingSecond,
+				ingressMode:             mode,
+				apiKeyService:           newWSGroupPricingAPIKeyService(repo),
+				apiKeyCredential:        wsGroupPricingKey,
+				rateRepo:                rateRepo,
+				secondTurnCloseExpected: true,
+				closeStatus:             coderws.StatusTryAgainLater,
+				closeReason:             "billing check failed",
+				afterFirstUpstreamRequest: func(*service.ChannelService) error {
+					rateRepo.mu.Lock()
+					rateRepo.err = context.DeadlineExceeded
+					rateRepo.mu.Unlock()
+					service.InvalidateUserGroupRateCachesByUser(repo.apiKey.UserID)
+					return nil
+				},
+			})
+		})
+	}
 }
 
 func TestOpenAIResponsesWebSocket_GroupRateChangeAppliesToNextTurn(t *testing.T) {
@@ -278,16 +324,24 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 }
 
 func TestOpenAIWSTurnBillingAPIKeysKeepPreviousTurnUntilItIsRecorded(t *testing.T) {
-	conn := &service.APIKey{ID: 1}
-	turn2 := &service.APIKey{ID: 2}
-	turn3 := &service.APIKey{ID: 3}
+	conn := openAIWSTurnBilling{key: &service.APIKey{ID: 1}}
+	turn2 := openAIWSTurnBilling{key: &service.APIKey{ID: 2}, rate: service.BillingRateSnapshot{ExplicitZero: true}, at: time.Now()}
+	turn3 := openAIWSTurnBilling{key: &service.APIKey{ID: 3}, rate: service.BillingRateSnapshot{Multiplier: 2}, at: turn2.at.Add(time.Hour)}
 	var keys openAIWSTurnBillingAPIKeys
-	require.Same(t, conn, keys.forTurn(1, conn), "a turn without BeforeTurn bills with the connection snapshot")
+	keys.set(1, conn)
+	first, ok := keys.forTurn(1)
+	require.True(t, ok)
+	require.Equal(t, conn, first)
 	keys.set(2, turn2)
 	keys.set(3, turn3) // turn 3 starts before turn 2's usage is submitted
-	require.Same(t, turn2, keys.forTurn(2, conn))
-	require.Same(t, turn3, keys.forTurn(3, conn))
+	second, ok := keys.forTurn(2)
+	require.True(t, ok)
+	require.Equal(t, turn2, second)
+	third, ok := keys.forTurn(3)
+	require.True(t, ok)
+	require.Equal(t, turn3, third)
 	keys.set(4, conn)
-	require.Same(t, conn, keys.forTurn(2, conn), "only the current and previous turn are kept")
-	require.Len(t, keys.keys, 2)
+	_, ok = keys.forTurn(2)
+	require.False(t, ok, "only the current and previous turn are kept")
+	require.Len(t, keys.turns, 2)
 }
