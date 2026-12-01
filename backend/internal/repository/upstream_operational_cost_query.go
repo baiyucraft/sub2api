@@ -42,7 +42,7 @@ func (r *upstreamConfigRepository) listUpstreamOperationalCosts(ctx context.Cont
 		addFilter("source", filter.Source)
 	}
 	if filter.Status != "" {
-		addFilter("status", filter.Status)
+		addFilter("report_status", filter.Status)
 	}
 	if filter.Before != nil {
 		args = append(args, filter.Before.OccurredAt, filter.Before.AttemptID)
@@ -50,9 +50,22 @@ func (r *upstreamConfigRepository) listUpstreamOperationalCosts(ctx context.Cont
 	}
 	args = append(args, limit+1)
 	query := fmt.Sprintf(`SELECT attempt_id, round_id, occurred_at, source, account_id, upstream_config_id,
-		upstream_key_id, monitor_id, group_id, provider, model, protocol, usage, status, reason,
-		cost_cny, base_cost, account_rate_multiplier, currency, to_cny_rate, http_status, request_id
-		FROM upstream_operational_cost_entries WHERE %s
+		upstream_key_id, monitor_id, group_id, provider, model, protocol, usage, report_status, reason,
+		CASE WHEN report_status = 'quota_only' THEN NULL ELSE COALESCE(usd_cost, 0) END,
+		base_cost, account_rate_multiplier, currency, to_cny_rate, http_status, request_id
+		FROM (
+			SELECT projected.*, CASE
+				WHEN status = 'quota_only' THEN status
+				WHEN usd_cost IS NULL THEN 'no_charge'
+				WHEN status <> 'unknown' THEN status
+				WHEN reason = 'missing_conversion' AND usage->'pricing' IS NULL THEN 'billed'
+				ELSE 'estimated' END AS report_status
+			FROM (SELECT oc.*, `+operationalLedgerCostSQL+` AS usd_cost
+				FROM upstream_operational_cost_entries oc
+				WHERE occurred_at >= $1 AND occurred_at < $2
+				  AND NOT (`+localMonitorLedger+` AND EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id))
+			) projected
+		) costs WHERE %s
 		ORDER BY occurred_at DESC, attempt_id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args))
 	rows, err := r.client.QueryContext(ctx, query, args...)
 	if err != nil {

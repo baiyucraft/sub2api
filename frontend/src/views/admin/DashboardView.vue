@@ -337,7 +337,6 @@
           </div>
           <div v-if="upstreamCosts" class="card p-4">
             <UpstreamCostBreakdown :costs="upstreamCosts" />
-            <p class="mt-2 text-xs text-gray-500 dark:text-dark-300">{{ t('admin.upstreamCostAccounting.extraCostCurrency') }}</p>
           </div>
 
           <!-- User Usage Trend (Full Width) -->

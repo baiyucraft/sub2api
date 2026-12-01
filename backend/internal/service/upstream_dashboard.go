@@ -120,7 +120,7 @@ type UpstreamOperationalCostDetail struct {
 	Usage                 OperationalCostUsage `json:"usage"`
 	Status                string               `json:"status"`
 	Reason                string               `json:"reason,omitempty"`
-	CostCNY               *float64             `json:"cost_cny"`
+	CostCNY               *float64             `json:"cost_cny"` // Site USD amount. The JSON field name is kept for existing clients.
 	BaseCost              *float64             `json:"base_cost,omitempty"`
 	AccountRateMultiplier *float64             `json:"account_rate_multiplier,omitempty"`
 	Currency              string               `json:"currency,omitempty"`

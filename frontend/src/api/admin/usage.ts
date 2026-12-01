@@ -17,7 +17,6 @@ export interface UsageAccountCostUSD {
 
 export interface UsageAccountCostBreakdown {
   usd: UsageAccountCostUSD
-  unpriced_count: number
 }
 
 export interface AdminUsageStatsResponse {

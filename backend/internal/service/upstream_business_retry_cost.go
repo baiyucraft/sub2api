@@ -92,13 +92,7 @@ func recordDiscardedBusinessUsage(ctx context.Context, account *Account, key *AP
 	}
 	capture := operationalUsageReader{entry: OperationalCostEntry{Protocol: protocol}}
 	capture.captureJSON(body)
-	usage := capture.entry.Usage
-	if protocol == "responses" || protocol == "chat_completions" || protocol == "gemini" {
-		usage.Tokens.InputTokens = max(0, usage.Tokens.InputTokens-usage.Tokens.CacheReadTokens)
-	}
-	if protocol == "gemini" {
-		usage.Tokens.OutputTokens += usage.ReasoningTokens
-	}
+	usage := capture.billingUsage()
 	if !usage.Complete {
 		usage.Tokens = mergePartialRetryTokens(usage.Tokens, partial.Tokens)
 		usage.Complete = partial.Complete

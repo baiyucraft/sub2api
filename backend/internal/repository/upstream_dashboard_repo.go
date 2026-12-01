@@ -153,11 +153,11 @@ WITH %s, financials AS (
 	       COALESCE(inc.open_count,0),rc.occurred_at,rc.old_rate,rc.new_rate,
 	       COALESCE(p.samples,0),COALESCE(p.healthy_samples,0),%s,
 	       COALESCE(f.revenue,0),COALESCE(f.business_cost,0),COALESCE(f.operational_cost,0),
-	       COALESCE(f.operational_attempts,0),COALESCE(f.business_unpriced,0),COALESCE(f.operational_unpriced,0),
+	       COALESCE(f.operational_attempts,0),
 	       COALESCE(f.quota_only_count,0),COALESCE(f.unattributed_count,0),
-	       COALESCE(f.business_retry_cost,0),COALESCE(f.business_retry_unpriced,0),%s,%s
+	       COALESCE(f.business_retry_cost,0),%s,%s
 	  FROM upstream_configs c CROSS JOIN balance_settings bs
-	  LEFT JOIN financials f(config_id,revenue,business_cost,operational_cost,operational_attempts,business_unpriced,operational_unpriced,quota_only_count,unattributed_count,business_retry_cost,business_retry_unpriced) ON f.config_id=c.id
+	  LEFT JOIN financials f(config_id,revenue,business_cost,operational_cost,operational_attempts,quota_only_count,unattributed_count,business_retry_cost) ON f.config_id=c.id
 	  LEFT JOIN usage u ON u.config_id=c.id LEFT JOIN account_errors ae ON ae.config_id=c.id LEFT JOIN account_counts ac ON ac.config_id=c.id LEFT JOIN probes p ON p.config_id=c.id
 	  LEFT JOIN balance_latest bl ON bl.config_id=c.id LEFT JOIN incidents inc ON inc.config_id=c.id LEFT JOIN rate_changes rc ON rc.config_id=c.id
  WHERE %s ORDER BY c.name,c.id`, upstreamCostRows, upstreamCostBreakdownProjection, upstreamCostReportsEnabledSQL, dashboardUpstreamCostExpression,
@@ -202,7 +202,7 @@ WITH %s, financials AS (
 		c.Costs = costs
 		if costs.ReportsEnabled {
 			revenue = sql.NullFloat64{Float64: financeRevenue, Valid: true}
-			cost = sql.NullFloat64{Float64: costs.KnownTotalCost, Valid: true}
+			cost = sql.NullFloat64{Float64: costs.TotalCost, Valid: true}
 		}
 		c.Enabled, c.ConfigStatus = enabled, configStatus
 		c.OpenIncidentCount = openIncidents
@@ -257,7 +257,7 @@ WITH %s, financials AS (
 			v := cost.Float64
 			c.UpstreamCost = &v
 		}
-		if c.Revenue != nil && c.UpstreamCost != nil && (!costs.ReportsEnabled || costs.BusinessUnpricedCount == 0) {
+		if c.Revenue != nil && c.UpstreamCost != nil {
 			businessCost := *c.UpstreamCost
 			if costs.ReportsEnabled {
 				businessCost = costs.BusinessCost
@@ -324,7 +324,7 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 	if !detail.Costs.ReportsEnabled {
 		trendQuery = `SELECT date_trunc('hour', ul.created_at), COUNT(DISTINCT ul.request_id),
           COALESCE(SUM(ul.actual_cost),0), COALESCE(SUM(` + dashboardUpstreamCostExpression + `),0),
-          0, 0, 0, 0, 0, 0, 0, 0
+          0, 0, 0, 0, 0
         FROM usage_logs ul WHERE ul.upstream_config_id = $3 AND ul.created_at >= $1 AND ul.created_at < $2
         GROUP BY 1 ORDER BY 1`
 	}
@@ -344,7 +344,7 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 			return nil, err
 		}
 		costs.Finalize(point.Revenue)
-		point.UpstreamCost = costs.KnownTotalCost
+		point.UpstreamCost = costs.TotalCost
 		if costs.ReportsEnabled {
 			point.Costs = costs
 		}
@@ -476,7 +476,7 @@ func (r *upstreamConfigRepository) GetUpstreamDashboardDetail(ctx context.Contex
 	if err := rateRows.Err(); err != nil {
 		return nil, err
 	}
-	if detail.Revenue == nil || detail.UpstreamCost == nil || (detail.Costs.ReportsEnabled && detail.Costs.BusinessUnpricedCount > 0) {
+	if detail.Revenue == nil || detail.UpstreamCost == nil {
 		detail.ProfitUnavailable = true
 		detail.ProfitReason = "cost_or_currency_data_missing"
 	}

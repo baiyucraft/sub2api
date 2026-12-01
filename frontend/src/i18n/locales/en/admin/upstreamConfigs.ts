@@ -418,7 +418,6 @@ export default {
       upstreamCost: 'Upstream Cost',
       billedCost: 'Billed Cost',
       grossProfit: 'Gross Profit',
-      unconvertedCost: 'Unconverted Cost',
       openIncidents: 'Open Incidents',
       recentEvents: 'Recent Events',
       emptySyncRuns: 'No sync runs',

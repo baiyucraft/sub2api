@@ -120,7 +120,7 @@ func (h *UpstreamConfigHandler) ListOperationalCosts(c *gin.Context) {
 		ConfigID        int64                           `form:"upstream_config_id" binding:"omitempty,gt=0"`
 		AccountID       int64                           `form:"account_id" binding:"omitempty,gt=0"`
 		Source          string                          `form:"source" binding:"max=128"`
-		Status          string                          `form:"status" binding:"omitempty,oneof=estimated billed unknown quota_only"`
+		Status          string                          `form:"status" binding:"omitempty,oneof=estimated billed no_charge quota_only"`
 		Limit           int                             `form:"limit" binding:"omitempty,min=1,max=100"`
 		EndAt           string                          `form:"end_at"`
 		BeforeAt        string                          `form:"before_at" binding:"required_with=BeforeAttemptID"`

@@ -287,17 +287,13 @@ export interface UpstreamCostBreakdown {
   business_revenue: number
   business_cost: number
   business_retry_cost: number
-  business_retry_unpriced_count: number
   operational_cost: number
-  known_total_cost: number
+  total_cost: number
   operational_attempts: number
-  business_unpriced_count: number
-  operational_unpriced_count: number
-  unpriced_count: number
   quota_only_count: number
   unattributed_count: number
   coverage_started_at?: string
-  profit_after_operations: number | null
+  profit_after_operations: number
 }
 
 export interface UpstreamUsageTrendPoint {
@@ -429,7 +425,7 @@ export interface UpstreamOperationalCostDetail {
     complete: boolean
     pricing?: { basis: string; unit_price?: Record<string, number> }
   }
-  status: 'estimated' | 'billed' | 'unknown' | 'quota_only'
+  status: 'estimated' | 'billed' | 'no_charge' | 'quota_only'
   reason?: string
   cost_cny: number | null
   base_cost?: number

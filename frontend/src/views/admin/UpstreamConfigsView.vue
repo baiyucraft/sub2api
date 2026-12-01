@@ -1524,12 +1524,11 @@
 
       <template v-else-if="operationsDrawerMode === 'trend'">
         <div class="space-y-4">
-          <div class="grid grid-cols-2 gap-3 sm:grid-cols-5">
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.requests') }}</span><strong>{{ trendRequests }}</strong></div>
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.upstreamCost') }}</span><strong>{{ formatAccountingUSD(trendTotals.upstreamCost) }}</strong></div>
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.billedCost') }}</span><strong>{{ formatAccountingUSD(trendTotals.billedCost) }}</strong></div>
-            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.grossProfit') }}</span><strong>{{ formatAccountingUSD(trendCosts?.reports_enabled && trendCosts.business_unpriced_count ? null : trendTotals.grossProfit) }}</strong></div>
-            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.unconvertedCost') }}</span><strong>{{ formatBalanceAmount(trendTotals.unconvertedCost) }}</strong></div>
+            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.grossProfit') }}</span><strong>{{ formatAccountingUSD(trendTotals.grossProfit) }}</strong></div>
           </div>
           <UpstreamCostBreakdown v-if="trendCosts" :costs="trendCosts" />
           <UpstreamCostTrendChart :points="usageTrend?.points || []" :loading="operationLoading.trend" />
@@ -2759,9 +2758,8 @@ const trendTotals = computed(() => {
   return points.reduce((total, point) => ({
     upstreamCost: total.upstreamCost + point.upstream_cost,
     billedCost: total.billedCost + point.billed_cost,
-    grossProfit: total.grossProfit + point.gross_profit,
-    unconvertedCost: total.unconvertedCost + point.unconverted_cost
-  }), { upstreamCost: 0, billedCost: 0, grossProfit: 0, unconvertedCost: 0 })
+    grossProfit: total.grossProfit + point.gross_profit
+  }), { upstreamCost: 0, billedCost: 0, grossProfit: 0 })
 })
 
 const trendRequests = computed(() =>
@@ -2778,33 +2776,25 @@ const trendCosts = computed<UpstreamCostTotals | null>(() => {
     business_revenue: 0,
     business_cost: 0,
     business_retry_cost: 0,
-    business_retry_unpriced_count: 0,
     operational_cost: 0,
-    known_total_cost: 0,
+    total_cost: 0,
     operational_attempts: 0,
-    business_unpriced_count: 0,
-    operational_unpriced_count: 0,
-    unpriced_count: 0,
     quota_only_count: 0,
     unattributed_count: 0,
-    profit_after_operations: null
+    profit_after_operations: 0
   }
   for (const { costs } of points) {
     if (!costs) continue
     totals.business_revenue += costs.business_revenue
     totals.business_cost += costs.business_cost
     totals.business_retry_cost += costs.business_retry_cost
-    totals.business_retry_unpriced_count += costs.business_retry_unpriced_count
     totals.operational_cost += costs.operational_cost
-    totals.known_total_cost += costs.known_total_cost
+    totals.total_cost += costs.total_cost
     totals.operational_attempts += costs.operational_attempts
-    totals.business_unpriced_count += costs.business_unpriced_count
-    totals.operational_unpriced_count += costs.operational_unpriced_count
-    totals.unpriced_count += costs.unpriced_count
     totals.quota_only_count += costs.quota_only_count
     totals.unattributed_count += costs.unattributed_count
   }
-  if (totals.unpriced_count === 0) totals.profit_after_operations = totals.business_revenue - totals.known_total_cost
+  totals.profit_after_operations = totals.business_revenue - totals.total_cost
   return totals
 })
 

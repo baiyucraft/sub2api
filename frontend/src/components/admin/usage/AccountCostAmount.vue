@@ -2,7 +2,7 @@
   <span
     class="relative inline-flex max-w-full cursor-help flex-wrap items-baseline gap-x-1 rounded font-medium text-red-600 outline-none focus-visible:ring-2 focus-visible:ring-primary-500 dark:text-red-400"
     tabindex="0"
-    :aria-label="[t('admin.dashboard.totalAccountCost'), displayedTotal, pendingLabel].filter(Boolean).join(' ')"
+    :aria-label="`${t('admin.dashboard.totalAccountCost')} ${displayedTotal}`"
     :aria-describedby="open ? tooltipId : undefined"
     @mouseenter="open = true"
     @mouseleave="open = false"
@@ -11,8 +11,7 @@
     @click="open = true"
     @keydown.esc.stop="open = false"
   >
-    <span v-if="displayedTotal" data-testid="account-cost-total" class="break-words tabular-nums">{{ displayedTotal }}</span>
-    <span v-if="pendingLabel" class="text-amber-700 dark:text-amber-400">{{ pendingLabel }}</span>
+    <span data-testid="account-cost-total" class="break-words tabular-nums">{{ displayedTotal }}</span>
     <span
       v-if="open"
       :id="tooltipId"
@@ -22,9 +21,8 @@
       <span v-if="breakdown" class="grid w-full gap-1.5 text-gray-700 dark:text-gray-200">
         <span v-for="row in costRows" :key="row.label" class="flex flex-wrap justify-between gap-x-4">
           <span>{{ t(row.label) }}</span>
-          <span class="font-medium tabular-nums">{{ row.amount === 0 && pendingLabel ? '–' : formatCost(row.amount) }}</span>
+          <span class="font-medium tabular-nums">{{ formatCost(row.amount) }}</span>
         </span>
-        <span v-if="pendingLabel" class="border-t border-gray-100 pt-1.5 text-amber-700 dark:border-dark-600 dark:text-amber-400">{{ pendingLabel }}</span>
       </span>
       <template v-else>
         <span class="text-orange-500 dark:text-orange-400"><span class="sr-only">{{ t('admin.dashboard.usageAccountCost') }} </span>${{ usageCost }}</span>
@@ -50,11 +48,6 @@ const props = defineProps<{
 const { t } = useI18n()
 const open = ref(false)
 
-const pendingLabel = computed(() => {
-  const count = props.breakdown?.unpriced_count ?? 0
-  return count > 0 ? t('admin.upstreamCostAccounting.unpriced', { count }) : ''
-})
-
 const formatCost = (usd: number) => `$${usd.toFixed(4)}`
 
 const displayedTotal = computed(() => {
@@ -62,7 +55,7 @@ const displayedTotal = computed(() => {
   if (!breakdown) return `$${props.totalCost}`
   const { usd } = breakdown
   const total = usd.business_cost + usd.operational_cost + usd.extra_cost
-  return total === 0 && pendingLabel.value ? '' : formatCost(total)
+  return formatCost(total)
 })
 
 const costRows = computed(() => {

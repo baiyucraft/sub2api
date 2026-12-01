@@ -39,8 +39,12 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 		require.NoError(t, err)
 	}
 	probeCost := 1.25
-	addAttempt("probe-1", "health_probe", "", "estimated", "", nil, &probeCost)
-	_, err = client.ExecContext(ctx, `UPDATE upstream_operational_cost_entries SET currency = 'CNY', to_cny_rate = 1 WHERE attempt_id = 'probe-1'`)
+	oldConvertedProbeCost := 2 * probeCost
+	addAttempt("probe-1", "health_probe", "", "estimated", "", nil, &oldConvertedProbeCost)
+	_, err = client.ExecContext(ctx, `UPDATE upstream_operational_cost_entries
+		SET currency = 'USD', to_cny_rate = 2, base_cost = 5, account_rate_multiplier = 0.25,
+		    usage = '{"pricing":{"basis":"effective_token_price"}}'
+		WHERE attempt_id = 'probe-1'`)
 	require.NoError(t, err)
 	usageFilter := UsageLogFilters{StartTime: &start, EndTime: &now, IncludeAccountCostBreakdown: true}
 	probeStats, err := usage.GetStatsWithFilters(ctx, usageFilter)
@@ -48,14 +52,13 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	require.Zero(t, probeStats.TotalRequests)
 	require.Zero(t, probeStats.TotalActualCost)
 	require.Equal(t, probeCost, probeStats.AccountCostBreakdown.USD.OperationalCost)
-	require.Zero(t, probeStats.AccountCostBreakdown.UnpricedCount)
 
 	costs, err := usage.GetUpstreamCostBreakdown(ctx, start, now)
 	require.NoError(t, err)
 	require.Equal(t, 0.0, costs.BusinessRevenue)
-	require.Equal(t, probeCost, costs.KnownTotalCost)
+	require.Equal(t, probeCost, costs.TotalCost)
 	require.Equal(t, probeCost, costs.OperationalCost)
-	require.Equal(t, -probeCost, *costs.ProfitAfterOperations)
+	require.Equal(t, -probeCost, costs.ProfitAfterOperations)
 
 	filter := service.UpstreamDashboardFilter{Window: service.UpstreamDashboardWindow1h, Now: now}
 	card, err := upstream.GetUpstreamDashboardDetail(ctx, config.ID, filter)
@@ -114,7 +117,6 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	require.Equal(t, 17.0, usageStats.TotalActualCost)
 	require.Equal(t, 5.25, usageStats.AccountCostBreakdown.USD.BusinessCost)
 	require.Equal(t, 2.75, usageStats.AccountCostBreakdown.USD.OperationalCost)
-	require.EqualValues(t, 3, usageStats.AccountCostBreakdown.UnpricedCount)
 
 	filteredUsage := usageFilter
 	filteredUsage.UserID = user.ID
@@ -126,7 +128,6 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	otherUpstream, err := usage.GetStatsWithFilters(ctx, filteredUsage)
 	require.NoError(t, err)
 	require.Zero(t, otherUpstream.TotalRequests)
-	require.Zero(t, otherUpstream.AccountCostBreakdown.UnpricedCount)
 	require.Zero(t, otherUpstream.AccountCostBreakdown.USD.OperationalCost)
 	filteredUsage.UpstreamConfigID = config.ID
 	filteredUsage.AccountID = account.ID
@@ -138,20 +139,17 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	costs, err = usage.GetUpstreamCostBreakdown(ctx, start, now)
 	require.NoError(t, err)
 	require.Equal(t, 9.0, costs.BusinessRevenue)
-	require.Equal(t, 4.25, costs.BusinessCost)
+	require.Equal(t, 5.25, costs.BusinessCost)
 	require.Equal(t, retryCost, costs.BusinessRetryCost)
-	require.EqualValues(t, 1, costs.BusinessRetryUnpriced)
-	require.Equal(t, 4.25, costs.OperationalCost)
+	require.Equal(t, 2.75, costs.OperationalCost)
 	require.EqualValues(t, 5, costs.OperationalAttempts)
-	require.EqualValues(t, 3, costs.BusinessUnpricedCount)
-	require.EqualValues(t, 1, costs.OperationalUnpricedCount)
 	require.EqualValues(t, 1, costs.QuotaOnlyCount)
-	require.Nil(t, costs.ProfitAfterOperations)
+	require.Equal(t, 1.0, costs.ProfitAfterOperations)
 
 	card, err = upstream.GetUpstreamDashboardDetail(ctx, config.ID, filter)
 	require.NoError(t, err)
 	require.EqualValues(t, 3, card.Requests)
-	require.True(t, card.ProfitUnavailable)
+	require.False(t, card.ProfitUnavailable)
 	require.Equal(t, *costs, *card.Costs)
 	require.Len(t, card.Trend, 1)
 	require.Equal(t, *costs, *card.Trend[0].Costs)
@@ -179,8 +177,7 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	searchCosts, err := usage.GetUpstreamCostBreakdown(ctx, start, now)
 	require.NoError(t, err)
 	require.Equal(t, costs.BusinessRevenue+1.5, searchCosts.BusinessRevenue)
-	require.Equal(t, costs.KnownTotalCost, searchCosts.KnownTotalCost)
-	require.Equal(t, costs.BusinessUnpricedCount+1, searchCosts.BusinessUnpricedCount)
+	require.Equal(t, costs.TotalCost, searchCosts.TotalCost)
 
 	ledgerQuery := service.UpstreamOperationalCostFilter{ConfigID: config.ID, Window: filter.Window, Now: now, Limit: 2}
 	firstPage, err := upstream.ListUpstreamOperationalCosts(ctx, ledgerQuery)
@@ -199,12 +196,13 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	require.Equal(t, "manual-monitor-2", secondPage.Items[1].AttemptID)
 	ledgerQuery.Before = nil
 	ledgerQuery.AccountID = account.ID
-	ledgerQuery.Status = "unknown"
+	ledgerQuery.Status = "no_charge"
 	ledgerQuery.Source = "live"
 	filteredPage, err := upstream.ListUpstreamOperationalCosts(ctx, ledgerQuery)
 	require.NoError(t, err)
 	require.Len(t, filteredPage.Items, 1)
 	require.Equal(t, "live-1", filteredPage.Items[0].AttemptID)
+	require.Zero(t, *filteredPage.Items[0].CostCNY)
 	require.Nil(t, filteredPage.NextCursor)
 
 	windowStart := now.Add(-24 * time.Hour)
@@ -234,5 +232,66 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	usdOnly, err := usage.GetStatsWithFilters(ctx, usageFilter)
 	require.NoError(t, err)
 	require.Equal(t, 0.125, usdOnly.AccountCostBreakdown.USD.OperationalCost)
-	require.Zero(t, usdOnly.AccountCostBreakdown.UnpricedCount)
+
+	// Legacy reporting still needs to scan a bucket containing ordinary usage.
+	_, err = client.ExecContext(ctx, `UPDATE upstream_operational_cost_coverage SET reports_enabled = false WHERE id = 1`)
+	require.NoError(t, err)
+	card, err = upstream.GetUpstreamDashboardDetail(ctx, config.ID, filter)
+	require.NoError(t, err)
+	require.Len(t, card.Trend, 1)
+	_, err = client.ExecContext(ctx, `UPDATE upstream_operational_cost_coverage SET reports_enabled = true WHERE id = 1`)
+	require.NoError(t, err)
+
+	// The historical DeepSeek alias recovers only rows with sufficient evidence.
+	peak := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	_, err = client.ExecContext(ctx, `INSERT INTO upstream_operational_cost_entries
+		(attempt_id, round_id, occurred_at, source, upstream_config_id, upstream_key_id, account_id,
+		 provider, model, protocol, status, reason, http_status, currency, to_cny_rate, account_rate_multiplier, usage)
+		VALUES ('legacy-flash', 'legacy', $1, 'confidence_probe', $2, $3, $4,
+		        'deepseek', 'deepseek-v4.1-flash', 'chat_completions', 'unknown', 'missing_price', 200, 'CNY', 1, 0.3,
+		        '{"complete":true,"tokens":{"InputTokens":1000,"OutputTokens":500,"CacheReadTokens":1000}}'),
+		       ('failed-403', 'legacy', $1, 'health_probe', $2, $3, $4,
+		        'deepseek', 'deepseek-v4.1-flash', 'chat_completions', 'unknown', 'usage_incomplete', 403, 'CNY', 1, 0.3, '{}'),
+		       ('failed-502', 'legacy', $1, 'health_probe', $2, $3, $4,
+		        'deepseek', 'deepseek-v4.1-flash', 'chat_completions', 'unknown', 'usage_incomplete', 502, 'CNY', 1, 0.3, '{}'),
+		       ('failed-503', 'legacy', $1, 'health_probe', $2, $3, $4,
+		        'deepseek', 'deepseek-v4.1-flash', 'chat_completions', 'unknown', 'usage_incomplete', 503, 'CNY', 1, 0.3, '{}')`,
+		peak, config.ID, upstreamKey.ID, account.ID)
+	require.NoError(t, err)
+	peakEnd := peak.Add(time.Hour)
+	expected := 0.0002718 // Flash peak price times the account's 0.3 multiplier.
+	legacyCard, err := upstream.GetUpstreamDashboardDetail(ctx, config.ID, service.UpstreamDashboardFilter{
+		Window: service.UpstreamDashboardWindow1h, Now: peakEnd,
+	})
+	require.NoError(t, err)
+	require.Equal(t, expected, legacyCard.Costs.OperationalCost)
+	require.Equal(t, expected, legacyCard.Trend[0].Costs.TotalCost)
+	require.Len(t, legacyCard.RecentOperationalCosts, 4)
+	require.Equal(t, "estimated", legacyCard.RecentOperationalCosts[0].Status)
+	require.Equal(t, expected, *legacyCard.RecentOperationalCosts[0].CostCNY)
+	for _, item := range legacyCard.RecentOperationalCosts[1:] {
+		require.Equal(t, "no_charge", item.Status)
+		require.Equal(t, "usage_incomplete", item.Reason)
+		require.Zero(t, *item.CostCNY)
+	}
+	legacyStats, err := usage.GetStatsWithFilters(ctx, UsageLogFilters{
+		StartTime: &peak, EndTime: &peakEnd, IncludeAccountCostBreakdown: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, expected, legacyStats.AccountCostBreakdown.USD.OperationalCost)
+	legacyTrend, err := QueryUpstreamUsageTrend(ctx, client, usagestats.UpstreamUsageTrendQuery{
+		UpstreamConfigID: &config.ID, Now: peakEnd,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "USD", legacyTrend.Currency)
+	require.Equal(t, expected, legacyTrend.Points[len(legacyTrend.Points)-1].Costs.TotalCost)
+	stored, err := client.QueryContext(ctx, `SELECT status, cost_cny IS NULL FROM upstream_operational_cost_entries WHERE attempt_id = 'legacy-flash'`)
+	require.NoError(t, err)
+	defer stored.Close()
+	require.True(t, stored.Next())
+	var state string
+	var unchanged bool
+	require.NoError(t, stored.Scan(&state, &unchanged))
+	require.Equal(t, "unknown", state)
+	require.True(t, unchanged)
 }

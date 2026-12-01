@@ -30,9 +30,13 @@ func TestOperationalCostHTTPAttemptsAndTerminalUsage(t *testing.T) {
 	for _, attempt := range []struct {
 		path, body string
 		code       int
+		hasUsage   bool
 	}{
-		{"/v1/responses", "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":600,\"output_tokens\":22,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens_details\":{\"reasoning_tokens\":11}}}}\n\n", 200},
-		{"/v1/chat/completions", "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", 200},
+		{"/v1/responses", `{"error":{"message":"Forbidden"}}`, http.StatusForbidden, false},
+		{"/v1/responses", `{"error":{"message":"Bad Gateway"}}`, http.StatusBadGateway, false},
+		{"/v1/responses", `{"error":{"message":"Unavailable"}}`, http.StatusServiceUnavailable, false},
+		{"/v1/responses", "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"input_tokens\":600,\"output_tokens\":22,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens_details\":{\"reasoning_tokens\":11}}}}\n\n", http.StatusServiceUnavailable, true},
+		{"/v1/chat/completions", "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", http.StatusOK, true},
 	} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://upstream.example"+attempt.path, strings.NewReader(`{"model":"gpt-5.2"}`))
 		require.NoError(t, err)
@@ -47,6 +51,13 @@ func TestOperationalCostHTTPAttemptsAndTerminalUsage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, attempt.body, string(body))
 		require.NoError(t, resp.Body.Close())
+		if !attempt.hasUsage {
+			require.Len(t, recorder.pending, 1)
+			entry := <-recorder.pending
+			require.Equal(t, attempt.code, entry.HTTPStatus)
+			require.Equal(t, "usage_incomplete", entry.Reason)
+			require.Nil(t, entry.CostCNY)
+		}
 	}
 	first, second := <-recorder.pending, <-recorder.pending
 	require.Empty(t, recorder.pending, "EOF and Close must not produce duplicate rows")
@@ -56,6 +67,7 @@ func TestOperationalCostHTTPAttemptsAndTerminalUsage(t *testing.T) {
 	require.Equal(t, "probe-attempt", first.RequestID)
 	require.EqualValues(t, 7, first.UpstreamConfigID)
 	require.Equal(t, "gpt-5.2", first.Model)
+	require.Equal(t, http.StatusServiceUnavailable, first.HTTPStatus)
 	require.Equal(t, "estimated", first.Status)
 	require.Equal(t, "estimated", second.Status)
 	require.Equal(t, 300, first.Usage.Tokens.InputTokens)
@@ -141,8 +153,35 @@ func TestBusinessFailoverCostRecordsOnlyDiscardedUsage(t *testing.T) {
 	require.EqualValues(t, 9, entry.MonitorID)
 	require.Equal(t, "anthropic", entry.Protocol)
 	require.Equal(t, http.StatusOK, entry.HTTPStatus)
-	require.Equal(t, "unknown", entry.Status)
+	require.Equal(t, "estimated", entry.Status)
 	require.Equal(t, 7, entry.Usage.Tokens.CacheReadTokens)
+	want := tryModelFilePricing(recorder.billing, entry.Model, UsageTokens{InputTokens: 20, CacheReadTokens: 7}, "", entry.OccurredAt, true)
+	require.NotNil(t, want)
+	require.InDelta(t, *want, *entry.CostCNY, 1e-12)
+}
+
+func TestOperationalCostPricesUsageBeforeTimeout(t *testing.T) {
+	billing := NewBillingService(&config.Config{}, nil)
+	recorder := &operationalCostRecorder{billing: billing, pending: make(chan OperationalCostEntry, 1)}
+	at := time.Now()
+	rate := .25
+	reader := &operationalUsageReader{
+		recorder: recorder,
+		entry: OperationalCostEntry{
+			Model: "gpt-5.2", Protocol: "responses", OccurredAt: at, AccountRateMultiplier: &rate,
+		},
+		price:     operationalCostPricing(billing, "gpt-5.2", nil, at),
+		streaming: true,
+	}
+	reader.capture([]byte("data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n"))
+	reader.finish(context.DeadlineExceeded)
+	got := <-recorder.pending
+	require.False(t, got.Usage.Complete)
+	require.Equal(t, "response_timeout", got.Reason)
+	require.Equal(t, "estimated", got.Status)
+	want := tryModelFilePricing(billing, "gpt-5.2", UsageTokens{InputTokens: 8, OutputTokens: 1}, "", at, true)
+	require.NotNil(t, want)
+	require.InDelta(t, *want*rate, *got.CostCNY, 1e-12)
 }
 
 func TestOperationalCostUsageProtocols(t *testing.T) {
@@ -211,13 +250,13 @@ func TestOperationalCostOpenAIStreamUsage(t *testing.T) {
 		{
 			name: "Responses timeout with progressive snapshot", protocol: "responses",
 			body:    "data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n",
-			readErr: context.DeadlineExceeded, input: 8, output: 1, reason: "response_timeout",
+			readErr: context.DeadlineExceeded, input: 8, output: 1, reason: "missing_price",
 		},
 		{
 			name: "Responses finished without final output usage", protocol: "responses",
 			body: "data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n" +
 				"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8}}}\n\n",
-			input: 8, output: 1, reason: "usage_incomplete",
+			input: 8, output: 1, reason: "missing_price",
 		},
 		{
 			name: "Responses preserves final usage over a later progressive event", protocol: "responses",
@@ -237,7 +276,7 @@ func TestOperationalCostOpenAIStreamUsage(t *testing.T) {
 			name: "Chat malformed input count stays incomplete", protocol: "chat_completions",
 			body: "data: {\"choices\":[{\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":\"0\"}}\n\n" +
 				"data: {\"choices\":[],\"usage\":{\"completion_tokens\":4}}\n\n",
-			output: 4, reason: "usage_incomplete",
+			output: 4, reason: "missing_price",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -335,10 +374,10 @@ func TestOperationalCostAntigravityReadsUsageAfterCandidateFinish(t *testing.T) 
 	require.Equal(t, "estimated", entry.Status)
 }
 
-func TestOperationalCostRequiresIdentifiedModelPricing(t *testing.T) {
+func TestOperationalCostMatchesGatewayModelFallback(t *testing.T) {
 	billing := NewBillingService(&config.Config{}, nil)
 	at := time.Now()
-	require.Nil(t, operationalCostPricing(billing, "unlisted-claude-opus", nil, at))
+	require.NotNil(t, operationalCostPricing(billing, "unlisted-claude-opus", nil, at))
 	price := operationalCostPricing(billing, "grok-4.7", nil, at)
 	require.NotNil(t, price)
 	require.Equal(t, PricingSourceFallback, price.Source)
@@ -354,7 +393,7 @@ func TestOperationalCostPricesDeepSeekV41FlashAlias(t *testing.T) {
 			Model: "deepseek-v4.1-flash", OccurredAt: at, AccountRateMultiplier: &rate, ToCNYRate: &unit,
 			Usage: OperationalCostUsage{Complete: true, Tokens: UsageTokens{InputTokens: 1000, OutputTokens: 500, CacheReadTokens: 1000}},
 		}
-		priceOperationalCost(recorder, &entry, operationalCostPricing(billing, entry.Model, nil, at), "", "", false)
+		priceOperationalCost(recorder, &entry, operationalCostPricing(billing, entry.Model, nil, at), "", "", false, 1)
 		require.Equal(t, "estimated", entry.Status)
 		require.Equal(t, "deepseek-v4.1-flash", entry.Model)
 		require.InDelta(t, 0.000453*deepseekPeakMultiplierAt(at)*rate, *entry.CostCNY, 1e-12)

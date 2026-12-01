@@ -47,32 +47,23 @@ type UpstreamUsageTrendPoint struct {
 
 // UpstreamCostBreakdown exposes known amounts and explicitly counts incomplete evidence.
 type UpstreamCostBreakdown struct {
-	ReportsEnabled           bool       `json:"reports_enabled"`
-	BusinessRevenue          float64    `json:"business_revenue"`
-	BusinessCost             float64    `json:"business_cost"`
-	OperationalCost          float64    `json:"operational_cost"`
-	KnownTotalCost           float64    `json:"known_total_cost"`
-	OperationalAttempts      int64      `json:"operational_attempts"`
-	BusinessUnpricedCount    int64      `json:"business_unpriced_count"`
-	OperationalUnpricedCount int64      `json:"operational_unpriced_count"`
-	UnpricedCount            int64      `json:"unpriced_count"`
-	QuotaOnlyCount           int64      `json:"quota_only_count"`
-	UnattributedCount        int64      `json:"unattributed_count"`
-	BusinessRetryCost        float64    `json:"business_retry_cost"`
-	BusinessRetryUnpriced    int64      `json:"business_retry_unpriced_count"`
-	CoverageStartedAt        *time.Time `json:"coverage_started_at,omitempty"`
-	ProfitAfterOperations    *float64   `json:"profit_after_operations"`
+	ReportsEnabled        bool       `json:"reports_enabled"`
+	BusinessRevenue       float64    `json:"business_revenue"`
+	BusinessCost          float64    `json:"business_cost"`
+	OperationalCost       float64    `json:"operational_cost"`
+	TotalCost             float64    `json:"total_cost"`
+	OperationalAttempts   int64      `json:"operational_attempts"`
+	QuotaOnlyCount        int64      `json:"quota_only_count"`
+	UnattributedCount     int64      `json:"unattributed_count"`
+	BusinessRetryCost     float64    `json:"business_retry_cost"`
+	CoverageStartedAt     *time.Time `json:"coverage_started_at,omitempty"`
+	ProfitAfterOperations float64    `json:"profit_after_operations"`
 }
 
 func (c *UpstreamCostBreakdown) Finalize(revenue float64) {
 	c.BusinessRevenue = revenue
-	c.KnownTotalCost = c.BusinessCost + c.OperationalCost
-	c.UnpricedCount = c.BusinessUnpricedCount + c.OperationalUnpricedCount
-	c.ProfitAfterOperations = nil
-	if c.UnpricedCount == 0 {
-		profit := revenue - c.KnownTotalCost
-		c.ProfitAfterOperations = &profit
-	}
+	c.TotalCost = c.BusinessCost + c.OperationalCost
+	c.ProfitAfterOperations = revenue - c.TotalCost
 }
 
 type UpstreamUsageTrend struct {
@@ -432,8 +423,7 @@ type AccountCostAmounts struct {
 }
 
 type AccountCostBreakdown struct {
-	USD           AccountCostAmounts `json:"usd"`
-	UnpricedCount int64              `json:"unpriced_count"`
+	USD AccountCostAmounts `json:"usd"`
 }
 
 // UsageStats represents usage statistics

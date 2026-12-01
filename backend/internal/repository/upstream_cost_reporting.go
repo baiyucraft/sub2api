@@ -18,12 +18,20 @@ const managedMonitorUsage = `ul.operational_monitor_id IS NOT NULL OR mk.id IS N
     SELECT 1 FROM upstream_operational_cost_entries oc
      WHERE ` + localMonitorLedger + ` AND oc.request_id = ul.request_id
 )`
-const hasLiveCostEntry = `ul.request_type = 5 AND EXISTS (
-    SELECT 1 FROM upstream_operational_cost_entries oc
-     WHERE oc.source = 'live' AND oc.request_id = ul.request_id AND oc.account_id = ul.account_id
-)`
 const businessCostSource = `source IN ('business', 'business_retry', 'live', 'external_search')`
-const usageAccountCostExpression = `COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)`
+const usageAccountBaseCostSQL = `COALESCE(ul.account_stats_cost, ul.total_cost)`
+const usageAccountCostSQL = usageAccountBaseCostSQL + ` * COALESCE(ul.account_rate_multiplier, 1)`
+const usageHasAccountCostSQL = `ul.request_type <> 5 AND NOT ul.upstream_cost_unknown
+    AND NOT (COALESCE(ul.inbound_endpoint, '') = '/v1/images/batches' AND ul.account_stats_cost IS NULL)`
+
+const operationalLedgerCostSQL = `CASE
+    WHEN oc.source IN ('external_search', 'external_search_test', 'external_moderation')
+    THEN CASE WHEN oc.currency = 'USD' AND (oc.status IN ('estimated', 'billed') OR oc.reason = 'missing_conversion')
+              THEN oc.base_cost END
+    WHEN oc.usage->'pricing'->>'basis' = 'effective_token_price' AND oc.account_rate_multiplier >= 0
+         AND (oc.reason = 'missing_conversion' OR (oc.status = 'estimated' AND oc.to_cny_rate <> 1))
+    THEN ROUND(oc.base_cost * oc.account_rate_multiplier, 12)
+    ELSE COALESCE(oc.cost_cny, ` + legacyDeepSeekFlashProbeCostSQL + `) END`
 
 var upstreamCostRows = upstreamCostRowsForWindow("$1", "$2")
 
@@ -33,29 +41,23 @@ cost_rows AS (
   SELECT ul.created_at occurred_at, ul.upstream_config_id config_id, ul.group_id,
          CASE WHEN ` + managedMonitorUsage + ` THEN 'channel_monitor' ELSE 'business' END source,
          CASE WHEN ` + managedMonitorUsage + ` THEN 0 ELSE ul.actual_cost END revenue,
-         CASE WHEN ` + hasLiveCostEntry + ` THEN 0
-              WHEN ul.request_type <> 5 AND ul.account_stats_cost = 0 AND NOT ul.upstream_cost_unknown THEN 0
-              WHEN ul.request_type <> 5 AND ul.upstream_cost_to_cny_rate > 0 AND NOT ul.upstream_cost_unknown
-                   AND NOT (COALESCE(ul.inbound_endpoint, '') = '/v1/images/batches' AND ul.account_stats_cost IS NULL)
-              THEN ` + dashboardUpstreamCostExpression + ` END cost,
-         CASE WHEN ul.upstream_cost_to_cny_rate > 0
-              THEN COALESCE(ul.account_stats_cost, ul.total_cost) * ul.upstream_cost_to_cny_rate END base_cost,
-         CASE WHEN ul.upstream_cost_to_cny_rate IS NULL OR ul.upstream_cost_to_cny_rate <= 0
-              THEN COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1) ELSE 0 END unconverted_cost,
-         CASE WHEN ul.request_type = 5 AND NOT (` + hasLiveCostEntry + `) THEN 'missing_provider_usage'
-              WHEN ul.upstream_cost_to_cny_rate IS NULL OR ul.upstream_cost_to_cny_rate <= 0 THEN 'missing_conversion'
-              WHEN ul.upstream_cost_unknown OR (COALESCE(ul.inbound_endpoint, '') = '/v1/images/batches' AND ul.account_stats_cost IS NULL)
-              THEN 'missing_price' ELSE '' END reason,
+         CASE WHEN ` + usageHasAccountCostSQL + ` THEN ` + usageAccountCostSQL + ` END cost,
+         CASE WHEN ` + usageHasAccountCostSQL + ` THEN ` + usageAccountBaseCostSQL + ` END base_cost,
          false quota_only, ul.request_id, ul.first_token_ms, ul.duration_ms,
          COALESCE(NULLIF(TRIM(ul.requested_model), ''), NULLIF(TRIM(ul.model), ''), '-') model,
          TRUE usage_row
     FROM usage_logs ul ` + managedMonitorUsageJoin + `
    WHERE ul.created_at >= ` + start + ` AND ul.created_at < ` + end + `
   UNION ALL
-  SELECT oc.occurred_at, oc.upstream_config_id, oc.group_id, oc.source, 0, oc.cost_cny,
-         oc.base_cost * oc.to_cny_rate, 0, oc.reason, oc.status = 'quota_only',
+  SELECT oc.occurred_at, oc.upstream_config_id, oc.group_id, oc.source, 0, amounts.cost,
+         CASE WHEN amounts.cost IS NOT NULL THEN
+           CASE WHEN oc.source NOT IN ('external_search', 'external_search_test', 'external_moderation')
+                THEN COALESCE(oc.base_cost, amounts.cost / NULLIF(oc.account_rate_multiplier, 0), amounts.cost)
+                ELSE amounts.cost END END,
+         oc.status = 'quota_only',
          oc.request_id, NULL, NULL, oc.model, FALSE
     FROM upstream_operational_cost_entries oc
+    CROSS JOIN LATERAL (SELECT ` + operationalLedgerCostSQL + ` AS cost) amounts
    WHERE oc.occurred_at >= ` + start + ` AND oc.occurred_at < ` + end + `
      AND NOT (` + localMonitorLedger + ` AND EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id))
 )`
@@ -66,19 +68,15 @@ const upstreamCostBreakdownProjection = `
   COALESCE(SUM(cost) FILTER (WHERE ` + businessCostSource + `), 0),
   COALESCE(SUM(cost) FILTER (WHERE NOT (` + businessCostSource + `)), 0),
   COUNT(*) FILTER (WHERE NOT (` + businessCostSource + `)),
-  COUNT(*) FILTER (WHERE ` + businessCostSource + ` AND cost IS NULL AND NOT quota_only),
-  COUNT(*) FILTER (WHERE NOT (` + businessCostSource + `) AND cost IS NULL AND NOT quota_only),
   COUNT(*) FILTER (WHERE quota_only),
   COUNT(*) FILTER (WHERE config_id IS NULL),
-  COALESCE(SUM(cost) FILTER (WHERE source = 'business_retry'), 0),
-  COUNT(*) FILTER (WHERE source = 'business_retry' AND cost IS NULL AND NOT quota_only)`
+  COALESCE(SUM(cost) FILTER (WHERE source = 'business_retry'), 0)`
 
 func costBreakdownDestinations(costs *usagestats.UpstreamCostBreakdown) []any {
 	return []any{
 		&costs.BusinessCost, &costs.OperationalCost, &costs.OperationalAttempts,
-		&costs.BusinessUnpricedCount, &costs.OperationalUnpricedCount,
 		&costs.QuotaOnlyCount, &costs.UnattributedCount,
-		&costs.BusinessRetryCost, &costs.BusinessRetryUnpriced,
+		&costs.BusinessRetryCost,
 	}
 }
 
@@ -100,7 +98,6 @@ func (r *usageLogRepository) getUsageAccountCostBreakdown(ctx context.Context, f
 		ledgerCondition = append(ledgerCondition, fmt.Sprintf("oc.%s %s $%d", column, operator, len(args)))
 	}
 	ledgerQuery := ""
-	liveCondition := ""
 	if includeLedger {
 		if filters.StartTime != nil {
 			appendCondition("occurred_at", ">=", *filters.StartTime)
@@ -126,36 +123,26 @@ func (r *usageLogRepository) getUsageAccountCostBreakdown(ctx context.Context, f
 		// Gateway and account amounts already use the site's accounting unit.
 		// A supplier's independently reported USD amount can be used directly.
 		ledgerQuery = `UNION ALL
-  SELECT NOT (` + businessCostSource + `),
-         CASE WHEN oc.cost_cny = 0 THEN 0
-              WHEN oc.source IN ('external_search', 'external_search_test', 'external_moderation')
-              THEN CASE WHEN oc.currency = 'USD' AND (oc.status IN ('estimated', 'billed') OR oc.reason = 'missing_conversion')
-                        THEN oc.base_cost END
-              WHEN oc.reason = 'missing_conversion' AND oc.usage->'pricing'->>'basis' = 'effective_token_price'
-              THEN oc.base_cost * oc.account_rate_multiplier
-              ELSE oc.cost_cny END
+  SELECT NOT (` + businessCostSource + `), ` + operationalLedgerCostSQL + `
     FROM upstream_operational_cost_entries oc ` + buildWhere(ledgerCondition)
-		liveCondition = `WHERE NOT (` + hasLiveCostEntry + `)`
 	}
 
 	query := `WITH scoped_usage AS (
   SELECT request_type, account_id, api_key_id, operational_monitor_id, request_id,
-         upstream_cost_unknown, inbound_endpoint, account_stats_cost, ` + usageAccountCostExpression + ` AS amount
+         upstream_cost_unknown, inbound_endpoint, account_stats_cost, total_cost, account_rate_multiplier
     FROM usage_logs ` + usageWhere + `
 ), cost_rows AS (
   SELECT ` + managedMonitorUsage + ` AS operational,
-         CASE WHEN ul.request_type = 5 OR ul.upstream_cost_unknown OR
-                   (COALESCE(ul.inbound_endpoint, '') = '/v1/images/batches' AND ul.account_stats_cost IS NULL) THEN NULL
-              ELSE ul.amount END AS amount_usd
-    FROM scoped_usage ul ` + managedMonitorUsageJoin + ` ` + liveCondition + `
+         CASE WHEN ` + usageHasAccountCostSQL + ` THEN ` + usageAccountCostSQL + ` END AS amount_usd
+    FROM scoped_usage ul ` + managedMonitorUsageJoin + `
   ` + ledgerQuery + `
 )
 SELECT COALESCE(SUM(amount_usd) FILTER (WHERE NOT operational), 0),
-       COALESCE(SUM(amount_usd) FILTER (WHERE operational), 0), COUNT(*) FILTER (WHERE amount_usd IS NULL)
+       COALESCE(SUM(amount_usd) FILTER (WHERE operational), 0)
   FROM cost_rows`
 
 	costs := &usagestats.AccountCostBreakdown{}
-	if err := scanSingleRow(ctx, r.sql, query, args, &costs.USD.BusinessCost, &costs.USD.OperationalCost, &costs.UnpricedCount); err != nil {
+	if err := scanSingleRow(ctx, r.sql, query, args, &costs.USD.BusinessCost, &costs.USD.OperationalCost); err != nil {
 		return nil, fmt.Errorf("get account cost breakdown: %w", err)
 	}
 	return costs, nil

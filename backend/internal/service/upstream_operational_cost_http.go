@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
@@ -28,14 +29,34 @@ func ObserveOperationalHTTPRequest(req *http.Request, send func(*http.Request) (
 		return send(req)
 	}
 	scope, ok := req.Context().Value(operationalCostScopeKey{}).(OperationalCostScope)
-	protocol := operationalHTTPProtocol(req, scope)
-	if !ok || scope.Source == "" || protocol == "" {
+	if !ok || scope.Source == "" {
 		return send(req)
 	}
-	entry := OperationalCostEntry{Model: operationalHTTPModel(req), Protocol: protocol}
+	protocol := operationalHTTPProtocol(req, scope)
+	if protocol == "" {
+		return send(req)
+	}
+	capture := &operationalUsageReader{recorder: r}
+	entry := &capture.entry
+	requestBody := operationalHTTPRequestBody(req)
+	*entry = OperationalCostEntry{Model: operationalRequestModel(req, requestBody), Protocol: protocol}
 	entry.Usage.Requests = 1
-	mergeOperationalCostScope(&entry, scope)
-	price := operationalCostPricing(r.billing, entry.Model, scope.Account, entry.OccurredAt)
+	mergeOperationalCostScope(entry, scope)
+	capture.price = operationalCostPricing(r.billing, entry.Model, scope.Account, entry.OccurredAt)
+	capture.quotaOnly = scope.Account != nil && scope.Account.IsCodingPlan()
+	switch protocol {
+	case "responses", "chat_completions":
+		capture.serviceTier = optionalStringValue(extractOpenAIServiceTierFromBody(requestBody))
+		capture.reasoningEffort = optionalStringValue(extractOpenAIReasoningEffortFromBody(requestBody, entry.Model))
+	case "anthropic":
+		capture.serviceTier = optionalStringValue(anthropicSpeedServiceTier(scope.Account, gjson.GetBytes(requestBody, "speed").String(), entry.Model))
+		capture.reasoningEffort = optionalStringValue(NormalizeClaudeOutputEffort(gjson.GetBytes(requestBody, "output_config.effort").String()))
+	case "gemini":
+		capture.reasoningEffort = optionalStringValue(extractGeminiReasoningEffortFromBody(requestBody))
+		if capture.price != nil {
+			capture.upstreamPriceFactor = VertexUpstreamPriceMultiplier(scope.Account, entry.Model, geminiCachedContentLocationInBody(requestBody))
+		}
+	}
 	var sent atomic.Bool
 	ctx := httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
 		WroteHeaders: func() { sent.Store(true) },
@@ -65,10 +86,6 @@ func ObserveOperationalHTTPRequest(req *http.Request, send func(*http.Request) (
 				entry.Reason = "local_gateway_usage_pending"
 			}
 		}
-	}
-	capture := &operationalUsageReader{
-		recorder: r, entry: entry, price: price,
-		quotaOnly: scope.Account != nil && scope.Account.IsCodingPlan(),
 	}
 	if resp == nil || resp.Body == nil || err != nil {
 		if sent.Load() || resp != nil {
@@ -132,7 +149,7 @@ func operationalHTTPProtocol(req *http.Request, scope OperationalCostScope) stri
 	}
 }
 
-func operationalHTTPModel(req *http.Request) string {
+func operationalRequestModel(req *http.Request, body []byte) string {
 	if req.URL != nil {
 		if _, after, ok := strings.Cut(req.URL.Path, "/models/"); ok {
 			if model, _, ok := strings.Cut(after, ":"); ok {
@@ -140,40 +157,47 @@ func operationalHTTPModel(req *http.Request) string {
 			}
 		}
 	}
+	return firstNonEmpty(gjson.GetBytes(body, "model").String(), gjson.GetBytes(body, "request.model").String())
+}
+
+func operationalHTTPRequestBody(req *http.Request) []byte {
 	if req.GetBody == nil || req.ContentLength > 128<<10 {
-		return ""
+		return nil
 	}
 	body, err := req.GetBody()
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer body.Close()
 	data, err := io.ReadAll(io.LimitReader(body, 128<<10))
 	if err != nil {
-		return ""
+		return nil
 	}
-	return firstNonEmpty(gjson.GetBytes(data, "model").String(), gjson.GetBytes(data, "request.model").String())
+	return data
 }
 
 type operationalUsageReader struct {
 	io.ReadCloser
-	recorder     *operationalCostRecorder
-	entry        OperationalCostEntry
-	price        *ResolvedPricing
-	quotaOnly    bool
-	mu           sync.Mutex
-	once         sync.Once
-	body         []byte
-	streaming    bool
-	droppedLine  bool
-	droppedBody  bool
-	frameParser  openAICompatSSEFrameParser
-	frameBytes   int
-	droppedFrame bool
-	finished     bool
-	inputSeen    bool
-	chatFinished bool
-	serviceTier  string
+	recorder            *operationalCostRecorder
+	entry               OperationalCostEntry
+	price               *ResolvedPricing
+	quotaOnly           bool
+	mu                  sync.Mutex
+	once                sync.Once
+	body                []byte
+	streaming           bool
+	droppedLine         bool
+	droppedBody         bool
+	frameParser         openAICompatSSEFrameParser
+	frameBytes          int
+	droppedFrame        bool
+	finished            bool
+	inputSeen           bool
+	chatFinished        bool
+	openAITotalTokens   int
+	serviceTier         string
+	reasoningEffort     string
+	upstreamPriceFactor float64
 }
 
 func (r *operationalUsageReader) Read(p []byte) (int, error) {
@@ -306,10 +330,26 @@ func (r *operationalUsageReader) captureValue(value gjson.Result, eventType stri
 		}
 		updateOperationalToken(&usage.Tokens.InputTokens, u, "input_tokens", "prompt_tokens")
 		updateOperationalToken(&usage.Tokens.OutputTokens, u, "output_tokens", "completion_tokens")
-		updateOperationalToken(&usage.Tokens.CacheReadTokens, u, "input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens")
-		updateOperationalToken(&usage.Tokens.ImageInputTokens, u, "input_tokens_details.image_tokens")
-		updateOperationalToken(&usage.Tokens.ImageOutputTokens, u, "output_tokens_details.image_tokens")
-		updateOperationalToken(&usage.ReasoningTokens, u, "output_tokens_details.reasoning_tokens", "completion_tokens_details.reasoning_tokens")
+		if outputPresent {
+			r.openAITotalTokens = 0 // An updated output count needs a corresponding total.
+		}
+		updateOperationalToken(&r.openAITotalTokens, u, "total_tokens")
+		updateOperationalToken(&usage.Tokens.CacheReadTokens, u,
+			"input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens",
+			"cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cache_hit_tokens")
+		const cacheWriteDetails = "cache_write_tokens_details"
+		cacheWritePaths := []string{"input_tokens_details.cache_write_tokens", "prompt_tokens_details.cache_write_tokens",
+			"input_tokens_details.cache_creation_tokens", "prompt_tokens_details.cache_creation_tokens",
+			"cache_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens", "cache_creation_tokens"}
+		if operationalHasCount(u, cacheWritePaths...) || u.Get("input_tokens_details."+cacheWriteDetails).Exists() || u.Get("prompt_tokens_details."+cacheWriteDetails).Exists() {
+			updateOperationalToken(&usage.Tokens.CacheCreationTokens, u, cacheWritePaths...)
+			usage.Tokens.CacheCreation30mTokens, usage.Tokens.CacheCreation12hTokens = openAICacheCreationTTLTokensFromUsage(u, usage.Tokens.CacheCreationTokens)
+		}
+		updateOperationalToken(&usage.Tokens.ImageInputTokens, u, "input_tokens_details.image_tokens", "prompt_tokens_details.image_tokens")
+		updateOperationalToken(&usage.Tokens.ImageCacheReadTokens, u,
+			"input_tokens_details.cached_tokens_details.image_tokens", "prompt_tokens_details.cached_tokens_details.image_tokens")
+		updateOperationalToken(&usage.Tokens.ImageOutputTokens, u, "output_tokens_details.image_tokens", "completion_tokens_details.image_tokens")
+		updateOperationalToken(&usage.ReasoningTokens, u, "completion_tokens_details.reasoning_tokens", "output_tokens_details.reasoning_tokens")
 		// Progressive input can support a final output count. Untyped legacy
 		// snapshots must carry both counts together.
 		complete = outputPresent && ((final && r.inputSeen) || (inputPresent && r.isLegacyOpenAIUsage(value, eventType)))
@@ -348,6 +388,12 @@ func (r *operationalUsageReader) captureValue(value gjson.Result, eventType stri
 		updateOperationalToken(&usage.Tokens.CacheReadTokens, u, "cachedContentTokenCount")
 		updateOperationalToken(&usage.Tokens.OutputTokens, u, "candidatesTokenCount")
 		updateOperationalToken(&usage.ReasoningTokens, u, "thoughtsTokenCount")
+		for _, detail := range u.Get("candidatesTokensDetails").Array() {
+			if detail.Get("modality").String() == "IMAGE" {
+				updateOperationalToken(&usage.Tokens.ImageOutputTokens, detail, "tokenCount")
+				break
+			}
+		}
 		if geminiOperationalUsageComplete(u) && !operationalHasCount(u, "candidatesTokenCount") {
 			usage.Tokens.OutputTokens = max(0, int(u.Get("totalTokenCount").Int())-usage.Tokens.InputTokens-usage.ReasoningTokens)
 		}
@@ -436,6 +482,24 @@ func validOperationalCount(count gjson.Result) bool {
 	return count.Type == gjson.Number && count.Num >= 0 && count.Num <= maxOperationalTokenCount && math.Trunc(count.Num) == count.Num
 }
 
+func (r *operationalUsageReader) billingUsage() OperationalCostUsage {
+	usage := r.entry.Usage
+	tokens := &usage.Tokens
+	switch r.entry.Protocol {
+	case "chat_completions", "responses", "images":
+		if r.inputSeen {
+			tokens.OutputTokens = int(xai.IncludeIndependentReasoningTokens(int64(tokens.InputTokens), int64(tokens.OutputTokens), int64(r.openAITotalTokens), int64(usage.ReasoningTokens)))
+		}
+		tokens.ImageCacheReadTokens = min(tokens.ImageCacheReadTokens, tokens.ImageInputTokens, tokens.CacheReadTokens)
+		tokens.ImageInputTokens -= tokens.ImageCacheReadTokens
+		tokens.InputTokens = max(0, tokens.InputTokens-tokens.CacheReadTokens-tokens.CacheCreationTokens)
+	case "gemini":
+		tokens.InputTokens = max(0, tokens.InputTokens-tokens.CacheReadTokens)
+		tokens.OutputTokens += usage.ReasoningTokens
+	}
+	return usage
+}
+
 func (r *operationalUsageReader) finish(err error) {
 	r.once.Do(func() {
 		r.mu.Lock()
@@ -452,21 +516,14 @@ func (r *operationalUsageReader) finish(err error) {
 			r.captureJSON(bytes.TrimSpace(r.body))
 		}
 		r.body = nil
-		tokens := &r.entry.Usage.Tokens
-		switch r.entry.Protocol {
-		case "chat_completions", "responses", "gemini":
-			tokens.InputTokens = max(0, tokens.InputTokens-tokens.CacheReadTokens)
-		}
-		if r.entry.Protocol == "gemini" {
-			tokens.OutputTokens += r.entry.Usage.ReasoningTokens
-		}
+		r.entry.Usage = r.billingUsage()
 		if r.entry.Status == "" && err != nil && !errors.Is(err, io.EOF) {
 			r.entry.Reason = "response_interrupted"
 			if errors.Is(err, context.DeadlineExceeded) {
 				r.entry.Reason = "response_timeout"
 			}
 		}
-		priceOperationalCost(r.recorder, &r.entry, r.price, r.serviceTier, "", r.quotaOnly)
+		priceOperationalCost(r.recorder, &r.entry, r.price, r.serviceTier, r.reasoningEffort, r.quotaOnly, r.upstreamPriceFactor)
 		r.recorder.submit(r.entry)
 	})
 }

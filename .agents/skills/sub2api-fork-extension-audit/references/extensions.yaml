@@ -1481,7 +1481,7 @@
     {
       "id": "upstream-operational-cost-accounting",
       "title": "上游运营调用成本",
-      "description": "按上游尝试保存运营调用和业务重试成本证据，以统一口径提供业务收入、已知成本、待定价笔数、额度消耗及毛利。批量图片结算在事务内保存待写统计记录。",
+      "description": "按上游尝试保存运营调用和业务重试成本证据，以站内美元提供业务收入、总成本及毛利，并保留额度消耗和零成本诊断。批量图片结算在事务内保存待写统计记录。",
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
@@ -1490,6 +1490,7 @@
         "backend/internal/config/operational_supplier_pricing*.go",
         "backend/migrations/314_upstream_operational_costs.sql",
         "backend/internal/service/upstream_operational_cost*.go",
+        "backend/internal/service/account_stats_pricing.go",
         "backend/internal/service/upstream_business_retry_cost.go",
         "backend/internal/service/upstream_health_probe_client.go",
         "backend/internal/service/upstream_confidence_probe_runner.go",
@@ -1522,6 +1523,8 @@
         "backend/internal/repository/http_upstream.go",
         "backend/internal/repository/usage_billing_repo.go",
         "backend/internal/repository/upstream_operational_cost_repo.go",
+        "backend/internal/repository/upstream_operational_cost_query.go",
+        "backend/internal/repository/upstream_operational_cost_legacy.go",
         "backend/internal/repository/upstream_cost_reporting*.go",
         "backend/internal/repository/usage_log_repo_stats.go",
         "backend/internal/pkg/usagestats/usage_log_types.go",
@@ -1552,6 +1555,7 @@
       "required_tests": [
         "backend/internal/config/operational_supplier_pricing_test.go",
         "backend/internal/service/upstream_operational_cost_test.go",
+        "backend/internal/service/upstream_operational_cost_usage_test.go",
         "backend/internal/repository/upstream_cost_reporting_integration_test.go",
         "backend/internal/repository/upstream_usage_trend_repo_test.go",
         "frontend/src/components/admin/usage/__tests__/UsageStatsCards.spec.ts",
@@ -1561,12 +1565,13 @@
       ],
       "invariants": [
         "运营成本按已发送的上游尝试记录，协议回退各自保留真实模型和用量，发送前取消及纯额度查询不入账。重放使用原尝试 ID，报表独立于用户账务。",
-        "OpenAI 兼容流用量采集遵循网关 SSE 分帧和 usage 字段位置，支持同一调用内分帧计量和明确零值。仅有中间用量时不估价，详情显示待定价的具体原因。DeepSeek V4.1 Flash 使用已知 Flash 别名价卡并保留实际模型名。",
+        "OpenAI 兼容流用量采集遵循网关 SSE 分帧和 usage 字段位置，支持同一调用内分帧计量和明确零值。按实际读到的可计价分项核算部分用量。HTTP 403、502、503 等失败无可计费用量时按 $0 汇总，其他无金额依据的尝试同样按 $0 汇总。对外明细以 no_charge 表示零成本，原账本保存具体原因及证据。",
         "托管 Key 依赖 purpose 和稳定监控 ID，同站请求依赖服务器关联 ID。缺少网关流水时保留待核对尝试，已有流水只统计一次，用户 1 的普通请求计入业务。",
-        "运营调用以发生时的价格、倍率与换算证据估算。pricing.operational_suppliers 提供第三方合同计量单价和换算依据。缺证据保留空金额及原因，包月额度单列。历史缺证据保留覆盖前或待归属状态。",
+        "普通模型运营调用复用账号默认成本定价，按实际出站模型及可用的价卡别名、回退、服务档位、推理强度和时段规则估算，再应用发生时的账号成本倍率。站内金额直接汇总为美元。pricing.operational_suppliers 保留第三方合同的计量单价、原币和诊断证据，报表只使用有美元依据的金额。包月额度单列。",
+        "DeepSeek V4.1 Flash 使用 Flash 价卡并保留实际模型名。对北京时间 2026-11-30 00:00 起至 2026-12-01 09:08（不含）的指定健康和可信度探针按历史证据只读补算，要求 HTTP 200、原账本缺价、账号与上游归属齐全、有完整可核对的 Token 与倍率快照，按发生时的 Flash 基价与峰谷时段计算。",
         "失败切号只记被丢弃且有供应商用量证据的尝试，托管 Key 的失败上游尝试归入渠道监控成本。批量图片使用快照的合同基价，客户折扣独立，用户余额、批次状态、事件和可幂等重放的统计待写记录在同一事务提交。",
-        "卡片、详情、上游趋势和全站成本汇总使用相同成本构成与完整性。报表切换关闭时保留预览和采集，日级额外成本仅汇入有归属证据的日汇总。",
-        "上游看板将总成本及运营分项集中显示。使用记录以站内美元汇总页面所选时间及可证实的归属。账号成本使用快照中的实际倍率，托管监控仅计一次，额外成本仅计入全站。历史记账字段保留兼容，待定价笔数独立呈现。"
+        "卡片、详情、上游趋势和全站成本汇总使用相同成本构成。报表切换关闭时保留预览和采集，日级额外成本仅汇入有归属证据的日汇总。",
+        "上游看板将总成本及运营分项集中显示。使用记录按页面所选时间及可证实的归属汇总站内美元。账号成本使用快照中的实际倍率，托管监控仅计一次，额外成本仅计入全站。历史记账字段保留兼容。"
       ]
     },
     {

@@ -88,12 +88,33 @@ func tryModelFilePricing(billingService *BillingService, model string, tokens Us
 	if len(reasoningEfforts) > 0 {
 		reasoningEffort = reasoningEfforts[0]
 	}
-	resolver := NewModelPricingResolver(nil, billingService)
-	resolved := resolver.Resolve(context.Background(), PricingInput{Model: model})
-	// 无分组的解析结果默认开启长上下文，CostInput.LongContextBillingEnabled=false 无法否决，
-	// 因此直接覆写解析结果。
-	resolved.longContextPricingEnabled = longContextPricingEnabled
-	breakdown, err := billingService.CalculateCostUnified(CostInput{
+	resolved := resolveAccountModelPricing(billingService, model, pricingAt, longContextPricingEnabled)
+	breakdown, err := calculateAccountModelCost(billingService, model, tokens, serviceTier, reasoningEffort, pricingAt, resolved)
+	if err != nil || breakdown == nil || breakdown.TotalCost <= 0 {
+		return nil
+	}
+	return &breakdown.TotalCost
+}
+
+func resolveAccountModelPricing(billingService *BillingService, model string, pricingAt time.Time, longContextPricingEnabled bool) *ResolvedPricing {
+	if billingService == nil || strings.TrimSpace(model) == "" {
+		return nil
+	}
+	base, source, err := billingService.resolveModelPricingAt(strings.TrimSpace(model), pricingAt, false)
+	if err != nil {
+		return nil
+	}
+	return &ResolvedPricing{
+		Mode: BillingModeToken, Source: source, BasePricing: base,
+		SupportsCacheBreakdown: base.SupportsCacheBreakdown, longContextPricingEnabled: longContextPricingEnabled,
+	}
+}
+
+func calculateAccountModelCost(billingService *BillingService, model string, tokens UsageTokens, serviceTier, reasoningEffort string, pricingAt time.Time, resolved *ResolvedPricing) (*CostBreakdown, error) {
+	if resolved == nil {
+		return nil, ErrModelPricingUnavailable
+	}
+	return billingService.CalculateCostUnified(CostInput{
 		Ctx:             context.Background(),
 		Model:           model,
 		Tokens:          tokens,
@@ -101,13 +122,9 @@ func tryModelFilePricing(billingService *BillingService, model string, tokens Us
 		ServiceTier:     normalizeBillingServiceTier(serviceTier),
 		ReasoningEffort: reasoningEffort,
 		PricingAt:       pricingAt,
-		Resolver:        resolver,
+		Resolver:        NewModelPricingResolver(nil, billingService),
 		Resolved:        resolved,
 	})
-	if err != nil || breakdown == nil || breakdown.TotalCost <= 0 {
-		return nil
-	}
-	return &breakdown.TotalCost
 }
 
 // tryCustomRules 遍历自定义规则，按数组顺序先命中为准。

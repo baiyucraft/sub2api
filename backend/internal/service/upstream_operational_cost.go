@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"log/slog"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -203,33 +202,12 @@ func mergeOperationalCostScope(entry *OperationalCostEntry, scope OperationalCos
 }
 
 func operationalCostPricing(billing *BillingService, model string, account *Account, occurredAt time.Time) *ResolvedPricing {
-	model = strings.TrimSpace(model)
-	if billing == nil || model == "" {
-		return nil
-	}
-	base, source, err := billing.resolveModelPricingAt(model, occurredAt, true)
-	if err != nil && strings.EqualFold(model, "deepseek-v4.1-flash") {
-		// The official V4.1 Flash model is sold as deepseek-flash. Older
-		// catalogs and the built-in price card use deepseek-v4-flash.
-		base, source, err = billing.resolveModelPricingAt("deepseek-flash", occurredAt, true)
-		if err != nil {
-			base, source, err = billing.resolveModelPricingAt("deepseek-v4-flash", occurredAt, true)
-		}
-	}
-	if err != nil {
-		return nil
-	}
-	price := &ResolvedPricing{
-		Mode: BillingModeToken, Source: source, BasePricing: base,
-		SupportsCacheBreakdown: base.SupportsCacheBreakdown, longContextPricingEnabled: true,
-	}
-	if account != nil {
-		price.longContextPricingEnabled = accountStatsLongContextPricingEnabled(openAILongContextBillingGate(account))
-	}
-	return price
+	longContextPricing := accountStatsLongContextPricingEnabled(openAILongContextBillingGate(account)) &&
+		!openAISubscriptionModelLongContextExempt(account, model)
+	return resolveAccountModelPricing(billing, model, occurredAt, longContextPricing)
 }
 
-func priceOperationalCost(r *operationalCostRecorder, entry *OperationalCostEntry, price *ResolvedPricing, serviceTier, effort string, quotaOnly bool) {
+func priceOperationalCost(r *operationalCostRecorder, entry *OperationalCostEntry, price *ResolvedPricing, serviceTier, effort string, quotaOnly bool, upstreamPriceFactor float64) {
 	if entry.Status != "" {
 		return
 	}
@@ -250,7 +228,7 @@ func priceOperationalCost(r *operationalCostRecorder, entry *OperationalCostEntr
 		entry.Status, entry.Reason = "quota_only", "subscription_quota"
 		return
 	}
-	if !entry.Usage.Complete {
+	if !entry.Usage.Complete && entry.Usage.Tokens == (UsageTokens{}) {
 		entry.Reason = firstNonEmpty(entry.Reason, "usage_incomplete")
 		return
 	}
@@ -258,11 +236,7 @@ func priceOperationalCost(r *operationalCostRecorder, entry *OperationalCostEntr
 		entry.Reason = "missing_price"
 		return
 	}
-	breakdown, err := r.billing.CalculateCostUnified(CostInput{
-		Ctx: context.Background(), Model: entry.Model, Tokens: entry.Usage.Tokens,
-		RateMultiplier: 1, PricingAt: entry.OccurredAt, ServiceTier: serviceTier, ReasoningEffort: effort,
-		Resolver: NewModelPricingResolver(nil, r.billing), Resolved: price,
-	})
+	breakdown, err := calculateAccountModelCost(r.billing, entry.Model, entry.Usage.Tokens, serviceTier, effort, entry.OccurredAt, price)
 	if err != nil || breakdown == nil || !validOperationalAmount(breakdown.TotalCost) {
 		entry.Reason = "missing_price"
 		return
@@ -273,18 +247,22 @@ func priceOperationalCost(r *operationalCostRecorder, entry *OperationalCostEntr
 		entry.Reason = "missing_price"
 		return
 	}
+	if upstreamPriceFactor > 0 && upstreamPriceFactor != 1 {
+		applyCostBreakdownMultiplier(breakdown, upstreamPriceFactor)
+	}
 	entry.BaseCost = &breakdown.TotalCost
 	entry.Usage.Pricing = operationalModelPricingSnapshot(entry.Usage.Tokens, breakdown)
-	if entry.ToCNYRate == nil || *entry.ToCNYRate <= 0 || entry.AccountRateMultiplier == nil {
-		entry.Reason = "missing_conversion"
-		return
+	rate := 1.0
+	if entry.AccountRateMultiplier != nil {
+		rate = *entry.AccountRateMultiplier
 	}
-	amount := breakdown.TotalCost * *entry.ToCNYRate * *entry.AccountRateMultiplier
+	amount := breakdown.TotalCost * rate
 	if !validOperationalAmount(amount) {
 		entry.Reason = "invalid_cost"
 		return
 	}
-	entry.CostCNY, entry.Status, entry.Reason = &amount, "estimated", price.Source
+	entry.CostCNY, entry.Status = &amount, "estimated"
+	entry.Reason = firstNonEmpty(entry.Reason, price.Source)
 }
 
 func operationalModelPricingSnapshot(tokens UsageTokens, breakdown *CostBreakdown) *OperationalCostPricingSnapshot {
@@ -401,7 +379,7 @@ func RecordOperationalCost(ctx context.Context, entry OperationalCostEntry) {
 	}
 	if entry.Status == "" {
 		price := operationalCostPricing(r.billing, entry.Model, scope.Account, entry.OccurredAt)
-		priceOperationalCost(r, &entry, price, "", "", scope.Account != nil && scope.Account.IsCodingPlan())
+		priceOperationalCost(r, &entry, price, "", "", scope.Account != nil && scope.Account.IsCodingPlan(), VertexUpstreamPriceMultiplier(scope.Account, entry.Model, ""))
 	}
 	r.submit(entry)
 }

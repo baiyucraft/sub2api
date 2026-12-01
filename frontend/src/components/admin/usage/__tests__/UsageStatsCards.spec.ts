@@ -21,7 +21,6 @@ const messages: Record<string, string> = {
   'admin.dashboard.extraCost': 'Additional expenses',
   'admin.upstreamCostAccounting.businessCost': 'Business calls',
   'admin.upstreamCostAccounting.operationalCost': 'Operational calls',
-  'admin.upstreamCostAccounting.unpriced': '{count} unpriced',
   'usage.standardCost': 'Standard',
   'usage.avgDuration': 'Avg Duration',
 }
@@ -101,7 +100,6 @@ describe('UsageStatsCards', () => {
           ...stats,
           account_cost_breakdown: {
             usd: { business_cost: 2, operational_cost: 0.25, extra_cost: 3 },
-            unpriced_count: 2,
           },
         },
       },
@@ -109,7 +107,6 @@ describe('UsageStatsCards', () => {
     })
     const amount = wrapper.getComponent(AccountCostAmount)
     expect(amount.get('[data-testid="account-cost-total"]').text()).toBe('$5.2500')
-    expect(amount.text()).toContain('2 unpriced')
     expect(wrapper.text()).toContain('$0.0010')
 
     await amount.trigger('focus')
@@ -120,17 +117,16 @@ describe('UsageStatsCards', () => {
     wrapper.unmount()
   })
 
-  it('shows pending pricing in place of a total when there are no known amounts', () => {
+  it('shows a zero USD total when the cost breakdown has no charges', () => {
     const zero = { business_cost: 0, operational_cost: 0, extra_cost: 0 }
     const wrapper = mount(UsageStatsCards, {
       props: {
-        stats: { ...stats, account_cost_breakdown: { usd: zero, unpriced_count: 1 } },
+        stats: { ...stats, account_cost_breakdown: { usd: zero } },
       },
       global: { stubs: { Icon: true } },
     })
     const amount = wrapper.getComponent(AccountCostAmount)
-    expect(amount.text()).toBe('1 unpriced')
-    expect(amount.find('[data-testid="account-cost-total"]').exists()).toBe(false)
+    expect(amount.get('[data-testid="account-cost-total"]').text()).toBe('$0.0000')
     wrapper.unmount()
   })
 

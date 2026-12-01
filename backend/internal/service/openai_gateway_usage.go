@@ -642,12 +642,15 @@ func openAILongContextBillingGate(account *Account) *bool {
 // GPT-6.1 Sol / Terra 的订阅请求不再收取模型长上下文附加费；API Key 仍使用 API 价卡。
 // 使用发送模型，避免客户别名、渠道计费模型或响应模型计费切换改变上游订阅规则。
 func openAISubscriptionLongContextExempt(account *Account, result *OpenAIForwardResult) bool {
-	if !account.IsOpenAIOAuthLike() || result == nil {
+	if result == nil {
 		return false
 	}
-	model := strings.TrimSpace(result.UpstreamModel)
-	if model == "" {
-		model = result.Model
+	return openAISubscriptionModelLongContextExempt(account, firstNonEmpty(strings.TrimSpace(result.UpstreamModel), result.Model))
+}
+
+func openAISubscriptionModelLongContextExempt(account *Account, model string) bool {
+	if !account.IsOpenAIOAuthLike() {
+		return false
 	}
 	return openai.GPT62ModelID(model) != "" || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model)
 }

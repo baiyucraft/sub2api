@@ -1,31 +1,30 @@
 export default {
     upstreamCostAccounting: {
-      preview: '新成本口径预览',
+      summary: '上游成本',
+      preview: '预览',
       businessRevenue: '业务收入',
       businessCost: '业务上游成本',
-      businessRetryCost: '业务重试成本（含于业务成本）',
-      businessRetryUnpriced: '重试中 {count} 笔待定价',
+      retryIncluded: '含重试 {amount}',
       operationalCost: '运营调用成本',
-      knownTotalCost: '上游成本已知小计',
-      extraCostCurrency: '上游调用按站内美元记账。账号采购、活动奖励等额外支出在全站总成本中单独列示。',
+      totalCost: '上游总成本',
       profitAfterOperations: '扣除运营成本后的毛利',
-      unpriced: '{count} 笔待定价',
-      unpricedProfit: '完整毛利暂不可得',
       operationalAttempts: '运营调用 {count} 次',
       quotaOnly: '仅计额度 {count} 次',
-      unattributed: '{count} 笔待归属',
       coverage: '采集始于 {time}',
       recentAttempts: '近期运营调用',
       estimated: '估算',
       billed: '供应商金额',
       quota_only: '仅计额度',
-      unknown: '待定价',
       reasons: {
         http_error: '上游返回 HTTP {status}，未取得用量',
         response_timeout: '请求超时，未取得完整用量',
         response_interrupted: '响应中断，未取得完整用量',
         usage_incomplete: '未取得完整用量',
-        missing_price: '缺少适用的模型价格'
+        missing_price: '缺少适用的模型价格',
+        missing_supplier_usage: '未取得供应商用量',
+        missing_supplier_contract_price: '缺少供应商合同单价',
+        local_gateway_usage_pending: '未关联到网关用量流水',
+        monitor_attribution_unverified: '未确认渠道监控归属'
       },
       sources: {
         health_probe: '定时健康探针',
@@ -44,7 +43,7 @@ export default {
       }
     },
     upstreamDashboard: {
-      card: { totalCost: '上游总成本', knownCost: '上游成本小计', operationalIncluded: '含运营 {amount}', preview: '预览' },
+      card: { totalCost: '上游总成本', operationalIncluded: '含运营 {amount}', preview: '预览' },
       title: '上游看板', description: '按上游配置查看流量、健康、性能与估算收益。', empty: '暂无匹配的上游配置', openDetail: '打开 {name} 详情', noReason: '暂无原因', estimatedUnavailable: '估算不可用',
       windows: { '1h': '1 小时', '24h': '24 小时', today: '今天', '7d': '7 天', '15d': '15 天', '30d': '30 天' },
       filters: { title: '筛选范围', window: '时间窗口', provider: 'Provider', status: '状态', sort: '排序字段', direction: '排序方向', sortByStatus: '状态', sortBySuccessRate: '成功率', sortByWindowCost: '上游消费', sortAsc: '切换为正序', sortDesc: '切换为倒序', searchLabel: '搜索渠道', allProviders: '全部 Provider', allStatuses: '全部状态' },

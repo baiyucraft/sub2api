@@ -418,7 +418,6 @@ export default {
       upstreamCost: '上游成本',
       billedCost: '计费金额',
       grossProfit: '毛利',
-      unconvertedCost: '未换算成本',
       openIncidents: '未恢复事故',
       recentEvents: '最近事件',
       emptySyncRuns: '暂无同步记录',

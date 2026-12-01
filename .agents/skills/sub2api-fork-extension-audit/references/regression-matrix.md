@@ -474,9 +474,9 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 
 | 范围 | 最低回归合同 |
 | --- | --- |
-| HTTP 采集与持久重放 | `upstream_operational_cost_test.go` 验证每次协议尝试、多行事件、分帧终止用量、失败时保留证据、缺失用量、发送前取消、验答失败、DeepSeek Flash 别名峰谷成本与持久重放。数据库写入失败后的补记必须沿用原尝试 ID。`upstream_health_probe_client_test.go` 验证已绑定的自适应 DeepSeek 账号按 Responses 能力选择短健康探针的首个协议。 |
-| PostgreSQL 归属与对账 | `upstream_cost_reporting_integration_test.go` 验证只有探针的渠道仍有成本、托管流水只计一次、用户 1 普通 Key 仍属业务、缺价笔数与卡片、详情和趋势的已知金额合计一致。 |
+| HTTP 采集与持久重放 | `upstream_operational_cost_test.go` 验证每次协议尝试、多行事件、分帧用量、部分用量按实际模型与倍率计价、HTTP 403、502、503 无用量时按零入报表、保留诊断、发送前取消、验答失败、DeepSeek Flash 别名峰谷成本与持久重放。`upstream_operational_cost_usage_test.go` 对照网关的缓存、图片和推理用量口径。数据库写入失败后的补记沿用原尝试 ID。`upstream_health_probe_client_test.go` 验证已绑定的自适应 DeepSeek 账号按 Responses 能力选择短健康探针的首个协议。 |
+| PostgreSQL 归属与对账 | `upstream_cost_reporting_integration_test.go` 验证只有探针的渠道仍有成本、托管流水只计一次、用户 1 普通 Key 仍属业务、诊断性零成本与 `no_charge` 明细、历史 DeepSeek Flash 只读补算的范围和金额，以及卡片、详情、趋势和全站统计的美元金额一致。 |
 | 批量图片结算 | `batch_image_settlement_test.go` 与 `batch_image_usage_outbox_postgres_test.go` 验证合同基价独立于用户折扣，用户余额、批次状态、事件和统计待写记录原子保存，捕获失败全部回滚，并发重试只结算一次，旧版已经扣费的批次可继续补记。 |
-| 第三方合同计量 | `operational_supplier_pricing_test.go` 和 `upstream_operational_cost_test.go` 验证人民币及外币换算、实际计量单位、供应商金额优先、缺少合同价格或汇率时金额待定。 |
-| 管理报表 | 验证预览、切换与回退，零收入毛利率缺失、已知成本与待定价数、历史待归属和只含额外成本的日统计。全站日级额外成本与小时趋势分别核对，执行前端定向回归及生产构建。 |
-| 发布和覆盖 | Profile 290 继承 289，版本为 `0.2.26-baiyu`，新增 `314_upstream_operational_costs.sql`。先采集后切换，历史只按发生时的证据归类或补算。发布后使用相同 24 小时窗口核对实际尝试、已定价和待定价数。 |
+| 第三方合同计量 | `operational_supplier_pricing_test.go` 和 `upstream_operational_cost_test.go` 验证实际计量单位、供应商金额优先及原币诊断证据。报表只累计有美元依据的第三方金额。 |
+| 管理报表 | 验证预览、切换与回退，零收入毛利率缺失、运营零成本明细、历史待归属和只含额外成本的日统计。全站日级额外成本与小时趋势分别核对，执行前端定向回归及生产构建。 |
+| 发布和覆盖 | Profile 290 继承 289，版本为 `0.2.26-baiyu`，新增 `314_upstream_operational_costs.sql`。先采集后切换，历史只按发生时的证据归类或补算。发布后使用相同 24 小时窗口核对实际尝试、计价金额、额度消耗和零成本诊断明细。 |

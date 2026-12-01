@@ -26,9 +26,8 @@ func upstreamTrendMockRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"bucket_start", "requests", "upstream_base_cost", "upstream_cost",
 		"billed_cost", "gross_profit", "unconverted_cost", "legacy_attributed_requests",
-		"business_requests", "new_base_cost", "business_revenue", "new_unconverted_cost",
-		"business_cost", "operational_cost", "operational_attempts", "business_unpriced",
-		"operational_unpriced", "quota_only_count", "unattributed_count", "business_retry_cost", "business_retry_unpriced", "coverage_started_at", "reports_enabled",
+		"business_requests", "new_base_cost", "business_revenue",
+		"business_cost", "operational_cost", "operational_attempts", "quota_only_count", "unattributed_count", "business_retry_cost", "coverage_started_at", "reports_enabled",
 	})
 }
 
@@ -65,7 +64,7 @@ func TestQueryUpstreamUsageTrendFiltersConfigAndScansCosts(t *testing.T) {
 			now,
 		).
 		WillReturnRows(upstreamTrendMockRows().
-			AddRow(bucket, 3, 14.0, 21.0, 35.0, 14.0, 5.5, 2, 0, 0, 0, 0, 0, 2.5, 1, 0, 0, 0, 0, 0, 0, nil, false))
+			AddRow(bucket, 3, 14.0, 21.0, 35.0, 14.0, 5.5, 2, 0, 0, 0, 0, 2.5, 1, 0, 0, 0, nil, false))
 
 	trend, err := QueryUpstreamUsageTrend(context.Background(), db, usagestats.UpstreamUsageTrendQuery{
 		UpstreamConfigID: &configID,
@@ -150,7 +149,7 @@ func TestQueryUpstreamUsageTrendReturnsQueryError(t *testing.T) {
 func TestQueryUpstreamUsageTrendReturnsScanError(t *testing.T) {
 	db, mock := newUpstreamTrendSQLMock(t)
 	mock.ExpectQuery(`WITH params AS`).WillReturnRows(upstreamTrendMockRows().
-		AddRow("not-a-time", 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nil, false))
+		AddRow("not-a-time", 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, nil, false))
 
 	trend, err := QueryUpstreamUsageTrend(context.Background(), db, usagestats.UpstreamUsageTrendQuery{
 		Range: usagestats.UpstreamUsageTrendRange24H,
@@ -161,25 +160,24 @@ func TestQueryUpstreamUsageTrendReturnsScanError(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestQueryUpstreamUsageTrendCountsProbeOnlyAndIncompleteBuckets(t *testing.T) {
+func TestQueryUpstreamUsageTrendCountsProbeOnlyAndNoChargeBuckets(t *testing.T) {
 	db, mock := newUpstreamTrendSQLMock(t)
 	now := time.Date(2026, 7, 10, 10, 0, 0, 0, time.UTC)
 	mock.ExpectQuery(`WITH params AS`).WillReturnRows(upstreamTrendMockRows().
-		AddRow(now.Add(-2*time.Hour), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.5, 1, 0, 0, 0, 0, 0, 0, now.Add(-24*time.Hour), true).
-		AddRow(now.Add(-time.Hour), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.5, 2, 1, 1, 0, 0, 0.25, 1, now.Add(-24*time.Hour), true))
+		AddRow(now.Add(-2*time.Hour), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.5, 1, 0, 0, 0, now.Add(-24*time.Hour), true).
+		AddRow(now.Add(-time.Hour), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.5, 2, 0, 0, 0.25, now.Add(-24*time.Hour), true))
 	trend, err := QueryUpstreamUsageTrend(context.Background(), db, usagestats.UpstreamUsageTrendQuery{Now: now})
 	require.NoError(t, err)
 	require.Len(t, trend.Points, 2)
+	require.Equal(t, "USD", trend.Currency)
 	require.Equal(t, now.Add(-24*time.Hour), trend.StartAt)
 	require.Equal(t, now, trend.EndAt)
 	require.EqualValues(t, 0, trend.Points[0].Requests)
 	require.Zero(t, trend.Points[0].BilledCost)
 	require.Equal(t, 1.5, trend.Points[0].UpstreamCost)
-	require.Equal(t, -1.5, *trend.Points[0].Costs.ProfitAfterOperations)
-	require.EqualValues(t, 2, trend.Points[1].Costs.UnpricedCount)
-	require.Equal(t, 0.75, trend.Points[1].Costs.KnownTotalCost)
+	require.Equal(t, -1.5, trend.Points[0].Costs.ProfitAfterOperations)
+	require.Equal(t, 0.75, trend.Points[1].Costs.TotalCost)
 	require.Equal(t, 0.25, trend.Points[1].Costs.BusinessRetryCost)
-	require.EqualValues(t, 1, trend.Points[1].Costs.BusinessRetryUnpriced)
-	require.Nil(t, trend.Points[1].Costs.ProfitAfterOperations)
+	require.Equal(t, -0.75, trend.Points[1].Costs.ProfitAfterOperations)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

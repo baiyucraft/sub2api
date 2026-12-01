@@ -1214,9 +1214,9 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 				cache_read_tokens,
 				total_cost,
 				actual_cost,
-				`+usageAccountCostExpression+` AS account_cost,
+				`+usageAccountCostSQL+` AS account_cost,
 				duration_ms
-			FROM usage_logs
+			FROM usage_logs ul
 			%s
 		)
 		SELECT

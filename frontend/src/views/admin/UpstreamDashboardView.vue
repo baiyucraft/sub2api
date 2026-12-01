@@ -49,13 +49,12 @@
               <dd><strong>{{ formatUSD(item.costs?.business_revenue ?? item.revenue) }}</strong></dd>
             </div>
             <div data-test="financial-cost">
-              <dt>{{ t(item.costs?.unpriced_count ? 'admin.upstreamDashboard.card.knownCost' : item.costs ? 'admin.upstreamDashboard.card.totalCost' : 'admin.upstreamDashboard.metrics.upstreamCost') }}</dt>
+              <dt>{{ t(item.costs ? 'admin.upstreamDashboard.card.totalCost' : 'admin.upstreamDashboard.metrics.upstreamCost') }}</dt>
               <dd><strong>{{ formatUSD(cardCost(item), true) }}</strong></dd>
             </div>
           </dl>
           <p v-if="item.costs" :id="`upstream-cost-note-${item.id}`" class="card-cost-note" data-test="card-cost-note">
             <span>{{ t('admin.upstreamDashboard.card.operationalIncluded', { amount: formatUSD(item.costs.operational_cost, true) }) }}</span>
-            <span v-if="item.costs.unpriced_count" class="card-cost-unpriced">{{ t('admin.upstreamCostAccounting.unpriced', { count: formatNumber(item.costs.unpriced_count) }) }}</span>
             <span v-if="!item.costs.reports_enabled">{{ t('admin.upstreamDashboard.card.preview') }}</span>
           </p>
           <div class="card-footer">
@@ -92,7 +91,7 @@
                       <small>{{ formatObservedAt(attempt.occurred_at) }}</small>
                     </span>
                     <span>
-                      {{ attempt.cost_cny == null ? t(`admin.upstreamCostAccounting.${attempt.status}`) : formatUSD(attempt.cost_cny) }}
+                      {{ attempt.status === 'quota_only' ? t('admin.upstreamCostAccounting.quota_only') : formatUSD(attempt.cost_cny ?? 0, true) }}
                       <small>{{ operationalCostReason(attempt) }}</small>
                     </span>
                   </li>
@@ -175,7 +174,7 @@ const statusOptions = computed(() => [
 type SortDirection = 'asc' | 'desc'
 type SortField = 'status' | 'success_rate' | 'upstream_cost'
 const cardCost = (item: UpstreamDashboardCard): number | null => {
-  const amount = item.costs?.known_total_cost ?? item.upstream_cost
+  const amount = item.costs?.total_cost ?? item.upstream_cost
   return amount != null && Number.isFinite(amount) && amount >= 0 ? amount : null
 }
 const sortField = ref<SortField>('upstream_cost')
@@ -267,7 +266,7 @@ function operationalCostReason(attempt: UpstreamOperationalCostDetail) {
     const key = `admin.upstreamCostAccounting.reasons.${reason}`
     return te(key) ? t(key) : reason
   }
-  return attempt.status === 'unknown'
+  return attempt.status === 'no_charge'
     ? t('admin.upstreamDashboard.noReason')
     : t(`admin.upstreamCostAccounting.${attempt.status}`)
 }
@@ -403,7 +402,6 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .card-financials dd { margin-top: .22rem; }
 .card-financials strong { font-size: 1.25rem; line-height: 1.25; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: rgb(15 23 42); }
 .card-cost-note { display: flex; flex-wrap: wrap; column-gap: .65rem; row-gap: .15rem; margin-top: .45rem; overflow-wrap: anywhere; }
-.card-cost-unpriced { color: rgb(146 64 14); }
 .balance-alert { color: rgb(220 38 38); }
 .recharge-link { display: inline-flex; flex: none; min-height: 2rem; align-items: center; justify-content: center; gap: .3rem; border: 1px solid rgb(153 246 228); border-radius: 5px; background: rgb(240 253 250); padding: .3rem .5rem; font-size: .68rem; font-weight: 600; white-space: nowrap; color: rgb(15 118 110); transition: background .15s ease, border-color .15s ease; }
 .recharge-link:hover { border-color: rgb(45 212 191); background: rgb(204 251 241); }
@@ -535,7 +533,6 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .dark .upstream-dashboard .detail-accounting-note,
 .dark .upstream-dashboard .detail-meta,
 .dark .upstream-dashboard .detail-empty { color: rgb(148 163 184); }
-.dark .upstream-dashboard .card-cost-unpriced { color: rgb(252 211 77); }
 .dark .upstream-dashboard .filter-row { border-color: rgb(51 65 85); background: rgb(2 6 23 / .7); }
 .dark .upstream-dashboard .filter-control .input,
 .dark .upstream-dashboard .filter-control :deep(.select-trigger),
