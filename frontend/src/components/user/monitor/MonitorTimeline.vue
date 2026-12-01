@@ -109,7 +109,7 @@ const displayBars = computed<Bar[]>(() => {
     bars.push({
       colorClass,
       heightPct,
-      title: `${relative} · ${label} · ${t('monitorCommon.ttft')} ${ttft === t('monitorCommon.latencyEmpty') ? ttft : `${ttft}ms`} · ${t('monitorCommon.totalLatency')} ${latency === t('monitorCommon.latencyEmpty') ? latency : `${latency}ms`}`,
+      title: `${relative} · ${label} · ${t('monitorCommon.probeAttemptTTFT')} ${ttft === t('monitorCommon.latencyEmpty') ? ttft : `${ttft}ms`} · ${t('monitorCommon.probeRoundDuration')} ${latency === t('monitorCommon.latencyEmpty') ? latency : `${latency}ms`}`,
     })
   }
 

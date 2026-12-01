@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -228,6 +229,7 @@ func TestPostRawMonitorStream_CompatibleProviders(t *testing.T) {
 		{"OpenCode Go Chat", MonitorProviderOpenCodeGo, MonitorAPIModeChatCompletions, monitorSSEChatTwo, monitorSSEChatStop},
 		{"OpenAI Responses", MonitorProviderOpenAI, MonitorAPIModeResponses, monitorSSEResponse, monitorSSEResDone},
 		{"Zhipu Responses", MonitorProviderZhipu, MonitorAPIModeResponses, monitorSSEResponse, monitorSSEResDone},
+		{"OpenCode Go Responses", MonitorProviderOpenCodeGo, MonitorAPIModeResponses, monitorSSEResponse, monitorSSEResDone},
 		{"Anthropic", MonitorProviderAnthropic, "", monitorSSEAnthropic, monitorSSEAnthStop},
 		{"Gemini", MonitorProviderGemini, "", monitorSSEGemini, monitorSSEGemStop},
 	}
@@ -240,6 +242,31 @@ func TestPostRawMonitorStream_CompatibleProviders(t *testing.T) {
 			if !result.Completed || result.Text != "2" || result.TTFTMs == nil {
 				t.Fatalf("result = %+v, want completed text 2 with TTFT", result)
 			}
+		})
+	}
+}
+
+func TestPostRawMonitorStream_GeminiIgnoresThinkingAndUsage(t *testing.T) {
+	body := monitorSSEFrame(`{"candidates":[{"content":{"parts":[{"text":"2","thought":true}]}}]}`) +
+		": keepalive\n\n" + monitorSSEFrame(`{"usageMetadata":{"promptTokenCount":5}}`, monitorSSEGemStop)
+	result, err := runMonitorSSEFixture(t, body, MonitorProviderGemini, "")
+	require.NoError(t, err)
+	require.True(t, result.Completed)
+	require.Empty(t, result.Text)
+	require.Nil(t, result.TTFTMs)
+}
+
+func TestPostRawMonitorStream_RequiresProtocolTerminal(t *testing.T) {
+	for _, tt := range []struct{ provider, mode, visible string }{
+		{MonitorProviderOpenAI, MonitorAPIModeResponses, monitorSSEResponse},
+		{MonitorProviderOpenCodeGo, MonitorAPIModeResponses, monitorSSEResponse},
+		{MonitorProviderAnthropic, "", monitorSSEAnthropic},
+		{MonitorProviderGemini, "", monitorSSEGemini},
+	} {
+		t.Run(tt.provider, func(t *testing.T) {
+			result, err := runMonitorSSEFixture(t, monitorSSEFrame(tt.visible, "[DONE]"), tt.provider, tt.mode)
+			require.ErrorContains(t, err, "ended before completion")
+			require.False(t, result.Completed)
 		})
 	}
 }
@@ -371,4 +398,27 @@ func TestPostRawMonitorStream_StopsReadingAfterCompleteFrame(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("completed probe left the upstream response open")
 	}
+}
+
+func TestPostRawMonitorStream_ReadsRequestedChatUsageAfterFinish(t *testing.T) {
+	savedClient := monitorHTTPClient
+	monitorHTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(io.MultiReader(
+				strings.NewReader(monitorSSEFrame(monitorSSEChatTwo, monitorSSEChatStop)),
+				strings.NewReader(monitorSSEFrame(monitorSSEChatUsage, "[DONE]")),
+			)),
+		}, nil
+	})}
+	t.Cleanup(func() { monitorHTTPClient = savedClient })
+	result, _, _, err := postRawMonitorStream(context.Background(), "https://monitor.invalid/v1/chat/completions",
+		[]byte(`{"stream_options":{"include_usage":true}}`), nil, MonitorProviderOpenAI, "")
+	require.NoError(t, err)
+	require.True(t, result.Completed)
+	require.True(t, result.DoneMarker)
+	require.Equal(t, "2", result.Text)
+	require.Contains(t, string(result.RawBody), monitorSSEChatUsage)
 }

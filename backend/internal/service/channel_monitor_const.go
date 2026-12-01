@@ -81,8 +81,6 @@ func channelMonitorDegradedPolicyFromValues(thresholdSeconds, retryTolerance, sw
 // ChannelMonitor 全局常量。运行时策略通过 settings 覆盖安全默认值；
 // 这里保留请求预算、边界和兼容默认值，避免配置缺失时行为漂移。
 const (
-	// monitorRequestTimeout 单次模型请求总超时（含 Body 读取）。
-	monitorRequestTimeout = 45 * time.Second
 	// monitorPingTimeout HEAD 请求 endpoint origin 的超时。
 	monitorPingTimeout = 8 * time.Second
 	// monitorDegradedThreshold 是降级阈值的安全默认值。实际 V1 探测从运行时配置读取。
@@ -136,9 +134,6 @@ const (
 	monitorMinProbeAttempts        = 1
 	monitorMaxProbeAttempts        = 5
 	monitorProbeRetryDelay         = 500 * time.Millisecond
-	// monitorMinimumRetryAttemptBudget avoids starting an extra probe that the
-	// enclosing scheduled round is almost certain to cancel.
-	monitorMinimumRetryAttemptBudget = 10 * time.Second
 
 	// providerOpenAIPath OpenAI Chat Completions 路径（Kimi / DeepSeek 同为 OpenAI 兼容）。
 	providerOpenAIPath = "/v1/chat/completions"
@@ -227,15 +222,10 @@ const (
 	// monitorChallengeMaxTokens 单次 challenge 请求的 max_tokens（足够回答个位数算术）。
 	monitorChallengeMaxTokens = 50
 
-	// monitorRunOneBuffer runOne 的总超时缓冲（除请求超时与 ping 超时外的额外裕量）。
-	monitorRunOneBuffer = 10 * time.Second
-
 	// monitorIdleConnTimeout HTTP transport 空闲连接关闭超时。
 	monitorIdleConnTimeout = 30 * time.Second
 	// monitorTLSHandshakeTimeout HTTP transport TLS 握手超时。
 	monitorTLSHandshakeTimeout = 10 * time.Second
-	// monitorResponseHeaderTimeout HTTP transport 等待响应头超时。
-	monitorResponseHeaderTimeout = 30 * time.Second
 	// monitorPingDiscardMaxBytes ping 时丢弃响应体的最大字节数。
 	monitorPingDiscardMaxBytes = 1024
 

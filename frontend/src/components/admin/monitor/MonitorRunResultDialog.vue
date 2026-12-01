@@ -24,8 +24,8 @@
             {{ statusLabel(r.status) }}
           </span>
           <span class="flex flex-col items-end text-xs tabular-nums text-gray-500 dark:text-gray-400">
-            <span>{{ t('monitorCommon.ttft') }} {{ formatTTFTWithUnit(r.ttft_ms) }}</span>
-            <span>{{ t('monitorCommon.totalLatency') }} {{ formatLatencyWithUnit(r.latency_ms) }}</span>
+            <span>{{ t('monitorCommon.probeAttemptTTFT') }} {{ formatTTFTWithUnit(r.ttft_ms) }}</span>
+            <span>{{ t('monitorCommon.probeRoundDuration') }} {{ formatLatencyWithUnit(r.latency_ms) }}</span>
           </span>
         </div>
       </div>

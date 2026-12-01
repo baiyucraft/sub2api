@@ -96,8 +96,8 @@
 
           <template #cell-latency="{ row }">
             <div class="flex flex-col gap-0.5 text-xs tabular-nums text-gray-900 dark:text-gray-100">
-              <span><span class="text-gray-400 dark:text-gray-500">{{ t('monitorCommon.ttft') }}</span> {{ formatTTFTWithUnit(row.primary_ttft_ms) }}</span>
-              <span><span class="text-gray-400 dark:text-gray-500">{{ t('monitorCommon.totalLatency') }}</span> {{ formatLatencyWithUnit(row.primary_latency_ms) }}</span>
+              <span :title="t('monitorCommon.probeAttemptTTFT')"><span class="text-gray-400 dark:text-gray-500">{{ t('monitorCommon.ttft') }}</span> {{ formatTTFTWithUnit(row.primary_ttft_ms) }}</span>
+              <span><span class="text-gray-400 dark:text-gray-500">{{ t('monitorCommon.probeRoundDuration') }}</span> {{ formatLatencyWithUnit(row.primary_latency_ms) }}</span>
             </div>
           </template>
 
@@ -109,6 +109,7 @@
             <MonitorActionsCell
               :row="row"
               :running="runningId === row.id"
+              :run-disabled="runningId !== null || !isV1Mode"
               :duplicating="duplicatingIds.has(row.id)"
               @run="handleRunNow"
               @duplicate="handleDuplicate"
@@ -240,6 +241,7 @@ const runResults = ref<CheckResult[]>([])
 const duplicatingIds = reactive(new Set<number>())
 
 let abortController: AbortController | null = null
+let runController: AbortController | null = null
 let searchTimeout: ReturnType<typeof setTimeout> | null = null
 
 const columns = computed<Column[]>(() => [
@@ -338,19 +340,53 @@ async function handleRunNow(row: ChannelMonitor) {
     return
   }
   if (runningId.value != null) return
+  const controller = new AbortController()
+  const { signal } = controller
+  runController = controller
   runningId.value = row.id
   try {
-    const res = await adminAPI.channelMonitor.runNow(row.id)
-    runResults.value = res.results || []
+    let run = await adminAPI.channelMonitor.runNow(row.id, signal)
+    while (run.status === 'running' && !signal.aborted) {
+      await waitForRunPoll(signal)
+      if (signal.aborted) return
+      run = await adminAPI.channelMonitor.getRunResult(row.id, run.run_id, signal)
+    }
+    if (signal.aborted) return
+    if (run.status === 'failed') {
+      appStore.showError(run.error || t('admin.channelMonitor.runFailed'))
+      return
+    }
+    runResults.value = run.results || []
     showRunResult.value = true
     appStore.showSuccess(t('admin.channelMonitor.runSuccess'))
-    // Refresh row to get latest status from backend
     void reload()
   } catch (err: unknown) {
-    appStore.showError(extractApiErrorMessage(err, t('admin.channelMonitor.runFailed')))
+    if (signal.aborted) return
+    const message = (err as { status?: number } | null)?.status === 404
+      ? t('admin.channelMonitor.runExpired')
+      : extractApiErrorMessage(err, t('admin.channelMonitor.runFailed'))
+    appStore.showError(message)
   } finally {
-    runningId.value = null
+    if (runController === controller) stopRunPolling()
   }
+}
+
+function waitForRunPoll(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, 2_000)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+function stopRunPolling() {
+  runController?.abort()
+  runController = null
+  runningId.value = null
 }
 
 async function handleDuplicate(row: ChannelMonitor) {
@@ -392,6 +428,7 @@ async function confirmDelete() {
 
 watch(adminMonitorTab, (tab) => {
   if (tab === 'legacy' && monitors.value.length === 0) void reload()
+  if (tab !== 'legacy') stopRunPolling()
 })
 onMounted(() => {
   if (adminMonitorTab.value === 'legacy') void reload()
@@ -399,5 +436,6 @@ onMounted(() => {
 onUnmounted(() => {
   if (searchTimeout) clearTimeout(searchTimeout)
   abortController?.abort()
+  stopRunPolling()
 })
 </script>

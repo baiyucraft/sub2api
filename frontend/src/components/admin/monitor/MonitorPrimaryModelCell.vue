@@ -49,8 +49,8 @@
                   </span>
                 </td>
                 <td class="py-0.5 text-gray-100">
-                  <div>{{ t('monitorCommon.ttft') }} {{ formatTTFTWithUnit(m.ttft_ms) }}</div>
-                  <div>{{ t('monitorCommon.totalLatency') }} {{ formatLatencyWithUnit(m.latency_ms) }}</div>
+                  <div>{{ t('monitorCommon.probeAttemptTTFT') }} {{ formatTTFTWithUnit(m.ttft_ms) }}</div>
+                  <div>{{ t('monitorCommon.probeRoundDuration') }} {{ formatLatencyWithUnit(m.latency_ms) }}</div>
                 </td>
               </tr>
             </tbody>

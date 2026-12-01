@@ -435,6 +435,14 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyChannelMonitorShowQuota] = strconv.FormatBool(settings.ChannelMonitorShowQuota)
 	updates[SettingKeyChannelMonitorDegradedThresholdSeconds] = strconv.Itoa(parseChannelMonitorDegradedThreshold(strconv.Itoa(settings.ChannelMonitorDegradedThresholdSeconds)))
 	updates[SettingKeyChannelMonitorDegradedRetryTolerance] = strconv.Itoa(parseChannelMonitorDegradedRetryTolerance(strconv.Itoa(settings.ChannelMonitorDegradedRetryTolerance)))
+	if settings.ChannelMonitorProbeFirstTimeoutSeconds != 0 {
+		first, increment := settings.ChannelMonitorProbeFirstTimeoutSeconds, settings.ChannelMonitorProbeTimeoutIncrementSeconds
+		if err := ValidateChannelMonitorProbeTimeouts(&first, &increment); err != nil {
+			return nil, err
+		}
+		updates[SettingKeyChannelMonitorProbeFirstTimeout] = strconv.Itoa(first)
+		updates[SettingKeyChannelMonitorProbeTimeoutIncrement] = strconv.Itoa(increment)
+	}
 	updates[SettingKeyChannelMonitorDegradedSwitchTolerance] = strconv.Itoa(parseChannelMonitorDegradedSwitchTolerance(strconv.Itoa(settings.ChannelMonitorDegradedSwitchTolerance)))
 	updates[SettingKeyChannelMonitorHideUserRanking] = strconv.FormatBool(settings.ChannelMonitorHideUserRanking)
 

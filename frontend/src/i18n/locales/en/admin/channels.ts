@@ -547,6 +547,8 @@ export default {
       createTitle: 'Create Channel Monitor',
       editTitle: 'Edit Channel Monitor',
       runNow: 'Run Now',
+      runInProgress: 'Checking',
+      runExpired: 'This check has expired. Run a new check.',
       runSuccess: 'Check completed',
       runFailed: 'Check failed',
       duplicate: 'Duplicate',

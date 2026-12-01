@@ -345,15 +345,17 @@ type UpdateSettingsRequest struct {
 	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
 
 	// Channel Monitor feature switch
-	ChannelMonitorEnabled                  *bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                     *string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds   *int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput           *bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota                *bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorDegradedThresholdSeconds *int    `json:"channel_monitor_degraded_threshold_seconds"`
-	ChannelMonitorDegradedRetryTolerance   *int    `json:"channel_monitor_degraded_retry_tolerance"`
-	ChannelMonitorDegradedSwitchTolerance  *int    `json:"channel_monitor_degraded_switch_tolerance"`
-	ChannelMonitorHideUserRanking          *bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled                      *bool   `json:"channel_monitor_enabled"`
+	ChannelMonitorMode                         *string `json:"channel_monitor_mode"`
+	ChannelMonitorDefaultIntervalSeconds       *int    `json:"channel_monitor_default_interval_seconds"`
+	ChannelMonitorHideThroughput               *bool   `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorShowQuota                    *bool   `json:"channel_monitor_show_quota"`
+	ChannelMonitorDegradedThresholdSeconds     *int    `json:"channel_monitor_degraded_threshold_seconds"`
+	ChannelMonitorDegradedRetryTolerance       *int    `json:"channel_monitor_degraded_retry_tolerance"`
+	ChannelMonitorProbeFirstTimeoutSeconds     *int    `json:"channel_monitor_probe_first_timeout_seconds"`
+	ChannelMonitorProbeTimeoutIncrementSeconds *int    `json:"channel_monitor_probe_timeout_increment_seconds"`
+	ChannelMonitorDegradedSwitchTolerance      *int    `json:"channel_monitor_degraded_switch_tolerance"`
+	ChannelMonitorHideUserRanking              *bool   `json:"channel_monitor_hide_user_ranking"`
 
 	// Grok model mapping policy
 	GrokDefaultTextModel           *string `json:"grok_default_text_model"`
@@ -518,6 +520,16 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	auditReq := settingsAuditRequest(req)
 	omitted := omittedSettingKeys(sentFields)
+	if err := service.ValidateChannelMonitorProbeTimeouts(req.ChannelMonitorProbeFirstTimeoutSeconds, req.ChannelMonitorProbeTimeoutIncrementSeconds); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if req.ChannelMonitorProbeFirstTimeoutSeconds == nil {
+		omitted[service.SettingKeyChannelMonitorProbeFirstTimeout] = struct{}{}
+	}
+	if req.ChannelMonitorProbeTimeoutIncrementSeconds == nil {
+		omitted[service.SettingKeyChannelMonitorProbeTimeoutIncrement] = struct{}{}
+	}
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -2028,6 +2040,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.ChannelMonitorDegradedRetryTolerance
 		}(),
+		ChannelMonitorProbeFirstTimeoutSeconds:     intValueOrDefault(req.ChannelMonitorProbeFirstTimeoutSeconds, previousSettings.ChannelMonitorProbeFirstTimeoutSeconds),
+		ChannelMonitorProbeTimeoutIncrementSeconds: intValueOrDefault(req.ChannelMonitorProbeTimeoutIncrementSeconds, previousSettings.ChannelMonitorProbeTimeoutIncrementSeconds),
 		ChannelMonitorDegradedSwitchTolerance: func() int {
 			if req.ChannelMonitorDegradedSwitchTolerance != nil {
 				return *req.ChannelMonitorDegradedSwitchTolerance
@@ -2526,15 +2540,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
 
-		ChannelMonitorEnabled:                  updatedSettings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                     updatedSettings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds:   updatedSettings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:           updatedSettings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:                updatedSettings.ChannelMonitorShowQuota,
-		ChannelMonitorDegradedThresholdSeconds: updatedSettings.ChannelMonitorDegradedThresholdSeconds,
-		ChannelMonitorDegradedRetryTolerance:   updatedSettings.ChannelMonitorDegradedRetryTolerance,
-		ChannelMonitorDegradedSwitchTolerance:  updatedSettings.ChannelMonitorDegradedSwitchTolerance,
-		ChannelMonitorHideUserRanking:          updatedSettings.ChannelMonitorHideUserRanking,
+		ChannelMonitorEnabled:                      updatedSettings.ChannelMonitorEnabled,
+		ChannelMonitorMode:                         updatedSettings.ChannelMonitorMode,
+		ChannelMonitorDefaultIntervalSeconds:       updatedSettings.ChannelMonitorDefaultIntervalSeconds,
+		ChannelMonitorHideThroughput:               updatedSettings.ChannelMonitorHideThroughput,
+		ChannelMonitorShowQuota:                    updatedSettings.ChannelMonitorShowQuota,
+		ChannelMonitorDegradedThresholdSeconds:     updatedSettings.ChannelMonitorDegradedThresholdSeconds,
+		ChannelMonitorDegradedRetryTolerance:       updatedSettings.ChannelMonitorDegradedRetryTolerance,
+		ChannelMonitorProbeFirstTimeoutSeconds:     updatedSettings.ChannelMonitorProbeFirstTimeoutSeconds,
+		ChannelMonitorProbeTimeoutIncrementSeconds: updatedSettings.ChannelMonitorProbeTimeoutIncrementSeconds,
+		ChannelMonitorDegradedSwitchTolerance:      updatedSettings.ChannelMonitorDegradedSwitchTolerance,
+		ChannelMonitorHideUserRanking:              updatedSettings.ChannelMonitorHideUserRanking,
 
 		GrokDefaultTextModel:           updatedSettings.GrokDefaultTextModel,
 		GrokCrossClientModelMapEnabled: updatedSettings.GrokCrossClientModelMapEnabled,

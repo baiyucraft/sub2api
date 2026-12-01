@@ -248,6 +248,56 @@ if write_release_activation_marker sub2api instance; then printf 'receipt=true\n
         self.assertNotIn("receipt=true", result.stdout)
         self.assertNotIn("published=true", result.stdout)
 
+    def test_downtime_expose_writes_channel_monitor_marker_only_after_public_identity_passes(self):
+        source = (MAINTENANCE / "expose.sh").read_text()
+        start = source.index("  public_verified=false")
+        end = source.index("  printf 'public_traffic_enabled=true", start)
+        fragment = source[start:end]
+        script = r'''set -Eeuo pipefail
+work=$(mktemp -d)
+trap 'rm -f "$work/headers"; rmdir "$work"' EXIT
+public_headers="$work/headers"
+domain=fixture; direct_ip=127.0.0.1; candidate_instance_id=candidate; candidate_container=sub2api
+curl() { builtin printf 200; return "$curl_status"; }
+assert_http_header_equals() { [[ $2 == X-Sub2API-Instance && $3 == candidate && $identity == candidate ]]; }
+sleep() { :; }
+write_release_activation_marker() {
+  [[ $1 == sub2api && $2 == candidate && $3 == .sub2api-channel-monitor-public-ready ]]
+  builtin printf 'monitor_marker_attempted=true\n'
+  RELEASE_ACTIVATION_MARKER_FAILURE_REASON=marker_publish
+  return "$marker_status"
+}
+curl_status=$1; identity=$2; marker_status=$3
+''' + fragment + "\nprintf 'exposed=true\\n'\n"
+        for route, identity, marker, written, exposed in (
+            ("0", "candidate", "0", True, True),
+            ("0", "previous", "0", False, False),
+            ("17", "candidate", "0", False, False),
+            ("0", "candidate", "17", True, False),
+        ):
+            with self.subTest(route=route, identity=identity, marker=marker):
+                result = self.shell(script, route, identity, marker)
+                self.assertEqual("monitor_marker_attempted=true" in result.stdout, written, result.stderr)
+                self.assertEqual("exposed=true" in result.stdout, exposed, result.stderr)
+                self.assertEqual(result.returncode == 0, exposed, result.stderr)
+
+    def test_channel_monitor_marker_path_is_accepted_only_with_explicit_downtime_override(self):
+        script = r'''set -Eeuo pipefail
+work=$(mktemp -d)
+trap 'rm -f "$work/restore" "$work/downtime"; rmdir "$work"' EXIT
+sub2api_healthcheck_url() { builtin printf http://127.0.0.1:18080/health; }
+''' + self.compose("write_release_active_override", "write_release_activation_marker") + r'''
+write_release_active_override "$work/restore" image prior 18080 host
+write_release_active_override "$work/downtime" image candidate 18080 host true
+! grep -q SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE "$work/restore"
+grep -Fq 'SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE: /app/data/.sub2api-channel-monitor-public-ready' "$work/downtime"
+if write_release_active_override "$work/downtime" image '' 18080 host true; then exit 17; fi
+if write_release_activation_marker sub2api candidate '../fake'; then exit 17; fi
+[[ $RELEASE_ACTIVATION_MARKER_FAILURE_REASON == invalid_marker_name ]]
+'''
+        result = self.shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_real_snapshot_document_failure_precedes_digest(self):
         for filename in ("preflight.sh", "switch.sh"):
             source = (MAINTENANCE / filename).read_text()

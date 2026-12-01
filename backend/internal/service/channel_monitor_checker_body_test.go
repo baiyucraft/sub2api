@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // swapMonitorHTTPClient 临时替换 monitorHTTPClient 为不带 SSRF 校验的普通 client，
@@ -897,5 +900,75 @@ func TestGeminiMonitorBodyIncludesExplicitUserRole(t *testing.T) {
 	}
 	if payload.Contents[0].Role != "user" {
 		t.Fatalf("contents[0].role = %q, want user", payload.Contents[0].Role)
+	}
+}
+
+type monitorProbeAccountReaderStub struct {
+	accounts []Account
+	err      error
+}
+
+func (s monitorProbeAccountReaderStub) ListSchedulableByGroupIDAndPlatforms(_ context.Context, groupID int64, platforms []string) ([]Account, error) {
+	if groupID != 13 || len(platforms) != 2 || platforms[0] != PlatformGemini || platforms[1] != PlatformAntigravity {
+		return nil, fmt.Errorf("unexpected account pool")
+	}
+	return s.accounts, s.err
+}
+
+func TestManagedGeminiMonitorProbeInput(t *testing.T) {
+	swapMonitorHTTPClient(t)
+	promptLengths := make(chan int, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			return
+		}
+		var body struct {
+			Contents []struct {
+				Parts []struct{ Text string }
+			}
+		}
+		if r.URL.Path != "/v1beta/models/gemini-3.8-flash:streamGenerateContent" || r.URL.Query().Get("alt") != "sse" ||
+			json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Contents) != 1 || len(body.Contents[0].Parts) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		prompt := body.Contents[0].Parts[0].Text
+		promptLengths <- len([]rune(prompt))
+		w.Header().Set("Content-Type", "text/event-stream")
+		answer := answerFromChallengePrompt(prompt)
+		_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":%q}]},\"finishReason\":\"STOP\"}]}\n\n", answer)
+	}))
+	t.Cleanup(srv.Close)
+
+	groupID := int64(13)
+	shortAccount := Account{ID: 1, Platform: PlatformGemini, Status: StatusActive, Schedulable: true}
+	minimumAccount := shortAccount
+	minimumAccount.ID = 2
+	minimumAccount.ProbeMinInputTokens = 2000
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		reader    monitorProbeAccountReaderStub
+		minLength int
+		maxLength int
+	}{
+		{"managed short", ChannelMonitorCredentialManagedLocal, monitorProbeAccountReaderStub{accounts: []Account{shortAccount}}, 1, 300},
+		{"preserve fallback account", ChannelMonitorCredentialManagedLocal, monitorProbeAccountReaderStub{accounts: []Account{shortAccount, minimumAccount}}, 8000, 8100},
+		{"read failure", ChannelMonitorCredentialManagedLocal, monitorProbeAccountReaderStub{err: errors.New("not available")}, 8800, 8900},
+		{"manual routing", "manual", monitorProbeAccountReaderStub{accounts: []Account{shortAccount}}, 8800, 8900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &ChannelMonitorService{probeAccounts: tc.reader}
+			monitor := &ChannelMonitor{
+				ID: 1, GroupID: &groupID, CredentialMode: tc.mode, Provider: MonitorProviderGemini,
+				PrimaryModel: "gemini-3.8-flash", Endpoint: srv.URL, APIKey: "test", MaxProbeAttempts: 1,
+			}
+			results := svc.runChecksConcurrent(context.Background(), monitor, ChannelMonitorRuntime{})
+			require.Len(t, results, 1)
+			require.Equal(t, MonitorStatusOperational, results[0].Status, results[0].Message)
+			n := <-promptLengths
+			require.GreaterOrEqual(t, n, tc.minLength)
+			require.LessOrEqual(t, n, tc.maxLength)
+		})
 	}
 }

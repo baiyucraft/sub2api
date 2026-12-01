@@ -767,6 +767,8 @@ export interface SystemSettings {
   channel_monitor_degraded_threshold_seconds: number;
   channel_monitor_degraded_retry_tolerance: number;
   channel_monitor_degraded_switch_tolerance: number;
+  channel_monitor_probe_first_timeout_seconds?: number;
+  channel_monitor_probe_timeout_increment_seconds?: number;
   channel_monitor_hide_user_ranking?: boolean;
 
   // Available Channels feature switch
@@ -1093,6 +1095,8 @@ export interface UpdateSettingsRequest {
   channel_monitor_degraded_threshold_seconds?: number;
   channel_monitor_degraded_retry_tolerance?: number;
   channel_monitor_degraded_switch_tolerance?: number;
+  channel_monitor_probe_first_timeout_seconds?: number;
+  channel_monitor_probe_timeout_increment_seconds?: number;
   channel_monitor_hide_user_ranking?: boolean;
 
   // Available Channels feature switch

@@ -48,6 +48,7 @@
     <MonitorMetricPair
       primary-icon="bolt"
       :primary-label="t('monitorCommon.ttft')"
+      :primary-title="t('monitorCommon.probeAttemptTTFT')"
       :primary-value="formatTTFT(item.primary_ttft_ms)"
       primary-unit="ms"
       secondary-icon="database"

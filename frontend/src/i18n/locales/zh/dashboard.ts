@@ -599,6 +599,8 @@ export default {
     latencyEmpty: '-',
     ttft: '首字',
     totalLatency: '总耗时',
+    probeRoundDuration: '整轮耗时',
+    probeAttemptTTFT: '结果尝试首字',
     availabilityPrefix: '可用性',
     dialogLatency: '对话延迟',
     endpointPing: '端点 PING',

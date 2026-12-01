@@ -1431,9 +1431,13 @@ func ProvideChannelMonitorService(
 	encryptor SecretEncryptor,
 	apiKeyService *APIKeyService,
 	settingService *SettingService,
+	accountRepo AccountRepository,
+	channelService *ChannelService,
 ) *ChannelMonitorService {
 	svc := NewChannelMonitorService(repo, encryptor)
 	svc.SetManagedMonitorDependencies(apiKeyService, settingService)
+	svc.probeAccounts = accountRepo
+	svc.probeChannels = channelService
 	svc.SetRuntimeReader(settingService)
 	return svc
 }

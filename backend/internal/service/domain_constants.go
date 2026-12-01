@@ -531,6 +531,8 @@ const (
 	// missing or invalid values fall back to 6/2/3.
 	SettingKeyChannelMonitorDegradedThresholdSeconds = "channel_monitor_degraded_threshold_seconds"
 	SettingKeyChannelMonitorDegradedRetryTolerance   = "channel_monitor_degraded_retry_tolerance"
+	SettingKeyChannelMonitorProbeFirstTimeout        = "channel_monitor_probe_first_timeout_seconds"
+	SettingKeyChannelMonitorProbeTimeoutIncrement    = "channel_monitor_probe_timeout_increment_seconds"
 	SettingKeyChannelMonitorDegradedSwitchTolerance  = "channel_monitor_degraded_switch_tolerance"
 
 	// SettingKeyGrokDefaultTextModel is the fallback Grok text model for empty

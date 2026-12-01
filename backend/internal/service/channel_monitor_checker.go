@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,28 +26,24 @@ import (
 
 // monitorHTTPClient 共享一个 http.Client，避免每次检测重建 transport。
 // 自定义 Transport 在 dial 时强制再次校验 IP，防止 DNS rebinding 绕过 validateEndpoint。
-var monitorHTTPClient = newSSRFSafeHTTPClient(monitorRequestTimeout)
+var monitorHTTPClient = newSSRFSafeHTTPClient(0)
 
 // monitorPingHTTPClient 用于 endpoint origin 的 HEAD ping，超时更短。
 var monitorPingHTTPClient = newSSRFSafeHTTPClient(monitorPingTimeout)
 
-// channelMonitorProbeMinimumInputTokens keeps managed/local channel-monitor
-// requests eligible for upstream accounts that reject short request bodies.
-// The monitor does not know which account the gateway will select, so it uses
-// a conservative shared floor with a small safety margin over the documented
-// 2000-token minimum. Ordinary user requests are not padded.
+// channelMonitorProbeMinimumInputTokens is the fallback when the upstream
+// input requirements cannot be determined from a managed account pool.
 const channelMonitorProbeMinimumInputTokens = 2200
 
 // newSSRFSafeHTTPClient 返回一个使用 safeDialContext 的 http.Client。
 // 仅供监控模块对外发起请求使用——所有目标都应是公网 endpoint。
 func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 	tr := &http.Transport{
-		DialContext:           safeDialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       monitorIdleConnTimeout,
-		TLSHandshakeTimeout:   monitorTLSHandshakeTimeout,
-		ResponseHeaderTimeout: monitorResponseHeaderTimeout,
+		DialContext:         safeDialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     monitorIdleConnTimeout,
+		TLSHandshakeTimeout: monitorTLSHandshakeTimeout,
 	}
 	return &http.Client{Timeout: timeout, Transport: servertiming.WrapRoundTripper(tr)}
 }
@@ -61,10 +59,12 @@ type CheckOptions struct {
 	BodyOverrideMode string
 	// BodyOverride 在 merge 模式下做浅合并（key 命中黑名单时静默丢弃），
 	// 在 replace 模式下直接当作完整 body。
-	BodyOverride map[string]any
-	monitorID    int64
-	requestID    string
-	managedLocal bool
+	BodyOverride       map[string]any
+	monitorID          int64
+	requestID          string
+	managedLocal       bool
+	minimumInputTokens *int
+	probeBudget        channelMonitorProbeBudget
 }
 
 type monitorProviderResponse struct {
@@ -74,12 +74,47 @@ type monitorProviderResponse struct {
 	SwitchCount  int
 	TTFTMs       *int64
 	FinishReason string
+	RetryAfter   time.Duration
+}
+
+type monitorProbeAttempt struct {
+	*CheckResult
+	retryAfter time.Duration
+	retryable  bool
 }
 
 // Carry the termination reason across the atomic SSE frame parser while
 // preserving the existing error and status for incomplete Responses events.
 type monitorResponsesIncompleteError struct {
 	finishReason string
+}
+
+type monitorStreamProviderError struct {
+	message string
+	stage   string
+}
+
+func (e monitorStreamProviderError) Error() string { return e.message }
+
+func newMonitorStreamProviderError(message string, payload []byte) error {
+	stage, _ := monitorHTTPFailure(0, string(payload))
+	if stage != "http_status" {
+		return monitorStreamProviderError{message: message, stage: stage}
+	}
+	switch firstNonEmpty(gjson.GetBytes(payload, "error.code").String(), gjson.GetBytes(payload, "response.error.code").String(),
+		gjson.GetBytes(payload, "error.type").String(), gjson.GetBytes(payload, "code").String()) {
+	case "rate_limit_error", "rate_limit_exceeded", "overloaded_error", "api_error", "server_error", "upstream_http2_stream_error", "upstream_stream_read_error", "upstream_stream_truncated":
+		stage = "stream_temporary_error"
+	case "authentication_error", "permission_error", "invalid_api_key":
+		stage = "authentication"
+	case "invalid_request_error":
+		stage = "invalid_request"
+	case "model_not_found", "not_found_error":
+		stage = "model_or_route"
+	default:
+		stage = "stream_protocol"
+	}
+	return monitorStreamProviderError{message: message, stage: stage}
 }
 
 func (e monitorResponsesIncompleteError) Error() string {
@@ -91,25 +126,44 @@ func (e monitorResponsesIncompleteError) Error() string {
 //
 // opts 承载模板 / 监控快照带来的自定义配置。nil 等同于 "off + 无 extra headers"。
 func runCheckForModel(ctx context.Context, provider, endpoint, apiKey, model string, opts *CheckOptions, policies ...channelMonitorDegradedPolicy) *CheckResult {
+	var options CheckOptions
+	if opts != nil {
+		options = *opts
+	}
+	ctx, cancel := context.WithTimeout(ctx, options.probeBudget.attemptTimeout(1))
+	defer cancel()
+	return runMonitorProbeAttempt(ctx, provider, endpoint, apiKey, model, monitorRoundChallenge(&options), &options, policies...).CheckResult
+}
+
+func monitorRoundChallenge(opts *CheckOptions) monitorChallenge {
+	if bodyOverrideMode(opts) == MonitorBodyOverrideModeReplace {
+		return monitorChallenge{}
+	}
+	challenge := generateChallenge()
+	minimum := channelMonitorProbeMinimumInputTokens
+	if opts.minimumInputTokens != nil {
+		minimum = *opts.minimumInputTokens
+	}
+	challenge.Prompt = probeInputWithMinimumTokens(&Account{ProbeMinInputTokens: minimum}, challenge.Prompt)
+	return challenge
+}
+
+func runMonitorProbeAttempt(ctx context.Context, provider, endpoint, apiKey, model string, challenge monitorChallenge, opts *CheckOptions, policies ...channelMonitorDegradedPolicy) monitorProbeAttempt {
 	res := &CheckResult{
 		Model:     model,
 		Status:    MonitorStatusError,
 		CheckedAt: time.Now(),
 	}
-	var requestOptions CheckOptions
-	if opts != nil {
-		requestOptions = *opts
-	}
+	requestOptions := *opts
 	requestOptions.requestID = uuid.NewString()
 	res.monitorID = requestOptions.monitorID
 	res.requestID = requestOptions.requestID
 
-	challenge := generateChallenge()
-	probePrompt := probeInputWithMinimumTokens(&Account{ProbeMinInputTokens: channelMonitorProbeMinimumInputTokens}, challenge.Prompt)
 	mode := bodyOverrideMode(opts)
 
 	start := time.Now()
-	response, err := callProvider(ctx, provider, endpoint, apiKey, model, probePrompt, &requestOptions)
+	response, err := callProvider(ctx, provider, endpoint, apiKey, model, challenge.Prompt, &requestOptions)
+	attempt := monitorProbeAttempt{CheckResult: res, retryAfter: response.RetryAfter}
 	res.AccountSwitchCount = response.SwitchCount
 	res.httpStatus = response.Status
 	res.finishReason = response.FinishReason
@@ -121,20 +175,30 @@ func runCheckForModel(ctx context.Context, provider, endpoint, apiKey, model str
 	latencyMs := int(latency / time.Millisecond)
 	res.LatencyMs = &latencyMs
 
-	if err != nil {
-		res.Status = MonitorStatusError
-		res.Message = truncateMessage(sanitizeErrorMessage(err.Error()))
-		res.failureStage = classifyMonitorRequestFailure(err, response.FinishReason)
-		return res
-	}
-	if response.Status < 200 || response.Status >= 300 {
+	if response.Status != 0 && (response.Status < 200 || response.Status >= 300) {
 		// 错误路径：用 rawBody 而非 respText（gjson textPath 抽取在错误响应里通常为空，
 		// 会丢掉真正的上游错误信息，例如 `{"error":{"message":"No available accounts ..."}}`）。
 		res.Status = MonitorStatusError
 		bodySnippet := truncateForErrorBody(response.RawBody)
 		res.Message = truncateMessage(sanitizeErrorMessage(fmt.Sprintf("upstream HTTP %d: %s", response.Status, bodySnippet)))
-		res.failureStage = "http_status"
-		return res
+		res.failureStage, attempt.retryable = monitorHTTPFailure(response.Status, response.RawBody)
+		return attempt
+	}
+	if err != nil {
+		res.Message = truncateMessage(sanitizeErrorMessage(err.Error()))
+		res.failureStage = classifyMonitorRequestFailure(err, response.FinishReason, res.TTFTMs != nil)
+		switch res.failureStage {
+		case "account_pool", "billing", "authentication", "model_or_route", "invalid_request", "output_truncated", "content_blocked":
+			res.Message = monitorFailureLabel(res.failureStage)
+		}
+		attempt.retryable = monitorRetryableReadFailure(res.failureStage, err)
+		return attempt
+	}
+	if isMonitorOutputTruncated(response.FinishReason) || isMonitorOutputBlocked(response.FinishReason) {
+		res.Status = MonitorStatusFailed
+		res.failureStage = classifyMonitorChallengeFailure(response.Text, response.FinishReason)
+		res.Message = monitorFailureLabel(res.failureStage)
+		return attempt
 	}
 
 	// Replace 模式：跳过 challenge 校验（用户 body 是静态的，challenge 没法嵌入）。
@@ -145,26 +209,35 @@ func runCheckForModel(ctx context.Context, provider, endpoint, apiKey, model str
 			res.Status = MonitorStatusFailed
 			res.Message = truncateMessage("replace-mode: upstream returned 2xx with empty text")
 			res.failureStage = classifyMonitorChallengeFailure(response.Text, response.FinishReason)
-			return res
+			return attempt
 		}
 	} else if !validateChallenge(response.Text, challenge.Expected) {
 		res.Status = MonitorStatusFailed
 		res.Message = truncateMessage(sanitizeErrorMessage(fmt.Sprintf("challenge mismatch (expected %s, got %q)", challenge.Expected, response.Text)))
 		res.failureStage = classifyMonitorChallengeFailure(response.Text, response.FinishReason)
-		return res
+		return attempt
 	}
 
 	res.failureStage = "success"
-	return finalizeOperationalOrDegraded(res, latency, latencyMs, policies...)
+	finalizeOperationalOrDegraded(res, latency, latencyMs, policies...)
+	return attempt
 }
 
-func classifyMonitorRequestFailure(err error, finishReason string) string {
+func classifyMonitorRequestFailure(err error, finishReason string, hasTTFT bool) string {
 	message := err.Error()
 	var networkErr net.Error
+	var incomplete monitorResponsesIncompleteError
+	var providerError monitorStreamProviderError
 	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout())
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "request_cancelled"
+	case isMonitorOutputTruncated(finishReason):
+		return "output_truncated"
+	case isMonitorOutputBlocked(finishReason):
+		return "content_blocked"
+	case errors.As(err, &providerError):
+		return providerError.stage
 	case strings.HasPrefix(message, "do request:"):
 		if strings.HasSuffix(message, "timeout awaiting response headers") {
 			return "response_headers_timeout"
@@ -175,6 +248,9 @@ func classifyMonitorRequestFailure(err error, finishReason string) string {
 		return "request_transport"
 	case strings.HasPrefix(message, "read stream:"):
 		if timedOut {
+			if !hasTTFT {
+				return "first_token_timeout"
+			}
 			return "stream_timeout"
 		}
 		return "stream_read"
@@ -189,8 +265,8 @@ func classifyMonitorRequestFailure(err error, finishReason string) string {
 		return "stream_incomplete"
 	case strings.HasPrefix(message, "monitor SSE response exceeded"):
 		return "stream_limit"
-	case isMonitorOutputTruncated(finishReason):
-		return "output_truncated"
+	case errors.As(err, &incomplete):
+		return "stream_incomplete"
 	case strings.Contains(message, "stream reported"), strings.HasPrefix(message, "decode monitor"):
 		return "stream_protocol"
 	default:
@@ -202,10 +278,69 @@ func classifyMonitorChallengeFailure(text, finishReason string) string {
 	if isMonitorOutputTruncated(finishReason) {
 		return "output_truncated"
 	}
+	if isMonitorOutputBlocked(finishReason) {
+		return "content_blocked"
+	}
 	if strings.TrimSpace(text) == "" {
 		return "empty_response"
 	}
 	return "challenge_mismatch"
+}
+
+func isMonitorOutputBlocked(finishReason string) bool {
+	switch strings.ToLower(strings.TrimSpace(finishReason)) {
+	case "content_filter", "refusal", "safety", "recitation", "blocklist", "prohibited_content", "spii", "image_safety":
+		return true
+	default:
+		return false
+	}
+}
+
+func monitorHTTPFailure(status int, body string) (stage string, retryable bool) {
+	lower := strings.ToLower(body)
+	code := strings.ToLower(gjson.Get(body, "error.code").String())
+	switch {
+	case strings.Contains(lower, "no available account"), strings.Contains(lower, "no available gemini account"), code == "account_pool_error",
+		gjson.Get(body, "error.type").String() == "account_pool_error":
+		return "account_pool", false
+	case status == http.StatusPaymentRequired, code == "insufficient_quota",
+		code == "insufficient_balance", code == "billing_hard_limit_reached",
+		strings.Contains(lower, "insufficient balance"):
+		return "billing", false
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return "authentication", false
+	case status == http.StatusNotFound:
+		return "model_or_route", false
+	case status == http.StatusBadRequest, status == http.StatusUnprocessableEntity:
+		return "invalid_request", false
+	case status == http.StatusRequestTimeout, status == http.StatusTooManyRequests,
+		status == http.StatusInternalServerError, status == http.StatusBadGateway,
+		status == http.StatusServiceUnavailable, status == http.StatusGatewayTimeout,
+		status == 520, status == 521, status == 522, status == 523, status == 524, status == 529:
+		return "http_status", true
+	default:
+		return "http_status", false
+	}
+}
+
+func monitorRetryableReadFailure(stage string, err error) bool {
+	switch stage {
+	case "response_headers_timeout", "request_timeout_before_headers", "first_token_timeout", "stream_timeout",
+		"response_body_timeout", "stream_incomplete", "stream_temporary_error":
+		return true
+	case "request_transport", "stream_read", "response_read":
+		var certError *tls.CertificateVerificationError
+		var dnsError *net.DNSError
+		if errors.As(err, &certError) || (errors.As(err, &dnsError) && !dnsError.Timeout() && !dnsError.Temporary()) {
+			return false
+		}
+		var operationError *net.OpError
+		code, _ := classifyOpenAIUpstreamStreamReadError(err)
+		return code == OpenAIUpstreamHTTP2StreamErrorCode ||
+			errors.As(err, &operationError) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+	default:
+		return false
+	}
 }
 
 func isMonitorOutputTruncated(finishReason string) bool {
@@ -217,8 +352,7 @@ func isMonitorOutputTruncated(finishReason string) bool {
 	}
 }
 
-// runCheckForModelWithRetry 在完整网关请求失败后重新发起独立探测。
-// 每次尝试生成新的 challenge 和客户端请求 ID，供本站网关独立记录用量。
+// runCheckForModelWithRetry 对同一验答发起有限次数的独立网关请求。
 func runCheckForModelWithRetry(
 	ctx context.Context,
 	provider, endpoint, apiKey, model string,
@@ -232,44 +366,131 @@ func runCheckForModelWithRetry(
 		policy = normalizeChannelMonitorDegradedPolicy(policies[0])
 	}
 	maxAttempts = normalizeMaxProbeAttempts(maxAttempts)
-	if maxAttempts < monitorMinProbeAttempts || maxAttempts > monitorMaxProbeAttempts {
+	if validateMaxProbeAttempts(maxAttempts) != nil {
 		maxAttempts = monitorDefaultMaxProbeAttempts
 	}
-	var last *CheckResult
-	var roundID string
+	var options CheckOptions
+	if opts != nil {
+		options = *opts
+	}
+	budget := options.probeBudget
+	roundID := uuid.NewString()
+	if HasOperationalCostScope(ctx) {
+		ctx = WithOperationalCostScope(ctx, OperationalCostScope{RoundID: roundID})
+	}
+	roundCtx, cancel := context.WithTimeout(ctx, budget.roundTimeout(maxAttempts))
+	defer cancel()
+	challenge := monitorRoundChallenge(&options)
 	roundStart := time.Now()
 	totalSwitches := 0
+	emptyRetryUsed := false
+	backoffBudget := monitorProbeRetryReserve
+	attempts := make([]string, 0, maxAttempts)
+	var last *CheckResult
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attemptStart := time.Now()
-		last = runCheckForModel(ctx, provider, endpoint, apiKey, model, opts, policy)
-		if attempt == 1 {
-			roundID = last.requestID
-		}
-		logChannelMonitorAttempt(ctx, last, roundID, attempt, time.Since(attemptStart))
+		attemptCtx, cancelAttempt := context.WithTimeout(roundCtx, budget.attemptTimeout(attempt))
+		outcome := runMonitorProbeAttempt(attemptCtx, provider, endpoint, apiKey, model, challenge, &options, policy)
+		cancelAttempt()
+		last = outcome.CheckResult
+		elapsed := time.Since(attemptStart)
+		logChannelMonitorAttempt(ctx, last, roundID, attempt, elapsed)
+		attempts = append(attempts, monitorAttemptSummary(last, attempt, elapsed))
 		totalSwitches += last.AccountSwitchCount
 		last.AccountSwitchCount = totalSwitches
 		last.RetryCount = attempt - 1
 		if last.Status == MonitorStatusOperational || last.Status == MonitorStatusDegraded {
-			elapsed := time.Since(roundStart)
-			latencyMs := int(elapsed / time.Millisecond)
-			last.LatencyMs = &latencyMs
-			last = finalizeOperationalOrDegraded(last, elapsed, latencyMs, policy)
 			break
 		}
-		if attempt == maxAttempts {
-			break
-		}
-		if !hasMonitorRetryBudget(ctx, retryDelay, monitorMinimumRetryAttemptBudget) {
+		if ctx.Err() != nil {
 			markMonitorRetryStopped(ctx, last)
 			break
 		}
-		if !waitForProbeRetry(ctx, retryDelay) || !hasMonitorRetryBudget(ctx, 0, monitorMinimumRetryAttemptBudget) {
+		if last.failureStage == "empty_response" && !emptyRetryUsed {
+			emptyRetryUsed = true
+			outcome.retryable = true
+		}
+		if !outcome.retryable || attempt == maxAttempts {
+			break
+		}
+		delay := retryDelay
+		if delay > 0 {
+			delay += rand.N(2 * delay)
+		}
+		if outcome.retryAfter > delay {
+			delay = outcome.retryAfter
+		}
+		nextBudget := budget.attemptTimeout(attempt + 1)
+		if delay > backoffBudget ||
+			!hasMonitorRetryBudget(roundCtx, delay, nextBudget) ||
+			!waitForProbeRetry(roundCtx, delay) ||
+			!hasMonitorRetryBudget(roundCtx, 0, nextBudget) ||
+			!hasMonitorRetryBudget(ctx, 0, nextBudget) {
 			markMonitorRetryStopped(ctx, last)
 			break
 		}
+		backoffBudget -= delay
 	}
-	logChannelMonitorRound(ctx, last, roundID, time.Since(roundStart))
+	elapsed := time.Since(roundStart)
+	latencyMs := int(elapsed.Milliseconds())
+	last.LatencyMs = &latencyMs
+	if last.Status == MonitorStatusOperational || last.Status == MonitorStatusDegraded {
+		finalizeOperationalOrDegraded(last, elapsed, latencyMs, policy)
+	}
+	if last.RetryCount > 0 {
+		last.Message = truncateMessage(strings.Join(attempts, "；") + "。 " + last.Message)
+	}
+	logChannelMonitorRound(ctx, last, roundID, elapsed)
 	return last
+}
+
+func monitorAttemptSummary(result *CheckResult, attempt int, elapsed time.Duration) string {
+	label := monitorFailureLabel(result.failureStage)
+	if result.httpStatus >= 400 {
+		label = fmt.Sprintf("%s HTTP %d", label, result.httpStatus)
+	}
+	summary := fmt.Sprintf("第 %d 次%s %.2f 秒", attempt, label, elapsed.Seconds())
+	if result.TTFTMs != nil {
+		summary += fmt.Sprintf("（首字 %.2f 秒）", float64(*result.TTFTMs)/1000)
+	}
+	return summary
+}
+
+func monitorFailureLabel(stage string) string {
+	switch stage {
+	case "success":
+		return "完成"
+	case "response_headers_timeout", "request_timeout_before_headers":
+		return "等待响应头超时"
+	case "first_token_timeout":
+		return "等待首字超时"
+	case "stream_timeout":
+		return "首字后响应未完成"
+	case "stream_incomplete", "stream_read":
+		return "流中断"
+	case "stream_temporary_error":
+		return "流式服务暂不可用"
+	case "account_pool":
+		return "无可用账号"
+	case "billing":
+		return "余额或额度不足"
+	case "authentication":
+		return "鉴权失败"
+	case "model_or_route":
+		return "模型或路由不可用"
+	case "invalid_request":
+		return "请求参数被拒绝"
+	case "output_truncated":
+		return "输出截断"
+	case "content_blocked":
+		return "内容被拦截"
+	case "empty_response":
+		return "正文为空"
+	case "challenge_mismatch":
+		return "验答不符"
+	default:
+		return "请求失败"
+	}
 }
 
 func markMonitorRetryStopped(ctx context.Context, result *CheckResult) {
@@ -280,7 +501,7 @@ func markMonitorRetryStopped(ctx context.Context, result *CheckResult) {
 		result.failureStage = "retry_cancelled"
 		return
 	}
-	// The last failed request retains its status, message and history latency.
+	// Preserve the error from the last request when another attempt cannot fit.
 	result.retryBudgetExhausted = true
 }
 
@@ -303,7 +524,8 @@ func logChannelMonitorAttempt(ctx context.Context, result *CheckResult, roundID 
 		"round_id", roundID,
 		"attempt", attempt,
 		"attempt_duration_ms", elapsed.Milliseconds(),
-		"ttft_ms", result.TTFTMs,
+		monitorProbeTTFTAttr(result),
+		"account_switch_count", result.AccountSwitchCount,
 		"status", result.Status,
 		"failure_stage", result.failureStage,
 		"http_status", result.httpStatus,
@@ -319,12 +541,21 @@ func logChannelMonitorRound(ctx context.Context, result *CheckResult, roundID st
 		"round_id", roundID,
 		"attempt_count", result.RetryCount+1,
 		"round_duration_ms", elapsed.Milliseconds(),
+		monitorProbeTTFTAttr(result),
+		"account_switch_count", result.AccountSwitchCount,
 		"status", result.Status,
 		"failure_stage", result.failureStage,
 		"http_status", result.httpStatus,
 		"finish_reason", safeMonitorFinishReason(result.finishReason),
 		"retry_budget_exhausted", result.retryBudgetExhausted,
 	)
+}
+
+func monitorProbeTTFTAttr(result *CheckResult) slog.Attr {
+	if result.TTFTMs == nil {
+		return slog.Any("ttft_ms", nil)
+	}
+	return slog.Int("ttft_ms", *result.TTFTMs)
 }
 
 func safeMonitorFinishReason(value string) string {
@@ -334,7 +565,8 @@ func safeMonitorFinishReason(value string) string {
 		return "unknown"
 	case "stop", "end_turn", "stop_sequence", "length", "max_tokens", "max_output_tokens",
 		"completed", "incomplete", "tool_use", "tool_calls", "function_call", "content_filter",
-		"refusal", "safety", "recitation", "malformed_function_call":
+		"refusal", "safety", "recitation", "blocklist", "prohibited_content", "spii", "image_safety",
+		"malformed_function_call":
 		return value
 	default:
 		return "other"
@@ -355,14 +587,6 @@ func waitForProbeRetry(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func probeRetrySuccessMessage(attempt int, detail string) string {
-	prefix := fmt.Sprintf("第 %d 次探测成功", attempt)
-	if strings.TrimSpace(detail) == "" {
-		return truncateMessage(prefix)
-	}
-	return truncateMessage(prefix + "；" + detail)
-}
-
 // finalizeOperationalOrDegraded 负责走到最后一步的 operational/degraded 判定。
 // 拆出来是为了让 runCheckForModel 不超过 30 行。
 func finalizeOperationalOrDegraded(res *CheckResult, latency time.Duration, latencyMs int, policies ...channelMonitorDegradedPolicy) *CheckResult {
@@ -374,8 +598,8 @@ func finalizeOperationalOrDegraded(res *CheckResult, latency time.Duration, late
 	if latency >= policy.Threshold {
 		reasons = append(reasons, fmt.Sprintf("慢响应 %dms", latencyMs))
 	}
-	if res.RetryCount > policy.RetryTolerance {
-		reasons = append(reasons, fmt.Sprintf("重试 %d 次超出免降级次数 %d", res.RetryCount, policy.RetryTolerance))
+	if res.RetryCount > 0 {
+		reasons = append(reasons, fmt.Sprintf("重试 %d 次后恢复", res.RetryCount))
 	}
 	if res.AccountSwitchCount > policy.SwitchTolerance {
 		reasons = append(reasons, fmt.Sprintf("换号 %d 次超出免降级次数 %d", res.AccountSwitchCount, policy.SwitchTolerance))
@@ -443,7 +667,9 @@ type monitorStreamResult struct {
 	RawBody      []byte
 	TTFTMs       *int64
 	Completed    bool
+	DoneMarker   bool
 	FinishReason string
+	IsJSON       bool
 }
 
 // providerAdapters 全部已支持的 provider。键值即 MonitorProvider* 字符串。
@@ -491,7 +717,7 @@ var providerAdapters = map[string]providerAdapter{
 		buildHeaders: func(apiKey string) map[string]string {
 			return map[string]string{"x-goog-api-key": apiKey}
 		},
-		textPath: "candidates.0.content.parts.0.text",
+		extractText: extractGeminiMonitorText,
 	},
 }
 
@@ -558,7 +784,7 @@ var providerOpenAIResponsesAdapter = providerAdapter{
 // providerAdapterFor 按 provider + api_mode 选择具体 adapter。
 func providerAdapterFor(provider, apiMode string) (providerAdapter, string, bool) {
 	apiMode = defaultAPIMode(apiMode)
-	if (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu || provider == MonitorProviderOpenCodeGo) && apiMode == MonitorAPIModeResponses {
+	if monitorUsesResponses(provider, apiMode) {
 		return providerOpenAIResponsesAdapter, MonitorAPIModeResponses, true
 	}
 	if provider == MonitorProviderZhipu && apiMode == MonitorAPIModeZhipuNative {
@@ -613,16 +839,21 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 	full := joinURL(endpoint, monitorRequestPath(provider, endpoint, adapter, model, apiMode))
 	var response monitorProviderResponse
 	var respBytes []byte
-	usesResponses := (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu || provider == MonitorProviderOpenCodeGo) && apiMode == MonitorAPIModeResponses
+	usesResponses := monitorUsesResponses(provider, apiMode)
+	isJSON := true
 	if modeUsesMonitorStreaming(body, opts) {
 		var streamed monitorStreamResult
-		streamed, response.Status, response.SwitchCount, err = postRawMonitorStream(ctx, full, body, headers, provider, apiMode)
+		streamed, response.Status, response.SwitchCount, err = postRawMonitorStream(ctx, full, body, headers, provider, apiMode, &response.RetryAfter)
 		response.TTFTMs = streamed.TTFTMs
 		response.FinishReason = streamed.FinishReason
 		response.Text = streamed.Text
 		respBytes = streamed.RawBody
+		isJSON = streamed.IsJSON
 	} else {
-		respBytes, response.Status, response.SwitchCount, err = postRawJSON(ctx, full, body, headers)
+		respBytes, response.Status, response.SwitchCount, err = postRawJSON(ctx, full, body, headers, &response.RetryAfter)
+	}
+	if response.Status < 200 || response.Status >= 300 {
+		response.RawBody = string(respBytes)
 	}
 	if err != nil {
 		var incomplete monitorResponsesIncompleteError
@@ -631,13 +862,26 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 		}
 		return response, err
 	}
-	if response.Status < 200 || response.Status >= 300 {
-		response.RawBody = string(respBytes)
-	} else if response.Text == "" && len(respBytes) > 0 {
+	if isJSON && response.Status >= 200 && response.Status < 300 && len(respBytes) > 0 {
+		if !gjson.ValidBytes(respBytes) {
+			return response, errors.New("decode monitor JSON response: invalid JSON")
+		}
+		if gjson.GetBytes(respBytes, "error").Exists() && monitorSSEHasError(json.RawMessage(gjson.GetBytes(respBytes, "error").Raw)) {
+			return response, errors.New("monitor JSON response reported error")
+		}
 		if usesResponses {
 			response.Text = extractOpenAIResponsesText(respBytes)
 		} else {
 			response.Text = extractMonitorResponseText(adapter, respBytes)
+		}
+		response.FinishReason = monitorJSONFinishReason(respBytes, provider, usesResponses)
+		if usesResponses {
+			switch gjson.GetBytes(respBytes, "status").String() {
+			case "incomplete":
+				return response, monitorResponsesIncompleteError{finishReason: response.FinishReason}
+			case "failed", "cancelled", "canceled", "in_progress", "queued":
+				return response, errors.New("monitor JSON response reported unsuccessful status")
+			}
 		}
 	}
 	return response, nil
@@ -659,6 +903,33 @@ func extractMonitorResponseText(adapter providerAdapter, respBytes []byte) strin
 		return adapter.extractText(respBytes)
 	}
 	return gjson.GetBytes(respBytes, adapter.textPath).String()
+}
+
+func extractGeminiMonitorText(respBytes []byte) string {
+	var text strings.Builder
+	gjson.GetBytes(respBytes, "candidates.0.content.parts").ForEach(func(_, part gjson.Result) bool {
+		if !part.Get("thought").Bool() {
+			text.WriteString(part.Get("text").String())
+		}
+		return true
+	})
+	return text.String()
+}
+
+func monitorJSONFinishReason(body []byte, provider string, usesResponses bool) string {
+	switch {
+	case usesResponses:
+		return monitorResponsesFinishReason(gjson.ParseBytes(body))
+	case provider == MonitorProviderGemini:
+		if geminiMonitorPromptBlocked(gjson.ParseBytes(body)) {
+			return "safety"
+		}
+		return gjson.GetBytes(body, "candidates.0.finishReason").String()
+	case provider == MonitorProviderAnthropic:
+		return gjson.GetBytes(body, "stop_reason").String()
+	default:
+		return gjson.GetBytes(body, "choices.0.finish_reason").String()
+	}
 }
 
 func extractAnthropicMonitorText(respBytes []byte) string {
@@ -720,7 +991,7 @@ func extractOpenAIResponsesText(respBytes []byte) string {
 	if len(texts) > 0 {
 		return strings.Join(texts, "")
 	}
-	return gjson.GetBytes(respBytes, providerOpenAIResponsesAdapter.textPath).String()
+	return ""
 }
 
 // mergeHeaders 把用户自定义 headers 合并到 adapter 默认 headers 上。
@@ -883,7 +1154,7 @@ func hasNonEmptyBodyValue(v any) bool {
 
 // postRawJSON 发送 POST + 已序列化好的 JSON 字节，限制响应体大小，返回响应字节、HTTP status、错误。
 // adapter 自行 marshal 是为了精确控制字段顺序与类型，所以这里直接收 []byte 而不是 any。
-func postRawJSON(ctx context.Context, fullURL string, payload []byte, headers map[string]string) ([]byte, int, int, error) {
+func postRawJSON(ctx context.Context, fullURL string, payload []byte, headers map[string]string, retryAfter *time.Duration) ([]byte, int, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("build request: %w", err)
@@ -899,24 +1170,54 @@ func postRawJSON(ctx context.Context, fullURL string, payload []byte, headers ma
 		return nil, 0, 0, fmt.Errorf("do request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-
+	switchCount := monitorResponseMetadata(resp.Header, retryAfter)
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, monitorResponseMaxBytes))
 	if err != nil {
-		return nil, resp.StatusCode, 0, fmt.Errorf("read body: %w", err)
-	}
-	switchCount := 0
-	if raw := strings.TrimSpace(resp.Header.Get("X-Sub2API-Monitor-Switches")); raw != "" {
-		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
-			switchCount = parsed
-		}
+		return respBody, resp.StatusCode, switchCount, fmt.Errorf("read body: %w", err)
 	}
 	return respBody, resp.StatusCode, switchCount, nil
+}
+
+func monitorResponseMetadata(headers http.Header, retryAfter *time.Duration) int {
+	if retryAfter != nil {
+		*retryAfter = parseMonitorRetryAfter(headers.Get("Retry-After"), time.Now())
+	}
+	switchCount, err := strconv.Atoi(strings.TrimSpace(headers.Get("X-Sub2API-Monitor-Switches")))
+	if err != nil {
+		return 0
+	}
+	return max(switchCount, 0)
+}
+
+func parseMonitorRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if deadline, err := http.ParseTime(raw); err == nil {
+		if deadline.After(now) {
+			return deadline.Sub(now)
+		}
+		return 0
+	}
+	for _, digit := range raw {
+		if digit < '0' || digit > '9' {
+			return 0
+		}
+	}
+	seconds, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || seconds > uint64(monitorProbeRetryReserve/time.Second) {
+		// This wait cannot fit in the round. Keep the last failure rather
+		// than retry earlier than the upstream requested.
+		return monitorProbeRetryReserve + time.Second
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // postRawMonitorStream sends an active monitor probe as SSE and parses events
 // while they arrive.  It deliberately keeps the request/response contract
 // local to channel monitoring; ordinary gateway traffic does not use it.
-func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, headers map[string]string, provider, apiMode string) (monitorStreamResult, int, int, error) {
+func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, headers map[string]string, provider, apiMode string, retryAfter ...*time.Duration) (monitorStreamResult, int, int, error) {
 	result := monitorStreamResult{}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(payload))
 	if err != nil {
@@ -933,18 +1234,17 @@ func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, h
 		return result, 0, 0, fmt.Errorf("do request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	switchCount := 0
-	if raw := strings.TrimSpace(resp.Header.Get("X-Sub2API-Monitor-Switches")); raw != "" {
-		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
-			switchCount = parsed
-		}
+	var retryAfterValue *time.Duration
+	if len(retryAfter) > 0 {
+		retryAfterValue = retryAfter[0]
 	}
+	switchCount := monitorResponseMetadata(resp.Header, retryAfterValue)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, monitorResponseMaxBytes))
+		result.RawBody = body
 		if readErr != nil {
 			return result, resp.StatusCode, switchCount, fmt.Errorf("read body: %w", readErr)
 		}
-		result.RawBody = body
 		return result, resp.StatusCode, switchCount, nil
 	}
 	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
@@ -954,9 +1254,11 @@ func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, h
 		}
 		result.RawBody = body
 		result.Completed = true
+		result.IsJSON = true
 		return result, resp.StatusCode, switchCount, nil
 	}
 	var output strings.Builder
+	waitForChatUsage := monitorAcceptsDoneMarker(provider, apiMode) && gjson.GetBytes(payload, "stream_options.include_usage").Bool()
 	dataLines := make([]string, 0, 1)
 	dispatch := func() error {
 		if len(dataLines) == 0 {
@@ -973,6 +1275,7 @@ func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, h
 		result.Text = output.String()
 		result.TTFTMs = frame.TTFTMs
 		result.Completed = frame.Completed
+		result.DoneMarker = frame.DoneMarker
 		result.FinishReason = frame.FinishReason
 		return nil
 	}
@@ -988,7 +1291,7 @@ func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, h
 			if err := dispatch(); err != nil {
 				return result, resp.StatusCode, switchCount, err
 			}
-			if result.Completed {
+			if result.Completed && (!waitForChatUsage || result.DoneMarker) {
 				break
 			}
 			continue
@@ -1000,13 +1303,14 @@ func postRawMonitorStream(ctx context.Context, fullURL string, payload []byte, h
 	if err := scanner.Err(); err != nil {
 		return result, resp.StatusCode, switchCount, fmt.Errorf("read stream: %w", err)
 	}
-	if !result.Completed && streamBody.N == 0 {
+	if streamBody.N == 0 && (!result.Completed || (waitForChatUsage && !result.DoneMarker)) {
 		return result, resp.StatusCode, switchCount, fmt.Errorf("monitor SSE response exceeded %d bytes", monitorStreamMaxBytes)
 	}
-	if !result.Completed {
-		if err := dispatch(); err != nil {
-			return result, resp.StatusCode, switchCount, err
+	if err := dispatch(); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			err = fmt.Errorf("read stream: %w", err)
 		}
+		return result, resp.StatusCode, switchCount, err
 	}
 	result.Text = output.String()
 	if !result.Completed {
@@ -1045,7 +1349,7 @@ func parseMonitorChatEvent(data []byte, output *strings.Builder, result *monitor
 	if monitorSSEHasError(event.Error) {
 		// Provider error bodies can contain credentials or request text. Keep the
 		// monitor's persisted diagnostic fixed rather than echoing that payload.
-		return false, errors.New("monitor chat stream reported error")
+		return false, newMonitorStreamProviderError("monitor chat stream reported error", data)
 	}
 	completed := false
 	for _, choice := range event.Choices {
@@ -1055,8 +1359,8 @@ func parseMonitorChatEvent(data []byte, output *strings.Builder, result *monitor
 		}
 		if strings.TrimSpace(text) != "" {
 			setMonitorTTFT(result, started)
-			output.WriteString(text)
 		}
+		output.WriteString(text)
 		if strings.TrimSpace(choice.FinishReason) != "" {
 			result.FinishReason = strings.TrimSpace(choice.FinishReason)
 			completed = true
@@ -1078,25 +1382,53 @@ func parseMonitorResponsesEvent(data []byte, output *strings.Builder, result *mo
 		return false, fmt.Errorf("decode monitor responses event: %w", err)
 	}
 	if event.Type == "error" || monitorSSEHasError(event.Error) {
-		return false, errors.New("monitor responses stream reported error")
+		return false, newMonitorStreamProviderError("monitor responses stream reported error", data)
 	}
 	if event.Type == "response.output_text.delta" {
 		if strings.TrimSpace(event.Delta) != "" {
 			setMonitorTTFT(result, started)
-			output.WriteString(event.Delta)
 		}
+		output.WriteString(event.Delta)
 	}
 	if event.Type == "response.completed" || event.Type == "response.done" {
-		result.FinishReason = event.Response.Status
+		response := gjson.GetBytes(data, "response")
+		result.FinishReason = monitorResponsesFinishReason(response)
+		switch event.Response.Status {
+		case "incomplete":
+			return false, monitorResponsesIncompleteError{finishReason: result.FinishReason}
+		case "failed", "cancelled", "canceled", "in_progress", "queued":
+			return false, errors.New("monitor responses stream reported unsuccessful terminal status")
+		}
+		if result.TTFTMs == nil {
+			if text := extractOpenAIResponsesText([]byte(response.Raw)); strings.TrimSpace(text) != "" {
+				setMonitorTTFT(result, started)
+				output.WriteString(text)
+			}
+		}
 		return true, nil
 	}
 	if event.Type == "response.incomplete" {
 		return false, monitorResponsesIncompleteError{finishReason: gjson.GetBytes(data, "response.incomplete_details.reason").String()}
 	}
 	if event.Type == "response.failed" {
-		return false, fmt.Errorf("monitor responses stream reported %s", event.Type)
+		return false, newMonitorStreamProviderError("monitor responses stream reported response.failed", data)
 	}
 	return false, nil
+}
+
+func monitorResponsesFinishReason(response gjson.Result) string {
+	if response.Get("status").String() == "incomplete" {
+		return firstNonEmpty(response.Get("incomplete_details.reason").String(), "incomplete")
+	}
+	refused := false
+	response.Get("output").ForEach(func(_, item gjson.Result) bool {
+		refused = item.Get(`content.#(type=="refusal").type`).Exists()
+		return !refused
+	})
+	if refused && strings.TrimSpace(extractOpenAIResponsesText([]byte(response.Raw))) == "" {
+		return "refusal"
+	}
+	return response.Get("status").String()
 }
 
 func parseMonitorAnthropicEvent(data []byte, output *strings.Builder, result *monitorStreamResult, started time.Time) (bool, error) {
@@ -1112,10 +1444,12 @@ func parseMonitorAnthropicEvent(data []byte, output *strings.Builder, result *mo
 		return false, fmt.Errorf("decode monitor Anthropic event: %w", err)
 	}
 	if event.Type == "error" || monitorSSEHasError(event.Error) {
-		return false, errors.New("monitor Anthropic stream reported error")
+		return false, newMonitorStreamProviderError("monitor Anthropic stream reported error", data)
 	}
-	if event.Type == "content_block_delta" && event.Delta.Type == "text_delta" && strings.TrimSpace(event.Delta.Text) != "" {
-		setMonitorTTFT(result, started)
+	if event.Type == "content_block_delta" && event.Delta.Type == "text_delta" {
+		if strings.TrimSpace(event.Delta.Text) != "" {
+			setMonitorTTFT(result, started)
+		}
 		output.WriteString(event.Delta.Text)
 	}
 	if event.Type == "message_delta" {
@@ -1138,7 +1472,8 @@ func parseMonitorGeminiEvent(data []byte, output *strings.Builder, result *monit
 		Candidates []struct {
 			Content struct {
 				Parts []struct {
-					Text string `json:"text"`
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
 				} `json:"parts"`
 			} `json:"content"`
 			FinishReason string `json:"finishReason"`
@@ -1148,22 +1483,34 @@ func parseMonitorGeminiEvent(data []byte, output *strings.Builder, result *monit
 		return false, fmt.Errorf("decode monitor Gemini event: %w", err)
 	}
 	if monitorSSEHasError(event.Error) {
-		return false, errors.New("monitor Gemini stream reported error")
+		return false, newMonitorStreamProviderError("monitor Gemini stream reported error", data)
+	}
+	if geminiMonitorPromptBlocked(gjson.ParseBytes(data)) {
+		result.FinishReason = "safety"
+		return true, nil
 	}
 	completed := false
 	for _, candidate := range event.Candidates {
 		for _, part := range candidate.Content.Parts {
+			if part.Thought {
+				continue
+			}
 			if strings.TrimSpace(part.Text) != "" {
 				setMonitorTTFT(result, started)
-				output.WriteString(part.Text)
 			}
+			output.WriteString(part.Text)
 		}
-		if strings.TrimSpace(candidate.FinishReason) != "" {
+		if reason := strings.TrimSpace(candidate.FinishReason); reason != "" && reason != "FINISH_REASON_UNSPECIFIED" {
 			result.FinishReason = candidate.FinishReason
 			completed = true
 		}
 	}
 	return completed, nil
+}
+
+func geminiMonitorPromptBlocked(payload gjson.Result) bool {
+	reason := strings.TrimSpace(payload.Get("promptFeedback.blockReason").String())
+	return reason != "" && reason != "BLOCKED_REASON_UNSPECIFIED"
 }
 
 // monitorRequestPath 保留显式协议选择；智谱 Chat Completions 按 endpoint 区分：

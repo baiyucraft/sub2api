@@ -185,7 +185,10 @@ export interface CheckResult {
 }
 
 export interface RunNowResponse {
-  results: CheckResult[]
+  run_id: string
+  status: 'running' | 'completed' | 'failed'
+  results?: CheckResult[]
+  error?: string
 }
 
 export interface HistoryItem {
@@ -339,11 +342,18 @@ export async function del(id: number): Promise<void> {
 }
 
 /**
- * Trigger an immediate manual check for a channel monitor.
- * Returns the latest check results for primary + extra models.
+ * Start a manual check or attach to the check already running for this monitor.
  */
-export async function runNow(id: number): Promise<RunNowResponse> {
-  const { data } = await apiClient.post<RunNowResponse>(`/admin/channel-monitors/${id}/run`)
+export async function runNow(id: number, signal?: AbortSignal): Promise<RunNowResponse> {
+  const { data } = await apiClient.post<RunNowResponse>(`/admin/channel-monitors/${id}/run-now`, undefined, { signal })
+  return data
+}
+
+export async function getRunResult(id: number, runId: string, signal?: AbortSignal): Promise<RunNowResponse> {
+  const { data } = await apiClient.get<RunNowResponse>(
+    `/admin/channel-monitors/${id}/run-now/${encodeURIComponent(runId)}`,
+    { signal },
+  )
   return data
 }
 
@@ -369,6 +379,7 @@ export const channelMonitorAPI = {
   update,
   del,
   runNow,
+  getRunResult,
   listHistory,
 }
 

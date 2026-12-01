@@ -547,6 +547,8 @@ export default {
       createTitle: '新增渠道监控',
       editTitle: '编辑渠道监控',
       runNow: '立即检测',
+      runInProgress: '检测中',
+      runExpired: '检测记录已过期，请重新检测。',
       runSuccess: '检测完成',
       runFailed: '检测失败',
       duplicate: '复制',

@@ -512,7 +512,7 @@ func (h *ChannelMonitorHandler) Run(c *gin.Context) {
 	if !ok {
 		return
 	}
-	results, err := h.monitorService.RunCheck(c.Request.Context(), id)
+	results, err := h.monitorService.WaitManualRun(c.Request.Context(), id)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -522,6 +522,43 @@ func (h *ChannelMonitorHandler) Run(c *gin.Context) {
 		out = append(out, checkResultToResponse(r))
 	}
 	response.Success(c, gin.H{"results": out})
+}
+
+func (h *ChannelMonitorHandler) RunNow(c *gin.Context) {
+	id, ok := ParseChannelMonitorID(c)
+	if !ok {
+		return
+	}
+	status, err := h.monitorService.StartManualRun(c.Request.Context(), id)
+	writeChannelMonitorRunStatus(c, status, err)
+}
+
+func (h *ChannelMonitorHandler) RunStatus(c *gin.Context) {
+	id, ok := ParseChannelMonitorID(c)
+	if !ok {
+		return
+	}
+	status, err := h.monitorService.GetManualRun(id, c.Param("runID"))
+	writeChannelMonitorRunStatus(c, status, err)
+}
+
+func writeChannelMonitorRunStatus(c *gin.Context, status service.ChannelMonitorRunStatus, err error) {
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	out := gin.H{"run_id": status.RunID, "status": status.Status}
+	if status.Status == "completed" {
+		results := make([]channelMonitorCheckResultResponse, 0, len(status.Results))
+		for _, result := range status.Results {
+			results = append(results, checkResultToResponse(result))
+		}
+		out["results"] = results
+	}
+	if status.Error != "" {
+		out["error"] = status.Error
+	}
+	response.Success(c, out)
 }
 
 // History GET /api/v1/admin/channel-monitors/:id/history

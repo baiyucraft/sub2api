@@ -1,6 +1,6 @@
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ChannelMonitor } from '@/api/admin/channelMonitor'
 import MonitorActionsCell from '@/components/admin/monitor/MonitorActionsCell.vue'
@@ -9,11 +9,15 @@ import ChannelMonitorView from '@/views/admin/ChannelMonitorView.vue'
 const {
   listMonitors,
   duplicateMonitor,
+  runNow,
+  getRunResult,
   showSuccess,
   showError,
 } = vi.hoisted(() => ({
   listMonitors: vi.fn(),
   duplicateMonitor: vi.fn(),
+  runNow: vi.fn(),
+  getRunResult: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn(),
 }))
@@ -39,7 +43,8 @@ vi.mock('@/api/admin', () => ({
       list: listMonitors,
       duplicate: duplicateMonitor,
       update: vi.fn(),
-      runNow: vi.fn(),
+      runNow,
+      getRunResult,
       del: vi.fn(),
     },
   },
@@ -131,10 +136,10 @@ function mountView() {
   })
 }
 
-describe('ChannelMonitorView duplicate action', () => {
+describe('ChannelMonitorView actions', () => {
   beforeEach(() => {
     localStorage.clear()
-    for (const fn of [listMonitors, duplicateMonitor, showSuccess, showError]) fn.mockReset()
+    for (const fn of [listMonitors, duplicateMonitor, runNow, getRunResult, showSuccess, showError]) fn.mockReset()
     listMonitors.mockResolvedValue({
       items: [monitor],
       total: 1,
@@ -143,6 +148,49 @@ describe('ChannelMonitorView duplicate action', () => {
       pages: 1,
     })
     duplicateMonitor.mockResolvedValue(makeMonitor({ id: 43, name: 'primary (Copy)', enabled: false }))
+  })
+
+  afterEach(() => vi.useRealTimers())
+
+  it('polls one background run until its result is available', async () => {
+    runNow.mockResolvedValue({ run_id: 'probe-run', status: 'running' })
+    getRunResult.mockResolvedValueOnce({ run_id: 'probe-run', status: 'running' })
+    getRunResult.mockResolvedValueOnce({ run_id: 'probe-run', status: 'completed', results: [] })
+    const wrapper = mountView()
+    await flushPromises()
+    vi.useFakeTimers()
+
+    const actions = wrapper.findComponent(MonitorActionsCell)
+    actions.vm.$emit('run', monitor)
+    actions.vm.$emit('run', monitor)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(runNow).toHaveBeenCalledOnce()
+    expect(actions.props('running')).toBe(true)
+    expect(showSuccess).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(getRunResult).toHaveBeenCalledTimes(2)
+    expect(getRunResult).toHaveBeenLastCalledWith(42, 'probe-run', expect.any(AbortSignal))
+    expect(showSuccess).toHaveBeenCalledWith('admin.channelMonitor.runSuccess')
+    expect(actions.props('running')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('stops polling when leaving the page', async () => {
+    runNow.mockResolvedValue({ run_id: 'probe-run', status: 'running' })
+    const wrapper = mountView()
+    await flushPromises()
+    vi.useFakeTimers()
+
+    wrapper.findComponent(MonitorActionsCell).vm.$emit('run', monitor)
+    await vi.advanceTimersByTimeAsync(0)
+    const signal = runNow.mock.calls[0][1] as AbortSignal
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(4_000)
+
+    expect(signal.aborted).toBe(true)
+    expect(getRunResult).not.toHaveBeenCalled()
+    expect(showError).not.toHaveBeenCalled()
   })
 
   it('duplicates the selected monitor, reports success, and refreshes the list', async () => {

@@ -821,7 +821,7 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
-  it("loads and saves the V1 channel monitor degradation policy", async () => {
+  it("loads and saves the V1 thresholds and increasing probe timeouts", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       channel_monitor_enabled: true,
@@ -829,22 +829,28 @@ describe("admin SettingsView payment visible method controls", () => {
       channel_monitor_degraded_threshold_seconds: 9,
       channel_monitor_degraded_retry_tolerance: 1,
       channel_monitor_degraded_switch_tolerance: 4,
+      channel_monitor_probe_first_timeout_seconds: 72,
+      channel_monitor_probe_timeout_increment_seconds: 0,
     });
     const wrapper = mountView();
     await flushPromises();
     await openFeaturesTab(wrapper);
 
     expect((wrapper.get('[data-testid="channel-monitor-degraded-threshold"]').element as HTMLInputElement).value).toBe("9");
-    expect((wrapper.get('[data-testid="channel-monitor-degraded-retry-tolerance"]').element as HTMLInputElement).value).toBe("1");
+    expect(wrapper.find('[data-testid="channel-monitor-degraded-retry-tolerance"]').exists()).toBe(false);
     expect((wrapper.get('[data-testid="channel-monitor-degraded-switch-tolerance"]').element as HTMLInputElement).value).toBe("4");
+    expect((wrapper.get('[data-testid="channel-monitor-probe-first-timeout"]').element as HTMLInputElement).value).toBe("72");
+    expect((wrapper.get('[data-testid="channel-monitor-probe-timeout-increment"]').element as HTMLInputElement).value).toBe("0");
 
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
     expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
       channel_monitor_degraded_threshold_seconds: 9,
-      channel_monitor_degraded_retry_tolerance: 1,
       channel_monitor_degraded_switch_tolerance: 4,
+      channel_monitor_probe_first_timeout_seconds: 72,
+      channel_monitor_probe_timeout_increment_seconds: 0,
     }));
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("channel_monitor_degraded_retry_tolerance");
   });
 
   it("uses safe defaults when the V1 degradation policy is absent", async () => {
@@ -858,8 +864,9 @@ describe("admin SettingsView payment visible method controls", () => {
     await openFeaturesTab(wrapper);
 
     expect((wrapper.get('[data-testid="channel-monitor-degraded-threshold"]').element as HTMLInputElement).value).toBe("6");
-    expect((wrapper.get('[data-testid="channel-monitor-degraded-retry-tolerance"]').element as HTMLInputElement).value).toBe("2");
     expect((wrapper.get('[data-testid="channel-monitor-degraded-switch-tolerance"]').element as HTMLInputElement).value).toBe("3");
+    expect((wrapper.get('[data-testid="channel-monitor-probe-first-timeout"]').element as HTMLInputElement).value).toBe("60");
+    expect((wrapper.get('[data-testid="channel-monitor-probe-timeout-increment"]').element as HTMLInputElement).value).toBe("30");
   });
 
   it("only shows the degradation policy in V1 mode", async () => {
@@ -875,6 +882,26 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(wrapper.find('[data-testid="channel-monitor-degraded-threshold"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="channel-monitor-degraded-retry-tolerance"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="channel-monitor-degraded-switch-tolerance"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="channel-monitor-probe-first-timeout"]').exists()).toBe(false);
+  });
+
+  it.each(["", "-1", "61", "30.5"])("rejects invalid V1 timeout increment %j before saving", async (value) => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      channel_monitor_enabled: true,
+      channel_monitor_mode: "v1",
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openFeaturesTab(wrapper);
+
+    await wrapper.get('[data-testid="channel-monitor-probe-timeout-increment"]').setValue(value);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith("admin.settings.features.channelMonitor.probeTimeoutRangeError");
+    wrapper.unmount();
   });
 
   it("rejects an out-of-range V1 degradation policy before saving", async () => {

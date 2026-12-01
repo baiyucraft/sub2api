@@ -594,6 +594,8 @@ export default {
     latencyEmpty: '-',
     ttft: 'TTFT',
     totalLatency: 'Total',
+    probeRoundDuration: 'Round duration',
+    probeAttemptTTFT: 'Result attempt TTFT',
     availabilityPrefix: 'Availability',
     dialogLatency: 'Dialog Latency',
     endpointPing: 'Endpoint PING',

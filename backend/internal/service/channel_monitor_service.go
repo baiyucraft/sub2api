@@ -84,6 +84,10 @@ type channelMonitorRuntimeReader interface {
 	GetChannelMonitorRuntime(ctx context.Context) ChannelMonitorRuntime
 }
 
+type channelMonitorProbeAccountReader interface {
+	ListSchedulableByGroupIDAndPlatforms(ctx context.Context, groupID int64, platforms []string) ([]Account, error)
+}
+
 // ChannelMonitorService 渠道监控管理服务。
 type ChannelMonitorService struct {
 	repo              ChannelMonitorRepository
@@ -91,6 +95,8 @@ type ChannelMonitorService struct {
 	encryptor         SecretEncryptor
 	managedKeyService ManagedMonitorKeyService
 	managedSettings   ManagedMonitorSettings
+	probeAccounts     channelMonitorProbeAccountReader
+	probeChannels     *ChannelService
 	// settings is optional; when nil, RunCheck fails closed for active probes
 	// (mode defaults to v2 / retired) so tests without settings never hit upstream.
 	settings channelMonitorRuntimeReader
@@ -125,6 +131,46 @@ func NewChannelMonitorService(repo ChannelMonitorRepository, encryptor SecretEnc
 func (s *ChannelMonitorService) SetManagedMonitorDependencies(keys ManagedMonitorKeyService, settings ManagedMonitorSettings) {
 	s.managedKeyService = keys
 	s.managedSettings = settings
+}
+
+func (s *ChannelMonitorService) probeAccountCandidates(ctx context.Context, m *ChannelMonitor) []Account {
+	if s.probeAccounts == nil || m.Provider != MonitorProviderGemini ||
+		m.CredentialMode != ChannelMonitorCredentialManagedLocal || derefGroupID(m.GroupID) <= 0 ||
+		m.BodyOverrideMode == MonitorBodyOverrideModeReplace {
+		return nil
+	}
+	accounts, err := s.probeAccounts.ListSchedulableByGroupIDAndPlatforms(ctx, *m.GroupID, []string{PlatformGemini, PlatformAntigravity})
+	if err != nil {
+		slog.WarnContext(ctx, "channel_monitor: failed to read probe account requirements", "monitor_id", m.ID)
+		return nil
+	}
+	return accounts
+}
+
+func channelMonitorKnownMinimumInput(ctx context.Context, accounts []Account, model string) *int {
+	minimum := 0
+	hasCandidate := false
+	for i := range accounts {
+		account := &accounts[i]
+		if !account.IsSchedulableForModelWithContext(ctx, model) {
+			continue
+		}
+		if account.Platform == PlatformAntigravity {
+			if !account.IsMixedSchedulingEnabled() || mapAntigravityModel(account, model) == "" {
+				continue
+			}
+		} else if account.Platform != PlatformGemini || !account.IsModelSupported(model) {
+			continue
+		}
+		hasCandidate = true
+		// Preserve the eligible fallback pool up to the existing padding limit.
+		minimum = max(minimum, account.ProbeMinInputTokens)
+	}
+	if !hasCandidate {
+		return nil
+	}
+	minimum = min(minimum, channelMonitorProbeMinimumInputTokens)
+	return &minimum
 }
 
 // SetRuntimeReader injects the settings reader used to gate active probes.
@@ -753,6 +799,9 @@ func (s *ChannelMonitorService) RunCheck(ctx context.Context, id int64) ([]*Chec
 	if err != nil {
 		return nil, err
 	}
+	if err := checkChannelMonitorReleaseReady(m); err != nil {
+		return nil, err
+	}
 	checkMode := defaultCheckMode(m.CheckMode)
 	if checkMode != MonitorCheckModeQuota {
 		if m.CredentialMode == ChannelMonitorCredentialManagedLocal {
@@ -776,10 +825,10 @@ func (s *ChannelMonitorService) RunCheck(ctx context.Context, id int64) ([]*Chec
 	case MonitorCheckModeQuota:
 		results = s.runQuotaOnlyCheck(ctx, m)
 	case MonitorCheckModeQuotaProbe:
-		results = s.runChecksConcurrent(ctx, m, rt.degradedPolicy())
+		results = s.runChecksConcurrent(ctx, m, rt)
 		attachQuotaSnapshot(results, s.fetchQuotaSnapshot(ctx, m))
 	default:
-		results = s.runChecksConcurrent(ctx, m, rt.degradedPolicy())
+		results = s.runChecksConcurrent(ctx, m, rt)
 	}
 	s.persistCheckResultsIfAllowed(ctx, m, results)
 	return results, nil
@@ -921,21 +970,25 @@ func (s *ChannelMonitorService) persistCheckResultsIfAllowed(ctx context.Context
 
 // runChecksConcurrent 对 primary + extra 模型并发执行检测。
 // errgroup 仅用于等待，不传播错误（每个 model 失败都已打包进 CheckResult）。
-func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *ChannelMonitor, policies ...channelMonitorDegradedPolicy) []*CheckResult {
+func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *ChannelMonitor, rt ChannelMonitorRuntime) []*CheckResult {
 	models := append([]string{m.PrimaryModel}, m.ExtraModels...)
 	results := make([]*CheckResult, len(models))
 
 	// ping 共享一次，所有模型记录同一个 ping 延迟。
 	pingMs := pingEndpointOrigin(ctx, m.Endpoint)
 
-	// 所有模型共用同一份 CheckOptions（来自监控的快照字段）。
-	opts := &CheckOptions{
+	accounts := s.probeAccountCandidates(ctx, m)
+	opts := CheckOptions{
 		APIMode:          m.APIMode,
 		ExtraHeaders:     m.ExtraHeaders,
 		BodyOverrideMode: m.BodyOverrideMode,
 		BodyOverride:     m.BodyOverride,
 		monitorID:        m.ID,
 		managedLocal:     m.CredentialMode == ChannelMonitorCredentialManagedLocal,
+		probeBudget: channelMonitorProbeBudget{
+			First:     time.Duration(rt.ProbeFirstTimeoutSeconds) * time.Second,
+			Increment: time.Duration(rt.ProbeTimeoutIncrementSeconds) * time.Second,
+		},
 	}
 	var localBase string
 	if !opts.managedLocal && s.managedSettings != nil {
@@ -952,6 +1005,15 @@ func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *Chan
 	var mu sync.Mutex
 	for i, model := range models {
 		i, model := i, model
+		modelOptions := opts
+		if len(accounts) > 0 {
+			probeModel := model
+			if s.probeChannels != nil {
+				mapping, _ := s.probeChannels.ResolveChannelMappingAndRestrict(ctx, m.GroupID, model)
+				probeModel = mapping.MappedModel
+			}
+			modelOptions.minimumInputTokens = channelMonitorKnownMinimumInput(ctx, accounts, probeModel)
+		}
 		eg.Go(func() error {
 			r := runCheckForModelWithRetry(
 				ctx,
@@ -959,10 +1021,10 @@ func (s *ChannelMonitorService) runChecksConcurrent(ctx context.Context, m *Chan
 				m.Endpoint,
 				m.APIKey,
 				model,
-				opts,
+				&modelOptions,
 				normalizeMaxProbeAttempts(m.MaxProbeAttempts),
 				monitorProbeRetryDelay,
-				policies...,
+				rt.degradedPolicy(),
 			)
 			r.PingLatencyMs = pingMs
 			mu.Lock()

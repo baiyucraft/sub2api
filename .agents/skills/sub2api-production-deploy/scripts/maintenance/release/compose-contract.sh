@@ -74,7 +74,12 @@ observer_mount_target=/app/.tmp/maibon-probe-observation
 write_release_activation_marker() {
   local container=${1:?container is required}
   local instance_id=${2:?instance ID is required}
+  local marker_name=${3:-.sub2api-active-instance}
   RELEASE_ACTIVATION_MARKER_FAILURE_REASON=unknown
+  case $marker_name in
+    .sub2api-active-instance|.sub2api-channel-monitor-public-ready) ;;
+    *) RELEASE_ACTIVATION_MARKER_FAILURE_REASON=invalid_marker_name; return 1 ;;
+  esac
   if ! [[ $container =~ ^[a-zA-Z0-9_.-]{1,100}$ ]]; then RELEASE_ACTIVATION_MARKER_FAILURE_REASON=invalid_container; return 1; fi
   if ! [[ $instance_id =~ ^[a-zA-Z0-9_.-]{1,128}$ ]]; then RELEASE_ACTIVATION_MARKER_FAILURE_REASON=invalid_instance; return 1; fi
   docker inspect "$container" >/dev/null 2>&1 || { RELEASE_ACTIVATION_MARKER_FAILURE_REASON=container_inspect; return 1; }
@@ -89,8 +94,8 @@ write_release_activation_marker() {
   if ! runtime_gid=$(docker exec "$container" sh -c 'row=$(grep "^Gid:" /proc/1/status) || exit 1; set -- $row; printf "%s\n" "$5"'); then RELEASE_ACTIVATION_MARKER_FAILURE_REASON=runtime_gid_read; return 1; fi
   if ! [[ $runtime_uid =~ ^[0-9]+$ && $runtime_gid =~ ^[0-9]+$ ]]; then RELEASE_ACTIVATION_MARKER_FAILURE_REASON=runtime_identity_invalid; return 1; fi
 
-  marker_path="$activation_host_dir/.sub2api-active-instance"
-  if ! marker_tmp=$(mktemp "$activation_host_dir/.sub2api-active-instance.XXXXXXXX"); then RELEASE_ACTIVATION_MARKER_FAILURE_REASON=marker_temp_create; return 1; fi
+  marker_path="$activation_host_dir/$marker_name"
+  if ! marker_tmp=$(mktemp "$marker_path.XXXXXXXX"); then RELEASE_ACTIVATION_MARKER_FAILURE_REASON=marker_temp_create; return 1; fi
   if ! printf '%s\n' "$instance_id" > "$marker_tmp" ||
      ! chown "$runtime_uid:$runtime_gid" "$marker_tmp" ||
      ! chmod 600 "$marker_tmp" ||
@@ -308,6 +313,12 @@ write_release_active_override() {
   local instance_id=${3-}
   local host_port=${4:?host port is required}
   local network_mode=${5:?network mode is required}
+  local gate_channel_monitor=${6:-false}
+  case $gate_channel_monitor in
+    true) [[ -n $instance_id ]] || return 1 ;;
+    false) ;;
+    *) return 1 ;;
+  esac
   local health_url
   health_url=$(sub2api_healthcheck_url "$network_mode" "$host_port") || return 1
   {
@@ -320,6 +331,9 @@ write_release_active_override() {
       if [[ -n $instance_id ]]; then
         printf '      SUB2API_INSTANCE_ID: %s\n' "$instance_id" || return 1
         printf '      SUB2API_BACKGROUND_ACTIVATION_FILE: /app/data/.sub2api-active-instance\n' || return 1
+        if [[ $gate_channel_monitor == true ]]; then
+          printf '      SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE: /app/data/.sub2api-channel-monitor-public-ready\n' || return 1
+        fi
       fi
     fi
     printf '    healthcheck:\n' || return 1

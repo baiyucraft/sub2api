@@ -946,6 +946,8 @@ func registerChannelMonitorRoutes(admin *gin.RouterGroup, h *handler.Handlers, s
 		monitors.PUT("/:id", h.Admin.ChannelMonitor.Update)
 		monitors.DELETE("/:id", h.Admin.ChannelMonitor.Delete)
 		monitors.POST("/:id/run", h.Admin.ChannelMonitor.Run)
+		monitors.POST("/:id/run-now", h.Admin.ChannelMonitor.RunNow)
+		monitors.GET("/:id/run-now/:runID", h.Admin.ChannelMonitor.RunStatus)
 		monitors.GET("/:id/history", h.Admin.ChannelMonitor.History)
 	}
 

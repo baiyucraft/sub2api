@@ -4,10 +4,15 @@ package service
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // stubMonitorSvc 实现 monitorRunnerSvc，用于隔离 runner 与真实 service/repo。
@@ -434,24 +439,98 @@ func TestStart_DefersInitialProbe(t *testing.T) {
 	r.Stop()
 }
 
-// TestInFlight_PoolFullReleasesSlot 直接驱动 fire 路径，模拟 pool.TrySubmit 失败时 inFlight 必须释放。
-// 用一个小型 stub pool 替换 r.pool 不便（pond.Pool 是接口但 mock 麻烦），
-// 改为：占满 inFlight 后直接 fire，验证不会在 inFlight 空槽时永久卡住。
-func TestInFlight_AcquireReleaseSymmetric(t *testing.T) {
-	svc := &stubMonitorSvc{}
+func TestInFlight_ManualJoinsScheduledRun(t *testing.T) {
+	svc := &stubMonitorSvc{runHoldFor: time.Hour}
 	r := newRunnerForTest(svc)
+	t.Cleanup(r.Stop)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	scheduled, existing, err := r.submitRun(ctx, 42, "test", "scheduled")
+	if err != nil || existing {
+		t.Fatalf("schedule existing=%v err=%v", existing, err)
+	}
+	manual, existing, err := r.submitRun(ctx, 42, "test", "manual")
+	if err != nil || !existing || manual != scheduled {
+		t.Fatalf("manual run did not join the scheduled run, existing=%v err=%v", existing, err)
+	}
+	if _, err := r.getRun(43, scheduled.id); err == nil {
+		t.Fatal("run ID matched another monitor")
+	}
+	cancel()
+	select {
+	case <-scheduled.done:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled run did not finish")
+	}
+	status, err := r.getRun(42, scheduled.id)
+	if err != nil || status.Status != "failed" {
+		t.Fatalf("cancelled run status=%+v err=%v", status, err)
+	}
+	next, existing, err := r.submitRun(context.Background(), 42, "test", "manual")
+	if err != nil || existing || next == scheduled {
+		t.Fatalf("finished run blocked a new run, existing=%v err=%v", existing, err)
+	}
+}
 
-	if !r.tryAcquireInFlight(42) {
-		t.Fatal("first acquire should succeed")
+func TestChannelMonitorRunnerWaitsForPublicReleaseReadiness(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "public-ready")
+	gate := &channelMonitorReleaseReadiness
+	previousFile, previousID, previousReadyAt := gate.readyFile, gate.instanceID, gate.readyAt
+	gate.readyFile, gate.instanceID, gate.readyAt = marker, "candidate", time.Time{}
+	t.Cleanup(func() {
+		gate.readyFile, gate.instanceID, gate.readyAt = previousFile, previousID, previousReadyAt
+	})
+
+	svc := &stubMonitorSvc{runCalled: make(chan int64, 2)}
+	runner := newRunnerForTest(svc)
+	defer runner.Stop()
+	runner.Start()
+	managed := &ChannelMonitor{ID: 3, Enabled: true, IntervalSeconds: 60, CredentialMode: ChannelMonitorCredentialManagedLocal}
+	runner.Schedule(managed)
+	runner.Schedule(&ChannelMonitor{ID: 4, Enabled: true, IntervalSeconds: 60})
+	select {
+	case id := <-svc.runCalled:
+		require.Equal(t, int64(4), id)
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual credential monitor was blocked by public readiness")
 	}
-	if r.tryAcquireInFlight(42) {
-		t.Fatal("second acquire (no release) must fail")
+	require.ErrorIs(t, checkChannelMonitorReleaseReady(managed), ErrChannelMonitorReleasePending)
+	require.Empty(t, svc.runCalled)
+
+	require.NoError(t, os.WriteFile(marker, []byte("candidate\n"), 0600))
+	readyAt := time.Now().Add(-time.Minute)
+	require.NoError(t, os.Chtimes(marker, readyAt, readyAt))
+	select {
+	case id := <-svc.runCalled:
+		require.Equal(t, int64(3), id)
+	case <-time.After(6 * time.Second):
+		t.Fatal("managed monitor stayed blocked after public readiness")
 	}
-	r.releaseInFlight(42)
-	if !r.tryAcquireInFlight(42) {
-		t.Fatal("acquire after release should succeed")
+	require.NoError(t, checkChannelMonitorReleaseReady(managed))
+}
+
+func TestChannelMonitorRunnerRejectsWorkWhenQueueIsFull(t *testing.T) {
+	svc := &stubMonitorSvc{runHoldFor: time.Hour}
+	runner := newRunnerForTest(svc)
+	defer runner.Stop()
+	ctx := context.Background()
+	var fullID int64
+	for id := int64(1); id <= 100; id++ {
+		_, _, err := runner.submitRun(ctx, id, "test", "manual")
+		if errors.Is(err, ErrChannelMonitorWorkerBusy) {
+			fullID = id
+			break
+		}
+		require.NoError(t, err)
 	}
-	r.releaseInFlight(42)
+	require.Positive(t, fullID)
+	runner.inFlightMu.Lock()
+	_, leaked := runner.inFlight[fullID]
+	runner.inFlightMu.Unlock()
+	require.False(t, leaked)
+	_, existing, err := runner.submitRun(ctx, 1, "test", "manual")
+	require.NoError(t, err)
+	require.True(t, existing)
 }
 
 // stoppedWithin 在 timeout 内并行调用 Stop，超时则 Fatal。验证 Stop 不会阻塞。

@@ -207,6 +207,8 @@ func (s *SettingService) InitializeDefaultSettings(ctx context.Context) error {
 		SettingKeyChannelMonitorShowQuota:                "false",
 		SettingKeyChannelMonitorDegradedThresholdSeconds: "6",
 		SettingKeyChannelMonitorDegradedRetryTolerance:   "2",
+		SettingKeyChannelMonitorProbeFirstTimeout:        strconv.Itoa(channelMonitorDefaultFirstTimeout),
+		SettingKeyChannelMonitorProbeTimeoutIncrement:    strconv.Itoa(channelMonitorDefaultIncrement),
 		SettingKeyChannelMonitorDegradedSwitchTolerance:  "3",
 		SettingKeyChannelMonitorHideUserRanking:          "false",
 
@@ -846,6 +848,8 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	result.ChannelMonitorShowQuota = settings[SettingKeyChannelMonitorShowQuota] == "true"
 	result.ChannelMonitorDegradedThresholdSeconds = parseChannelMonitorDegradedThreshold(settings[SettingKeyChannelMonitorDegradedThresholdSeconds])
 	result.ChannelMonitorDegradedRetryTolerance = parseChannelMonitorDegradedRetryTolerance(settings[SettingKeyChannelMonitorDegradedRetryTolerance])
+	result.ChannelMonitorProbeFirstTimeoutSeconds = parseChannelMonitorFirstTimeout(settings[SettingKeyChannelMonitorProbeFirstTimeout])
+	result.ChannelMonitorProbeTimeoutIncrementSeconds = parseChannelMonitorTimeoutIncrement(settings[SettingKeyChannelMonitorProbeTimeoutIncrement])
 	result.ChannelMonitorDegradedSwitchTolerance = parseChannelMonitorDegradedSwitchTolerance(settings[SettingKeyChannelMonitorDegradedSwitchTolerance])
 	result.ChannelMonitorHideUserRanking = isTrueSettingValue(settings[SettingKeyChannelMonitorHideUserRanking])
 

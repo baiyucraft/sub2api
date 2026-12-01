@@ -46,7 +46,9 @@
 | Channel Monitor V2 | managed Key 生命周期、倍率趋势、分组权限、隐私默认值、错误分类和缓存/rollup |
 | 渠道监控 V1 SSE 探针 | OpenAI Responses 等流式探针允许超过旧 64 KiB 的完整事件；单次有界读取 1 MiB，超限报明确容量错误而非 JSON EOF；损坏 JSON 与未完成流仍分别报错，TTFT、challenge、重试和非流式 64 KiB 上限不回归 |
 | 渠道监控 SSE 兼容与超时落库 | `channel_monitor_sse_test.go`、`channel_monitor_persistence_test.go`、`channel_monitor_retry_test.go`：标准多行/连续对象/独立DONE、字符串DONE与相同delta、帧原子提交、终止后坏尾部/协议错误/新文本拒绝、TTFT保留与1MiB边界；子deadline过期父任务活仍写失败历史，父预取消/写库中取消/历史后取消、history失败不MarkChecked、MarkChecked失败保留历史、manual取消和共用5秒预算；全部使用离线fixture与尊重ctx的repository桩 |
-| 渠道监控 V1 重试预算与结束诊断 | `channel_monitor_retry_test.go`、`channel_monitor_sse_test.go` 覆盖等待前后重试预算、剩余约 2 秒跳过第三次请求、快速失败后恢复、连续 503、父任务取消，以及无可见正文、截断、完整答错和流中断。验证失败结果保留原错误和耗时，已通过验答仍沿用现有灯色规则。 |
+| 渠道监控 V1 完整调用 | `channel_monitor_retry_test.go`、`channel_monitor_sse_test.go` 覆盖首次等满 60 秒、第二次同题在 75 秒完整结束后标黄、短暂 503、429 Retry-After、404 与账号池错误立即结束、空正文一次补试、首字后断流、截断、思考帧忽略和取消。核对真实请求笔数、整轮耗时和已收到的计费用量。 |
+| 渠道监控 V1 设置与调度 | `setting_handler_partial_payload_test.go` 验证两个超时设置原子保存、零递增与字段省略。 `channel_monitor_runner_test.go`、`ChannelMonitorView.duplicate.spec.ts` 覆盖定时与手动去重和后台结果轮询。 `channel_monitor_release_ready_test.go`、`test_maintenance_shell_guards.py` 覆盖停机候选公网验真、实例标记和首轮错开。 |
+| 托管 Gemini 短验答 | `channel_monitor_checker_body_test.go` 使用原生 SSE 验证无输入门槛时发送短题，有门槛的候选仍可调度，账号读取失败和手填 Key 沿用原填充。 |
 | Gemini 探针计量日志 | `upstream_operational_cost_test.go` 验证健康与托管探针对账日志记录实际出站字节数、模型、请求 ID 和原始数值，不泄露正文或凭据，托管转发不新增账本记录。`api_key_auth_cache_version_test.go` 验证托管身份通过认证快照往返，旧快照重载。 |
 | 质量与累计用量 | 质量仅展示不参与调度；coverage/backfill 完整后才允许 raw cleanup；日聚合时区正确；单条使用记录缓存率读/(输入+创建+读)，排除输出及重复 5m/1h 分项，两位小数、0.00%/100.00%/零分母 —，异常历史计数归零，列表和 Token 明细只显示结果，图片计费不显示 |
 | 图片成本路由与展示 | Key 快照 supported/status/stale、共享/独立倍率、1K/2K/4K 成本、免费成本 0、partial/stale/unknown 排序、prefer/strict、无价格回退、普通文本隔离、账号 hydration、API Key auth cache、scheduler cache、账号页与分组配置 UI；成本摘要必须结构化展示能力、倍率来源和分辨率成本；不得绕过健康、共享并发、TTFT Guard 或 Priority 约束 |

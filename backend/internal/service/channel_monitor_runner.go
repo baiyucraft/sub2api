@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alitto/pond/v2"
+	"github.com/google/uuid"
 )
 
 // MonitorScheduler 调度器接口，供 ChannelMonitorService 在 CRUD 时回调，
@@ -61,20 +62,23 @@ type ChannelMonitorRunner struct {
 	// quiescing stops new submissions before the final cleanup drain begins.
 	quiescing bool
 
-	// inFlight 跟踪正在执行的 monitor.ID。fire 调度前会检查避免重复提交，
-	// 防止单次检测耗时 > interval 时同一 monitor 被并发执行。
-	inFlight   map[int64]struct{}
+	// 定时和管理员请求共同使用这组记录，已完成结果短期保留供轮询。
+	inFlight   map[int64]*channelMonitorRun
+	recentRuns map[string]*channelMonitorRun
 	inFlightMu sync.Mutex
 }
 
 // scheduledMonitor 单个监控的运行时上下文。
 type scheduledMonitor struct {
-	id           int64
-	name         string
-	interval     time.Duration
-	jitter       time.Duration // 每轮 ± [0, jitter] 的均匀随机偏移；0 = 固定间隔
-	initialDelay time.Duration // 启动加载的存量监控首轮探测缓冲
-	cancel       context.CancelFunc
+	id                  int64
+	name                string
+	interval            time.Duration
+	jitter              time.Duration // 每轮 ± [0, jitter] 的均匀随机偏移；0 = 固定间隔
+	initialDelay        time.Duration // 启动加载的存量监控首轮探测缓冲
+	requiresPublicReady bool
+	previousRunDone     <-chan struct{}
+	ctx                 context.Context
+	cancel              context.CancelFunc
 }
 
 // nextDelay 计算下一次触发的等待时长：interval ± [0, jitter] 的均匀随机偏移。
@@ -107,11 +111,12 @@ func newChannelMonitorRunner(svc monitorRunnerSvc, settingService *SettingServic
 	return &ChannelMonitorRunner{
 		svc:            svc,
 		settingService: settingService,
-		pool:           pond.NewPool(monitorWorkerConcurrency),
+		pool:           pond.NewPool(monitorWorkerConcurrency, pond.WithQueueSize(16)),
 		parentCtx:      ctx,
 		parentCancel:   cancel,
 		tasks:          make(map[int64]*scheduledMonitor),
-		inFlight:       make(map[int64]struct{}),
+		inFlight:       make(map[int64]*channelMonitorRun),
+		recentRuns:     make(map[string]*channelMonitorRun),
 	}
 }
 
@@ -200,14 +205,24 @@ func (r *ChannelMonitorRunner) schedule(m *ChannelMonitor, initialDelay time.Dur
 	if existing, ok := r.tasks[m.ID]; ok {
 		existing.cancel()
 	}
+	var previousRunDone <-chan struct{}
+	r.inFlightMu.Lock()
+	if active := r.inFlight[m.ID]; active != nil {
+		active.cancel()
+		previousRunDone = active.done
+	}
+	r.inFlightMu.Unlock()
 	ctx, cancel := context.WithCancel(r.parentCtx)
 	task := &scheduledMonitor{
-		id:           m.ID,
-		name:         m.Name,
-		interval:     interval,
-		jitter:       jitter,
-		initialDelay: initialDelay,
-		cancel:       cancel,
+		id:                  m.ID,
+		name:                m.Name,
+		interval:            interval,
+		jitter:              jitter,
+		initialDelay:        initialDelay,
+		requiresPublicReady: m.CredentialMode == ChannelMonitorCredentialManagedLocal && defaultCheckMode(m.CheckMode) != MonitorCheckModeQuota,
+		previousRunDone:     previousRunDone,
+		ctx:                 ctx,
+		cancel:              cancel,
 	}
 	r.tasks[m.ID] = task
 	r.wg.Add(1)
@@ -241,13 +256,16 @@ func (r *ChannelMonitorRunner) Unschedule(id int64) {
 		return
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	task, ok := r.tasks[id]
 	if ok {
 		delete(r.tasks, id)
-	}
-	r.mu.Unlock()
-	if ok {
 		task.cancel()
+	}
+	r.inFlightMu.Lock()
+	defer r.inFlightMu.Unlock()
+	if run := r.inFlight[id]; run != nil {
+		run.cancel()
 	}
 }
 
@@ -276,6 +294,13 @@ func (r *ChannelMonitorRunner) Stop() {
 // 用 timer 而非 ticker：jitter > 0 时每轮等待时长都需要重新随机化。
 func (r *ChannelMonitorRunner) runScheduled(ctx context.Context, task *scheduledMonitor) {
 	defer r.wg.Done()
+	if task.previousRunDone != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-task.previousRunDone:
+		}
+	}
 
 	if task.initialDelay > 0 {
 		timer := time.NewTimer(task.initialDelay)
@@ -284,6 +309,24 @@ func (r *ChannelMonitorRunner) runScheduled(ctx context.Context, task *scheduled
 			timer.Stop()
 			return
 		case <-timer.C:
+		}
+	}
+	// 发布期间后台任务已经注册，本站入口通过验真后再占用 worker。
+	if task.requiresPublicReady {
+		if _, ready := channelMonitorManagedProbeDelay(task.id); !ready {
+			slog.Info("channel_monitor.run_skipped", "monitor_id", task.id, "reason", "release_pending")
+		}
+	}
+	for task.requiresPublicReady {
+		delay, ready := channelMonitorManagedProbeDelay(task.id)
+		if ready && delay <= 0 {
+			break
+		}
+		if !ready {
+			delay = time.Second
+		}
+		if !waitForProbeRetry(ctx, delay) {
+			return
 		}
 	}
 	r.fire(ctx, task)
@@ -313,72 +356,69 @@ func (r *ChannelMonitorRunner) fire(ctx context.Context, task *scheduledMonitor)
 			return
 		}
 	}
-	if !r.tryAcquireInFlight(task.id) {
-		slog.Debug("channel_monitor: skip already in-flight",
-			"monitor_id", task.id, "name", task.name)
-		return
-	}
-	if _, ok := r.pool.TrySubmit(func() {
-		r.runOne(ctx, task.id, task.name)
-	}); !ok {
-		// 池满：丢弃本次检测，但必须释放已占用的 inFlight 槽，否则该 monitor 会被永久卡住。
-		r.releaseInFlight(task.id)
-		slog.Warn("channel_monitor: worker pool full, skip submission",
-			"monitor_id", task.id, "name", task.name)
+	run, existing, err := r.submitRun(ctx, task.id, task.name, "scheduled")
+	if existing {
+		slog.Info("channel_monitor.run_skipped", "monitor_id", task.id, "run_id", run.id, "reason", "in_flight")
+	} else if errors.Is(err, ErrChannelMonitorWorkerBusy) {
+		slog.Warn("channel_monitor.run_skipped", "monitor_id", task.id, "reason", "worker_busy")
 	}
 }
 
-// tryAcquireInFlight 原子地占用 monitor 的 in-flight 槽。
-// 已被占用返回 false（调用方应跳过本次提交）。
-func (r *ChannelMonitorRunner) tryAcquireInFlight(id int64) bool {
+func (r *ChannelMonitorRunner) submitRun(ctx context.Context, id int64, name, source string) (*channelMonitorRun, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.quiescing || ctx.Err() != nil {
+		return nil, false, ErrChannelMonitorWorkerBusy
+	}
+	if source == "manual" {
+		ctx = r.parentCtx
+		if task := r.tasks[id]; task != nil {
+			ctx = task.ctx
+		}
+	}
 	r.inFlightMu.Lock()
 	defer r.inFlightMu.Unlock()
-	if _, exists := r.inFlight[id]; exists {
-		return false
+	if run := r.inFlight[id]; run != nil {
+		return run, true, nil
 	}
-	r.inFlight[id] = struct{}{}
-	return true
+	runCtx, cancel := context.WithCancel(ctx)
+	run := &channelMonitorRun{
+		id: uuid.NewString(), monitorID: id, done: make(chan struct{}), cancel: cancel,
+	}
+	r.inFlight[id] = run
+	if _, ok := r.pool.TrySubmit(func() { r.runOne(runCtx, run, name, source) }); !ok {
+		delete(r.inFlight, id)
+		cancel()
+		return nil, false, ErrChannelMonitorWorkerBusy
+	}
+	return run, false, nil
 }
 
-// releaseInFlight 释放 in-flight 槽。runOne 完成（含 panic recover）后必须调用。
-func (r *ChannelMonitorRunner) releaseInFlight(id int64) {
-	r.inFlightMu.Lock()
-	delete(r.inFlight, id)
-	r.inFlightMu.Unlock()
-}
-
-// runOne 执行单个监控的检测并传递 scheduled task context。
-// 普通错误只记日志；API key 解密失败会撤销任务。
-// 任务结束时（含 panic recover）必须释放 in-flight 槽。
-func (r *ChannelMonitorRunner) runOne(taskCtx context.Context, id int64, name string) {
-	if taskCtx == nil {
-		taskCtx = context.Background()
-	}
-	if taskCtx.Err() != nil {
-		r.releaseInFlight(id)
-		return
-	}
-	ctx, cancel := context.WithTimeout(taskCtx, monitorRequestTimeout+monitorPingTimeout+monitorRunOneBuffer)
-	defer cancel()
-
-	defer r.releaseInFlight(id)
-
+func (r *ChannelMonitorRunner) runOne(taskCtx context.Context, run *channelMonitorRun, name, source string) {
 	defer func() {
 		if rec := recover(); rec != nil {
+			run.err = ErrChannelMonitorRunFailed
 			slog.Error("channel_monitor: runner panic",
-				"monitor_id", id, "name", name, "panic", rec)
+				"monitor_id", run.monitorID, "name", name, "panic", rec)
 		}
+		r.finishRun(run)
 	}()
 
-	if taskCtx.Err() != nil {
+	if run.err = taskCtx.Err(); run.err != nil {
 		return
 	}
-	probeCtx := withChannelMonitorRunnerTaskContext(ctx, taskCtx)
-	if _, err := r.svc.RunCheck(probeCtx, id); err != nil {
-		if errors.Is(err, ErrChannelMonitorAPIKeyDecryptFailed) {
-			r.Unschedule(id)
+	probeCtx := withChannelMonitorRunnerTaskContext(taskCtx, taskCtx)
+	run.results, run.err = r.svc.RunCheck(probeCtx, run.monitorID)
+	if run.err == nil {
+		run.err = taskCtx.Err()
+	}
+	if run.err != nil {
+		if errors.Is(run.err, ErrChannelMonitorAPIKeyDecryptFailed) {
+			r.Unschedule(run.monitorID)
 		}
 		slog.Warn("channel_monitor: run check failed",
-			"monitor_id", id, "name", name, "error", err)
+			"monitor_id", run.monitorID, "name", name, "error", run.err)
+		return
 	}
+	slog.Info("channel_monitor.run_completed", "monitor_id", run.monitorID, "run_id", run.id, "source", source, "model_count", len(run.results))
 }

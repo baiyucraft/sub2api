@@ -77,6 +77,10 @@ if [[ $deployment_mode == downtime ]]; then
     sleep 1
   done
   [[ $public_verified == true ]]
+  if ! write_release_activation_marker "$candidate_container" "$candidate_instance_id" .sub2api-channel-monitor-public-ready; then
+    printf 'channel_monitor_public_ready_marker_failed=%s\n' "$RELEASE_ACTIVATION_MARKER_FAILURE_REASON" >&2
+    exit 1
+  fi
   printf 'public_traffic_enabled=true\n'
   printf 'nginx_reload=pass\n'
   printf 'new_active_container=%s\n' "$candidate_container"

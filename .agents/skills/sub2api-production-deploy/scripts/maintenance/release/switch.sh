@@ -489,7 +489,7 @@ if [[ $deployment_mode == downtime ]]; then
   candidate_port=$active_port
   candidate_instance_id=$final_instance_id
   active_override_tmp="$deploy_dir/docker-compose.release-active.yml.tmp.$$"
-  write_release_active_override "$active_override_tmp" "$candidate_image_id" "$candidate_instance_id" "$candidate_port" "$candidate_network_mode"
+  write_release_active_override "$active_override_tmp" "$candidate_image_id" "$candidate_instance_id" "$candidate_port" "$candidate_network_mode" true
   chmod 600 "$active_override_tmp"
   mv -T -- "$active_override_tmp" "$deploy_dir/docker-compose.release-active.yml"
   env_tmp="$deploy_dir/.env.active.$$"
@@ -502,6 +502,7 @@ if [[ $deployment_mode == downtime ]]; then
   load_release_compose_files "$deploy_dir"
   candidate_compose_args=("${release_compose_args[@]}")
   candidate_compose_json=$(docker compose "${candidate_compose_args[@]}" config --format json)
+  jq -e '.services.sub2api.environment.SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE == "/app/data/.sub2api-channel-monitor-public-ready"' <<<"$candidate_compose_json" >/dev/null
   _required_15=$(assert_sub2api_compose_closure "$deploy_dir" "$candidate_port" "$candidate_image_id" "$candidate_instance_id")
   [[ ${_required_15} == "$candidate_network_mode" ]]
   mark_switch_stage downtime_compose_prepared
@@ -518,6 +519,7 @@ else
   candidate_start_failure_line=$((LINENO + 1))
   run_release_logged_command docker compose "${candidate_compose_args[@]}" "${candidate_run_args[@]}" \
     -e "SUB2API_INSTANCE_ID=$candidate_instance_id" \
+    -e SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE= \
     -e SUB2API_BACKGROUND_ACTIVATION_FILE=/app/data/.sub2api-active-instance sub2api || {
       candidate_start_exit=$?
       candidate_original_exit_code=$candidate_start_exit

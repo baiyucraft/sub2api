@@ -7650,22 +7650,58 @@
                 </p>
               </div>
 
-              <div v-if="form.channel_monitor_mode === 'v1'" class="grid gap-4 md:grid-cols-3">
+              <div v-if="form.channel_monitor_mode === 'v1'" class="grid gap-4 md:grid-cols-2">
                 <div>
                   <label class="input-label">{{ t('admin.settings.features.channelMonitor.degradedThreshold') }}</label>
                   <input v-model.number="form.channel_monitor_degraded_threshold_seconds" data-testid="channel-monitor-degraded-threshold" type="number" min="1" max="300" class="input" />
                   <p class="mt-1 text-xs text-gray-400">{{ t('admin.settings.features.channelMonitor.degradedThresholdHint') }}</p>
                 </div>
                 <div>
-                  <label class="input-label">{{ t('admin.settings.features.channelMonitor.degradedRetryTolerance') }}</label>
-                  <input v-model.number="form.channel_monitor_degraded_retry_tolerance" data-testid="channel-monitor-degraded-retry-tolerance" type="number" min="0" max="4" class="input" />
-                  <p class="mt-1 text-xs text-gray-400">{{ t('admin.settings.features.channelMonitor.degradedRetryToleranceHint') }}</p>
-                </div>
-                <div>
                   <label class="input-label">{{ t('admin.settings.features.channelMonitor.degradedSwitchTolerance') }}</label>
                   <input v-model.number="form.channel_monitor_degraded_switch_tolerance" data-testid="channel-monitor-degraded-switch-tolerance" type="number" min="0" max="5" class="input" />
                   <p class="mt-1 text-xs text-gray-400">{{ t('admin.settings.features.channelMonitor.degradedSwitchToleranceHint') }}</p>
                 </div>
+              </div>
+
+              <div v-if="form.channel_monitor_mode === 'v1'" class="space-y-3 rounded-xl border border-gray-200 p-4 dark:border-dark-600">
+                <div class="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <label for="channel-monitor-probe-first-timeout" class="input-label">
+                      {{ t('admin.settings.features.channelMonitor.probeFirstTimeout') }}
+                    </label>
+                    <input
+                      id="channel-monitor-probe-first-timeout"
+                      v-model.number="form.channel_monitor_probe_first_timeout_seconds"
+                      data-testid="channel-monitor-probe-first-timeout"
+                      type="number"
+                      min="10"
+                      max="180"
+                      step="1"
+                      class="input tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label for="channel-monitor-probe-timeout-increment" class="input-label">
+                      {{ t('admin.settings.features.channelMonitor.probeTimeoutIncrement') }}
+                    </label>
+                    <input
+                      id="channel-monitor-probe-timeout-increment"
+                      v-model.number="form.channel_monitor_probe_timeout_increment_seconds"
+                      data-testid="channel-monitor-probe-timeout-increment"
+                      type="number"
+                      min="0"
+                      max="60"
+                      step="1"
+                      class="input tabular-nums"
+                    />
+                  </div>
+                </div>
+                <p v-if="channelMonitorProbeTimeoutPreview" data-testid="channel-monitor-probe-timeout-preview" class="text-xs tabular-nums text-gray-600 dark:text-gray-300">
+                  {{ channelMonitorProbeTimeoutPreview }}
+                </p>
+                <p class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('admin.settings.features.channelMonitor.probeTimeoutHint') }}
+                </p>
               </div>
 
               <div v-if="form.channel_monitor_mode === 'v2'" class="space-y-4">
@@ -10335,11 +10371,14 @@ type SettingsForm = Omit<
   | "wechat_connect_mp_enabled"
   | "wechat_connect_mobile_enabled"
   | "openai_oauth_scheduling_rate_multiplier"
+  | "channel_monitor_degraded_retry_tolerance"
 > & {
   /** Form always binds a concrete boolean (SystemSettings marks this optional). */
   channel_monitor_hide_throughput: boolean;
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
+  channel_monitor_probe_first_timeout_seconds: number;
+  channel_monitor_probe_timeout_increment_seconds: number;
   smtp_password: string;
   smtp_qq_password: string;
   turnstile_secret_key: string;
@@ -10686,8 +10725,9 @@ const form = reactive<SettingsForm>({
   channel_monitor_hide_throughput: true,
   channel_monitor_show_quota: false,
   channel_monitor_degraded_threshold_seconds: 6,
-  channel_monitor_degraded_retry_tolerance: 2,
   channel_monitor_degraded_switch_tolerance: 3,
+  channel_monitor_probe_first_timeout_seconds: 60,
+  channel_monitor_probe_timeout_increment_seconds: 30,
   channel_monitor_hide_user_ranking: false,
   // Available Channels feature switch
   available_channels_enabled: false,
@@ -11740,14 +11780,12 @@ async function loadSettings() {
     );
     form.channel_monitor_degraded_threshold_seconds =
       Number(settings.channel_monitor_degraded_threshold_seconds) || 6;
-    form.channel_monitor_degraded_retry_tolerance =
-      Number.isInteger(settings.channel_monitor_degraded_retry_tolerance)
-        ? settings.channel_monitor_degraded_retry_tolerance
-        : 2;
     form.channel_monitor_degraded_switch_tolerance =
       Number.isInteger(settings.channel_monitor_degraded_switch_tolerance)
         ? settings.channel_monitor_degraded_switch_tolerance
         : 3;
+    form.channel_monitor_probe_first_timeout_seconds = settings.channel_monitor_probe_first_timeout_seconds ?? 60;
+    form.channel_monitor_probe_timeout_increment_seconds = settings.channel_monitor_probe_timeout_increment_seconds ?? 30;
     form.channel_monitor_hide_user_ranking = Boolean(
       settings.channel_monitor_hide_user_ranking
     );
@@ -11977,19 +12015,31 @@ const siteBillingModeHint = computed(() =>
   t(`admin.settings.features.siteBillingMode.hints.${SITE_BILLING_MODE_I18N_KEYS[siteBillingMode.value]}`),
 );
 
+function isValidChannelMonitorProbeTimeout(first: number, increment: number): boolean {
+  return Number.isInteger(first) && first >= 10 && first <= 180 &&
+    Number.isInteger(increment) && increment >= 0 && increment <= 60;
+}
+
+const channelMonitorProbeTimeoutPreview = computed(() => {
+  const first = form.channel_monitor_probe_first_timeout_seconds;
+  const increment = form.channel_monitor_probe_timeout_increment_seconds;
+  if (!isValidChannelMonitorProbeTimeout(first, increment)) return '';
+  return t('admin.settings.features.channelMonitor.probeTimeoutPreview', {
+    first,
+    second: first + increment,
+    third: first + increment * 2,
+  });
+});
+
 async function saveSettings() {
   saving.value = true;
   try {
     const degradedThreshold = Math.floor(Number(form.channel_monitor_degraded_threshold_seconds));
-    const degradedRetryTolerance = Math.floor(Number(form.channel_monitor_degraded_retry_tolerance));
     const degradedSwitchTolerance = Math.floor(Number(form.channel_monitor_degraded_switch_tolerance));
     if (
       !Number.isInteger(degradedThreshold) ||
       degradedThreshold < 1 ||
       degradedThreshold > 300 ||
-      !Number.isInteger(degradedRetryTolerance) ||
-      degradedRetryTolerance < 0 ||
-      degradedRetryTolerance > 4 ||
       !Number.isInteger(degradedSwitchTolerance) ||
       degradedSwitchTolerance < 0 ||
       degradedSwitchTolerance > 5
@@ -11997,8 +12047,13 @@ async function saveSettings() {
       appStore.showError(t('admin.settings.features.channelMonitor.degradedPolicyRangeError'));
       return;
     }
+    const probeFirstTimeout = form.channel_monitor_probe_first_timeout_seconds;
+    const probeTimeoutIncrement = form.channel_monitor_probe_timeout_increment_seconds;
+    if (!isValidChannelMonitorProbeTimeout(probeFirstTimeout, probeTimeoutIncrement)) {
+      appStore.showError(t('admin.settings.features.channelMonitor.probeTimeoutRangeError'));
+      return;
+    }
     form.channel_monitor_degraded_threshold_seconds = degradedThreshold;
-    form.channel_monitor_degraded_retry_tolerance = degradedRetryTolerance;
     form.channel_monitor_degraded_switch_tolerance = degradedSwitchTolerance;
 
     const normalizedTableDefaultPageSize = Math.floor(
@@ -12484,14 +12539,12 @@ async function saveSettings() {
       channel_monitor_show_quota: Boolean(form.channel_monitor_show_quota),
       channel_monitor_degraded_threshold_seconds:
         Number(form.channel_monitor_degraded_threshold_seconds) || 6,
-      channel_monitor_degraded_retry_tolerance:
-        Number.isInteger(Number(form.channel_monitor_degraded_retry_tolerance))
-          ? Number(form.channel_monitor_degraded_retry_tolerance)
-          : 2,
       channel_monitor_degraded_switch_tolerance:
         Number.isInteger(Number(form.channel_monitor_degraded_switch_tolerance))
           ? Number(form.channel_monitor_degraded_switch_tolerance)
           : 3,
+      channel_monitor_probe_first_timeout_seconds: probeFirstTimeout,
+      channel_monitor_probe_timeout_increment_seconds: probeTimeoutIncrement,
       channel_monitor_hide_user_ranking: Boolean(form.channel_monitor_hide_user_ranking),
       // Available Channels feature switch
       available_channels_enabled: form.available_channels_enabled,

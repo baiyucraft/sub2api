@@ -2,6 +2,7 @@
   <div class="mt-5 grid gap-2" :class="tertiaryLabel ? 'grid-cols-3' : 'grid-cols-2'">
     <div
       class="rounded-xl p-3 bg-gray-50/80 dark:bg-dark-900/40 border border-gray-100 dark:border-dark-700/50"
+      :title="primaryTitle"
     >
       <div
         class="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-400"
@@ -46,6 +47,7 @@ import Icon from '@/components/icons/Icon.vue'
 
 defineProps<{
   primaryLabel: string
+  primaryTitle?: string
   primaryValue: string
   primaryUnit: string
   primaryIcon: 'bolt' | 'globe' | 'clock' | 'link'

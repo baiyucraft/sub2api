@@ -17,12 +17,16 @@ func parseMonitorSSEFrame(dataLines []string, provider, apiMode string, started 
 	staged := monitorStreamResult{
 		TTFTMs:       previous.TTFTMs,
 		Completed:    previous.Completed,
+		DoneMarker:   previous.DoneMarker,
 		FinishReason: previous.FinishReason,
 	}
 	var output strings.Builder
 	consume := func(payload []byte) error {
 		if payload == nil { // Only a complete, independent data: [DONE] line.
-			staged.Completed = true
+			if monitorAcceptsDoneMarker(provider, apiMode) {
+				staged.Completed = true
+				staged.DoneMarker = true
+			}
 			return nil
 		}
 		candidate := staged
@@ -48,7 +52,9 @@ func parseMonitorSSEFrame(dataLines []string, provider, apiMode string, started 
 	data := strings.Join(dataLines, "\n")
 	switch {
 	case strings.TrimSpace(data) == "[DONE]":
-		staged.Completed = true
+		if err := consume(nil); err != nil {
+			return monitorStreamResult{}, err
+		}
 	case json.Valid([]byte(data)):
 		// Standard SSE multiline JSON takes precedence. A valid JSON event
 		// with an invalid protocol shape must fail without a second attempt.
@@ -109,13 +115,22 @@ func forEachMonitorCompatPayload(dataLines []string, provider, apiMode string, c
 	return nil
 }
 
+func monitorUsesResponses(provider, apiMode string) bool {
+	return apiMode == MonitorAPIModeResponses &&
+		(provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu || provider == MonitorProviderOpenCodeGo)
+}
+
+func monitorAcceptsDoneMarker(provider, apiMode string) bool {
+	return !monitorUsesResponses(provider, apiMode) && provider != MonitorProviderAnthropic && provider != MonitorProviderGemini
+}
+
 func parseMonitorSSEPayload(data []byte, provider, apiMode string, output *strings.Builder, result *monitorStreamResult, started time.Time) (bool, error) {
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || data[0] != '{' {
 		return false, monitorSSEDecodeError(provider, apiMode, errors.New("payload must be a JSON object"))
 	}
 	switch {
-	case (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu) && apiMode == MonitorAPIModeResponses:
+	case monitorUsesResponses(provider, apiMode):
 		return parseMonitorResponsesEvent(data, output, result, started)
 	case provider == MonitorProviderAnthropic:
 		return parseMonitorAnthropicEvent(data, output, result, started)
@@ -134,7 +149,7 @@ func monitorSSEHasError(raw json.RawMessage) bool {
 func monitorSSEDecodeError(provider, apiMode string, err error) error {
 	protocol := "chat"
 	switch {
-	case (provider == MonitorProviderOpenAI || provider == MonitorProviderZhipu) && apiMode == MonitorAPIModeResponses:
+	case monitorUsesResponses(provider, apiMode):
 		protocol = "responses"
 	case provider == MonitorProviderAnthropic:
 		protocol = "Anthropic"

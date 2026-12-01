@@ -39,6 +39,38 @@ func TestUpdateSettingsPartialPayloadKeepsUnsentKeys(t *testing.T) {
 	require.Equal(t, "true", repo.values[service.SettingKeyTurnstileEnabled])
 }
 
+func TestUpdateSettingsChannelMonitorProbeTimeouts(t *testing.T) {
+	const first = service.SettingKeyChannelMonitorProbeFirstTimeout
+	const increment = service.SettingKeyChannelMonitorProbeTimeoutIncrement
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{first: "60", increment: "30"})
+
+	rec := doUpdateSettings(t, h, map[string]any{first: 90, increment: 0}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "90", repo.values[first])
+	require.Equal(t, "0", repo.values[increment])
+
+	rec = doUpdateSettings(t, h, map[string]any{first: 120}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "120", repo.values[first])
+	require.Equal(t, "0", repo.values[increment])
+
+	for _, payload := range []map[string]any{
+		{first: 9, increment: 20},
+		{first: 150, increment: 61},
+		{first: 150, increment: 2.5},
+	} {
+		rec = doUpdateSettings(t, h, payload, nil)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Equal(t, "120", repo.values[first])
+		require.Equal(t, "0", repo.values[increment])
+	}
+
+	rec = doUpdateSettings(t, h, map[string]any{"site_name": "Example Gateway"}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "120", repo.values[first])
+	require.Equal(t, "0", repo.values[increment])
+}
+
 // A full payload keeps whole-document semantics: fields explicitly set to their
 // zero value are still cleared.
 func TestUpdateSettingsFullPayloadStillClearsSentEmptyFields(t *testing.T) {
