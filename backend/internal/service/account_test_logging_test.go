@@ -66,6 +66,7 @@ func TestAccountTestFailureLogAttribution(t *testing.T) {
 			}
 			if !missing {
 				require.Equal(t, PlatformAnthropic, fields["platform"])
+				require.Equal(t, AccountTypeAPIKey, fields["account_type"])
 			}
 			require.NotContains(t, fields, "prompt")
 		}
