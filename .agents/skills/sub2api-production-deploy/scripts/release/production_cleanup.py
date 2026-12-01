@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from .manifest import profile_contract_digest, sha256_file, validate_image_id
-from .atomic import read_replaceable_text
+from .atomic import canonical_json, read_replaceable_text
+from .production_capture_evidence import load_capture_candidates
 from .profiles import get_profile
 from .paths import RELEASE_PACKAGE_ROOT, RUN_ROOT, TRUSTED_VM_PUBLIC_KEY, WORKSPACE
 from .ssh import SSHRunner
@@ -17,6 +20,7 @@ from .process import run_hidden
 
 
 PRODUCTION_SPACE_CLEANER = RELEASE_PACKAGE_ROOT / "production-space-clean.sh"
+PRODUCTION_CAPTURE_CLEANER = RELEASE_PACKAGE_ROOT / "production-capture-clean.py"
 RELEASE_ID = re.compile(r"^([1-9][0-9]{0,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$")
 FINAL_STAGES = {"production_verified", "production_verified_after_reconciliation"}
 PRODUCTION_CLEAN_FIELDS = {
@@ -36,6 +40,10 @@ PRODUCTION_CLEAN_FIELDS = {
     "candidate_archive_candidate_bytes",
     "candidate_archive_removed",
     "candidate_archive_removed_bytes",
+    "capture_candidate_count",
+    "capture_candidate_bytes",
+    "capture_removed",
+    "capture_removed_bytes",
     "root_free_before_bytes",
     "root_free_after_bytes",
     "root_free_delta_bytes",
@@ -90,6 +98,10 @@ def validate_cleanup_evidence(
         "candidate_archive_candidate_bytes",
         "candidate_archive_removed",
         "candidate_archive_removed_bytes",
+        "capture_candidate_count",
+        "capture_candidate_bytes",
+        "capture_removed",
+        "capture_removed_bytes",
         "root_free_before_bytes",
         "root_free_after_bytes",
         "containerd_free_before_bytes",
@@ -108,6 +120,11 @@ def validate_cleanup_evidence(
     if any(not re.fullmatch(r"-?[0-9]+", values[field]) for field in signed_fields):
         raise RuntimeError("production cleanup returned an invalid signed measurement")
     numbers = {field: int(values[field]) for field in unsigned_fields | signed_fields}
+    expected_capture_count = numbers["capture_candidate_count"] if mode == "apply" else 0
+    expected_capture_bytes = numbers["capture_candidate_bytes"] if mode == "apply" else 0
+    if (numbers["capture_removed"] != expected_capture_count
+            or numbers["capture_removed_bytes"] != expected_capture_bytes):
+        raise RuntimeError("production cleanup returned inconsistent capture results")
     if numbers["candidate_archive_retention_days"] != 3 or numbers["candidate_archive_min_count"] != 3:
         raise RuntimeError("production cleanup returned an invalid candidate archive retention policy")
     if numbers["candidate_archive_count_after"] != numbers["candidate_archive_count_before"] - numbers["candidate_archive_removed"]:
@@ -222,6 +239,8 @@ def cleanup_production(
     mode: str,
     plan_sha256: str | None = None,
     runner: SSHRunner | None = None,
+    *,
+    capture_sessions: Sequence[Path] = (),
 ) -> dict[str, str]:
     if mode not in {"dry-run", "apply"}:
         raise ValueError("cleanup mode is invalid")
@@ -232,14 +251,29 @@ def cleanup_production(
     identity = load_cleanup_identity(release_id)
     runner = runner or SSHRunner()
     with RunLock(RUN_ROOT / ".release.lock"):
+        candidates = load_capture_candidates(capture_sessions) if capture_sessions else []
         remote_root = runner.create_temp_dir("racknerd", "/tmp", "production-clean")
         remote_cleaner = f"{remote_root}/production-space-clean.sh"
-        runner.upload_file("racknerd", PRODUCTION_SPACE_CLEANER, remote_cleaner, 0o700)
         try:
-            expected_checksum = sha256_file(PRODUCTION_SPACE_CLEANER)
+            runner.upload_file("racknerd", PRODUCTION_SPACE_CLEANER, remote_cleaner, 0o700)
+            checksums = [(sha256_file(PRODUCTION_SPACE_CLEANER), remote_cleaner)]
+            capture_input = "-"
+            if candidates:
+                remote_helper = f"{remote_root}/production-capture-clean.py"
+                capture_input = f"{remote_root}/capture-input.jsonl"
+                data = b"".join(canonical_json(row) + b"\n" for row in candidates)
+                runner.upload_file("racknerd", PRODUCTION_CAPTURE_CLEANER, remote_helper, 0o600)
+                runner.upload("racknerd", data, capture_input)
+                checksums.extend([
+                    (sha256_file(PRODUCTION_CAPTURE_CLEANER), remote_helper),
+                    (hashlib.sha256(data).hexdigest(), capture_input),
+                ])
+            checksum_input = "".join(f"{digest}  {path}\n" for digest, path in checksums)
             runner.run(
                 "racknerd",
-                f"set -Eeuo pipefail; cleaner_sha=$(sha256sum {shlex.quote(remote_cleaner)} | awk '{{print $1}}') && test \"$cleaner_sha\" = {shlex.quote(expected_checksum)} && printf 'cleaner_verified=true\\n'",
+                "set -Eeuo pipefail; "
+                f"printf %s {shlex.quote(checksum_input)} | sha256sum -c --status -; "
+                "printf 'cleaner_verified=true\\n'",
                 {"cleaner_verified"},
             )
             command = " ".join(
@@ -251,10 +285,17 @@ def cleanup_production(
                     identity.current_image_id,
                     identity.pre_switch_image_id,
                     plan_sha256 or "-",
+                    capture_input,
                 )
             )
             values = runner.run("racknerd", command, PRODUCTION_CLEAN_FIELDS, timeout=1200).values
             validate_cleanup_evidence(values, identity, mode, plan_sha256)
+            candidate_count = int(values["capture_candidate_count"])
+            candidate_bytes = int(values["capture_candidate_bytes"])
+            if (candidate_count > len(candidates)
+                    or candidate_bytes > sum(row["bytes"] for row in candidates)
+                    or (candidate_count == 0) != (candidate_bytes == 0)):
+                raise RuntimeError("production cleanup exceeded the authorized capture inventory")
             return values
         finally:
             runner.run(

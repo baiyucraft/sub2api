@@ -2914,6 +2914,34 @@
       "invariants": ["265第四批精确审阅绑定生产aeb410bccc524164bdafbd3db865d4f5f588aced到67545c6d6e02f5210574ced9ea5c366688d28b87，仅vm-validate.sh一条完整净100755 blob（49dbe1513aafe049a76c5ae7425ae5f8824d73eb到242622e8aa9db7d3a911b47031540d4acdc6eef3）；独立集合_PROFILE265_REGISTRY_PROXY_REVIEW_PATHS，旧35+2和99d9三路径批完全不变，净敏感并集仍39；未来blob/mode/delete/move/base与未登记restore/ingress/trust继续阻断，登记和本地Bash回归不证明镜像在线可达、新VM Gate、真实恢复或生产通过", "原 NO_PROXY/no_proxy 例外合并后仅添加镜像主机 docker.m.daocloud.io 与匿名令牌主机 m.daocloud.io 两个精确例外，不添加域名通配或公司后缀，两种变量只对构建子命令生效；父环境和 HTTP/HTTPS/ALL 代理不变", "v2 与 legacy 两入口共用 helper，基础镜像来源、版本及 build args 不变；不修改 daemon/global 代理或重启 Docker", "metadata EOF 先做只读 manifest 对照，不凭匿名 token 请求失败推断权限拒绝；源码新 blob 仍需独立精确恢复审阅，历史分类批不回写"]
     },
     {
+      "id": "production-capture-staging-cleanup",
+      "title": "生产灾备中转副本清理",
+      "description": "标准生产空间清理可纳入指定的已完成灾备演练中转副本。",
+      "ownership": "fork-operations",
+      "risk_level": "critical",
+      "paths": [
+        ".agents/skills/sub2api-production-deploy/scripts/release/cli.py",
+        ".agents/skills/sub2api-production-deploy/scripts/release/production_cleanup.py",
+        ".agents/skills/sub2api-production-deploy/scripts/release/production-space-clean.sh",
+        ".agents/skills/sub2api-production-deploy/scripts/release/production_capture_evidence.py",
+        ".agents/skills/sub2api-production-deploy/scripts/release/production-capture-clean.py"
+      ],
+      "symbols": ["cleanup_production", "load_capture_candidates"],
+      "api_routes": [],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": [
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_space_clean.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_capture_evidence.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_capture_clean.py"
+      ],
+      "invariants": [
+        "中转副本来自显式演练目录、签名通过的 Full DR、已释放锁及哈希一致的保留副本。无会话参数则中转候选为零。",
+        "预演和执行共用生产发布锁、备份锁和计划哈希。执行前复核全部中转文件的路径、身份、内容与进程及挂载引用，逐文件移除并核对计数和字节。",
+        "中转清理保护正式恢复点、生产和备份服务、演练证据及目录。两个辅助模块按恢复敏感资产审阅。"
+      ]
+    },
+    {
       "id": "release-buildkit-dependency-proof",
       "title": "BuildKit 五依赖锁与真实物化证明",
       "description": "发布前以实际 docker driver 验证四基础镜像和 frontend，并将同一 digest 锁和后端身份绑定到候选、manifest 与签名 Gate。",

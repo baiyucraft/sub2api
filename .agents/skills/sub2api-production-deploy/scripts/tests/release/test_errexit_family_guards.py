@@ -29,7 +29,7 @@ def test_image_removal_formal_entry_propagates_failure(bash, failure):
     script = '''set -Eeuo pipefail
 work_dir=$(mktemp -d)
 trap 'rm -rf -- "$work_dir"' EXIT
-mode=apply; plan_sha256=x; expected_plan_sha256=x; build_cache_records_before=0
+mode=apply; plan_sha256=x; expected_plan_sha256=x; build_cache_records_before=0; capture_input=-
 remove_candidate_archives() { printf '0 0\n'; }
 list_image_candidates() { printf 'sha256:fixture\n'; }
 write_protected_images() { :; }
@@ -56,6 +56,44 @@ def test_process_collection_failure_returns_unknown(bash):
     functions = '\n'.join(shell_function(source, name) for name in ('nginx_draining_worker_count', 'wait_for_application_drain'))
     script = 'set -Eeuo pipefail\nps() { return 70; }\ndocker() { return 0; }\napplication_connection_count() { printf "0\\n"; }\n'+functions+'\nvalue=$(wait_for_application_drain fixture 0)\n[[ $value == unknown ]]'
     assert subprocess.run([bash, '-c', script], capture_output=True, timeout=15).returncode == 0
+
+
+@pytest.mark.parametrize("failure", ["checksum", "capture", "none"])
+def test_capture_apply_is_plan_bound_and_stops_other_cleanup(bash, failure):
+    source = (ROOT / "release/production-space-clean.sh").read_text()
+    start = source.index('if [[ $mode == apply ]]; then\n  [[ $plan_sha256 ==')
+    end = source.index('\nif [[ $mode == apply ]]; then\n  write_candidate_archive_records', start)
+    fixture = r"""
+set -Eeuo pipefail
+work_dir=$(mktemp -d)
+trap 'rm -rf -- "$work_dir"' EXIT
+mode=apply
+plan_sha256=x
+expected_plan_sha256=x
+capture_input=/tmp/capture-input.jsonl
+capture_helper=fixture.py
+capture_plan="$work_dir/capture-plan.jsonl"
+capture_candidate_count=1
+capture_candidate_bytes=42
+build_cache_records_before=0
+assert_release_idle() { :; }
+assert_release_marker() { :; }
+assert_release_identity() { :; }
+assert_services() { :; }
+python3() {
+  printf 'capture_attempted\n' >&2
+  [[ $failure != capture ]] || return 70
+  printf '1 42\n'
+}
+remove_candidate_archives() { printf 'archive_attempted\n' >&2; printf '0 0\n'; }
+remove_image_candidates() { printf '0\n'; }
+[[ $failure != checksum ]] || expected_plan_sha256=drifted
+""".replace("$failure", failure)
+    result = subprocess.run([bash, "-c", fixture + source[start:end]], capture_output=True,
+                            text=True, timeout=15)
+    assert (result.returncode == 0) == (failure == "none")
+    assert ("capture_attempted" in result.stderr) == (failure != "checksum")
+    assert ("archive_attempted" in result.stderr) == (failure == "none")
 
 
 @pytest.mark.parametrize('result,expected', [(70, False), (0, True)])

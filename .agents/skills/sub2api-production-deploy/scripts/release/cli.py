@@ -649,7 +649,9 @@ def vm_only_switch_command(args: argparse.Namespace) -> None:
 def production_cleanup(args: argparse.Namespace) -> None:
     from .production_cleanup import cleanup_production
 
-    evidence = cleanup_production(args.release_id, args.mode, args.plan_sha256)
+    evidence = cleanup_production(
+        args.release_id, args.mode, args.plan_sha256, capture_sessions=args.capture_session,
+    )
     print(" ".join(f"{key}={value}" for key, value in sorted(evidence.items())))
 
 
@@ -883,6 +885,8 @@ def main() -> None:
     cleanup_parser.add_argument("release_id")
     cleanup_parser.add_argument("--mode", choices=("dry-run", "apply"), default="dry-run")
     cleanup_parser.add_argument("--plan-sha256")
+    cleanup_parser.add_argument("--capture-session", type=Path, action="append", default=[],
+                                help="completed Full DR session with verified local copies (repeatable)")
     cleanup_parser.set_defaults(requires_deployment_environment=True, handler=production_cleanup)
     recovery_retention_parser = subparsers.add_parser("cleanup-production-recovery-points")
     recovery_retention_parser.add_argument("--mode", choices=("dry-run", "apply"), default="dry-run")

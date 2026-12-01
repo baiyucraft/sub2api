@@ -7,6 +7,7 @@ release_id=${2:?release ID is required}
 expected_current_image=${3:?current image ID is required}
 pre_switch_image=${4:?pre-switch image ID is required}
 expected_plan_sha256=${5:--}
+capture_input=${6:--}
 [[ $mode == dry-run || $mode == apply ]]
 [[ $release_id =~ ^(182|187|191|192|194|195|197|198|199|202|206|207|208|209|210|212|213|215|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255|256|257|258|259|260|261|262|263|264|265|266|267|268|269|270|271|272|273|274|275|276|277|278|279|280|281|282|283|284|285|286|28[7-9]|29[0-9]|[3-9][0-9]{2}|[1-9][0-9]{3,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
 [[ $expected_current_image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -19,6 +20,9 @@ else
 fi
 
 required_commands=(awk curl cut date df docker find flock grep jq mktemp openssl ps rm sha256sum sort stat systemctl tr wc)
+if [[ $capture_input != - ]]; then
+  required_commands+=(dirname python3)
+fi
 for command_name in "${required_commands[@]}"; do
   command -v "$command_name" >/dev/null 2>&1 || exit 127
 done
@@ -56,6 +60,11 @@ candidate_archive_removed_bytes=0
 candidate_archive_records="$work_dir/candidate-archive-records"
 candidate_archive_sorted="$work_dir/candidate-archive-sorted"
 candidate_archive_candidates="$work_dir/candidate-archive-candidates"
+capture_plan="$work_dir/capture-plan.jsonl"
+capture_candidate_count=0
+capture_candidate_bytes=0
+capture_removed=0
+capture_removed_bytes=0
 
 assert_release_idle() {
   [[ ! -e $active_claim && ! -L $active_claim ]]
@@ -356,6 +365,17 @@ list_image_candidates > "$work_dir/image-candidate-ids"
 image_candidates=$(awk 'NF {count++} END {print count+0}' "$work_dir/image-candidate-ids")
 image_candidate_logical_bytes=$(awk -F '\t' '{total += $2} END {printf "%.0f\n", total+0}' "$work_dir/image-candidates")
 build_candidate_archive_plan
+if [[ $capture_input != - ]]; then
+  cleaner_dir=$(dirname -- "$0")
+  [[ $capture_input == "$cleaner_dir/capture-input.jsonl" ]]
+  capture_helper="$cleaner_dir/production-capture-clean.py"
+  capture_input_sha256=$(sha256sum "$capture_input" | awk '{print $1}')
+  [[ $capture_input_sha256 =~ ^[0-9a-f]{64}$ ]]
+  python3 -I -S -B "$capture_helper" plan "$capture_input" > "$capture_plan"
+  capture_candidate_count=$(wc -l < "$capture_plan" | tr -d ' ')
+  capture_candidate_bytes=$(jq -s 'map(.bytes) | add // 0' "$capture_plan")
+  [[ $capture_candidate_count =~ ^[0-9]+$ && $capture_candidate_bytes =~ ^[0-9]+$ ]]
+fi
 {
   printf 'release_id=%s\n' "$release_id"
   printf 'current_image_id=%s\n' "$expected_current_image"
@@ -368,6 +388,11 @@ build_candidate_archive_plan
   cat "$candidate_archive_candidates"
   printf '%s\n' image_candidates
   cat "$work_dir/image-candidate-ids"
+  if [[ $capture_input != - ]]; then
+    printf 'capture_input_sha256=%s\n' "$capture_input_sha256"
+    printf '%s\n' capture_candidates
+    cat "$capture_plan"
+  fi
 } > "$work_dir/cleanup-plan"
 plan_sha256=$(sha256sum "$work_dir/cleanup-plan" | awk '{print $1}')
 [[ $plan_sha256 =~ ^[0-9a-f]{64}$ ]]
@@ -378,6 +403,14 @@ build_cache_gc_attempted=false
 
 if [[ $mode == apply ]]; then
   [[ $plan_sha256 == "$expected_plan_sha256" ]]
+  if [[ $capture_input != - ]]; then
+    assert_release_idle
+    assert_release_marker
+    assert_services
+    python3 -I -S -B "$capture_helper" apply "$capture_plan" > "$work_dir/removed-captures"
+    read -r capture_removed capture_removed_bytes < "$work_dir/removed-captures"
+    [[ $capture_removed == "$capture_candidate_count" && $capture_removed_bytes == "$capture_candidate_bytes" ]]
+  fi
   # Keep mutating functions in this strict shell: command/process substitutions
   # can disable errexit or hide the producer status before the next deletion.
   remove_candidate_archives > "$work_dir/removed-archives"
@@ -450,6 +483,10 @@ printf 'candidate_archive_candidate_count_after=%s\n' "$candidate_archive_candid
 printf 'candidate_archive_candidate_bytes=%s\n' "$candidate_archive_candidate_bytes"
 printf 'candidate_archive_removed=%s\n' "$candidate_archive_removed"
 printf 'candidate_archive_removed_bytes=%s\n' "$candidate_archive_removed_bytes"
+printf 'capture_candidate_count=%s\n' "$capture_candidate_count"
+printf 'capture_candidate_bytes=%s\n' "$capture_candidate_bytes"
+printf 'capture_removed=%s\n' "$capture_removed"
+printf 'capture_removed_bytes=%s\n' "$capture_removed_bytes"
 printf 'root_free_before_bytes=%s\n' "$root_free_before_bytes"
 printf 'root_free_after_bytes=%s\n' "$root_free_after_bytes"
 printf 'root_free_delta_bytes=%s\n' "$root_free_delta_bytes"

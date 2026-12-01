@@ -44,6 +44,10 @@ def cleanup_report(release_id: str = "199-aaaaaaaaaaaa-1-deadbeef") -> dict[str,
         "candidate_archive_candidate_bytes": "900",
         "candidate_archive_removed": "0",
         "candidate_archive_removed_bytes": "0",
+        "capture_candidate_count": "0",
+        "capture_candidate_bytes": "0",
+        "capture_removed": "0",
+        "capture_removed_bytes": "0",
         "root_free_before_bytes": "100",
         "root_free_after_bytes": "100",
         "root_free_delta_bytes": "0",
@@ -67,6 +71,7 @@ class FakeRunner:
         self.cleanup_values = cleanup_values
         self.calls: list[tuple[str, str, set[str], int]] = []
         self.uploads: list[tuple[str, Path, str, int]] = []
+        self.payloads: list[bytes] = []
 
     def create_temp_dir(self, host: str, base: str, prefix: str) -> str:
         self.calls.append((host, f"create:{base}:{prefix}", set(), 0))
@@ -74,6 +79,9 @@ class FakeRunner:
 
     def upload_file(self, host: str, local_path: Path, remote_path: str, mode: int) -> None:
         self.uploads.append((host, local_path, remote_path, mode))
+
+    def upload(self, host: str, data: bytes, remote_path: str) -> None:
+        self.payloads.append(data)
 
     def run(self, host: str, command: str, fields: set[str], timeout: int = 120) -> Result:
         self.calls.append((host, command, fields, timeout))
@@ -232,6 +240,34 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "different protected identity"):
                 cleanup_production(identity.release_id, "dry-run", runner=runner)
+
+    def test_capture_session_is_included_in_standard_plan(self) -> None:
+        values = cleanup_report()
+        identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
+        row = {"path": "/opt/sub2api/releases/full-dr-capture.ABCDEF12/source-transfer-current/app.tar",
+               "sha256": "a" * 64, "bytes": 42}
+        values.update(capture_candidate_count="1", capture_candidate_bytes="42")
+        runner = FakeRunner(values)
+        session = Path("completed-drill")
+        with (
+            mock.patch("release.production_cleanup.load_cleanup_identity", return_value=identity),
+            mock.patch("release.production_cleanup.RunLock"),
+            mock.patch("release.production_cleanup.load_capture_candidates", return_value=[row]) as load,
+        ):
+            cleanup_production(identity.release_id, "dry-run", runner=runner, capture_sessions=[session])
+        load.assert_called_once_with([session])
+        self.assertEqual(json.loads(runner.payloads[0]), row)
+        self.assertEqual(len(runner.uploads), 2)
+        command = next(command for _, command, fields, _ in runner.calls if fields == PRODUCTION_CLEAN_FIELDS)
+        self.assertTrue(command.endswith("/capture-input.jsonl"))
+
+    def test_capture_dry_run_rejects_report_of_deletion(self) -> None:
+        values = cleanup_report()
+        identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
+        values.update(capture_candidate_count="1", capture_candidate_bytes="42",
+                      capture_removed="1", capture_removed_bytes="42")
+        with self.assertRaisesRegex(RuntimeError, "inconsistent capture results"):
+            validate_cleanup_evidence(values, identity, "dry-run", None)
 
     def test_cleanup_evidence_rejects_inconsistent_filesystem_delta(self) -> None:
         identity = CleanupIdentity(

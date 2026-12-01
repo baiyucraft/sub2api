@@ -421,6 +421,14 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 5. apply 删除候选 image 后，允许执行一次 `docker buildx prune --all --max-used-space 2gb --reserved-space 2gb`。禁止 `docker image prune`、`docker system prune`、强制删 image、删除 volume 或扩大到 migration/container/recovery artifacts。
 6. candidate archive 使用固定 retention：保留最近 3 天内全部 `candidate.tar.gz`，若窗口内不足 3 个则补足最近 3 个；当前 release、带 `.recovered`/`.reconciliation` 标记和非单链接文件的归档不得删除。镜像保护集合仍独立保护 current、pre-switch 和 recovery point 的 image。apply 只删除 dry-run 计划中的归档文件，不删除 release 目录、Gate、marker 或其他证据。
 7. image inspect size、candidate archive 文件大小和 BuildKit 逻辑大小只作分类观察，不能承诺物理释放量；最终以根文件系统及 containerd 所在文件系统的 `df -PB1` 前后差值验收。释放未达预期不授权自动第二轮或扩大范围。
+8. 已完成 Full DR 的生产中转文件通过可重复传入的 `--capture-session <本地演练目录>` 纳入同一清理计划。控制端复验已签名的演练结果和捕获、导出回执，并逐份读取保留副本的大小与 SHA-256。生产在发布锁与备份锁内复核加密归档及三个镜像 tar 的身份、内容和占用情况，将文件清单写入 `plan_sha256`。apply 使用同一组 `--capture-session` 和预演返回的哈希，逐文件执行，保留演练目录、回执和正式恢复点。省略参数时，中转文件的候选数为零。
+
+```text
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode dry-run --capture-session <session_dir>
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode apply --capture-session <session_dir> --plan-sha256 <dry-run输出>
+```
+
+演练目录须保留 `classification.json`、`full-recovery-evidence.json`、`signed-verification.json`、`locks-status.json` 和 `capture-completed.json`，以及 `source/` 下的捕获、下载、镜像导出、VM 上传回执和四份归档副本。已移除的文件在重新预演时跳过，预演后候选发生变化时原哈希失效。
 
 ### 独立完整灾备审阅证据入口
 
