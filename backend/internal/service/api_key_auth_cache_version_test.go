@@ -2,9 +2,19 @@ package service
 
 import "testing"
 
-func TestAPIKeyAuthSnapshotVersionIncludesImageAndPrivacyPolicies(t *testing.T) {
-	if apiKeyAuthSnapshotVersion != 29 {
-		t.Fatalf("expected snapshot version 29 after merging image, privacy and ultrafast policies, got %d", apiKeyAuthSnapshotVersion)
+func TestAPIKeyAuthSnapshotPreservesMonitorIdentity(t *testing.T) {
+	svc := &APIKeyService{}
+	monitorID := int64(7)
+	key := &APIKey{User: &User{ID: 1}, Purpose: APIKeyPurposeManagedMonitor, ManagedMonitorID: &monitorID}
+	snapshot := svc.snapshotFromAPIKey(t.Context(), key)
+	cached, used, err := svc.applyAuthCacheEntry("test", &APIKeyAuthCacheEntry{Snapshot: snapshot})
+	if err != nil || !used || cached == nil || cached.Purpose != APIKeyPurposeManagedMonitor ||
+		cached.ManagedMonitorID == nil || *cached.ManagedMonitorID != monitorID {
+		t.Fatalf("managed monitor identity did not survive the auth cache")
+	}
+	snapshot.Version = 29
+	if _, used, err := svc.applyAuthCacheEntry("test", &APIKeyAuthCacheEntry{Snapshot: snapshot}); err != nil || used {
+		t.Fatalf("expected auth cache without monitor identity to be reloaded")
 	}
 }
 

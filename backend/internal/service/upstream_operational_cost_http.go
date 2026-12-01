@@ -25,36 +25,41 @@ const maxOperationalTokenCount = 1 << 40
 // already going to read. It never drains, retries, or extends an HTTP attempt.
 func ObserveOperationalHTTPRequest(req *http.Request, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	r := operationalCosts.Load()
-	if r == nil || req == nil || req.Context().Err() != nil {
+	if req == nil || req.Context().Err() != nil {
 		return send(req)
 	}
 	scope, ok := req.Context().Value(operationalCostScopeKey{}).(OperationalCostScope)
-	if !ok || scope.Source == "" {
+	if !HasGeminiMonitorProbeDiagnostics(req.Context()) && (!ok || scope.Source == "") {
 		return send(req)
 	}
 	protocol := operationalHTTPProtocol(req, scope)
-	if protocol == "" {
+	diagnostic := newGeminiProbeDiagnostic(req, scope, protocol)
+	recordCost := r != nil && ok && scope.Source != "" && protocol != ""
+	if !recordCost && diagnostic == nil {
 		return send(req)
 	}
-	capture := &operationalUsageReader{recorder: r}
+	capture := &operationalUsageReader{diagnostic: diagnostic}
 	entry := &capture.entry
-	requestBody := operationalHTTPRequestBody(req)
-	*entry = OperationalCostEntry{Model: operationalRequestModel(req, requestBody), Protocol: protocol}
-	entry.Usage.Requests = 1
-	mergeOperationalCostScope(entry, scope)
-	capture.price = operationalCostPricing(r.billing, entry.Model, scope.Account, entry.OccurredAt)
-	capture.quotaOnly = scope.Account != nil && scope.Account.IsCodingPlan()
-	switch protocol {
-	case "responses", "chat_completions":
-		capture.serviceTier = optionalStringValue(extractOpenAIServiceTierFromBody(requestBody))
-		capture.reasoningEffort = optionalStringValue(extractOpenAIReasoningEffortFromBody(requestBody, entry.Model))
-	case "anthropic":
-		capture.serviceTier = optionalStringValue(anthropicSpeedServiceTier(scope.Account, gjson.GetBytes(requestBody, "speed").String(), entry.Model))
-		capture.reasoningEffort = optionalStringValue(NormalizeClaudeOutputEffort(gjson.GetBytes(requestBody, "output_config.effort").String()))
-	case "gemini":
-		capture.reasoningEffort = optionalStringValue(extractGeminiReasoningEffortFromBody(requestBody))
-		if capture.price != nil {
-			capture.upstreamPriceFactor = VertexUpstreamPriceMultiplier(scope.Account, entry.Model, geminiCachedContentLocationInBody(requestBody))
+	if recordCost {
+		capture.recorder = r
+		requestBody := operationalHTTPRequestBody(req)
+		*entry = OperationalCostEntry{Model: operationalRequestModel(req, requestBody), Protocol: protocol}
+		entry.Usage.Requests = 1
+		mergeOperationalCostScope(entry, scope)
+		capture.price = operationalCostPricing(r.billing, entry.Model, scope.Account, entry.OccurredAt)
+		capture.quotaOnly = scope.Account != nil && scope.Account.IsCodingPlan()
+		switch protocol {
+		case "responses", "chat_completions":
+			capture.serviceTier = optionalStringValue(extractOpenAIServiceTierFromBody(requestBody))
+			capture.reasoningEffort = optionalStringValue(extractOpenAIReasoningEffortFromBody(requestBody, entry.Model))
+		case "anthropic":
+			capture.serviceTier = optionalStringValue(anthropicSpeedServiceTier(scope.Account, gjson.GetBytes(requestBody, "speed").String(), entry.Model))
+			capture.reasoningEffort = optionalStringValue(NormalizeClaudeOutputEffort(gjson.GetBytes(requestBody, "output_config.effort").String()))
+		case "gemini":
+			capture.reasoningEffort = optionalStringValue(extractGeminiReasoningEffortFromBody(requestBody))
+			if capture.price != nil {
+				capture.upstreamPriceFactor = VertexUpstreamPriceMultiplier(scope.Account, entry.Model, geminiCachedContentLocationInBody(requestBody))
+			}
 		}
 	}
 	var sent atomic.Bool
@@ -67,6 +72,9 @@ func ObserveOperationalHTTPRequest(req *http.Request, send func(*http.Request) (
 		},
 	})
 	resp, err := send(req.WithContext(ctx))
+	if diagnostic != nil {
+		diagnostic.observeResponse(resp)
+	}
 	if resp != nil {
 		entry.HTTPStatus = resp.StatusCode
 		if id := operationalUpstreamRequestID(resp.Header); id != "" && len(id) <= 128 {
@@ -90,6 +98,8 @@ func ObserveOperationalHTTPRequest(req *http.Request, send func(*http.Request) (
 	if resp == nil || resp.Body == nil || err != nil {
 		if sent.Load() || resp != nil {
 			capture.finish(err)
+		} else if diagnostic != nil {
+			diagnostic.log(err)
 		}
 		return resp, err
 	}
@@ -149,6 +159,10 @@ func operationalHTTPProtocol(req *http.Request, scope OperationalCostScope) stri
 	}
 }
 
+func operationalHTTPModel(req *http.Request) string {
+	return operationalRequestModel(req, operationalHTTPRequestBody(req))
+}
+
 func operationalRequestModel(req *http.Request, body []byte) string {
 	if req.URL != nil {
 		if _, after, ok := strings.Cut(req.URL.Path, "/models/"); ok {
@@ -198,6 +212,7 @@ type operationalUsageReader struct {
 	serviceTier         string
 	reasoningEffort     string
 	upstreamPriceFactor float64
+	diagnostic          *geminiProbeDiagnostic
 }
 
 func (r *operationalUsageReader) Read(p []byte) (int, error) {
@@ -305,6 +320,9 @@ func (r *operationalUsageReader) captureJSONEvent(data []byte, eventType string)
 }
 
 func (r *operationalUsageReader) captureValue(value gjson.Result, eventType string) {
+	if r.diagnostic != nil {
+		r.diagnostic.observeValue(value)
+	}
 	protocol := r.entry.Protocol
 	usage := r.entry.Usage
 	var complete bool
@@ -516,6 +534,12 @@ func (r *operationalUsageReader) finish(err error) {
 			r.captureJSON(bytes.TrimSpace(r.body))
 		}
 		r.body = nil
+		if r.diagnostic != nil {
+			r.diagnostic.log(err)
+		}
+		if r.recorder == nil {
+			return
+		}
 		r.entry.Usage = r.billingUsage()
 		if r.entry.Status == "" && err != nil && !errors.Is(err, io.EOF) {
 			r.entry.Reason = "response_interrupted"

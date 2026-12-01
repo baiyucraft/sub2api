@@ -406,7 +406,7 @@ func httpClientWithGrokAccessDeniedFallback(client *http.Client) *http.Client {
 func observeOperationalTransportRequest(base http.RoundTripper, req *http.Request) (*http.Response, error) {
 	return service.ObserveOperationalHTTPRequest(req, func(req *http.Request) (*http.Response, error) {
 		resp, err := base.RoundTrip(req)
-		if err == nil && service.HasOperationalCostScope(req.Context()) {
+		if err == nil && (service.HasOperationalCostScope(req.Context()) || service.HasGeminiMonitorProbeDiagnostics(req.Context())) {
 			decompressResponseBody(resp)
 		}
 		return resp, err

@@ -1,8 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptrace"
 	"os"
@@ -12,9 +15,110 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGeminiProbeUsageDiagnostics(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	recorder := &operationalCostRecorder{billing: NewBillingService(&config.Config{}, nil), pending: make(chan OperationalCostEntry, 2)}
+	old := operationalCosts.Swap(recorder)
+	t.Cleanup(func() { operationalCosts.Store(old) })
+
+	account := &Account{ID: 7, UpstreamConfigID: new(int64(9))}
+	const requestBody = `{"contents":[{"parts":[{"text":"private-prompt"}]}]}`
+	const responseBody = "data: {\"modelVersion\":\"gemini-fixture\",\"usageMetadata\":{\"promptTokenCount\":9557,\"ignored\":\"private-metadata\"}}\n\n" +
+		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"private-answer\"}]},\"finishReason\":\"STOP\"}]," +
+		"\"usageMetadata\":{\"promptTokenCount\":9559,\"cachedContentTokenCount\":0,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":5,\"totalTokenCount\":9566}}\n\n"
+	for _, tc := range []struct {
+		name       string
+		ctx        context.Context
+		cost       bool
+		diagnostic bool
+	}{
+		{
+			name: "direct health",
+			ctx: WithOperationalCostScope(
+				context.WithValue(t.Context(), geminiHealthProbeRequestedModelKey{}, "public-model"),
+				OperationalCostScope{Source: OperationalCostSourceHealthProbe, Account: account, Model: "gemini-3.8-flash", RoundID: "health-round"},
+			),
+			cost: true, diagnostic: true,
+		},
+		{
+			name: "managed monitor",
+			ctx: WithGeminiMonitorProbeDiagnostics(
+				context.WithValue(t.Context(), ctxkey.ClientRequestID, "monitor-request"), 11, account, "public-model",
+			),
+			diagnostic: true,
+		},
+		{name: "regular gateway", ctx: t.Context()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			req, err := http.NewRequestWithContext(tc.ctx, http.MethodPost,
+				"https://private-user:private-pass@gemini.example:8443/v1beta/models/gemini-3.8-flash:streamGenerateContent?key=private-query",
+				strings.NewReader(requestBody))
+			require.NoError(t, err)
+			req.Header.Set("x-goog-api-key", "private-key")
+			calls := 0
+			resp, err := ObserveOperationalHTTPRequest(req, func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK,
+					Header: http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"upstream-request"}},
+					Body:   io.NopCloser(iotest.OneByteReader(strings.NewReader(responseBody))),
+				}, nil
+			})
+			require.NoError(t, err)
+			actualBody, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, responseBody, string(actualBody))
+			require.Equal(t, 1, calls)
+
+			if tc.cost {
+				require.Len(t, recorder.pending, 1)
+				entry := <-recorder.pending
+				require.Equal(t, 9559, entry.Usage.Tokens.InputTokens)
+				require.Equal(t, 7, entry.Usage.Tokens.OutputTokens)
+			} else {
+				require.Empty(t, recorder.pending)
+			}
+			if !tc.diagnostic {
+				require.Empty(t, logs.String())
+				return
+			}
+			require.NotContains(t, logs.String(), "private-")
+			var event map[string]any
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, `"msg":"gemini_probe_usage"`) {
+					require.Nil(t, event, "one diagnostic per HTTP attempt")
+					require.NoError(t, json.Unmarshal([]byte(line), &event))
+				}
+			}
+			require.Equal(t, "gemini_probe_usage", event["msg"])
+			require.Equal(t, "gemini.example", event["upstream_host"])
+			require.EqualValues(t, len(requestBody), event["request_body_bytes"])
+			require.Equal(t, "public-model", event["requested_model"])
+			require.Equal(t, "gemini-3.8-flash", event["upstream_model"])
+			require.Equal(t, "gemini-fixture", event["response_model_version"])
+			require.Equal(t, "upstream-request", event["upstream_request_id"])
+			require.Equal(t, map[string]any{
+				"promptTokenCount": 9559.0, "cachedContentTokenCount": 0.0, "candidatesTokenCount": 2.0,
+				"thoughtsTokenCount": 5.0, "totalTokenCount": 9566.0,
+			}, event["usage_metadata"])
+			if tc.cost {
+				require.Equal(t, "health-round", event["round_id"])
+			} else {
+				require.Equal(t, 11.0, event["monitor_id"])
+				require.Equal(t, "monitor-request", event["client_request_id"])
+			}
+		})
+	}
+}
 
 func TestOperationalCostHTTPAttemptsAndTerminalUsage(t *testing.T) {
 	recorder := &operationalCostRecorder{billing: NewBillingService(&config.Config{}, nil), pending: make(chan OperationalCostEntry, 4)}

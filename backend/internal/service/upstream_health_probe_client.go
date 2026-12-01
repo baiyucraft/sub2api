@@ -1053,6 +1053,7 @@ func (s *AccountTestService) runAnthropicUpstreamHealthProbe(ctx context.Context
 func (s *AccountTestService) runGeminiUpstreamHealthProbe(ctx context.Context, account *Account, result UpstreamHealthProbeResult, challenge upstreamHealthChallenge) (UpstreamHealthProbeResult, error) {
 	result.Protocol = upstreamHealthProbeProtocolGemini
 	requestedModel := strings.TrimSpace(result.Model)
+	ctx = context.WithValue(ctx, geminiHealthProbeRequestedModelKey{}, requestedModel)
 	result.Model = account.GetMappedModel(requestedModel)
 	if strings.TrimSpace(result.Model) == "" || !account.IsModelSupported(requestedModel) || isTextProbeUnsupportedModel(result.Model) {
 		return failUpstreamHealthProbe(result, "unsupported_model", "probe_model_unsupported", fmt.Errorf("Gemini account does not support text probe model %q", requestedModel))
