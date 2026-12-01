@@ -40,6 +40,16 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	}
 	probeCost := 1.25
 	addAttempt("probe-1", "health_probe", "", "estimated", "", nil, &probeCost)
+	_, err = client.ExecContext(ctx, `UPDATE upstream_operational_cost_entries SET currency = 'CNY', to_cny_rate = 1 WHERE attempt_id = 'probe-1'`)
+	require.NoError(t, err)
+	usageFilter := UsageLogFilters{StartTime: &start, EndTime: &now, IncludeAccountCostBreakdown: true}
+	probeStats, err := usage.GetStatsWithFilters(ctx, usageFilter)
+	require.NoError(t, err)
+	require.Zero(t, probeStats.TotalRequests)
+	require.Zero(t, probeStats.TotalActualCost)
+	require.Equal(t, probeCost, probeStats.AccountCostBreakdown.USD.OperationalCost)
+	require.Zero(t, probeStats.AccountCostBreakdown.UnpricedCount)
+
 	costs, err := usage.GetUpstreamCostBreakdown(ctx, start, now)
 	require.NoError(t, err)
 	require.Equal(t, 0.0, costs.BusinessRevenue)
@@ -94,6 +104,36 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	retryCost := 0.25
 	addAttempt("business-1", "business_retry", "ordinary-request", "estimated", "", &account.ID, &retryCost)
 	addAttempt("business-2", "business_retry", "ordinary-request", "unknown", "missing_conversion", &account.ID, nil)
+	_, err = client.ExecContext(ctx, `UPDATE usage_logs SET upstream_cost_currency = 'CNY'
+		WHERE request_id IN ('ordinary-request', 'managed-monitor', 'client:local-monitor')`)
+	require.NoError(t, err)
+
+	usageStats, err := usage.GetStatsWithFilters(ctx, usageFilter)
+	require.NoError(t, err)
+	require.NotNil(t, usageStats.AccountCostBreakdown)
+	require.Equal(t, 17.0, usageStats.TotalActualCost)
+	require.Equal(t, 5.25, usageStats.AccountCostBreakdown.USD.BusinessCost)
+	require.Equal(t, 2.75, usageStats.AccountCostBreakdown.USD.OperationalCost)
+	require.EqualValues(t, 3, usageStats.AccountCostBreakdown.UnpricedCount)
+
+	filteredUsage := usageFilter
+	filteredUsage.UserID = user.ID
+	userStats, err := usage.GetStatsWithFilters(ctx, filteredUsage)
+	require.NoError(t, err)
+	require.Equal(t, 1.5, userStats.AccountCostBreakdown.USD.OperationalCost)
+	filteredUsage.UserID = 0
+	filteredUsage.UpstreamConfigID = config.ID + 1
+	otherUpstream, err := usage.GetStatsWithFilters(ctx, filteredUsage)
+	require.NoError(t, err)
+	require.Zero(t, otherUpstream.TotalRequests)
+	require.Zero(t, otherUpstream.AccountCostBreakdown.UnpricedCount)
+	require.Zero(t, otherUpstream.AccountCostBreakdown.USD.OperationalCost)
+	filteredUsage.UpstreamConfigID = config.ID
+	filteredUsage.AccountID = account.ID
+	filteredUsage.Model = "cost-test-model"
+	filteredAccount, err := usage.GetStatsWithFilters(ctx, filteredUsage)
+	require.NoError(t, err)
+	require.Equal(t, 1.5, filteredAccount.AccountCostBreakdown.USD.OperationalCost)
 
 	costs, err = usage.GetUpstreamCostBreakdown(ctx, start, now)
 	require.NoError(t, err)
@@ -183,4 +223,16 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	require.Len(t, rolling.Points, 25)
 	require.Equal(t, 2.0, rolling.Points[0].Costs.OperationalCost)
 	require.Zero(t, rolling.Points[len(rolling.Points)-1].Costs.OperationalCost)
+
+	// A provider-supplied USD amount is usable even when the CNY report lacked its rate.
+	_, err = client.ExecContext(ctx, `INSERT INTO upstream_operational_cost_entries
+		(attempt_id, round_id, occurred_at, source, request_id, provider, status, reason, currency, base_cost, usage)
+		VALUES ('exa-usd', 'round', $1, 'external_search_test', 'usd-only', 'exa',
+		        'unknown', 'missing_conversion', 'USD', 0.125, '{"complete": true}')`, at)
+	require.NoError(t, err)
+	usageFilter.RequestID = "usd-only"
+	usdOnly, err := usage.GetStatsWithFilters(ctx, usageFilter)
+	require.NoError(t, err)
+	require.Equal(t, 0.125, usdOnly.AccountCostBreakdown.USD.OperationalCost)
+	require.Zero(t, usdOnly.AccountCostBreakdown.UnpricedCount)
 }

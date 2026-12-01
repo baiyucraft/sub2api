@@ -22,7 +22,7 @@
 
       <div v-if="error" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-900/20 dark:text-red-300">{{ error }}</div>
       <div v-if="loading && !items.length" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <div v-for="n in 6" :key="n" class="dashboard-skeleton h-64 animate-pulse" />
+        <div v-for="n in 6" :key="n" class="dashboard-skeleton h-44 animate-pulse" />
       </div>
       <div v-else-if="!items.length" class="empty-state"><span class="empty-state-icon"><Icon name="inbox" size="lg" /></span><strong>{{ t('admin.upstreamDashboard.empty') }}</strong><span>{{ t('admin.upstreamDashboard.emptyHint') }}</span></div>
       <div v-else class="dashboard-grid">
@@ -34,51 +34,33 @@
           tabindex="0"
           role="button"
           :aria-label="t('admin.upstreamDashboard.openDetail', { name: item.name })"
+          :aria-describedby="[`upstream-status-${item.id}`, `upstream-financials-${item.id}`, item.costs && `upstream-cost-note-${item.id}`, `upstream-success-${item.id}`].filter(Boolean).join(' ')"
           @click="openDetail(item)"
           @keydown.enter="openDetail(item)"
           @keydown.space.prevent="openDetail(item)"
         >
           <div class="dashboard-card-head">
-            <div class="min-w-0"><div class="card-kicker"><span class="provider-label"><span class="provider-mark" aria-hidden="true">{{ providerInitial(item.provider) }}</span>{{ item.provider }}</span><span class="provider-dot" /><span>{{ t('admin.upstreamDashboard.windowLabel', { window: t(`admin.upstreamDashboard.windows.${rangeWindow}`) }) }}</span></div><h2 :title="item.name">{{ item.name }}</h2><p :title="item.site_url">{{ item.site_url }}</p></div>
-            <span class="status-badge" :class="statusClass(item.overall_status)"><span class="status-dot" />{{ t(`admin.upstreamDashboard.status.${item.overall_status}`) }}</span>
+            <h2 :title="item.name">{{ item.name }}</h2>
+            <span :id="`upstream-status-${item.id}`" class="status-badge" :class="statusClass(item.overall_status)"><span class="status-dot" />{{ t(`admin.upstreamDashboard.status.${item.overall_status}`) }}</span>
           </div>
-          <div class="financial-metrics" data-test="card-financials">
-            <div class="financial-metric" data-test="financial-revenue"><span>{{ t('admin.upstreamDashboard.metrics.channelRevenue') }}</span><strong>{{ formatCny(item.revenue) }}</strong></div>
-            <div class="financial-metric" data-test="financial-cost"><span>{{ t('admin.upstreamDashboard.metrics.upstreamCost') }}</span><strong>{{ formatCny(item.upstream_cost) }}</strong></div>
-            <div class="financial-metric" data-test="financial-profit"><span>{{ t('admin.upstreamDashboard.metrics.estimatedProfit') }}</span><strong :class="profitClass(item.estimated_gross_profit)">{{ formatProfit(item.estimated_gross_profit) }}</strong></div>
-            <div class="financial-metric" data-test="financial-margin"><span>{{ t('admin.upstreamDashboard.metrics.grossProfitRate') }}</span><strong :class="profitClass(item.estimated_gross_profit)">{{ formatProfitRate(item) }}</strong></div>
-          </div>
-          <UpstreamCostBreakdown v-if="item.costs" :costs="item.costs" />
-          <div class="card-core-metrics">
-            <div class="success-metric"><span>{{ t('admin.upstreamDashboard.metrics.successRate') }}</span><strong>{{ formatRate(item.success_rate) }}</strong></div>
-            <div class="request-metric"><span>{{ t('admin.upstreamDashboard.metrics.requests') }}</span><strong>{{ formatNumber(item.requests) }}</strong></div>
-          </div>
-          <div class="latency-metrics">
-            <Metric :label="t('admin.upstreamDashboard.metrics.ttft')" :value="formatMs(item.p50_ttft_ms)" />
-            <Metric :label="t('admin.upstreamDashboard.metrics.latency')" :value="formatMs(item.p50_latency_ms)" />
-          </div>
-          <div class="card-error-row">
-            <span><i class="error-dot error-dot-red" />429 <b>{{ item.error_429 }}</b></span>
-            <span><i class="error-dot error-dot-orange" />5xx <b>{{ item.error_5xx }}</b></span>
-            <span><i class="error-dot error-dot-slate" />{{ t('admin.upstreamDashboard.metrics.timeouts') }} <b>{{ item.timeouts }}</b></span>
-            <span><i class="error-dot error-dot-red" />{{ t('admin.upstreamDashboard.metrics.authErrors') }} <b>{{ item.auth_config_errors }}</b></span>
-          </div>
-          <div class="card-signal-row">
-            <span><span class="signal-marker" :class="item.probe?.latest_state ? 'signal-marker-live' : 'signal-marker-muted'" />{{ t('admin.upstreamDashboard.sections.probe') }}</span>
-            <span class="signal-value"><strong>{{ item.probe?.samples ? `${formatNumber(item.probe.samples)} · ${stateLabel(item.probe.latest_state)}` : '-' }}</strong><small v-if="item.probe?.latest_observed_at">{{ t('admin.upstreamDashboard.lastProbe', { time: formatObservedAt(item.probe.latest_observed_at) }) }}</small></span>
-          </div>
-          <div class="card-ops-row">
-            <span class="ops-value" :class="item.balance_low ? 'balance-low-value' : ''"><Icon name="dollar" size="xs" />{{ t('admin.upstreamDashboard.metrics.balance') }} <strong>{{ item.balance_available && item.balance_cny != null ? formatCny(item.balance_cny) : '-' }}</strong><small v-if="item.balance_observed_at">{{ formatObservedAt(item.balance_observed_at) }}</small></span>
-            <a v-if="buildUpstreamRechargeURL(item)" :href="buildUpstreamRechargeURL(item)!" class="recharge-link" :class="{ 'recharge-link-alert': item.balance_low }" data-test="card-recharge-link" target="_blank" rel="noopener noreferrer" :aria-label="t(rechargeActionKey(item.provider, true), { name: item.name })" @click.stop @keydown.stop>
-              {{ t(rechargeActionKey(item.provider)) }}<Icon name="externalLink" size="xs" aria-hidden="true" />
-            </a>
-            <span v-if="item.balance_low" class="balance-alert" role="status"><Icon name="exclamationTriangle" size="xs" />{{ t('admin.upstreamDashboard.metrics.balanceLow') }}</span>
-            <span v-else-if="item.balance_available === false" class="balance-unavailable" :title="item.balance_unavailable_reason || ''">{{ t('admin.upstreamDashboard.metrics.balanceUnavailable') }}</span>
-            <span v-if="item.open_incident_count > 0" class="incident-count"><Icon name="bell" size="xs" />{{ formatNumber(item.open_incident_count) }}</span>
-          </div>
+          <dl :id="`upstream-financials-${item.id}`" class="card-financials" data-test="card-financials">
+            <div data-test="financial-revenue">
+              <dt>{{ t('admin.upstreamDashboard.metrics.channelRevenue') }}</dt>
+              <dd><strong>{{ formatUSD(item.costs?.business_revenue ?? item.revenue) }}</strong></dd>
+            </div>
+            <div data-test="financial-cost">
+              <dt>{{ t(item.costs?.unpriced_count ? 'admin.upstreamDashboard.card.knownCost' : item.costs ? 'admin.upstreamDashboard.card.totalCost' : 'admin.upstreamDashboard.metrics.upstreamCost') }}</dt>
+              <dd><strong>{{ formatUSD(cardCost(item), true) }}</strong></dd>
+            </div>
+          </dl>
+          <p v-if="item.costs" :id="`upstream-cost-note-${item.id}`" class="card-cost-note" data-test="card-cost-note">
+            <span>{{ t('admin.upstreamDashboard.card.operationalIncluded', { amount: formatUSD(item.costs.operational_cost, true) }) }}</span>
+            <span v-if="item.costs.unpriced_count" class="card-cost-unpriced">{{ t('admin.upstreamCostAccounting.unpriced', { count: formatNumber(item.costs.unpriced_count) }) }}</span>
+            <span v-if="!item.costs.reports_enabled">{{ t('admin.upstreamDashboard.card.preview') }}</span>
+          </p>
           <div class="card-footer">
-            <div class="footer-metric"><span>{{ t('admin.upstreamDashboard.metrics.accounts') }}</span><strong>{{ item.schedulable_account_count }}/{{ item.account_count }}</strong></div>
-            <span class="card-link" :aria-label="t('common.viewDetails')"><span aria-hidden="true">→</span></span>
+            <span :id="`upstream-success-${item.id}`" class="success-metric">{{ t('admin.upstreamDashboard.metrics.successRate') }} <strong>{{ formatRate(item.success_rate) }}</strong></span>
+            <Icon name="chevronRight" size="sm" class="card-link" aria-hidden="true" />
           </div>
         </article>
       </div>
@@ -94,8 +76,8 @@
             <div class="detail-body">
               <div class="detail-kpis"><Metric :label="t('admin.upstreamDashboard.metrics.requests')" :value="formatNumber(detail.requests)" /><Metric :label="t('admin.upstreamDashboard.metrics.failed')" :value="formatNumber(detail.failed_requests)" /><Metric :label="t('admin.upstreamDashboard.metrics.p95ttft')" :value="formatMs(detail.p95_ttft_ms)" /><Metric :label="t('admin.upstreamDashboard.metrics.p95latency')" :value="formatMs(detail.p95_latency_ms)" /></div>
               <div class="financial-metrics detail-financial-metrics" data-test="detail-financials">
-                <div class="financial-metric" data-test="financial-revenue"><span>{{ t('admin.upstreamDashboard.metrics.channelRevenue') }}</span><strong>{{ formatCny(detail.revenue) }}</strong></div>
-                <div class="financial-metric" data-test="financial-cost"><span>{{ t('admin.upstreamDashboard.metrics.upstreamCost') }}</span><strong>{{ formatCny(detail.upstream_cost) }}</strong></div>
+                <div class="financial-metric" data-test="financial-revenue"><span>{{ t('admin.upstreamDashboard.metrics.channelRevenue') }}</span><strong>{{ formatUSD(detail.revenue) }}</strong></div>
+                <div class="financial-metric" data-test="financial-cost"><span>{{ t('admin.upstreamDashboard.metrics.upstreamCost') }}</span><strong>{{ formatUSD(detail.upstream_cost) }}</strong></div>
                 <div class="financial-metric" data-test="financial-profit"><span>{{ t('admin.upstreamDashboard.metrics.estimatedProfit') }}</span><strong :class="profitClass(detail.profit_unavailable ? null : detail.estimated_gross_profit)">{{ formatProfit(detail.profit_unavailable ? null : detail.estimated_gross_profit) }}</strong></div>
                 <div class="financial-metric" data-test="financial-margin"><span>{{ t('admin.upstreamDashboard.metrics.grossProfitRate') }}</span><strong :class="profitClass(detail.profit_unavailable ? null : detail.estimated_gross_profit)">{{ formatProfitRate(detail) }}</strong></div>
               </div>
@@ -110,22 +92,34 @@
                       <small>{{ formatObservedAt(attempt.occurred_at) }}</small>
                     </span>
                     <span>
-                      {{ attempt.cost_cny == null ? t(`admin.upstreamCostAccounting.${attempt.status}`) : formatCny(attempt.cost_cny) }}
-                      <small>{{ attempt.reason || (attempt.cost_cny != null ? t(`admin.upstreamCostAccounting.${attempt.status}`) : '') }}</small>
+                      {{ attempt.cost_cny == null ? t(`admin.upstreamCostAccounting.${attempt.status}`) : formatUSD(attempt.cost_cny) }}
+                      <small>{{ operationalCostReason(attempt) }}</small>
                     </span>
                   </li>
                 </ul>
               </section>
-              <section class="detail-section trend-section"><div class="section-heading"><span class="section-number">00</span><h3>{{ t('admin.upstreamDashboard.sections.trend') }}</h3></div><TrendBars v-if="detail.trend?.length" :points="detail.trend" compact /><p v-else class="detail-empty trend-empty">{{ t('admin.upstreamDashboard.noTrendData') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.requests') }} {{ formatNumber(detail.requests) }} <span>·</span> {{ t('admin.upstreamDashboard.metrics.failed') }} {{ formatNumber(detail.failed_requests) }}</p></section>
-              <section class="detail-section"><div class="section-heading"><span class="section-number">01</span><h3>{{ t('admin.upstreamDashboard.sections.traffic') }}</h3></div><div class="detail-inline-metrics"><Metric :label="'429'" :value="formatNumber(detail.error_429)" /><Metric :label="'5xx'" :value="formatNumber(detail.error_5xx)" /><Metric :label="t('admin.upstreamDashboard.metrics.timeouts')" :value="formatNumber(detail.timeouts)" /></div><ul v-if="detail.traffic?.models?.length" class="model-list"><li v-for="model in detail.traffic.models" :key="model.model"><span class="truncate">{{ model.model }}</span><span>{{ formatNumber(model.requests) }}</span></li></ul><p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noTrafficData') }}</p></section>
-              <section class="detail-section detail-section-probe"><div class="section-heading"><span class="section-number">02</span><h3>{{ t('admin.upstreamDashboard.sections.probe') }}</h3></div><p class="detail-callout">{{ stateLabel(detail.probe.latest_state) }}<span>·</span>{{ stateLabel(detail.probe.latest_reason) || t('admin.upstreamDashboard.noReason') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.probeSamples') }} {{ detail.probe.samples }} <span>·</span> TTFT {{ formatMs(detail.probe.average_ttft_ms) }} <span>·</span> {{ formatMs(detail.probe.average_duration_ms) }}</p><p v-if="detail.probe.latest_observed_at" class="detail-meta">{{ t('admin.upstreamDashboard.lastProbe', { time: formatObservedAt(detail.probe.latest_observed_at) }) }}</p><p v-if="detail.probe.confidence_status" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.confidence') }}: {{ stateLabel(detail.probe.confidence_status) }}</p></section>
-              <section class="detail-section detail-section-ops"><div class="section-heading"><span class="section-number">03</span><h3>{{ t('admin.upstreamDashboard.sections.operations') }}</h3></div><div class="ops-detail-grid"><Metric :label="t('admin.upstreamDashboard.metrics.balance')" :value="detail.balance_available && detail.balance_cny != null ? formatCny(detail.balance_cny) : '-'" /><Metric :label="t('admin.upstreamDashboard.metrics.openIncidents')" :value="formatNumber(detail.open_incident_count)" /></div>
+              <section class="detail-section trend-section"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.trend') }}</h3></div><TrendBars v-if="detail.trend?.length" :points="detail.trend" compact /><p v-else class="detail-empty trend-empty">{{ t('admin.upstreamDashboard.noTrendData') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.requests') }} {{ formatNumber(detail.requests) }} <span>·</span> {{ t('admin.upstreamDashboard.metrics.failed') }} {{ formatNumber(detail.failed_requests) }}</p></section>
+              <section class="detail-section">
+                <div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.traffic') }}</h3></div>
+                <div class="detail-inline-metrics">
+                  <Metric label="429" :value="formatNumber(detail.error_429)" />
+                  <Metric label="5xx" :value="formatNumber(detail.error_5xx)" />
+                  <Metric :label="t('admin.upstreamDashboard.metrics.timeouts')" :value="formatNumber(detail.timeouts)" />
+                  <Metric :label="t('admin.upstreamDashboard.metrics.authErrors')" :value="formatNumber(detail.auth_config_errors)" />
+                  <Metric :label="t('admin.upstreamDashboard.metrics.ttft')" :value="formatMs(detail.p50_ttft_ms)" />
+                  <Metric :label="t('admin.upstreamDashboard.metrics.latency')" :value="formatMs(detail.p50_latency_ms)" />
+                </div>
+                <ul v-if="detail.traffic?.models?.length" class="model-list"><li v-for="model in detail.traffic.models" :key="model.model"><span class="truncate">{{ model.model }}</span><span>{{ formatNumber(model.requests) }}</span></li></ul>
+                <p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noTrafficData') }}</p>
+              </section>
+              <section class="detail-section detail-section-probe"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.probe') }}</h3></div><p class="detail-callout">{{ stateLabel(detail.probe.latest_state) }}<span>·</span>{{ stateLabel(detail.probe.latest_reason) || t('admin.upstreamDashboard.noReason') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.probeSamples') }} {{ detail.probe.samples }} <span>·</span> TTFT {{ formatMs(detail.probe.average_ttft_ms) }} <span>·</span> {{ formatMs(detail.probe.average_duration_ms) }}</p><p v-if="detail.probe.latest_observed_at" class="detail-meta">{{ t('admin.upstreamDashboard.lastProbe', { time: formatObservedAt(detail.probe.latest_observed_at) }) }}</p><p v-if="detail.probe.confidence_status" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.confidence') }}: {{ stateLabel(detail.probe.confidence_status) }}</p></section>
+              <section class="detail-section detail-section-ops"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.operations') }}</h3></div><div class="ops-detail-grid"><Metric :label="t('admin.upstreamDashboard.metrics.balance')" :value="detail.balance_available && detail.balance_cny != null ? formatUSD(detail.balance_cny) : '-'" /><Metric :label="t('admin.upstreamDashboard.metrics.openIncidents')" :value="formatNumber(detail.open_incident_count)" /></div>
                 <a v-if="buildUpstreamRechargeURL(detail)" :href="buildUpstreamRechargeURL(detail)!" class="recharge-link detail-recharge-link" :class="{ 'recharge-link-alert': detail.balance_low }" data-test="detail-recharge-link" target="_blank" rel="noopener noreferrer" :aria-label="t(rechargeActionKey(detail.provider, true), { name: detail.name })">
                   {{ t(rechargeActionKey(detail.provider)) }}<Icon name="externalLink" size="xs" aria-hidden="true" />
                 </a>
-                <p v-if="detail.balance_low" class="detail-callout balance-alert"><Icon name="exclamationTriangle" size="xs" />{{ t('admin.upstreamDashboard.metrics.balanceLow') }}<span v-if="detail.balance_threshold_cny != null">· {{ t('admin.upstreamDashboard.metrics.balanceThreshold', { amount: formatCny(detail.balance_threshold_cny) }) }}</span></p><p v-else-if="detail.balance_available === false" class="detail-meta">{{ detail.balance_unavailable_reason ? stateLabel(detail.balance_unavailable_reason) : t('admin.upstreamDashboard.metrics.balanceUnavailable') }}</p><p v-if="detail.balance_observed_at" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.balanceUpdated', { time: formatObservedAt(detail.balance_observed_at) }) }}</p><p v-if="detail.last_rate_change_at" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.lastRateChangeAt', { time: formatObservedAt(detail.last_rate_change_at) }) }}</p><ul v-if="detail.recent_incidents?.length" class="model-list"><li v-for="incident in detail.recent_incidents.slice(0, 3)" :key="incident.id"><span><b>{{ stateLabel(incident.type) }}</b><small>{{ incident.title }}</small></span><span>{{ stateLabel(incident.status) }}</span></li></ul><p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noIncidentData') }}</p><ul v-if="detail.recent_rate_changes?.length" class="model-list"><li v-for="change in detail.recent_rate_changes.slice(0, 3)" :key="`${change.occurred_at}-${change.type}`"><span>{{ stateLabel(change.type) }}</span><span>{{ formatMultiplier(change.old_rate) }} → {{ formatMultiplier(change.new_rate) }}</span></li></ul><p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noRateChangeData') }}</p></section>
-              <div class="detail-secondary-grid"><section class="detail-section"><div class="section-heading"><span class="section-number">04</span><h3>{{ t('admin.upstreamDashboard.sections.accounts') }}</h3></div><p class="detail-big-value">{{ formatNumber(detail.schedulable_account_count) }}<small>/{{ formatNumber(detail.account_count) }}</small></p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.tempUnschedulable') }} {{ formatNumber(detail.temp_unschedulable_count) }}</p></section><section class="detail-section"><div class="section-heading"><span class="section-number">05</span><h3>{{ t('admin.upstreamDashboard.sections.profit') }}</h3></div><p class="detail-accounting-note">{{ t('admin.upstreamDashboard.accountingNote') }}</p><p v-if="detail.profit_unavailable || detail.estimated_gross_profit == null || !Number.isFinite(detail.estimated_gross_profit)" class="detail-meta">{{ t('admin.upstreamDashboard.estimatedUnavailable') }}</p></section></div>
-              <section v-if="detail.recent_errors?.length" class="detail-section"><div class="section-heading"><span class="section-number">06</span><h3>{{ t('admin.upstreamDashboard.sections.errors') }}</h3></div><ul class="error-list"><li v-for="item in detail.recent_errors" :key="`${item.occurred_at}-${item.status_code}`"><span><b>{{ item.status_code }}</b><span class="ml-2">{{ item.model }}</span><small>{{ stateLabel(item.category) }}</small></span><time>{{ item.occurred_at }}</time></li></ul></section>
+                <p v-if="detail.balance_low" class="detail-callout balance-alert"><Icon name="exclamationTriangle" size="xs" />{{ t('admin.upstreamDashboard.metrics.balanceLow') }}<span v-if="detail.balance_threshold_cny != null">· {{ t('admin.upstreamDashboard.metrics.balanceThreshold', { amount: formatUSD(detail.balance_threshold_cny) }) }}</span></p><p v-else-if="detail.balance_available === false" class="detail-meta">{{ detail.balance_unavailable_reason ? stateLabel(detail.balance_unavailable_reason) : t('admin.upstreamDashboard.metrics.balanceUnavailable') }}</p><p v-if="detail.balance_observed_at" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.balanceUpdated', { time: formatObservedAt(detail.balance_observed_at) }) }}</p><p v-if="detail.last_rate_change_at" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.lastRateChangeAt', { time: formatObservedAt(detail.last_rate_change_at) }) }}</p><ul v-if="detail.recent_incidents?.length" class="model-list"><li v-for="incident in detail.recent_incidents.slice(0, 3)" :key="incident.id"><span><b>{{ stateLabel(incident.type) }}</b><small>{{ incident.title }}</small></span><span>{{ stateLabel(incident.status) }}</span></li></ul><p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noIncidentData') }}</p><ul v-if="detail.recent_rate_changes?.length" class="model-list"><li v-for="change in detail.recent_rate_changes.slice(0, 3)" :key="`${change.occurred_at}-${change.type}`"><span>{{ stateLabel(change.type) }}</span><span>{{ formatMultiplier(change.old_rate) }} → {{ formatMultiplier(change.new_rate) }}</span></li></ul><p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noRateChangeData') }}</p></section>
+              <div class="detail-secondary-grid"><section class="detail-section"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.accounts') }}</h3></div><p class="detail-big-value">{{ formatNumber(detail.schedulable_account_count) }}<small>/{{ formatNumber(detail.account_count) }}</small></p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.tempUnschedulable') }} {{ formatNumber(detail.temp_unschedulable_count) }}</p></section><section class="detail-section"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.profit') }}</h3></div><p class="detail-accounting-note">{{ t('admin.upstreamDashboard.accountingNote') }}</p><p v-if="detail.profit_unavailable || detail.estimated_gross_profit == null || !Number.isFinite(detail.estimated_gross_profit)" class="detail-meta">{{ t('admin.upstreamDashboard.estimatedUnavailable') }}</p></section></div>
+              <section v-if="detail.recent_errors?.length" class="detail-section"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.errors') }}</h3></div><ul class="error-list"><li v-for="item in detail.recent_errors" :key="`${item.occurred_at}-${item.status_code}`"><span><b>{{ item.status_code }}</b><span class="ml-2">{{ item.model }}</span><small>{{ stateLabel(item.category) }}</small></span><time>{{ item.occurred_at }}</time></li></ul></section>
               <div class="detail-actions"><button class="btn btn-primary" @click="router.push({ path: '/admin/upstream/channels', query: { upstream_config_id: String(detail.id) } })">{{ t('admin.upstreamDashboard.actions.channels') }}</button><button class="btn btn-secondary" @click="router.push({ path: '/admin/upstream/accounts', query: { upstream_config_id: String(detail.id) } })">{{ t('admin.upstreamDashboard.actions.accounts') }}</button><button class="btn btn-secondary" @click="router.push({ path: '/admin/usage', query: { upstream_config_id: String(detail.id) } })">{{ t('admin.upstreamDashboard.actions.usage') }}</button></div>
             </div>
           </template>
@@ -145,7 +139,7 @@ import Select from '@/components/common/Select.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
 import { buildUpstreamRechargeURL } from '@/utils/upstreamRecharge'
-import { getDashboard, getDashboardDetail, type UpstreamDashboardCard, type UpstreamDashboardDetail, type UpstreamDashboardTrendPoint, type UpstreamDashboardWindow } from '@/api/admin/upstreamConfigs'
+import { getDashboard, getDashboardDetail, type UpstreamDashboardCard, type UpstreamDashboardDetail, type UpstreamDashboardTrendPoint, type UpstreamDashboardWindow, type UpstreamOperationalCostDetail } from '@/api/admin/upstreamConfigs'
 
 const Metric = defineComponent({ props: { label: { type: String, required: true }, value: { type: String, required: true } }, setup: (props) => () => h('div', { class: 'min-w-0' }, [h('div', { class: 'truncate text-[11px] uppercase tracking-wide text-gray-400 dark:text-dark-500' }, props.label), h('div', { class: 'mt-1 text-lg font-semibold text-gray-900 dark:text-white' }, props.value)]) })
 const TrendBars = defineComponent({
@@ -180,6 +174,10 @@ const statusOptions = computed(() => [
 ])
 type SortDirection = 'asc' | 'desc'
 type SortField = 'status' | 'success_rate' | 'upstream_cost'
+const cardCost = (item: UpstreamDashboardCard): number | null => {
+  const amount = item.costs?.known_total_cost ?? item.upstream_cost
+  return amount != null && Number.isFinite(amount) && amount >= 0 ? amount : null
+}
 const sortField = ref<SortField>('upstream_cost')
 const sortDirection = ref<SortDirection>('desc')
 const sortOptions = computed(() => [
@@ -192,8 +190,8 @@ const displayItems = computed(() => [...items.value].sort((a, b) => {
   const aBasePriority = statusPriority[a.overall_status]
   const bBasePriority = statusPriority[b.overall_status]
   if (sortField.value === 'upstream_cost') {
-    const aCost = typeof a.upstream_cost === 'number' && Number.isFinite(a.upstream_cost) ? a.upstream_cost : null
-    const bCost = typeof b.upstream_cost === 'number' && Number.isFinite(b.upstream_cost) ? b.upstream_cost : null
+    const aCost = cardCost(a)
+    const bCost = cardCost(b)
     if (aCost == null && bCost != null) return 1
     if (aCost != null && bCost == null) return -1
   }
@@ -203,8 +201,8 @@ const displayItems = computed(() => [...items.value].sort((a, b) => {
   if (aPinned && bPinned) return a.name.localeCompare(b.name)
 
   if (sortField.value === 'upstream_cost') {
-    const aCost = typeof a.upstream_cost === 'number' && Number.isFinite(a.upstream_cost) ? a.upstream_cost : null
-    const bCost = typeof b.upstream_cost === 'number' && Number.isFinite(b.upstream_cost) ? b.upstream_cost : null
+    const aCost = cardCost(a)
+    const bCost = cardCost(b)
     if (aCost != null && bCost != null && aCost !== bCost) return sortDirection.value === 'asc' ? aCost - bCost : bCost - aCost
   } else if (sortField.value === 'success_rate') {
     const aRate = typeof a.success_rate === 'number' && Number.isFinite(a.success_rate) ? a.success_rate : null
@@ -241,8 +239,12 @@ const rechargeActionKey = (provider: string, accessible = false) => {
 const formatNumber = (value: number | null | undefined) => value == null || !Number.isFinite(value) ? '-' : new Intl.NumberFormat().format(value)
 const formatMs = (value: number | null | undefined) => value == null || value <= 0 ? '-' : `${Math.round(value)} ms`
 const formatRate = (value: number | null | undefined) => value == null || !Number.isFinite(value) ? '-' : `${(value * 100).toFixed(1)}%`
-const formatCny = (value: number | null | undefined) => value == null || !Number.isFinite(value) || value < 0 ? '-' : `¥${value.toFixed(2)}`
-const formatProfit = (value: number | null | undefined) => value == null || !Number.isFinite(value) ? '-' : `¥${value.toFixed(2)}`
+const formatUSD = (value: number | null | undefined, showSmallAmounts = false) => {
+  if (value == null || !Number.isFinite(value) || value < 0) return '-'
+  if (showSmallAmounts && value > 0 && value < 0.005) return '< $0.01'
+  return `$${value.toFixed(2)}`
+}
+const formatProfit = (value: number | null | undefined) => value == null || !Number.isFinite(value) ? '-' : `$${value.toFixed(2)}`
 const formatProfitRate = (item: UpstreamDashboardCard & { profit_unavailable?: boolean }) => {
   if (item.profit_unavailable || item.revenue == null || !Number.isFinite(item.revenue) || item.revenue <= 0 || item.estimated_gross_profit == null || !Number.isFinite(item.estimated_gross_profit)) return '-'
   return formatRate(item.estimated_gross_profit_rate)
@@ -255,6 +257,19 @@ const formatObservedAt = (value?: string | null) => {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '-'
   return new Intl.DateTimeFormat(undefined, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(date)
+}
+function operationalCostReason(attempt: UpstreamOperationalCostDetail) {
+  const { reason, http_status: httpStatus } = attempt
+  if (reason === 'usage_incomplete' && httpStatus && (httpStatus < 200 || httpStatus >= 300)) {
+    return t('admin.upstreamCostAccounting.reasons.http_error', { status: httpStatus })
+  }
+  if (reason) {
+    const key = `admin.upstreamCostAccounting.reasons.${reason}`
+    return te(key) ? t(key) : reason
+  }
+  return attempt.status === 'unknown'
+    ? t('admin.upstreamDashboard.noReason')
+    : t(`admin.upstreamCostAccounting.${attempt.status}`)
 }
 function stateLabel(value?: string | null) {
   if (!value) return '-'
@@ -366,13 +381,10 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .dashboard-card.status-disabled::before, .dashboard-card.status-data_insufficient::before, .dashboard-card.status-unknown::before { background: rgb(148 163 184); }
 .dashboard-card.status-operational, .dashboard-card.status-degraded, .dashboard-card.status-critical { border-color: rgb(226 232 240); background: white; }
 
-.dashboard-card-head { display: flex; min-height: 4.25rem; align-items: flex-start; justify-content: space-between; gap: .75rem; padding-left: .15rem; }
-.dashboard-card-head h2 { margin-top: .45rem; overflow: hidden; font-size: 1.05rem; font-weight: 700; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; color: rgb(15 23 42); }
-.dashboard-card-head p { margin-top: .25rem; overflow: hidden; font-size: .72rem; text-overflow: ellipsis; white-space: nowrap; color: rgb(100 116 139); }
-.card-kicker { display: flex; align-items: center; gap: .45rem; font-size: .68rem; color: rgb(148 163 184); }
+.dashboard-card-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+.dashboard-card-head h2 { min-width: 0; overflow: hidden; font-size: 1.05rem; font-weight: 700; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; color: rgb(15 23 42); }
 .provider-label { display: inline-flex; align-items: center; gap: .35rem; font-size: .68rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: rgb(13 148 136); }
 .provider-mark { display: inline-grid; width: 1.05rem; height: 1.05rem; place-items: center; border-radius: 4px; background: rgb(204 251 241); font-size: .58rem; font-weight: 800; letter-spacing: 0; color: rgb(13 148 136); }
-.provider-dot { width: .25rem; height: .25rem; border-radius: 999px; background: rgb(148 163 184); }
 .status-badge { display: inline-flex; flex: none; align-items: center; gap: .4rem; border: 1px solid currentColor; border-radius: 999px; padding: .3rem .55rem; font-size: .68rem; font-weight: 700; white-space: nowrap; }
 .status-dot { width: .4rem; height: .4rem; border-radius: 999px; background: currentColor; }
 .status-badge-operational { color: rgb(5 150 105); background: rgb(236 253 245); }
@@ -384,40 +396,15 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .financial-metric { display: flex; min-width: 0; flex-direction: column; gap: .3rem; padding: .75rem 0; }
 .financial-metric:nth-child(even) { border-left: 1px solid rgb(241 245 249); padding-left: .85rem; }
 .financial-metric:nth-child(n+3) { border-top: 1px solid rgb(241 245 249); }
-.financial-metric span, .success-metric span, .request-metric span, .footer-metric span { font-size: .68rem; color: rgb(100 116 139); }
+.financial-metric span { font-size: .68rem; color: rgb(100 116 139); }
 .financial-metric strong { font-size: 1.25rem; line-height: 1.2; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: rgb(13 148 136); }
-.card-core-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; border-bottom: 1px solid rgb(241 245 249); padding: .8rem 0; }
-.success-metric, .request-metric { display: flex; min-width: 0; flex-direction: column; justify-content: center; }
-.success-metric strong, .request-metric strong { margin-top: .3rem; font-size: 1.25rem; line-height: 1; font-variant-numeric: tabular-nums; color: rgb(15 23 42); }
-.request-metric { border-left: 1px solid rgb(226 232 240); padding-left: .75rem; }
-.latency-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; margin-top: .75rem; border-bottom: 1px solid rgb(241 245 249); padding: 0 0 .75rem; }
-.latency-metrics > div { min-width: 0; }
-.latency-metrics > div > div:first-child { font-size: .65rem !important; letter-spacing: .02em !important; }
-.latency-metrics > div > div:last-child { overflow: hidden; font-size: .93rem !important; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
-
-.card-error-row { display: flex; flex-wrap: wrap; gap: .8rem; padding: .75rem 0; font-size: .7rem; color: rgb(71 85 105); }
-.card-error-row > span { display: inline-flex; align-items: center; gap: .3rem; }
-.card-error-row b { font-weight: 700; color: rgb(30 41 59); font-variant-numeric: tabular-nums; }
-.error-dot { width: .4rem; height: .4rem; border-radius: 999px; }
-.error-dot-red { background: rgb(239 68 68); }
-.error-dot-orange { background: rgb(249 115 22); }
-.error-dot-slate { background: rgb(148 163 184); }
-.card-signal-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; border-top: 1px solid rgb(241 245 249); padding: .65rem 0 0; font-size: .68rem; color: rgb(100 116 139); }
-.card-signal-row > span { display: inline-flex; align-items: center; gap: .35rem; }
-.card-signal-row strong { font-size: .68rem; font-weight: 600; color: rgb(71 85 105); }
-.signal-marker { width: .42rem; height: .42rem; border-radius: 999px; }
-.signal-marker-live { background: rgb(20 184 166); }
-.signal-marker-muted { background: rgb(203 213 225); }
-.signal-value { display: flex; min-width: 0; flex-direction: column; align-items: flex-end; gap: .15rem; text-align: right; }
-.signal-value small { font-size: .6rem; font-weight: 500; color: rgb(148 163 184); }
-
-.card-ops-row { display: flex; min-height: 1.8rem; align-items: center; flex-wrap: wrap; gap: .65rem; border-top: 1px solid rgb(241 245 249); padding-top: .65rem; font-size: .66rem; color: rgb(100 116 139); }
-.ops-value, .incident-count, .balance-alert { display: inline-flex; align-items: center; gap: .25rem; white-space: nowrap; }
-.ops-value strong { color: rgb(51 65 85); font-variant-numeric: tabular-nums; }
-.ops-value small { font-size: .58rem; color: rgb(148 163 184); }
-.incident-count { margin-left: auto; color: rgb(220 38 38); font-weight: 700; }
-.balance-low-value strong, .balance-alert { color: rgb(220 38 38); }
-.balance-unavailable { color: rgb(217 119 6); font-size: .64rem; }
+.card-financials { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; margin-top: .85rem; }
+.card-financials dt, .success-metric, .card-cost-note { font-size: .75rem; color: rgb(71 85 105); }
+.card-financials dd { margin-top: .22rem; }
+.card-financials strong { font-size: 1.25rem; line-height: 1.25; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; color: rgb(15 23 42); }
+.card-cost-note { display: flex; flex-wrap: wrap; column-gap: .65rem; row-gap: .15rem; margin-top: .45rem; overflow-wrap: anywhere; }
+.card-cost-unpriced { color: rgb(146 64 14); }
+.balance-alert { color: rgb(220 38 38); }
 .recharge-link { display: inline-flex; flex: none; min-height: 2rem; align-items: center; justify-content: center; gap: .3rem; border: 1px solid rgb(153 246 228); border-radius: 5px; background: rgb(240 253 250); padding: .3rem .5rem; font-size: .68rem; font-weight: 600; white-space: nowrap; color: rgb(15 118 110); transition: background .15s ease, border-color .15s ease; }
 .recharge-link:hover { border-color: rgb(45 212 191); background: rgb(204 251 241); }
 .recharge-link:focus-visible { outline: 2px solid rgb(13 148 136); outline-offset: 3px; }
@@ -429,14 +416,13 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .dark .recharge-link-alert { border-color: rgb(153 27 27); background: rgb(127 29 29 / .25); color: rgb(252 165 165); }
 .dark .recharge-link-alert:hover { background: rgb(127 29 29 / .45); }
 
-.card-footer { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: .75rem; margin-top: .2rem; border-top: 1px solid rgb(241 245 249); padding-top: .8rem; }
-.footer-metric { display: flex; min-width: 0; flex-direction: column; gap: .25rem; }
-.footer-metric strong { font-size: .85rem; color: rgb(30 41 59); font-variant-numeric: tabular-nums; }
+.card-footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-top: .75rem; border-top: 1px solid rgb(226 232 240); padding-top: .65rem; }
+.success-metric strong { margin-left: .2rem; color: rgb(15 23 42); font-variant-numeric: tabular-nums; }
 .profit-value { color: rgb(5 150 105) !important; }
 .profit-value-negative { color: rgb(220 38 38) !important; }
 .muted-value { color: rgb(148 163 184) !important; }
-.card-link { display: grid; width: 1.9rem; height: 1.9rem; place-items: center; border: 1px solid rgb(226 232 240); border-radius: 6px; font-size: 1.1rem; color: rgb(100 116 139); transition: color .15s ease, background .15s ease, border-color .15s ease; }
-.dashboard-card:hover .card-link { border-color: rgb(153 246 228); background: rgb(240 253 250); color: rgb(13 148 136); }
+.card-link { flex: none; color: rgb(100 116 139); }
+.dashboard-card:hover .card-link { color: rgb(13 148 136); }
 
 .dashboard-skeleton { border: 1px solid rgb(226 232 240); border-radius: 8px; background: linear-gradient(90deg, rgb(241 245 249), rgb(248 250 252), rgb(241 245 249)); background-size: 200% 100%; animation: shimmer 1.5s infinite; }
 .empty-state { display: flex; min-height: 16rem; flex-direction: column; align-items: center; justify-content: center; gap: .45rem; border: 1px dashed rgb(203 213 225); border-radius: 8px; color: rgb(100 116 139); }
@@ -464,7 +450,6 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .detail-secondary-grid .detail-section { margin-top: .75rem; border: 1px solid rgb(226 232 240); border-radius: 6px; background: rgb(248 250 252); padding: .8rem .85rem; }
 .section-heading { display: flex; align-items: center; gap: .55rem; }
 .section-heading h3 { font-size: .76rem; font-weight: 700; color: rgb(30 41 59); }
-.section-number { display: inline-grid; width: 1.3rem; height: 1.3rem; place-items: center; border: 1px solid rgb(153 246 228); border-radius: 4px; background: rgb(240 253 250); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .6rem; color: rgb(13 148 136); font-variant-numeric: tabular-nums; }
 .trend-section, .detail-section-probe { border: 1px solid rgb(226 232 240); border-left: 3px solid rgb(45 212 191); border-radius: 6px; background: rgb(248 250 252); padding: .8rem .85rem; }
 .detail-section-probe { border-left-color: rgb(251 191 36); }
 .detail-inline-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin-top: .75rem; }
@@ -510,7 +495,7 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
   .detail-context-side { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; }
   .detail-context-side .status-badge { padding: .25rem .45rem; font-size: .62rem; }
   .detail-secondary-grid { grid-template-columns: 1fr; }
-  .detail-inline-metrics { grid-template-columns: 1fr; }
+  .detail-inline-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .detail-actions .btn { flex: 1 1 100%; }
 }
 
@@ -537,23 +522,20 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .dark .upstream-dashboard .summary-item { border-color: rgb(51 65 85); }
 .dark .upstream-dashboard .summary-item strong,
 .dark .upstream-dashboard .dashboard-card-head h2,
+.dark .upstream-dashboard .card-financials strong,
 .dark .upstream-dashboard .success-metric strong,
-.dark .upstream-dashboard .request-metric strong,
-.dark .upstream-dashboard .footer-metric strong,
-.dark .upstream-dashboard .card-error-row b,
 .dark .upstream-dashboard .detail-section h3,
-.dark .upstream-dashboard .detail-big-value,
-.dark .upstream-dashboard .latency-metrics > div > div:last-child { color: rgb(248 250 252); }
+.dark .upstream-dashboard .detail-big-value { color: rgb(248 250 252); }
 .dark .upstream-dashboard .summary-item small,
 .dark .upstream-dashboard .filter-control,
-.dark .upstream-dashboard .dashboard-card-head p,
-.dark .upstream-dashboard .success-metric span,
-.dark .upstream-dashboard .request-metric span,
+.dark .upstream-dashboard .card-financials dt,
+.dark .upstream-dashboard .card-cost-note,
+.dark .upstream-dashboard .success-metric,
 .dark .upstream-dashboard .financial-metric span,
 .dark .upstream-dashboard .detail-accounting-note,
-.dark .upstream-dashboard .card-error-row,
 .dark .upstream-dashboard .detail-meta,
 .dark .upstream-dashboard .detail-empty { color: rgb(148 163 184); }
+.dark .upstream-dashboard .card-cost-unpriced { color: rgb(252 211 77); }
 .dark .upstream-dashboard .filter-row { border-color: rgb(51 65 85); background: rgb(2 6 23 / .7); }
 .dark .upstream-dashboard .filter-control .input,
 .dark .upstream-dashboard .filter-control :deep(.select-trigger),
@@ -562,20 +544,13 @@ onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounte
 .dark .upstream-dashboard .sort-toggle { border-color: rgb(71 85 105); background: rgb(15 23 42); color: rgb(203 213 225); }
 .dark .upstream-dashboard .window-tab { color: rgb(148 163 184); }
 .dark .upstream-dashboard .window-tab-active { color: white; }
-.dark .upstream-dashboard .card-core-metrics,
 .dark .upstream-dashboard .financial-metrics,
 .dark .upstream-dashboard .financial-metric,
-.dark .upstream-dashboard .latency-metrics,
-.dark .upstream-dashboard .card-error-row,
-.dark .upstream-dashboard .card-signal-row,
-.dark .upstream-dashboard .card-ops-row,
 .dark .upstream-dashboard .card-footer,
-.dark .upstream-dashboard .request-metric,
 .dark .upstream-dashboard .model-list,
 .dark .upstream-dashboard .error-list,
 .dark .upstream-dashboard .model-list li,
 .dark .upstream-dashboard .error-list li { border-color: rgb(51 65 85); }
-.dark .upstream-dashboard .ops-value strong { color: rgb(203 213 225); }
 .dark .upstream-dashboard .detail-context { border-color: rgb(51 65 85); }
 .dark .upstream-dashboard .detail-context-endpoint,
 .dark .upstream-dashboard .detail-context-window { color: rgb(148 163 184); }

@@ -607,11 +607,37 @@ func (s *AccountTestService) runCNAdaptiveUpstreamHealthProbe(ctx context.Contex
 
 	protocolResults := make(map[string]UpstreamHealthProbeResult, 3)
 	probeOptionalAnthropic := func() {
-		if account.Platform == PlatformZhipu || !account.HasExplicitCNProtocolBaseURL(APIProtocolAnthropic) {
+		if ctx.Err() != nil || !account.HasExplicitCNProtocolBaseURL(APIProtocolAnthropic) {
 			return
 		}
 		anthropicResult, _ := s.runAnthropicUpstreamHealthProbe(ctx, account, result, challenge)
 		protocolResults[upstreamHealthProbeProtocolAnthropic] = anthropicResult
+	}
+	// Once a bound DeepSeek endpoint has been checked, scheduled health follows
+	// the gateway's Chat route until Responses is confirmed. The initial check
+	// and an explicit health check still discover and persist native capability.
+	scope, _ := ctx.Value(operationalCostScopeKey{}).(OperationalCostScope)
+	capabilities, _ := account.Extra[openai_compat.ExtraKeyCNProtocolCapabilities].(map[string]any)
+	_, responsesChecked := capabilities[openai_compat.CNProtocolResponses]
+	if scope.Source == OperationalCostSourceHealthProbe && ctx.Value(upstreamHealthChallengeContextKey{}) == true &&
+		account.Platform == PlatformDeepseek && account.IsUpstreamBound() && responsesChecked && !account.UsesNativeCNResponses() {
+		chatResult, chatErr := s.runOpenAIChatCompletionsUpstreamHealthProbe(ctx, account, result, challenge)
+		protocolResults[upstreamHealthProbeProtocolOpenAIChat] = chatResult
+		if chatErr == nil {
+			probeOptionalAnthropic()
+			chatResult.Protocol = upstreamHealthProbeProtocolAdaptive
+		} else if ctx.Err() == nil {
+			responsesResult, responsesErr := s.runCNNativeResponsesUpstreamHealthProbe(ctx, account, result, challenge)
+			protocolResults[upstreamHealthProbeProtocolOpenAI] = responsesResult
+			if responsesErr == nil {
+				probeOptionalAnthropic()
+				responsesResult.Protocol = upstreamHealthProbeProtocolAdaptive
+				responsesResult.ProtocolResults = protocolResults
+				return responsesResult, nil
+			}
+		}
+		chatResult.ProtocolResults = protocolResults
+		return chatResult, chatErr
 	}
 	if account.Platform == PlatformKimi || account.Platform == PlatformDeepseek || account.Platform == PlatformMiniMax {
 		responsesResult, responsesErr := s.runCNNativeResponsesUpstreamHealthProbe(ctx, account, result, challenge)

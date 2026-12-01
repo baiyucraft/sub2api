@@ -43,39 +43,44 @@ beforeEach(() => vi.clearAllMocks())
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
 describe('upstream recharge actions', () => {
-  it.each([['sub2api', '/purchase'], ['newapi', '/console/topup']])('offers a separate new-tab %s link beside the balance', async (provider, path) => {
+  async function openDetails(view: VueWrapper) {
+    await view.get('.dashboard-card').trigger('click')
+    await flushPromises()
+  }
+
+  it.each([['sub2api', '/purchase'], ['newapi', '/console/topup']])('offers a new-tab %s link in the channel details', async (provider, path) => {
     const view = await render(card({ provider }))
-    const link = view.get('[data-test="card-recharge-link"]')
+    expect(view.get('.dashboard-card').find('a').exists()).toBe(false)
+    await openDetails(view)
+    const link = view.get('[data-test="detail-recharge-link"]')
     expect(link.text()).toBe('去充值')
     expect(link.attributes('href')).toBe(`https://upstream.example${path}`)
     expect(link.attributes('target')).toBe('_blank')
     expect(link.attributes('rel')).toBe('noopener noreferrer')
     expect(link.attributes('aria-label')).toContain('测试上游')
     expect(link.classes()).not.toContain('recharge-link-alert')
-    await link.trigger('click')
-    expect(detail).not.toHaveBeenCalled()
-    expect(view.find('[role="dialog"]').exists()).toBe(false)
   })
 
   it('highlights recharge only when the channel reports low balance', async () => {
     const view = await render(card({ balance_low: true }))
-    expect(view.get('[data-test="card-recharge-link"]').classes()).toContain('recharge-link-alert')
+    await openDetails(view)
+    expect(view.get('[data-test="detail-recharge-link"]').classes()).toContain('recharge-link-alert')
     expect(view.text()).toContain('余额不足，请及时充值')
   })
 
   it('still offers recharge when the balance snapshot is unavailable', async () => {
     const view = await render(card({ balance_available: false, balance_cny: null }))
-    expect(view.get('[data-test="card-recharge-link"]').attributes('href')).toBe('https://upstream.example/purchase')
-    expect(view.get('[data-test="card-recharge-link"]').classes()).not.toContain('recharge-link-alert')
+    await openDetails(view)
+    expect(view.get('[data-test="detail-recharge-link"]').attributes('href')).toBe('https://upstream.example/purchase')
+    expect(view.get('[data-test="detail-recharge-link"]').classes()).not.toContain('recharge-link-alert')
   })
 
-  it.each(['Enter', ' '])('does not open detail or cancel native link behavior for %s', async key => {
+  it.each(['Enter', ' '])('opens details from the card with %s', async key => {
     const view = await render(card())
-    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
-    view.get('[data-test="card-recharge-link"]').element.dispatchEvent(event)
+    await view.get('.dashboard-card').trigger('keydown', { key })
     await flushPromises()
-    expect(event.defaultPrevented).toBe(false)
-    expect(detail).not.toHaveBeenCalled()
+    expect(detail).toHaveBeenCalledWith(42, '24h')
+    expect(view.get('[role="dialog"]').find('[data-test="detail-recharge-link"]').exists()).toBe(true)
   })
 
   it('retains ordinary card interaction and shows the same link in details', async () => {
@@ -91,15 +96,14 @@ describe('upstream recharge actions', () => {
 
   it('does not expose an unsafe URL from the channel as a clickable link', async () => {
     const view = await render(card({ site_url: 'javascript:alert(1)' }))
-    expect(view.find('[data-test="card-recharge-link"]').exists()).toBe(false)
-    await view.get('.dashboard-card').trigger('click')
-    await flushPromises()
+    await openDetails(view)
     expect(view.find('[data-test="detail-recharge-link"]').exists()).toBe(false)
   })
 
   it('offers an honest site fallback when the provider has no known payment route', async () => {
     const view = await render(card({ provider: 'other', site_url: 'https://upstream.example/site/' }))
-    const link = view.get('[data-test="card-recharge-link"]')
+    await openDetails(view)
+    const link = view.get('[data-test="detail-recharge-link"]')
     expect(link.text()).toBe('访问站点')
     expect(link.attributes('href')).toBe('https://upstream.example/site/')
   })

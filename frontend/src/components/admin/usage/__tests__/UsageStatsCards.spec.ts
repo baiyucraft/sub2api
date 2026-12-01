@@ -18,6 +18,10 @@ const messages: Record<string, string> = {
   'usage.totalCost': 'Total Cost',
   'usage.accountCost': 'Cost',
   'admin.dashboard.accountCost': '成本',
+  'admin.dashboard.extraCost': 'Additional expenses',
+  'admin.upstreamCostAccounting.businessCost': 'Business calls',
+  'admin.upstreamCostAccounting.operationalCost': 'Operational calls',
+  'admin.upstreamCostAccounting.unpriced': '{count} unpriced',
   'usage.standardCost': 'Standard',
   'usage.avgDuration': 'Avg Duration',
 }
@@ -27,7 +31,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => messages[key] ?? key,
+      t: (key: string, values?: { count?: number }) => (messages[key] ?? key).replace('{count}', String(values?.count ?? '')),
     }),
   }
 })
@@ -87,6 +91,46 @@ describe('UsageStatsCards', () => {
     await wrapper.setProps({ showAccountCost: false })
     expect(wrapper.findComponent(AccountCostAmount).exists()).toBe(false)
     expect(wrapper.text()).not.toContain('成本：')
+    wrapper.unmount()
+  })
+
+  it('shows total cost in USD and names each part in the breakdown', async () => {
+    const wrapper = mount(UsageStatsCards, {
+      props: {
+        stats: {
+          ...stats,
+          account_cost_breakdown: {
+            usd: { business_cost: 2, operational_cost: 0.25, extra_cost: 3 },
+            unpriced_count: 2,
+          },
+        },
+      },
+      global: { stubs: { Icon: true } },
+    })
+    const amount = wrapper.getComponent(AccountCostAmount)
+    expect(amount.get('[data-testid="account-cost-total"]').text()).toBe('$5.2500')
+    expect(amount.text()).toContain('2 unpriced')
+    expect(wrapper.text()).toContain('$0.0010')
+
+    await amount.trigger('focus')
+    const tooltip = amount.get('[role="tooltip"]')
+    expect(tooltip.text()).toContain('Business calls$2.0000')
+    expect(tooltip.text()).toContain('Operational calls$0.2500')
+    expect(tooltip.text()).toContain('Additional expenses$3.0000')
+    wrapper.unmount()
+  })
+
+  it('shows pending pricing in place of a total when there are no known amounts', () => {
+    const zero = { business_cost: 0, operational_cost: 0, extra_cost: 0 }
+    const wrapper = mount(UsageStatsCards, {
+      props: {
+        stats: { ...stats, account_cost_breakdown: { usd: zero, unpriced_count: 1 } },
+      },
+      global: { stubs: { Icon: true } },
+    })
+    const amount = wrapper.getComponent(AccountCostAmount)
+    expect(amount.text()).toBe('1 unpriced')
+    expect(amount.find('[data-testid="account-cost-total"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

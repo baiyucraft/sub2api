@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service/lm_detector_numeric"
 	"github.com/Wei-Shaw/sub2api/internal/service/modeltrace_numeric"
@@ -689,6 +690,41 @@ func TestCNAdaptiveProbeUsesUpstreamBoundRelayForResponses(t *testing.T) {
 	require.Len(t, upstream.requests, 1)
 	require.Equal(t, "relay.example", upstream.requests[0].URL.Host)
 	require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
+}
+
+func TestCNAdaptiveBoundDeepSeekShortProbeFollowsGatewayRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		source     string
+		capability openai_compat.CNProtocolCapability
+		wantPath   string
+	}{
+		{"scheduled after an inconclusive Responses check", OperationalCostSourceHealthProbe, openai_compat.CNProtocolCapabilityUnknown, "/v1/chat/completions"},
+		{"scheduled after successful Responses check", OperationalCostSourceHealthProbe, openai_compat.CNProtocolCapabilitySupported, "/v1/responses"},
+		{"scheduled first check discovers Responses", OperationalCostSourceHealthProbe, "", "/v1/responses"},
+		{"manual check rediscovers Responses", OperationalCostSourceManualHealthProbe, openai_compat.CNProtocolCapabilityUnknown, "/v1/responses"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configID, keyID := int64(10), int64(20)
+			account := &Account{ID: 14096, Platform: PlatformDeepseek, Type: AccountTypeAPIKey,
+				UpstreamConfigID: &configID, UpstreamKeyID: &keyID,
+				Credentials: map[string]any{
+					"api_key": "secret", "api_protocol": APIProtocolAdaptive, "base_url": "https://relay.example/v1",
+				},
+			}
+			if tc.capability != "" {
+				account.Extra = openai_compat.MergeCNProtocolCapability(nil, openai_compat.CNProtocolResponses, tc.capability)
+			}
+			upstream := &upstreamHealthProbeHTTPStub{}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{}}
+			ctx := WithOperationalCostScope(context.Background(), OperationalCostScope{Source: tc.source})
+			result, err := svc.RunUpstreamHealthProbe(withUpstreamHealthChallenge(ctx), account, "deepseek-v4-pro")
+			require.NoError(t, err)
+			require.Equal(t, "success", result.Result)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, tc.wantPath, upstream.requests[0].URL.Path)
+		})
+	}
 }
 
 func TestCNAdaptiveProbeReturnsConcreteFailingProtocol(t *testing.T) {

@@ -1175,6 +1175,14 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 		conditions = append(conditions, fmt.Sprintf("group_id = $%d", len(args)+1))
 		args = append(args, filters.GroupID)
 	}
+	if filters.UpstreamConfigID > 0 {
+		conditions = append(conditions, fmt.Sprintf("upstream_config_id = $%d", len(args)+1))
+		args = append(args, filters.UpstreamConfigID)
+	}
+	if requestID := strings.TrimSpace(filters.RequestID); requestID != "" {
+		conditions = append(conditions, fmt.Sprintf("request_id = $%d", len(args)+1))
+		args = append(args, requestID)
+	}
 	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
 	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
 	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
@@ -1206,7 +1214,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 				cache_read_tokens,
 				total_cost,
 				actual_cost,
-				COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1) AS account_cost,
+				`+usageAccountCostExpression+` AS account_cost,
 				duration_ms
 			FROM usage_logs
 			%s
@@ -1316,6 +1324,13 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 
 	stats.TotalAccountCost = &totalAccountCost
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	if filters.IncludeAccountCostBreakdown {
+		costs, err := r.getUsageAccountCostBreakdown(ctx, filters, buildWhere(conditions), args)
+		if err != nil {
+			return nil, err
+		}
+		stats.AccountCostBreakdown = costs
+	}
 
 	return stats, nil
 }

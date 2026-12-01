@@ -65,7 +65,7 @@ function requestFooter(index: number): string {
 }
 
 function formatMoney(value: number): string {
-  return `¥${value.toLocaleString(undefined, {
+  return `$${value.toLocaleString(undefined, {
     minimumFractionDigits: 2,
     maximumFractionDigits: 4
   })}`

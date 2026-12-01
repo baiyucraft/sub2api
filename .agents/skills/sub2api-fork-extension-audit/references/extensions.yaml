@@ -1523,6 +1523,8 @@
         "backend/internal/repository/usage_billing_repo.go",
         "backend/internal/repository/upstream_operational_cost_repo.go",
         "backend/internal/repository/upstream_cost_reporting*.go",
+        "backend/internal/repository/usage_log_repo_stats.go",
+        "backend/internal/pkg/usagestats/usage_log_types.go",
         "backend/internal/repository/upstream_dashboard_repo.go",
         "backend/internal/repository/upstream_usage_trend_repo.go",
         "backend/internal/repository/batch_image_repo.go",
@@ -1530,9 +1532,13 @@
         "backend/internal/handler/admin/dashboard*handler.go",
         "backend/internal/handler/admin/upstream_config_handler.go",
         "backend/internal/handler/admin/usage_handler.go",
+        "backend/internal/handler/admin/usage_query_cache.go",
         "backend/internal/server/routes/admin.go",
         "frontend/src/api/admin/dashboard.ts",
         "frontend/src/api/admin/upstreamConfigs.ts",
+        "frontend/src/api/admin/usage.ts",
+        "frontend/src/components/admin/usage/AccountCostAmount.vue",
+        "frontend/src/components/admin/usage/UsageStatsCards.vue",
         "frontend/src/i18n/locales/*/admin/upstreamDashboard.ts",
         "frontend/src/views/admin/DashboardView.vue",
         "frontend/src/views/admin/UpstreamConfigsView.vue",
@@ -1548,15 +1554,19 @@
         "backend/internal/service/upstream_operational_cost_test.go",
         "backend/internal/repository/upstream_cost_reporting_integration_test.go",
         "backend/internal/repository/upstream_usage_trend_repo_test.go",
+        "frontend/src/components/admin/usage/__tests__/UsageStatsCards.spec.ts",
+        "frontend/src/views/admin/__tests__/UpstreamDashboardView.financial.spec.ts",
         "backend/internal/repository/batch_image_usage_outbox_postgres_test.go",
         "backend/internal/service/batch_image_settlement_test.go"
       ],
       "invariants": [
         "运营成本按已发送的上游尝试记录，协议回退各自保留真实模型和用量，发送前取消及纯额度查询不入账。重放使用原尝试 ID，报表独立于用户账务。",
+        "OpenAI 兼容流用量采集遵循网关 SSE 分帧和 usage 字段位置，支持同一调用内分帧计量和明确零值。仅有中间用量时不估价，详情显示待定价的具体原因。DeepSeek V4.1 Flash 使用已知 Flash 别名价卡并保留实际模型名。",
         "托管 Key 依赖 purpose 和稳定监控 ID，同站请求依赖服务器关联 ID。缺少网关流水时保留待核对尝试，已有流水只统计一次，用户 1 的普通请求计入业务。",
         "运营调用以发生时的价格、倍率与换算证据估算。pricing.operational_suppliers 提供第三方合同计量单价和换算依据。缺证据保留空金额及原因，包月额度单列。历史缺证据保留覆盖前或待归属状态。",
         "失败切号只记被丢弃且有供应商用量证据的尝试，托管 Key 的失败上游尝试归入渠道监控成本。批量图片使用快照的合同基价，客户折扣独立，用户余额、批次状态、事件和可幂等重放的统计待写记录在同一事务提交。",
-        "卡片、详情、上游趋势和全站成本汇总使用相同成本构成与完整性。报表切换关闭时保留预览和采集，日级额外成本仅汇入有归属证据的日汇总。"
+        "卡片、详情、上游趋势和全站成本汇总使用相同成本构成与完整性。报表切换关闭时保留预览和采集，日级额外成本仅汇入有归属证据的日汇总。",
+        "上游看板将总成本及运营分项集中显示。使用记录以站内美元汇总页面所选时间及可证实的归属。账号成本使用快照中的实际倍率，托管监控仅计一次，额外成本仅计入全站。历史记账字段保留兼容，待定价笔数独立呈现。"
       ]
     },
     {

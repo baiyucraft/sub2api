@@ -196,6 +196,18 @@ func TestAdminUsageStatsUsesRequestedModelForDisplayModelFilter(t *testing.T) {
 	require.Equal(t, usagestats.ModelSourceRequested, repo.statsFilters.ModelFilterSource)
 }
 
+func TestAdminUsageStatsScopesCostsToUpstreamAndRequest(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+	req := httptest.NewRequest(http.MethodGet, "/admin/usage/stats?upstream_config_id=42&request_id=cost-request&nocache=1", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, repo.statsFilters.IncludeAccountCostBreakdown)
+	require.EqualValues(t, 42, repo.statsFilters.UpstreamConfigID)
+	require.Equal(t, "cost-request", repo.statsFilters.RequestID)
+}
+
 func TestAdminUsageStatsInvalidRequestType(t *testing.T) {
 	repo := &adminUsageRepoCapture{}
 	router := newAdminUsageRequestTypeTestRouter(repo)

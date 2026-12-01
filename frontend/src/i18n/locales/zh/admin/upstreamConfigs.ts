@@ -307,7 +307,7 @@ export default {
       proxy: '代理',
       rechargeRate: '充值倍率',
       rechargeRateHint: '上游余额折算为实际成本的系数；成本倍率 = 原始倍率 × 充值折算率。',
-      balanceToCnyRate: '余额兑人民币汇率',
+      balanceToCnyRate: '余额折算率',
       balanceToCnyRatePlaceholder: '留空使用上游汇率',
       balanceToCnyRateHint: '管理员业务换算汇率，优先于上游返回的展示汇率；留空时使用上游汇率。',
       proxyId: '代理 ID',
@@ -368,7 +368,7 @@ export default {
       syncAllFailed: '同步全部上游失败',
       invalidDashboardUrl: '上游站点地址无效，无法打开后台',
       rechargeRateInvalid: '充值倍率必须大于 0 且不超过 100',
-      balanceToCnyRateInvalid: '余额兑人民币汇率必须为正数',
+      balanceToCnyRateInvalid: '余额折算率必须为正数',
       schedulerConcurrencyInvalid: '共享总并发必须是 1–1,000,000 之间的整数',
       loadSyncRunsFailed: '加载同步记录失败',
       loadSyncRunFailed: '加载同步结果失败',
@@ -380,7 +380,7 @@ export default {
       saveSettingsFailed: '保存上游设置失败'
     },
     settings: {
-      lowBalanceThreshold: '低余额阈值（人民币）',
+      lowBalanceThreshold: '低余额阈值（美元）',
       lowBalanceThresholdHint: '余额低于该值时在上游列表标红；设置为 0 表示关闭提醒。',
       costGroups: '纳入成本统计的分组',
       costGroupsHint: '成本趋势只统计选中的分组；新建分组不会自动加入。取消全部选择表示不统计分组请求。',
@@ -500,7 +500,7 @@ export default {
         sync_recovered: '上游同步恢复',
         recharge_rate_changed: '充值倍率变更',
         balance_recalculated: '上游余额重新换算',
-        currency_conversion_changed: '人民币换算来源变更',
+        currency_conversion_changed: '余额折算来源变更',
         unknown: '其他上游事件'
       },
       eventDescriptions: {
@@ -520,7 +520,7 @@ export default {
         syncRecovered: '上游同步已恢复正常',
         rechargeRateChanged: '充值倍率由 {old} 调整为 {current}',
         balanceRecalculated: '充值倍率变化后，上游余额已按新倍率重新换算',
-        currencyConversionChanged: '同步检测到人民币换算来源发生变化',
+        currencyConversionChanged: '同步检测到余额折算来源发生变化',
         unknown: '上游状态发生了新的变化'
       }
     }

@@ -307,7 +307,7 @@ export default {
       proxy: 'Proxy',
       rechargeRate: 'Recharge Rate',
       rechargeRateHint: 'Factor converting upstream balance into actual cost. Cost rate = raw rate multiplied by recharge rate.',
-      balanceToCnyRate: 'Balance to CNY Rate',
+      balanceToCnyRate: 'Balance Conversion Rate',
       balanceToCnyRatePlaceholder: 'Use upstream rate when empty',
       balanceToCnyRateHint: 'Admin business conversion rate. It overrides upstream display rates; leave empty to use the upstream rate.',
       proxyId: 'Proxy ID',
@@ -368,7 +368,7 @@ export default {
       syncAllFailed: 'Failed to sync all upstreams',
       invalidDashboardUrl: 'Invalid upstream site URL; cannot open dashboard',
       rechargeRateInvalid: 'Recharge rate must be greater than 0 and at most 100',
-      balanceToCnyRateInvalid: 'Balance to CNY rate must be a positive number',
+      balanceToCnyRateInvalid: 'Balance conversion rate must be a positive number',
       schedulerConcurrencyInvalid: 'Shared concurrency must be an integer between 1 and 1,000,000',
       loadSyncRunsFailed: 'Failed to load sync runs',
       loadSyncRunFailed: 'Failed to load sync run results',
@@ -380,7 +380,7 @@ export default {
       saveSettingsFailed: 'Failed to save upstream settings'
     },
     settings: {
-      lowBalanceThreshold: 'Low Balance Threshold (CNY)',
+      lowBalanceThreshold: 'Low Balance Threshold (USD)',
       lowBalanceThresholdHint: 'Balances below this value are highlighted in red. Set to 0 to disable the warning.',
       costGroups: 'Groups included in cost statistics',
       costGroupsHint: 'Cost trends include only selected groups. New groups are not added automatically. Clearing all selections excludes grouped requests.',
@@ -500,7 +500,7 @@ export default {
         sync_recovered: 'Upstream Sync Recovered',
         recharge_rate_changed: 'Recharge Rate Changed',
         balance_recalculated: 'Upstream Balance Recalculated',
-        currency_conversion_changed: 'CNY Conversion Source Changed',
+        currency_conversion_changed: 'Balance Conversion Source Changed',
         unknown: 'Other Upstream Event'
       },
       eventDescriptions: {
@@ -520,7 +520,7 @@ export default {
         syncRecovered: 'Upstream synchronization returned to normal',
         rechargeRateChanged: 'Recharge rate changed from {old} to {current}',
         balanceRecalculated: 'The upstream balance was recalculated using the new recharge rate',
-        currencyConversionChanged: 'Synchronization detected a change in the CNY conversion source',
+        currencyConversionChanged: 'Synchronization detected a change in the balance conversion source',
         unknown: 'A new upstream state change was recorded'
       }
     }

@@ -1524,24 +1524,23 @@ func logOpenAISuccessMissingUsage(ctx context.Context, c *gin.Context, account *
 	).Warn("openai_usage.success_missing_usage")
 }
 
+// Some compatible providers wrap Responses or Chat Completions in data.
+// Preserve the gateway's lookup priority when reading those envelopes.
+var openAIUsageEnvelopePaths = [...]struct {
+	usagePath      string
+	imageUsagePath string
+}{
+	{"usage", "tool_usage.image_gen"},
+	{"response.usage", "response.tool_usage.image_gen"},
+	{"data.usage", "data.tool_usage.image_gen"},
+	{"data.response.usage", "data.response.tool_usage.image_gen"},
+}
+
 func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return OpenAIUsage{}, false
 	}
-	// 部分 OpenAI 兼容上游（例如 Cline API）会将标准响应包在 data 字段中：
-	// {"data":{"choices": [...], "usage": {...}}, "success":true}。
-	// 按优先级先保留原有路径，再尝试兼容层 data 包装，
-	// 避免同步请求能正常返回但用量被静默记录为 0。
-	candidates := []struct {
-		usagePath      string
-		imageUsagePath string
-	}{
-		{usagePath: "usage", imageUsagePath: "tool_usage.image_gen"},
-		{usagePath: "response.usage", imageUsagePath: "response.tool_usage.image_gen"},
-		{usagePath: "data.usage", imageUsagePath: "data.tool_usage.image_gen"},
-		{usagePath: "data.response.usage", imageUsagePath: "data.response.tool_usage.image_gen"},
-	}
-	for _, candidate := range candidates {
+	for _, candidate := range openAIUsageEnvelopePaths {
 		if usage, ok := openAIUsageFromGJSON(gjson.GetBytes(body, candidate.usagePath)); ok {
 			mergeHostedImageGenToolUsage(gjson.GetBytes(body, candidate.imageUsagePath), &usage)
 			return usage, true

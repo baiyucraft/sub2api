@@ -7,7 +7,7 @@ export default {
       businessRetryUnpriced: '{count} unpriced business retries',
       operationalCost: 'Operational request cost',
       knownTotalCost: 'Known upstream cost',
-      extraCostCurrency: 'Upstream requests are reported in CNY. Account purchases, activity rewards, and other additional expenses appear in the site-wide USD total.',
+      extraCostCurrency: 'Upstream request costs use the same USD accounting unit as the site-wide total. Account purchases and activity rewards appear separately in that total.',
       profitAfterOperations: 'Profit after operational costs',
       unpriced: '{count} unpriced',
       unpricedProfit: 'Complete profit unavailable',
@@ -20,6 +20,13 @@ export default {
       billed: 'Provider charge',
       quota_only: 'Quota only',
       unknown: 'Unpriced',
+      reasons: {
+        http_error: 'Upstream returned HTTP {status}, usage unavailable',
+        response_timeout: 'Request timed out before complete usage was received',
+        response_interrupted: 'Response ended before complete usage was received',
+        usage_incomplete: 'Complete usage unavailable',
+        missing_price: 'No applicable model price'
+      },
       sources: {
         health_probe: 'Scheduled health probe',
         manual_health_probe: 'Manual health probe',
@@ -37,6 +44,7 @@ export default {
       }
     },
     upstreamDashboard: {
+      card: { totalCost: 'Total upstream cost', knownCost: 'Known upstream cost', operationalIncluded: 'Includes {amount} in operations', preview: 'Preview' },
       title: 'Upstream Dashboard', description: 'Review traffic, health, performance, and estimated returns by upstream configuration.', empty: 'No upstream configurations match the filters.', openDetail: 'Open details for {name}', noReason: 'No reason recorded', estimatedUnavailable: 'Estimate unavailable',
       windows: { '1h': '1 hour', '24h': '24 hours', today: 'Today', '7d': '7 days', '15d': '15 days', '30d': '30 days' },
       filters: { title: 'Filter scope', window: 'Time window', provider: 'Provider', status: 'Status', sort: 'Sort field', direction: 'Direction', sortByStatus: 'Status', sortBySuccessRate: 'Success rate', sortByWindowCost: 'Upstream spending', sortAsc: 'Switch to ascending order', sortDesc: 'Switch to descending order', searchLabel: 'Search channels', allProviders: 'All providers', allStatuses: 'All statuses' },

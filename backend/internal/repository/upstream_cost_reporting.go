@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -21,6 +23,7 @@ const hasLiveCostEntry = `ul.request_type = 5 AND EXISTS (
      WHERE oc.source = 'live' AND oc.request_id = ul.request_id AND oc.account_id = ul.account_id
 )`
 const businessCostSource = `source IN ('business', 'business_retry', 'live', 'external_search')`
+const usageAccountCostExpression = `COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)`
 
 var upstreamCostRows = upstreamCostRowsForWindow("$1", "$2")
 
@@ -81,6 +84,82 @@ func costBreakdownDestinations(costs *usagestats.UpstreamCostBreakdown) []any {
 
 const upstreamCostCoverageSQL = `(SELECT started_at FROM upstream_operational_cost_coverage WHERE id = 1)`
 const upstreamCostReportsEnabledSQL = `COALESCE((SELECT reports_enabled FROM upstream_operational_cost_coverage WHERE id = 1), false)`
+
+func (r *usageLogRepository) getUsageAccountCostBreakdown(ctx context.Context, filters UsageLogFilters, usageWhere string, usageArgs []any) (*usagestats.AccountCostBreakdown, error) {
+	args := append([]any(nil), usageArgs...)
+
+	// An independent attempt has account, group and actual model attribution.
+	// Customer and request-shape filters apply only to rows with gateway evidence.
+	includeLedger := filters.UserID == 0 && filters.APIKeyID == 0 && filters.RequestType == nil &&
+		filters.Stream == nil && filters.NativeCompactionV2 == nil && filters.BillingType == nil &&
+		filters.BillingMode == "" && filters.UpstreamModelMismatch == nil
+	ledgerCondition := []string{"oc.status <> 'quota_only'",
+		"NOT (" + localMonitorLedger + " AND EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id))"}
+	appendCondition := func(column, operator string, value any) {
+		args = append(args, value)
+		ledgerCondition = append(ledgerCondition, fmt.Sprintf("oc.%s %s $%d", column, operator, len(args)))
+	}
+	ledgerQuery := ""
+	liveCondition := ""
+	if includeLedger {
+		if filters.StartTime != nil {
+			appendCondition("occurred_at", ">=", *filters.StartTime)
+		}
+		if filters.EndTime != nil {
+			appendCondition("occurred_at", "<", *filters.EndTime)
+		}
+		if filters.AccountID > 0 {
+			appendCondition("account_id", "=", filters.AccountID)
+		}
+		if filters.GroupID > 0 {
+			appendCondition("group_id", "=", filters.GroupID)
+		}
+		if filters.UpstreamConfigID > 0 {
+			appendCondition("upstream_config_id", "=", filters.UpstreamConfigID)
+		}
+		if requestID := strings.TrimSpace(filters.RequestID); requestID != "" {
+			appendCondition("request_id", "=", requestID)
+		}
+		if strings.TrimSpace(filters.Model) != "" {
+			appendCondition("model", "=", filters.Model)
+		}
+		// Gateway and account amounts already use the site's accounting unit.
+		// A supplier's independently reported USD amount can be used directly.
+		ledgerQuery = `UNION ALL
+  SELECT NOT (` + businessCostSource + `),
+         CASE WHEN oc.cost_cny = 0 THEN 0
+              WHEN oc.source IN ('external_search', 'external_search_test', 'external_moderation')
+              THEN CASE WHEN oc.currency = 'USD' AND (oc.status IN ('estimated', 'billed') OR oc.reason = 'missing_conversion')
+                        THEN oc.base_cost END
+              WHEN oc.reason = 'missing_conversion' AND oc.usage->'pricing'->>'basis' = 'effective_token_price'
+              THEN oc.base_cost * oc.account_rate_multiplier
+              ELSE oc.cost_cny END
+    FROM upstream_operational_cost_entries oc ` + buildWhere(ledgerCondition)
+		liveCondition = `WHERE NOT (` + hasLiveCostEntry + `)`
+	}
+
+	query := `WITH scoped_usage AS (
+  SELECT request_type, account_id, api_key_id, operational_monitor_id, request_id,
+         upstream_cost_unknown, inbound_endpoint, account_stats_cost, ` + usageAccountCostExpression + ` AS amount
+    FROM usage_logs ` + usageWhere + `
+), cost_rows AS (
+  SELECT ` + managedMonitorUsage + ` AS operational,
+         CASE WHEN ul.request_type = 5 OR ul.upstream_cost_unknown OR
+                   (COALESCE(ul.inbound_endpoint, '') = '/v1/images/batches' AND ul.account_stats_cost IS NULL) THEN NULL
+              ELSE ul.amount END AS amount_usd
+    FROM scoped_usage ul ` + managedMonitorUsageJoin + ` ` + liveCondition + `
+  ` + ledgerQuery + `
+)
+SELECT COALESCE(SUM(amount_usd) FILTER (WHERE NOT operational), 0),
+       COALESCE(SUM(amount_usd) FILTER (WHERE operational), 0), COUNT(*) FILTER (WHERE amount_usd IS NULL)
+  FROM cost_rows`
+
+	costs := &usagestats.AccountCostBreakdown{}
+	if err := scanSingleRow(ctx, r.sql, query, args, &costs.USD.BusinessCost, &costs.USD.OperationalCost, &costs.UnpricedCount); err != nil {
+		return nil, fmt.Errorf("get account cost breakdown: %w", err)
+	}
+	return costs, nil
+}
 
 func (r *usageLogRepository) GetUpstreamCostBreakdown(ctx context.Context, start, end time.Time) (*usagestats.UpstreamCostBreakdown, error) {
 	costs := &usagestats.UpstreamCostBreakdown{}

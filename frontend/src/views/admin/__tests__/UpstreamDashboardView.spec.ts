@@ -79,11 +79,12 @@ describe('UpstreamDashboardView contract', () => {
     expect(source).toContain('@click="toggleSortDirection"')
   })
 
-  it('keeps high-frequency decision metrics on cards and moves trends to detail', () => {
-    expect(source).toContain('class="card-core-metrics"')
+  it('keeps the financial summary and success rate on cards and moves traffic details into the dialog', () => {
+    expect(source).toContain('class="success-metric"')
     expect(source).toContain('data-test="card-financials"')
-    expect(source).toContain('class="request-metric"')
-    expect(source).toContain('class="latency-metrics"')
+    expect(source).toContain('data-test="card-cost-note"')
+    expect(source).toContain('formatMs(detail.p50_ttft_ms)')
+    expect(source).toContain('formatMs(detail.p50_latency_ms)')
     expect(source).not.toContain('class="card-trend"')
     expect(source).not.toContain('<TrendBars :points="item.trend" />')
     expect(source).toContain('<TrendBars v-if="detail.trend?.length" :points="detail.trend" compact />')
@@ -105,10 +106,6 @@ describe('UpstreamDashboardView contract', () => {
   it('keeps render-function trend bars styled outside scoped CSS', () => {
     expect(source).toContain(':global(.trend-bars)')
     expect(source).toContain(':global(.trend-bar)')
-  })
-
-  it('keeps detail sections numbered in sequence', () => {
-    expect([...source.matchAll(/section-number">(\d+)<\/span>/g)].map(match => match[1])).toEqual(['00', '01', '02', '03', '04', '05', '06'])
   })
 
   it('uses the shared BaseDialog for upstream details instead of a side drawer', () => {

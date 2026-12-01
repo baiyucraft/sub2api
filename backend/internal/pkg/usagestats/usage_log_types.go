@@ -421,27 +421,41 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// IncludeAccountCostBreakdown opts the admin usage summary into the cost ledger.
+	IncludeAccountCostBreakdown bool
+}
+
+type AccountCostAmounts struct {
+	BusinessCost    float64 `json:"business_cost"`
+	OperationalCost float64 `json:"operational_cost"`
+	ExtraCost       float64 `json:"extra_cost"`
+}
+
+type AccountCostBreakdown struct {
+	USD           AccountCostAmounts `json:"usd"`
+	UnpricedCount int64              `json:"unpriced_count"`
 }
 
 // UsageStats represents usage statistics
 type UsageStats struct {
-	TotalRequests            int64          `json:"total_requests"`
-	TotalInputTokens         int64          `json:"total_input_tokens"`
-	TotalOutputTokens        int64          `json:"total_output_tokens"`
-	TotalCacheTokens         int64          `json:"total_cache_tokens"`
-	TotalCacheCreationTokens int64          `json:"total_cache_creation_tokens"`
-	TotalCacheReadTokens     int64          `json:"total_cache_read_tokens"`
-	TotalTokens              int64          `json:"total_tokens"`
-	TotalCost                float64        `json:"total_cost"`
-	TotalActualCost          float64        `json:"total_actual_cost"`
-	TotalAccountCost         *float64       `json:"total_account_cost,omitempty"`
-	TotalUsageAccountCost    *float64       `json:"total_usage_account_cost,omitempty"`
-	TotalExtraCost           float64        `json:"total_extra_cost,omitempty"`
-	TotalTotalAccountCost    *float64       `json:"total_total_account_cost,omitempty"`
-	AverageDurationMs        float64        `json:"average_duration_ms"`
-	Endpoints                []EndpointStat `json:"endpoints,omitempty"`
-	UpstreamEndpoints        []EndpointStat `json:"upstream_endpoints,omitempty"`
-	EndpointPaths            []EndpointStat `json:"endpoint_paths,omitempty"`
+	TotalRequests            int64                 `json:"total_requests"`
+	TotalInputTokens         int64                 `json:"total_input_tokens"`
+	TotalOutputTokens        int64                 `json:"total_output_tokens"`
+	TotalCacheTokens         int64                 `json:"total_cache_tokens"`
+	TotalCacheCreationTokens int64                 `json:"total_cache_creation_tokens"`
+	TotalCacheReadTokens     int64                 `json:"total_cache_read_tokens"`
+	TotalTokens              int64                 `json:"total_tokens"`
+	TotalCost                float64               `json:"total_cost"`
+	TotalActualCost          float64               `json:"total_actual_cost"`
+	TotalAccountCost         *float64              `json:"total_account_cost,omitempty"`
+	TotalUsageAccountCost    *float64              `json:"total_usage_account_cost,omitempty"`
+	TotalExtraCost           float64               `json:"total_extra_cost,omitempty"`
+	TotalTotalAccountCost    *float64              `json:"total_total_account_cost,omitempty"`
+	AccountCostBreakdown     *AccountCostBreakdown `json:"account_cost_breakdown,omitempty"`
+	AverageDurationMs        float64               `json:"average_duration_ms"`
+	Endpoints                []EndpointStat        `json:"endpoints,omitempty"`
+	UpstreamEndpoints        []EndpointStat        `json:"upstream_endpoints,omitempty"`
+	EndpointPaths            []EndpointStat        `json:"endpoint_paths,omitempty"`
 }
 
 // PlatformUsage 表示某用户/某 API key 在单个"有效平台"维度的用量明细。

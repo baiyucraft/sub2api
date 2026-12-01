@@ -25,4 +25,14 @@ func TestUsageStatsCacheKey_StableAndDistinct(t *testing.T) {
 	withUser := base
 	withUser.UserID = 7
 	require.NotEqual(t, k1, usageStatsCacheKey(withUser), "different user must change key")
+
+	withUpstream := base
+	withUpstream.UpstreamConfigID = 3
+	require.NotEqual(t, k1, usageStatsCacheKey(withUpstream))
+	withRequest := base
+	withRequest.RequestID = "request-10"
+	require.NotEqual(t, k1, usageStatsCacheKey(withRequest))
+	withCostBreakdown := base
+	withCostBreakdown.IncludeAccountCostBreakdown = true
+	require.NotEqual(t, k1, usageStatsCacheKey(withCostBreakdown))
 }

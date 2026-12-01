@@ -211,7 +211,7 @@
                 {{ formatUpstreamBalance(row) }}
               </div>
               <div v-if="upstreamTotalAmountCNY(row) !== null" class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">
-                {{ t(row.provider === 'newapi' ? 'admin.upstreamConfigs.balance.totalQuota' : 'admin.upstreamConfigs.balance.totalRecharged', { amount: formatCNY(upstreamTotalAmountCNY(row)) }) }}
+                {{ t(row.provider === 'newapi' ? 'admin.upstreamConfigs.balance.totalQuota' : 'admin.upstreamConfigs.balance.totalRecharged', { amount: formatAccountingUSD(upstreamTotalAmountCNY(row)) }) }}
               </div>
               <button
                 v-if="isLowBalance(row)"
@@ -1501,17 +1501,17 @@
             <h3 class="section-title">{{ t('admin.upstreamConfigs.operations.balanceHistory') }}</h3>
             <div v-for="snapshot in balanceHistory" :key="snapshot.id" class="operation-row">
               <div class="flex items-center justify-between gap-3">
-                <span class="font-medium text-gray-900 dark:text-gray-100">{{ formatCNY(snapshot.balance_cny ?? null) }}</span>
+                <span class="font-medium text-gray-900 dark:text-gray-100">{{ formatAccountingUSD(snapshot.balance_cny ?? null) }}</span>
                 <span class="text-xs text-gray-500 dark:text-dark-400">{{ formatTime(snapshot.observed_at) }}</span>
               </div>
               <div class="mt-1 text-xs text-gray-500 dark:text-dark-400">
                 {{ snapshot.currency_source || '-' }} · {{ snapshot.currency_rate_source || '-' }}
               </div>
               <div v-if="snapshot.provider === 'newapi' && snapshot.used_cny != null" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
-                {{ t('admin.upstreamConfigs.balance.totalUsed', { amount: formatCNY(snapshot.used_cny) }) }}
+                {{ t('admin.upstreamConfigs.balance.totalUsed', { amount: formatAccountingUSD(snapshot.used_cny) }) }}
               </div>
               <div v-else-if="isSub2APIProvider(snapshot.provider) && snapshot.total_recharged_cny != null" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
-                {{ t('admin.upstreamConfigs.balance.totalRecharged', { amount: formatCNY(snapshot.total_recharged_cny) }) }}
+                {{ t('admin.upstreamConfigs.balance.totalRecharged', { amount: formatAccountingUSD(snapshot.total_recharged_cny) }) }}
               </div>
             </div>
             <div v-if="!balanceHistory.length" class="drawer-state">{{ t('admin.upstreamConfigs.operations.emptyBalanceHistory') }}</div>
@@ -1526,9 +1526,9 @@
         <div class="space-y-4">
           <div class="grid grid-cols-2 gap-3 sm:grid-cols-5">
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.requests') }}</span><strong>{{ trendRequests }}</strong></div>
-            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.upstreamCost') }}</span><strong>{{ formatCNY(trendTotals.upstreamCost) }}</strong></div>
-            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.billedCost') }}</span><strong>{{ formatCNY(trendTotals.billedCost) }}</strong></div>
-            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.grossProfit') }}</span><strong>{{ formatCNY(trendCosts?.reports_enabled && trendCosts.business_unpriced_count ? null : trendTotals.grossProfit) }}</strong></div>
+            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.upstreamCost') }}</span><strong>{{ formatAccountingUSD(trendTotals.upstreamCost) }}</strong></div>
+            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.billedCost') }}</span><strong>{{ formatAccountingUSD(trendTotals.billedCost) }}</strong></div>
+            <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.grossProfit') }}</span><strong>{{ formatAccountingUSD(trendCosts?.reports_enabled && trendCosts.business_unpriced_count ? null : trendTotals.grossProfit) }}</strong></div>
             <div class="metric-block"><span>{{ t('admin.upstreamConfigs.operations.unconvertedCost') }}</span><strong>{{ formatBalanceAmount(trendTotals.unconvertedCost) }}</strong></div>
           </div>
           <UpstreamCostBreakdown v-if="trendCosts" :costs="trendCosts" />
@@ -4142,13 +4142,13 @@ function explicitCNYRate(item: UpstreamConfig): number | null {
     : null
 }
 
-function formatCNY(value: number | null): string {
+function formatAccountingUSD(value: number | null): string {
   if (value === null) return '-'
-  return `¥${formatBalanceAmount(value)}`
+  return `$${formatBalanceAmount(value)}`
 }
 
 function formatUpstreamBalance(item: UpstreamConfig): string {
-  return formatCNY(upstreamBalanceCNY(item))
+  return formatAccountingUSD(upstreamBalanceCNY(item))
 }
 
 function isLowBalance(item: UpstreamConfig): boolean {

@@ -17,6 +17,8 @@ type usageStatsCacheKeyData struct {
 	APIKeyID              int64  `json:"api_key_id"`
 	AccountID             int64  `json:"account_id"`
 	GroupID               int64  `json:"group_id"`
+	UpstreamConfigID      int64  `json:"upstream_config_id"`
+	RequestID             string `json:"request_id"`
 	Model                 string `json:"model"`
 	BillingMode           string `json:"billing_mode"`
 	RequestType           *int16 `json:"request_type"`
@@ -24,6 +26,7 @@ type usageStatsCacheKeyData struct {
 	NativeCompactionV2    *bool  `json:"native_compaction_v2"`
 	BillingType           *int8  `json:"billing_type"`
 	UpstreamModelMismatch *bool  `json:"upstream_model_mismatch"`
+	AccountCostBreakdown  bool   `json:"account_cost_breakdown"`
 }
 
 func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
@@ -42,6 +45,8 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 		APIKeyID:              filters.APIKeyID,
 		AccountID:             filters.AccountID,
 		GroupID:               filters.GroupID,
+		UpstreamConfigID:      filters.UpstreamConfigID,
+		RequestID:             filters.RequestID,
 		Model:                 filters.Model,
 		BillingMode:           filters.BillingMode,
 		RequestType:           filters.RequestType,
@@ -49,6 +54,7 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 		NativeCompactionV2:    filters.NativeCompactionV2,
 		BillingType:           filters.BillingType,
 		UpstreamModelMismatch: filters.UpstreamModelMismatch,
+		AccountCostBreakdown:  filters.IncludeAccountCostBreakdown,
 	})
 }
 

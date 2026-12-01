@@ -799,7 +799,7 @@ describe('UpstreamConfigsView', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('12.3456')
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalRecharged:{"amount":"¥169.17"}')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalRecharged:{"amount":"$169.17"}')
 
     await wrapper.get('[data-test="upstream-dashboard-link"]').trigger('click')
 
@@ -852,10 +852,10 @@ describe('UpstreamConfigsView', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('¥1.2527')
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"¥72.00"}')
+    expect(wrapper.text()).toContain('$1.2527')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"$72.00"}')
     expect(wrapper.text()).not.toContain('-4,826,010')
-    expect(wrapper.text()).not.toContain('$')
+    expect(wrapper.text()).not.toContain('¥')
   })
 
   it('uses the admin CNY override before the newapi provider display rate', async () => {
@@ -883,9 +883,9 @@ describe('UpstreamConfigsView', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('¥0.0108')
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"¥10.00"}')
-    expect(wrapper.text()).not.toContain('¥73.00')
+    expect(wrapper.text()).toContain('$0.0108')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"$10.00"}')
+    expect(wrapper.text()).not.toContain('$73.00')
   })
 
   it('restores the provider rate immediately after the admin override is cleared', async () => {
@@ -909,8 +909,8 @@ describe('UpstreamConfigsView', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('¥0.0792')
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"¥73.00"}')
+    expect(wrapper.text()).toContain('$0.0792')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"$73.00"}')
   })
 
   it('uses the last trusted provider rate when a USD snapshot omits its rate', async () => {
@@ -932,8 +932,8 @@ describe('UpstreamConfigsView', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('¥0.0792')
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"¥73.00"}')
+    expect(wrapper.text()).toContain('$0.0792')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"$73.00"}')
   })
 
   it('keeps zero balances and labels derived newapi totals as total quota', async () => {
@@ -954,7 +954,7 @@ describe('UpstreamConfigsView', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('0.00')
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"¥2.50"}')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"$2.50"}')
   })
 
   it('falls back to converted total quota for legacy newapi snapshots', async () => {
@@ -976,7 +976,7 @@ describe('UpstreamConfigsView', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"¥35.00"}')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalQuota:{"amount":"$35.00"}')
   })
 
   it('does not label newapi balances as CNY without an explicit exchange rate', async () => {
@@ -994,8 +994,8 @@ describe('UpstreamConfigsView', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.text()).not.toContain('¥2.00')
-    expect(wrapper.text()).not.toContain('¥10.00')
+    expect(wrapper.text()).not.toContain('$2.00')
+    expect(wrapper.text()).not.toContain('$10.00')
   })
 
   it('highlights low CNY balance and renders only the key rate multiplier summary', async () => {
@@ -1613,8 +1613,8 @@ describe('UpstreamConfigsView', () => {
     await wrapper.get('[data-test="open-upstream-events"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalUsed:{"amount":"¥9.9892"}')
-    expect(wrapper.text()).not.toContain('admin.upstreamConfigs.balance.totalRecharged:{"amount":"¥10.00"}')
+    expect(wrapper.text()).toContain('admin.upstreamConfigs.balance.totalUsed:{"amount":"$9.9892"}')
+    expect(wrapper.text()).not.toContain('admin.upstreamConfigs.balance.totalRecharged:{"amount":"$10.00"}')
   })
 
   it('updates all upstream settings including the compliance declaration', async () => {

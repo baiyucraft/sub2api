@@ -72,6 +72,7 @@
             :total-cost="totalAccountCost.toFixed(4)"
             :usage-cost="usageAccountCost.toFixed(4)"
             :extra-cost="extraCost.toFixed(4)"
+            :breakdown="accountCostBreakdown"
           />
           <span> · </span>
           <span>
@@ -109,6 +110,11 @@ const props = withDefaults(defineProps<{
 })
 
 const { t } = useI18n()
+
+const accountCostBreakdown = computed(() => {
+  const stats = props.stats
+  return stats && 'account_cost_breakdown' in stats ? stats.account_cost_breakdown : undefined
+})
 
 const usageAccountCost = computed(() => {
   const stats = props.stats as (AdminUsageStatsResponse & { total_usage_account_cost?: number }) | null

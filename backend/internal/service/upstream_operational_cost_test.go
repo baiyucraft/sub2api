@@ -189,6 +189,92 @@ func TestOperationalCostUsageProtocols(t *testing.T) {
 	}
 }
 
+func TestOperationalCostOpenAIStreamUsage(t *testing.T) {
+	for _, tt := range []struct {
+		name, protocol, body string
+		readErr              error
+		complete             bool
+		input, output        int
+		reason               string
+	}{
+		{
+			name: "Responses multiline usage and explicit zero", protocol: "responses",
+			body:     "event: response.completed\r\ndata: {\"data\":{\"response\":{\"usage\":{\"input_tokens\":0,\r\ndata: \"output_tokens\":4}}}}\r\n\r\n",
+			complete: true, output: 4, reason: "missing_price",
+		},
+		{
+			name: "Responses usage split across events", protocol: "responses",
+			body: "data: {\"type\":\"response.in_progress\",\"data\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n" +
+				"data: {\"type\":\"response.incomplete\",\"response\":{},\"usage\":{\"output_tokens\":5}}",
+			complete: true, input: 8, output: 5, reason: "missing_price",
+		},
+		{
+			name: "Responses timeout with progressive snapshot", protocol: "responses",
+			body:    "data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n",
+			readErr: context.DeadlineExceeded, input: 8, output: 1, reason: "response_timeout",
+		},
+		{
+			name: "Responses finished without final output usage", protocol: "responses",
+			body: "data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8}}}\n\n",
+			input: 8, output: 1, reason: "usage_incomplete",
+		},
+		{
+			name: "Responses preserves final usage over a later progressive event", protocol: "responses",
+			body: "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":5}}}\n\n" +
+				"data: {\"type\":\"response.in_progress\",\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}\n\n",
+			complete: true, input: 8, output: 5, reason: "missing_price",
+		},
+		{
+			name: "Chat usage after finish reason", protocol: "chat_completions",
+			body: "data: {\"choices\":[{\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":9}}\n\n" +
+				"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: {\"data\":{\"choices\":[],\"usage\":{\"completion_tokens\":0}}}\n\n" +
+				"data: [DONE]\n\n",
+			complete: true, input: 9, reason: "missing_price",
+		},
+		{
+			name: "Chat malformed input count stays incomplete", protocol: "chat_completions",
+			body: "data: {\"choices\":[{\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":\"0\"}}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"completion_tokens\":4}}\n\n",
+			output: 4, reason: "usage_incomplete",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &operationalUsageReader{
+				recorder: &operationalCostRecorder{pending: make(chan OperationalCostEntry, 1)},
+				entry:    OperationalCostEntry{Protocol: tt.protocol}, streaming: true,
+			}
+			for i := range len(tt.body) {
+				reader.capture([]byte(tt.body[i : i+1]))
+			}
+			reader.finish(tt.readErr)
+			entry := <-reader.recorder.pending
+			require.Equal(t, tt.complete, entry.Usage.Complete)
+			require.Equal(t, tt.input, entry.Usage.Tokens.InputTokens)
+			require.Equal(t, tt.output, entry.Usage.Tokens.OutputTokens)
+			require.Equal(t, tt.reason, entry.Reason)
+		})
+	}
+}
+
+func TestOperationalCostOpenAIStreamSkipsOversizedEvent(t *testing.T) {
+	reader := &operationalUsageReader{
+		recorder: &operationalCostRecorder{pending: make(chan OperationalCostEntry, 1)},
+		entry:    OperationalCostEntry{Protocol: "responses"}, streaming: true,
+	}
+	reader.capture([]byte("event: response.completed\n" + strings.Repeat("data: "+strings.Repeat(" ", 8192)+"\n", 64)))
+	reader.capture([]byte("data: {\"usage\":{\"input_tokens\":90,\"output_tokens\":90}}\n\n"))
+	require.False(t, reader.inputSeen)
+	require.False(t, reader.entry.Usage.Complete)
+	reader.capture([]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}}\n\n"))
+	reader.finish(nil)
+	entry := <-reader.recorder.pending
+	require.True(t, entry.Usage.Complete)
+	require.Equal(t, 9, entry.Usage.Tokens.InputTokens)
+	require.Equal(t, 4, entry.Usage.Tokens.OutputTokens)
+}
+
 type observedHealthProbeTransport struct {
 	upstreamHealthProbeHTTPStub
 }
@@ -256,6 +342,24 @@ func TestOperationalCostRequiresIdentifiedModelPricing(t *testing.T) {
 	price := operationalCostPricing(billing, "grok-4.7", nil, at)
 	require.NotNil(t, price)
 	require.Equal(t, PricingSourceFallback, price.Source)
+}
+
+func TestOperationalCostPricesDeepSeekV41FlashAlias(t *testing.T) {
+	billing := NewBillingService(&config.Config{}, nil)
+	recorder := &operationalCostRecorder{billing: billing}
+	rate, unit := 0.3, 1.0
+	for _, hour := range []int{2, 12} {
+		at := time.Date(2026, 11, 30, hour, 0, 0, 0, time.UTC)
+		entry := OperationalCostEntry{
+			Model: "deepseek-v4.1-flash", OccurredAt: at, AccountRateMultiplier: &rate, ToCNYRate: &unit,
+			Usage: OperationalCostUsage{Complete: true, Tokens: UsageTokens{InputTokens: 1000, OutputTokens: 500, CacheReadTokens: 1000}},
+		}
+		priceOperationalCost(recorder, &entry, operationalCostPricing(billing, entry.Model, nil, at), "", "", false)
+		require.Equal(t, "estimated", entry.Status)
+		require.Equal(t, "deepseek-v4.1-flash", entry.Model)
+		require.InDelta(t, 0.000453*deepseekPeakMultiplierAt(at)*rate, *entry.CostCNY, 1e-12)
+		require.NotNil(t, entry.Usage.Pricing)
+	}
 }
 
 func TestOperationalCostPreservesSupplierAmountAndUsage(t *testing.T) {

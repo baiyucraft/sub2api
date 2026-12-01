@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -236,7 +237,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 // GET /api/v1/admin/usage/stats
 func (h *UsageHandler) Stats(c *gin.Context) {
 	// Parse filters - same as List endpoint
-	var userID, apiKeyID, accountID, groupID int64
+	var userID, apiKeyID, accountID, groupID, upstreamConfigID int64
 	if userIDStr := c.Query("user_id"); userIDStr != "" {
 		id, err := strconv.ParseInt(userIDStr, 10, 64)
 		if err != nil {
@@ -273,7 +274,17 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		groupID = id
 	}
 
+	if rawID := c.Query("upstream_config_id"); rawID != "" {
+		id, err := strconv.ParseInt(rawID, 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "Invalid upstream_config_id")
+			return
+		}
+		upstreamConfigID = id
+	}
+
 	model := c.Query("model")
+	requestID := strings.TrimSpace(c.Query("request_id"))
 	billingMode := strings.TrimSpace(c.Query("billing_mode"))
 
 	var requestType *int16
@@ -361,20 +372,23 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 
 	// Build filters and call GetStatsWithFilters
 	filters := usagestats.UsageLogFilters{
-		UserID:                userID,
-		APIKeyID:              apiKeyID,
-		AccountID:             accountID,
-		GroupID:               groupID,
-		Model:                 model,
-		ModelFilterSource:     usagestats.ModelSourceRequested,
-		RequestType:           requestType,
-		Stream:                stream,
-		NativeCompactionV2:    nativeCompactionV2,
-		BillingType:           billingType,
-		BillingMode:           billingMode,
-		UpstreamModelMismatch: upstreamModelMismatch,
-		StartTime:             &startTime,
-		EndTime:               &endTime,
+		UserID:                      userID,
+		APIKeyID:                    apiKeyID,
+		AccountID:                   accountID,
+		GroupID:                     groupID,
+		UpstreamConfigID:            upstreamConfigID,
+		RequestID:                   requestID,
+		Model:                       model,
+		ModelFilterSource:           usagestats.ModelSourceRequested,
+		RequestType:                 requestType,
+		Stream:                      stream,
+		NativeCompactionV2:          nativeCompactionV2,
+		BillingType:                 billingType,
+		BillingMode:                 billingMode,
+		UpstreamModelMismatch:       upstreamModelMismatch,
+		StartTime:                   &startTime,
+		EndTime:                     &endTime,
+		IncludeAccountCostBreakdown: adminaccess.RestrictedFromContext(c.Request.Context()) == nil,
 	}
 
 	var stats *usagestats.UsageStats
@@ -399,7 +413,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	// 人工额外成本只属于全局账号成本，不混入用户、账号、分组或 API Key
 	// 的筛选结果；按成本发生日范围单独合并，避免污染用量日志统计。
 	if h.extraCostService != nil && userID == 0 && apiKeyID == 0 && accountID == 0 && groupID == 0 &&
-		filters.Model == "" && filters.BillingMode == "" && filters.RequestType == nil && filters.Stream == nil &&
+		upstreamConfigID == 0 && requestID == "" && filters.Model == "" && filters.BillingMode == "" && filters.RequestType == nil && filters.Stream == nil &&
 		filters.NativeCompactionV2 == nil && filters.BillingType == nil && filters.UpstreamModelMismatch == nil {
 		extraCost, sumErr := h.extraCostService.Sum(c.Request.Context(), filters.StartTime, filters.EndTime)
 		if sumErr != nil {
@@ -419,6 +433,11 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		totalCost := usageCost + extraCost
 		stats.TotalTotalAccountCost = &totalCost
 		stats.TotalAccountCost = &totalCost
+		if stats.AccountCostBreakdown != nil {
+			breakdown := *stats.AccountCostBreakdown
+			breakdown.USD.ExtraCost = extraCost
+			stats.AccountCostBreakdown = &breakdown
+		}
 	}
 
 	response.Success(c, stats)

@@ -8,12 +8,17 @@ const { dashboard, detail, push } = vi.hoisted(() => ({ dashboard: vi.fn(), deta
 vi.mock('@/api/admin/upstreamConfigs', () => ({ getDashboard: dashboard, getDashboardDetail: detail }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
+function lookupMessage(key: string) {
+  let result: unknown = zh
+  for (const part of key.replace(/^admin\./, '').split('.')) result = (result as Record<string, unknown>)?.[part]
+  return typeof result === 'string' ? result : undefined
+}
 vi.mock('vue-i18n', () => ({ useI18n: () => ({
   t: (key: string, values: Record<string, string | number> = {}) => {
-    let result: unknown = zh
-    for (const part of key.replace(/^admin\./, '').split('.')) result = (result as Record<string, unknown>)?.[part]
-    return typeof result === 'string' ? result.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name] ?? '')) : key
-  }
+    return lookupMessage(key)?.replace(/\{(\w+)\}/g, (_, name: string) => String(values[name] ?? '')) ?? key
+  },
+  te: (key: string) => lookupMessage(key) !== undefined,
+  locale: { value: 'zh-CN' }
 }) }))
 
 const card = (overrides: Partial<UpstreamDashboardCard> = {}): UpstreamDashboardCard => ({
@@ -41,8 +46,8 @@ async function render(item: UpstreamDashboardCard, detailOverrides: Record<strin
   return wrapper
 }
 
-function expectFinancials(view: VueWrapper, scope: 'card' | 'detail', values: string[]) {
-  const group = view.get(`[data-test="${scope}-financials"]`)
+function expectFinancials(view: VueWrapper, values: string[]) {
+  const group = view.get('[data-test="detail-financials"]')
   const labels = ['渠道收入', '上游消费', '估算毛利', '毛利率']
   const metrics = ['revenue', 'cost', 'profit', 'margin']
   metrics.forEach((metric, index) => {
@@ -56,14 +61,35 @@ beforeEach(() => vi.clearAllMocks())
 afterEach(() => { wrapper?.unmount(); wrapper = undefined })
 
 describe('upstream financial metrics', () => {
-  it('shows income, upstream spending, gross profit and margin separately using the balance amount format', async () => {
+  it('keeps only the channel, status, income, spending and success rate on a legacy card', async () => {
     const view = await render(card())
-    expectFinancials(view, 'card', ['¥425.26', '¥220.96', '¥204.30', '48.0%'])
-    expect(view.get('.ops-value').text()).toContain('¥67.63')
-    expect(view.get('.card-footer').text()).toContain('7/8')
-    expect(view.get('.card-footer').text()).not.toContain('48.0%')
-    expect(view.get('.success-metric').text()).toContain('99.6%')
-    expect(view.get('.request-metric').text()).toContain('13,260')
+    const channel = view.get('.dashboard-card')
+    expect(channel.text()).toContain('测试上游')
+    expect(channel.text()).toContain('正常')
+    expect(channel.get('[data-test="financial-revenue"] strong').text()).toBe('$425.26')
+    expect(channel.get('[data-test="financial-cost"] strong').text()).toBe('$220.96')
+    expect(channel.get('.success-metric').text()).toContain('99.6%')
+    expect(channel.find('[data-test="financial-profit"]').exists()).toBe(false)
+    expect(channel.find('[data-test="card-cost-note"]').exists()).toBe(false)
+  })
+
+  it.each([false, true])('displays the known total and included operations with reports_enabled=%s', async reportsEnabled => {
+    const view = await render(card({ costs: {
+      reports_enabled: reportsEnabled, business_revenue: 425, business_cost: 220,
+      business_retry_cost: 0, business_retry_unpriced_count: 0, operational_cost: 2.25,
+      known_total_cost: 222.25, operational_attempts: 40, business_unpriced_count: 0,
+      operational_unpriced_count: 2, unpriced_count: 2, quota_only_count: 0,
+      unattributed_count: 0, profit_after_operations: null
+    } }))
+    const channel = view.get('.dashboard-card')
+    expect(channel.get('[data-test="financial-revenue"] strong').text()).toBe('$425.00')
+    expect(channel.get('[data-test="financial-cost"] dt').text()).toBe('上游成本小计')
+    expect(channel.get('[data-test="financial-cost"] strong').text()).toBe('$222.25')
+    const note = channel.get('[data-test="card-cost-note"]')
+    expect(note.text()).toContain('含运营 $2.25')
+    expect(note.text()).toContain('2 笔待定价')
+    expect(note.text().includes('预览')).toBe(!reportsEnabled)
+    expect(channel.find('[data-test="upstream-cost-breakdown"]').exists()).toBe(false)
   })
 
   it('shows the same four amounts and accounting explanation in details for the selected window', async () => {
@@ -74,17 +100,45 @@ describe('upstream financial metrics', () => {
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
     expect(detail).toHaveBeenCalledWith(42, '7d')
-    expectFinancials(view, 'detail', ['¥425.26', '¥220.96', '¥204.30', '48.0%'])
+    expectFinancials(view, ['$425.26', '$220.96', '$204.30', '48.0%'])
+    expect(view.get('[role="dialog"]').text()).toContain('13,260')
+    expect(view.get('[role="dialog"]').text()).toContain('$67.63')
     expect(view.get('[role="dialog"]').text()).toContain('收入按用户实际计费累计；消费沿用余额记账口径；毛利率 = 毛利 ÷ 收入。')
   })
 
-  it('keeps negative gross profit amounts and margin visible in both views', async () => {
-    const view = await render(card({ revenue: 20, upstream_cost: 25.25, estimated_gross_profit: -5.25, estimated_gross_profit_rate: -0.2625 }))
-    expectFinancials(view, 'card', ['¥20.00', '¥25.25', '¥-5.25', '-26.3%'])
-    expect(view.get('[data-test="financial-profit"] strong').classes()).toContain('profit-value-negative')
+  it('shows the evidence behind unpriced operational attempts', async () => {
+    const attempts = [
+      { http_status: 403, reason: 'usage_incomplete', label: '上游返回 HTTP 403，未取得用量' },
+      { http_status: 503, reason: 'usage_incomplete', label: '上游返回 HTTP 503，未取得用量' },
+      { http_status: 200, reason: 'usage_incomplete', label: '未取得完整用量' },
+      { http_status: 200, reason: 'response_timeout', label: '请求超时，未取得完整用量' },
+      { http_status: 200, reason: 'missing_price', label: '缺少适用的模型价格' },
+      { reason: 'future_reason', label: 'future_reason' },
+    ]
+    const view = await render(card(), {
+      recent_operational_costs: attempts.map(({ label: _label, ...attempt }, index) => ({
+        attempt_id: `attempt-${index}`,
+        source: 'health_probe',
+        occurred_at: '2026-11-30T16:00:00Z',
+        status: 'unknown',
+        cost_cny: null,
+        ...attempt,
+      })),
+    })
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
-    expectFinancials(view, 'detail', ['¥20.00', '¥25.25', '¥-5.25', '-26.3%'])
+    const list = view.get('[role="dialog"] .model-list')
+    const rows = list.findAll('li')
+    expect(rows.map(row => row.get('span:last-child small').text())).toEqual(attempts.map(attempt => attempt.label))
+    expect(rows.every(row => row.text().includes('待定价'))).toBe(true)
+  })
+
+  it('keeps negative gross profit amounts and margin visible in details', async () => {
+    const view = await render(card({ revenue: 20, upstream_cost: 25.25, estimated_gross_profit: -5.25, estimated_gross_profit_rate: -0.2625 }))
+    await view.get('.dashboard-card').trigger('click')
+    await flushPromises()
+    expectFinancials(view, ['$20.00', '$25.25', '$-5.25', '-26.3%'])
+    expect(view.get('[data-test="financial-profit"] strong').classes()).toContain('profit-value-negative')
   })
 
   it.each([
@@ -92,25 +146,26 @@ describe('upstream financial metrics', () => {
     ['non-finite', { revenue: NaN, upstream_cost: Infinity, estimated_gross_profit: -Infinity, estimated_gross_profit_rate: Infinity }]
   ])('shows unavailable %s values without inventing zero income or profit', async (_, overrides) => {
     const view = await render(card(overrides))
-    expectFinancials(view, 'card', ['-', '-', '-', '-'])
+    expect(view.get('.dashboard-card [data-test="financial-revenue"] strong').text()).toBe('-')
+    expect(view.get('.dashboard-card [data-test="financial-cost"] strong').text()).toBe('-')
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
-    expectFinancials(view, 'detail', ['-', '-', '-', '-'])
+    expectFinancials(view, ['-', '-', '-', '-'])
   })
 
   it('shows zero income as an amount but does not claim a margin without a positive denominator', async () => {
     const view = await render(card({ revenue: 0, upstream_cost: 2, estimated_gross_profit: -2, estimated_gross_profit_rate: 1 }))
-    expectFinancials(view, 'card', ['¥0.00', '¥2.00', '¥-2.00', '-'])
+    expect(view.get('.dashboard-card [data-test="financial-revenue"] strong').text()).toBe('$0.00')
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
-    expectFinancials(view, 'detail', ['¥0.00', '¥2.00', '¥-2.00', '-'])
+    expectFinancials(view, ['$0.00', '$2.00', '$-2.00', '-'])
   })
 
   it('honors unavailable profit evidence in details without hiding known income and spending', async () => {
     const view = await render(card(), { profit_unavailable: true })
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
-    expectFinancials(view, 'detail', ['¥425.26', '¥220.96', '-', '-'])
+    expectFinancials(view, ['$425.26', '$220.96', '-', '-'])
     expect(view.get('[role="dialog"]').text()).toContain('估算不可用')
   })
 })

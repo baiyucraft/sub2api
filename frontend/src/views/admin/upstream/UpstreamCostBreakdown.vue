@@ -39,7 +39,8 @@ const metrics = computed(() => [
 ])
 const formatter = computed(() => new Intl.NumberFormat(locale.value, {
   style: 'currency',
-  currency: 'CNY',
+  currency: 'USD',
+  currencyDisplay: 'narrowSymbol',
   minimumFractionDigits: 2,
   maximumFractionDigits: 6
 }))

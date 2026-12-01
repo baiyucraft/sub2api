@@ -157,19 +157,23 @@ func operationalHTTPModel(req *http.Request) string {
 
 type operationalUsageReader struct {
 	io.ReadCloser
-	recorder    *operationalCostRecorder
-	entry       OperationalCostEntry
-	price       *ResolvedPricing
-	quotaOnly   bool
-	mu          sync.Mutex
-	once        sync.Once
-	body        []byte
-	streaming   bool
-	droppedLine bool
-	droppedBody bool
-	finished    bool
-	inputSeen   bool
-	serviceTier string
+	recorder     *operationalCostRecorder
+	entry        OperationalCostEntry
+	price        *ResolvedPricing
+	quotaOnly    bool
+	mu           sync.Mutex
+	once         sync.Once
+	body         []byte
+	streaming    bool
+	droppedLine  bool
+	droppedBody  bool
+	frameParser  openAICompatSSEFrameParser
+	frameBytes   int
+	droppedFrame bool
+	finished     bool
+	inputSeen    bool
+	chatFinished bool
+	serviceTier  string
 }
 
 func (r *operationalUsageReader) Read(p []byte) (int, error) {
@@ -222,38 +226,61 @@ func (r *operationalUsageReader) capture(data []byte) {
 		if !complete {
 			return
 		}
-		if !r.droppedLine {
-			r.captureLine(r.body)
-		}
+		r.captureLine()
 		r.body = r.body[:0]
 		r.droppedLine = false
 		data = rest
 	}
 }
 
-func (r *operationalUsageReader) captureLine(line []byte) {
-	line, ok := bytes.CutPrefix(line, []byte("data:"))
+func (r *operationalUsageReader) captureLine() {
+	if r.droppedLine || len(r.body)+1+r.frameBytes > operationalUsageBodyLimit {
+		r.frameParser = openAICompatSSEFrameParser{}
+		r.droppedFrame = true
+	}
+	line := bytes.TrimSuffix(r.body, []byte("\r"))
+	if len(line) == 0 && !r.droppedLine {
+		if !r.droppedFrame {
+			r.captureSSEFrame(r.frameParser.Finish())
+		}
+		r.frameBytes = 0
+		r.droppedFrame = false
+		return
+	}
+	if !r.droppedFrame {
+		r.frameBytes += len(r.body) + 1
+		r.captureSSEFrame(r.frameParser.AddLine(string(line)))
+	}
+}
+
+func (r *operationalUsageReader) captureSSEFrame(frame openAICompatSSEFrame, ok bool) {
 	if ok {
-		r.captureJSON(bytes.TrimSpace(line))
+		forEachOpenAISSEFramePayload(frame, func(eventType string, data []byte) {
+			r.captureJSONEvent(data, eventType)
+		})
 	}
 }
 
 func (r *operationalUsageReader) captureJSON(data []byte) {
+	r.captureJSONEvent(data, "")
+}
+
+func (r *operationalUsageReader) captureJSONEvent(data []byte, eventType string) {
 	if !gjson.ValidBytes(data) {
 		return
 	}
 	value := gjson.ParseBytes(data)
 	if value.IsArray() {
 		value.ForEach(func(_ gjson.Result, chunk gjson.Result) bool {
-			r.captureValue(chunk)
+			r.captureValue(chunk, eventType)
 			return true
 		})
 		return
 	}
-	r.captureValue(value)
+	r.captureValue(value, eventType)
 }
 
-func (r *operationalUsageReader) captureValue(value gjson.Result) {
+func (r *operationalUsageReader) captureValue(value gjson.Result, eventType string) {
 	protocol := r.entry.Protocol
 	usage := r.entry.Usage
 	var complete bool
@@ -263,14 +290,29 @@ func (r *operationalUsageReader) captureValue(value gjson.Result) {
 		if !response.Exists() {
 			response = value
 		}
-		u := response.Get("usage")
+		var u gjson.Result
+		for _, path := range openAIUsageEnvelopePaths {
+			if candidate := value.Get(path.usagePath); candidate.IsObject() {
+				u = candidate
+				break
+			}
+		}
+		inputPresent := operationalHasCount(u, "input_tokens", "prompt_tokens")
+		outputPresent := operationalHasCount(u, "output_tokens", "completion_tokens")
+		r.inputSeen = r.inputSeen || inputPresent
+		final := r.isFinalOpenAIUsage(value, eventType)
+		if usage.Complete && !final {
+			return
+		}
 		updateOperationalToken(&usage.Tokens.InputTokens, u, "input_tokens", "prompt_tokens")
 		updateOperationalToken(&usage.Tokens.OutputTokens, u, "output_tokens", "completion_tokens")
 		updateOperationalToken(&usage.Tokens.CacheReadTokens, u, "input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens")
 		updateOperationalToken(&usage.Tokens.ImageInputTokens, u, "input_tokens_details.image_tokens")
 		updateOperationalToken(&usage.Tokens.ImageOutputTokens, u, "output_tokens_details.image_tokens")
 		updateOperationalToken(&usage.ReasoningTokens, u, "output_tokens_details.reasoning_tokens", "completion_tokens_details.reasoning_tokens")
-		complete = operationalHasCount(u, "input_tokens", "prompt_tokens") && operationalHasCount(u, "output_tokens", "completion_tokens")
+		// Progressive input can support a final output count. Untyped legacy
+		// snapshots must carry both counts together.
+		complete = outputPresent && ((final && r.inputSeen) || (inputPresent && r.isLegacyOpenAIUsage(value, eventType)))
 		r.serviceTier = firstNonEmpty(response.Get("service_tier").String(), r.serviceTier)
 		if r.entry.Source == OperationalCostSourceExternalModeration && response.Get("model").Type == gjson.String {
 			r.entry.Model = firstNonEmpty(response.Get("model").String(), r.entry.Model)
@@ -341,6 +383,45 @@ func geminiOperationalUsageComplete(usage gjson.Result) bool {
 	return operationalHasCount(usage, "promptTokenCount") && operationalHasCount(usage, "totalTokenCount", "candidatesTokenCount")
 }
 
+func (r *operationalUsageReader) isFinalOpenAIUsage(value gjson.Result, eventType string) bool {
+	if !r.streaming {
+		return true
+	}
+	switch r.entry.Protocol {
+	case "responses":
+		return openAIStreamEventTypeIsTerminal(eventType)
+	case "chat_completions":
+		choices := operationalChatChoices(value)
+		for _, choice := range choices.Array() {
+			if reason := choice.Get("finish_reason"); reason.Type == gjson.String && strings.TrimSpace(reason.Str) != "" {
+				r.chatFinished = true
+				break
+			}
+		}
+		return r.chatFinished || (choices.IsArray() && len(choices.Array()) == 0)
+	default:
+		return true
+	}
+}
+
+func (r *operationalUsageReader) isLegacyOpenAIUsage(value gjson.Result, eventType string) bool {
+	switch r.entry.Protocol {
+	case "responses":
+		return eventType == ""
+	case "chat_completions":
+		return !operationalChatChoices(value).Exists()
+	default:
+		return false
+	}
+}
+
+func operationalChatChoices(value gjson.Result) gjson.Result {
+	if choices := value.Get("choices"); choices.Exists() {
+		return choices
+	}
+	return value.Get("data.choices")
+}
+
 func updateOperationalToken(target *int, value gjson.Result, paths ...string) {
 	for _, path := range paths {
 		count := value.Get(path)
@@ -361,8 +442,11 @@ func (r *operationalUsageReader) finish(err error) {
 		defer r.mu.Unlock()
 		r.finished = true
 		if r.streaming {
-			if !r.droppedLine {
-				r.captureLine(r.body)
+			if r.droppedLine || len(r.body) != 0 {
+				r.captureLine()
+			}
+			if !r.droppedFrame {
+				r.captureSSEFrame(r.frameParser.Finish())
 			}
 		} else {
 			r.captureJSON(bytes.TrimSpace(r.body))

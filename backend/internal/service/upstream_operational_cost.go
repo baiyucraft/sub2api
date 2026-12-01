@@ -208,6 +208,14 @@ func operationalCostPricing(billing *BillingService, model string, account *Acco
 		return nil
 	}
 	base, source, err := billing.resolveModelPricingAt(model, occurredAt, true)
+	if err != nil && strings.EqualFold(model, "deepseek-v4.1-flash") {
+		// The official V4.1 Flash model is sold as deepseek-flash. Older
+		// catalogs and the built-in price card use deepseek-v4-flash.
+		base, source, err = billing.resolveModelPricingAt("deepseek-flash", occurredAt, true)
+		if err != nil {
+			base, source, err = billing.resolveModelPricingAt("deepseek-v4-flash", occurredAt, true)
+		}
+	}
 	if err != nil {
 		return nil
 	}

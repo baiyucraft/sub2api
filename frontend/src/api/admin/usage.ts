@@ -9,6 +9,17 @@ import type { EndpointStat } from '@/types'
 
 // ==================== Types ====================
 
+export interface UsageAccountCostUSD {
+  business_cost: number
+  operational_cost: number
+  extra_cost: number
+}
+
+export interface UsageAccountCostBreakdown {
+  usd: UsageAccountCostUSD
+  unpriced_count: number
+}
+
 export interface AdminUsageStatsResponse {
   total_requests: number
   total_input_tokens: number
@@ -23,6 +34,7 @@ export interface AdminUsageStatsResponse {
   total_usage_account_cost?: number
   total_extra_cost?: number
   total_total_account_cost?: number
+  account_cost_breakdown?: UsageAccountCostBreakdown
   average_duration_ms: number
   endpoints?: EndpointStat[]
   upstream_endpoints?: EndpointStat[]
@@ -125,6 +137,8 @@ export async function getStats(params: {
   api_key_id?: number
   account_id?: number
   group_id?: number
+  upstream_config_id?: number
+  request_id?: string
   model?: string
   request_type?: UsageRequestType
   stream?: boolean
