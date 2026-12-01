@@ -36,6 +36,15 @@ const operationalLedgerCostSQL = `CASE
 var upstreamCostRows = upstreamCostRowsForWindow("$1", "$2")
 
 func upstreamCostRowsForWindow(start, end string) string {
+	return upstreamCostRowsForConfigWindow(start, end, "")
+}
+
+func upstreamCostRowsForConfigWindow(start, end, config string) string {
+	usageScope, ledgerScope := "", ""
+	if config != "" {
+		usageScope = " AND ul.upstream_config_id = " + config
+		ledgerScope = " AND oc.upstream_config_id = " + config
+	}
 	return `
 cost_rows AS (
   SELECT ul.created_at occurred_at, ul.upstream_config_id config_id, ul.group_id,
@@ -47,7 +56,7 @@ cost_rows AS (
          COALESCE(NULLIF(TRIM(ul.requested_model), ''), NULLIF(TRIM(ul.model), ''), '-') model,
          TRUE usage_row
     FROM usage_logs ul ` + managedMonitorUsageJoin + `
-   WHERE ul.created_at >= ` + start + ` AND ul.created_at < ` + end + `
+   WHERE ul.created_at >= ` + start + ` AND ul.created_at < ` + end + usageScope + `
   UNION ALL
   SELECT oc.occurred_at, oc.upstream_config_id, oc.group_id, oc.source, 0, amounts.cost,
          CASE WHEN amounts.cost IS NOT NULL THEN
@@ -58,7 +67,7 @@ cost_rows AS (
          oc.request_id, NULL, NULL, oc.model, FALSE
     FROM upstream_operational_cost_entries oc
     CROSS JOIN LATERAL (SELECT ` + operationalLedgerCostSQL + ` AS cost) amounts
-   WHERE oc.occurred_at >= ` + start + ` AND oc.occurred_at < ` + end + `
+   WHERE oc.occurred_at >= ` + start + ` AND oc.occurred_at < ` + end + ledgerScope + `
      AND NOT (` + localMonitorLedger + ` AND EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id))
 )`
 }
@@ -83,69 +92,57 @@ func costBreakdownDestinations(costs *usagestats.UpstreamCostBreakdown) []any {
 const upstreamCostCoverageSQL = `(SELECT started_at FROM upstream_operational_cost_coverage WHERE id = 1)`
 const upstreamCostReportsEnabledSQL = `COALESCE((SELECT reports_enabled FROM upstream_operational_cost_coverage WHERE id = 1), false)`
 
-func (r *usageLogRepository) getUsageAccountCostBreakdown(ctx context.Context, filters UsageLogFilters, usageWhere string, usageArgs []any) (*usagestats.AccountCostBreakdown, error) {
-	args := append([]any(nil), usageArgs...)
-
+func (r *usageLogRepository) addUsageOperationalLedgerCosts(ctx context.Context, filters UsageLogFilters, costs *usagestats.AccountCostBreakdown) error {
 	// An independent attempt has account, group and actual model attribution.
 	// Customer and request-shape filters apply only to rows with gateway evidence.
-	includeLedger := filters.UserID == 0 && filters.APIKeyID == 0 && filters.RequestType == nil &&
-		filters.Stream == nil && filters.NativeCompactionV2 == nil && filters.BillingType == nil &&
-		filters.BillingMode == "" && filters.UpstreamModelMismatch == nil
+	if filters.UserID != 0 || filters.APIKeyID != 0 || filters.RequestType != nil ||
+		filters.Stream != nil || filters.NativeCompactionV2 != nil || filters.BillingType != nil ||
+		filters.BillingMode != "" || filters.UpstreamModelMismatch != nil {
+		return nil
+	}
+	var args []any
 	ledgerCondition := []string{"oc.status <> 'quota_only'",
 		"NOT (" + localMonitorLedger + " AND EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id))"}
 	appendCondition := func(column, operator string, value any) {
 		args = append(args, value)
 		ledgerCondition = append(ledgerCondition, fmt.Sprintf("oc.%s %s $%d", column, operator, len(args)))
 	}
-	ledgerQuery := ""
-	if includeLedger {
-		if filters.StartTime != nil {
-			appendCondition("occurred_at", ">=", *filters.StartTime)
-		}
-		if filters.EndTime != nil {
-			appendCondition("occurred_at", "<", *filters.EndTime)
-		}
-		if filters.AccountID > 0 {
-			appendCondition("account_id", "=", filters.AccountID)
-		}
-		if filters.GroupID > 0 {
-			appendCondition("group_id", "=", filters.GroupID)
-		}
-		if filters.UpstreamConfigID > 0 {
-			appendCondition("upstream_config_id", "=", filters.UpstreamConfigID)
-		}
-		if requestID := strings.TrimSpace(filters.RequestID); requestID != "" {
-			appendCondition("request_id", "=", requestID)
-		}
-		if strings.TrimSpace(filters.Model) != "" {
-			appendCondition("model", "=", filters.Model)
-		}
-		// Gateway and account amounts already use the site's accounting unit.
-		// A supplier's independently reported USD amount can be used directly.
-		ledgerQuery = `UNION ALL
-  SELECT NOT (` + businessCostSource + `), ` + operationalLedgerCostSQL + `
-    FROM upstream_operational_cost_entries oc ` + buildWhere(ledgerCondition)
+	if filters.StartTime != nil {
+		appendCondition("occurred_at", ">=", *filters.StartTime)
 	}
-
-	query := `WITH scoped_usage AS (
-  SELECT request_type, account_id, api_key_id, operational_monitor_id, request_id,
-         upstream_cost_unknown, inbound_endpoint, account_stats_cost, total_cost, account_rate_multiplier
-    FROM usage_logs ` + usageWhere + `
-), cost_rows AS (
-  SELECT ` + managedMonitorUsage + ` AS operational,
-         CASE WHEN ` + usageHasAccountCostSQL + ` THEN ` + usageAccountCostSQL + ` END AS amount_usd
-    FROM scoped_usage ul ` + managedMonitorUsageJoin + `
-  ` + ledgerQuery + `
+	if filters.EndTime != nil {
+		appendCondition("occurred_at", "<", *filters.EndTime)
+	}
+	if filters.AccountID > 0 {
+		appendCondition("account_id", "=", filters.AccountID)
+	}
+	if filters.GroupID > 0 {
+		appendCondition("group_id", "=", filters.GroupID)
+	}
+	if filters.UpstreamConfigID > 0 {
+		appendCondition("upstream_config_id", "=", filters.UpstreamConfigID)
+	}
+	if requestID := strings.TrimSpace(filters.RequestID); requestID != "" {
+		appendCondition("request_id", "=", requestID)
+	}
+	if strings.TrimSpace(filters.Model) != "" {
+		appendCondition("model", "=", filters.Model)
+	}
+	query := `WITH cost_rows AS (
+  SELECT NOT (` + businessCostSource + `) AS operational, ` + operationalLedgerCostSQL + ` AS amount_usd
+    FROM upstream_operational_cost_entries oc ` + buildWhere(ledgerCondition) + `
 )
 SELECT COALESCE(SUM(amount_usd) FILTER (WHERE NOT operational), 0),
        COALESCE(SUM(amount_usd) FILTER (WHERE operational), 0)
   FROM cost_rows`
 
-	costs := &usagestats.AccountCostBreakdown{}
-	if err := scanSingleRow(ctx, r.sql, query, args, &costs.USD.BusinessCost, &costs.USD.OperationalCost); err != nil {
-		return nil, fmt.Errorf("get account cost breakdown: %w", err)
+	var business, operational float64
+	if err := scanSingleRow(ctx, r.sql, query, args, &business, &operational); err != nil {
+		return fmt.Errorf("sum operational ledger costs: %w", err)
 	}
-	return costs, nil
+	costs.USD.BusinessCost += business
+	costs.USD.OperationalCost += operational
+	return nil
 }
 
 func (r *usageLogRepository) GetUpstreamCostBreakdown(ctx context.Context, start, end time.Time) (*usagestats.UpstreamCostBreakdown, error) {

@@ -1203,6 +1203,17 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 		args = append(args, *filters.EndTime)
 	}
 
+	source := "usage_logs ul " + buildWhere(conditions)
+	rowCostColumns, aggregateCostColumns := "", ""
+	var breakdown *usagestats.AccountCostBreakdown
+	if filters.IncludeAccountCostBreakdown {
+		breakdown = &usagestats.AccountCostBreakdown{}
+		source = "(SELECT * FROM usage_logs " + buildWhere(conditions) + ") ul " + managedMonitorUsageJoin
+		rowCostColumns = `, CASE WHEN ` + usageHasAccountCostSQL + ` THEN ` + usageAccountCostSQL + ` END AS priced_cost,
+			` + managedMonitorUsage + ` AS operational`
+		aggregateCostColumns = `, COALESCE(SUM(priced_cost) FILTER (WHERE NOT operational), 0),
+			COALESCE(SUM(priced_cost) FILTER (WHERE operational), 0)`
+	}
 	query := fmt.Sprintf(`
 		WITH scoped AS (
 			SELECT
@@ -1215,9 +1226,8 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 				total_cost,
 				actual_cost,
 				`+usageAccountCostSQL+` AS account_cost,
-				duration_ms
-			FROM usage_logs ul
-			%s
+				duration_ms%s
+			FROM %s
 		)
 		SELECT
 			GROUPING(inbound_endpoint) AS inbound_grouped,
@@ -1232,7 +1242,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			COALESCE(SUM(total_cost), 0) AS cost,
 			COALESCE(SUM(actual_cost), 0) AS actual_cost,
 			COALESCE(SUM(account_cost), 0) AS account_cost,
-			COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+			COALESCE(AVG(duration_ms), 0) AS avg_duration_ms%s
 		FROM scoped
 		GROUP BY GROUPING SETS (
 			(),
@@ -1240,7 +1250,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			(upstream_endpoint),
 			(inbound_endpoint, upstream_endpoint)
 		)
-	`, buildWhere(conditions))
+	`, rowCostColumns, source, aggregateCostColumns)
 
 	stats := &UsageStats{}
 	var totalAccountCost float64
@@ -1257,7 +1267,8 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			requests, inputTokens, outputTokens, cacheCreationTokens, cacheReads int64
 			cost, actualCost, accountCost, averageDurationMs                     float64
 		)
-		if err := rows.Scan(
+		var business, operational float64
+		dest := []any{
 			&inboundGrouped,
 			&upstreamGrouped,
 			&inboundEndpoint,
@@ -1271,7 +1282,11 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			&actualCost,
 			&accountCost,
 			&averageDurationMs,
-		); err != nil {
+		}
+		if breakdown != nil {
+			dest = append(dest, &business, &operational)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 
@@ -1279,6 +1294,10 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 
 		switch {
 		case inboundGrouped == 1 && upstreamGrouped == 1:
+			if breakdown != nil {
+				breakdown.USD.BusinessCost = business
+				breakdown.USD.OperationalCost = operational
+			}
 			stats.TotalRequests = requests
 			stats.TotalInputTokens = inputTokens
 			stats.TotalOutputTokens = outputTokens
@@ -1324,12 +1343,11 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 
 	stats.TotalAccountCost = &totalAccountCost
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
-	if filters.IncludeAccountCostBreakdown {
-		costs, err := r.getUsageAccountCostBreakdown(ctx, filters, buildWhere(conditions), args)
-		if err != nil {
+	if breakdown != nil {
+		if err := r.addUsageOperationalLedgerCosts(ctx, filters, breakdown); err != nil {
 			return nil, err
 		}
-		stats.AccountCostBreakdown = costs
+		stats.AccountCostBreakdown = breakdown
 	}
 
 	return stats, nil

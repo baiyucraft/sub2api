@@ -177,7 +177,7 @@ func (h *UserHandler) List(c *gin.Context) {
 
 	// Batch get current concurrency (nil map if unavailable)
 	var loadInfo map[int64]*service.UserLoadInfo
-	if len(users) > 0 && h.concurrencyService != nil {
+	if len(users) > 0 && h.concurrencyService != nil && parseBoolQueryWithDefault(c.Query("include_concurrency"), true) {
 		usersConcurrency := make([]service.UserWithConcurrency, len(users))
 		for i := range users {
 			usersConcurrency[i] = service.UserWithConcurrency{
@@ -739,6 +739,42 @@ func (h *UserHandler) GetUserPlatformQuotas(c *gin.Context) {
 		out = append(out, quotaview.LazyZeroQuotaForResponse(r, now, true)) // true = 暴露 window_start
 	}
 	response.Success(c, map[string]any{"platform_quotas": out})
+}
+
+// BatchUserPlatformQuotas reads the display quota records for one user-list page.
+func (h *UserHandler) BatchUserPlatformQuotas(c *gin.Context) {
+	var req BatchUsersUsageRequest
+	if !bindQualityStatsJSON(c, &req) {
+		return
+	}
+	if len(req.UserIDs) > qualityStatsMaxRawIDs {
+		response.BadRequest(c, "Too many user_ids; maximum is 1000")
+		return
+	}
+	userIDs := normalizeInt64IDList(req.UserIDs)
+	out := make(map[int64][]map[string]any, len(userIDs))
+	for _, id := range userIDs {
+		out[id] = []map[string]any{}
+	}
+	if len(userIDs) > 0 && h.userPlatformQuotaRepo != nil {
+		reader, ok := h.userPlatformQuotaRepo.(interface {
+			ListByUserIDs(context.Context, []int64) ([]service.UserPlatformQuotaRecord, error)
+		})
+		if !ok {
+			response.Error(c, 503, "Batch platform quota service not available")
+			return
+		}
+		records, err := reader.ListByUserIDs(c.Request.Context(), userIDs)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		now := time.Now().UTC()
+		for _, record := range records {
+			out[record.UserID] = append(out[record.UserID], quotaview.LazyZeroQuotaForResponse(record, now, true))
+		}
+	}
+	response.Success(c, gin.H{"platform_quotas": out})
 }
 
 // UpdateUserPlatformQuotasRequest is the body for PUT /admin/users/:id/platform-quotas.

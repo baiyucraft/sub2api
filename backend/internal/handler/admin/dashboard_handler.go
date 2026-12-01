@@ -88,7 +88,22 @@ func parseOptionalBoolDashboardFilter(c *gin.Context, name string) (*bool, error
 // GetStats handles getting dashboard statistics
 // GET /api/v1/admin/dashboard/stats
 func (h *DashboardHandler) GetStats(c *gin.Context) {
-	stats, err := h.dashboardService.GetDashboardStats(c.Request.Context())
+	ctx := c.Request.Context()
+	var stats *usagestats.DashboardStats
+	var err error
+	if mode := reportSnapshotMode(c); mode != "" {
+		entry, hit, loadErr := dashboardStatsReportCache.LoadReport(ctx, timezone.Today().Format("2006-01-02"), mode, func(ctx context.Context) (any, error) {
+			return h.dashboardService.GetDashboardStatsForReport(ctx)
+		})
+		err = loadErr
+		if err == nil {
+			stats, err = snapshotPayloadAs[*usagestats.DashboardStats](entry.Payload)
+			writeReportSnapshotHeaders(c, entry)
+			c.Header("X-Snapshot-Cache", cacheStatusValue(hit))
+		}
+	} else {
+		stats, err = h.dashboardService.GetDashboardStats(ctx)
+	}
 	if err != nil {
 		response.Error(c, 500, "Failed to get dashboard statistics")
 		return
@@ -434,7 +449,33 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 		return
 	}
 
-	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, modelSource, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	var stats []usagestats.ModelStat
+	var hit bool
+	if mode := reportSnapshotMode(c); mode != "" {
+		upstreamConfigID, requestID, scopeErr := parseUsageReportScope(c)
+		if scopeErr != nil {
+			response.BadRequest(c, scopeErr.Error())
+			return
+		}
+		filters := usagestats.UsageLogFilters{
+			UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			UpstreamConfigID: upstreamConfigID, RequestID: requestID,
+			BillingMode: strings.TrimSpace(c.Query("billing_mode")),
+			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2,
+			BillingType: billingType, UpstreamModelMismatch: upstreamModelMismatch,
+		}
+		key := mustMarshalDashboardCacheKey([]any{startTime, endTime, c.Query("timezone"), modelSource, filters})
+		entry, cached, loadErr := dashboardModelsReportCache.LoadReport(c.Request.Context(), key, mode, func(ctx context.Context) (any, error) {
+			return h.dashboardService.GetModelStatsWithUsageFiltersBySource(ctx, startTime, endTime, filters, modelSource)
+		})
+		hit, err = cached, loadErr
+		if err == nil {
+			stats, err = snapshotPayloadAs[[]usagestats.ModelStat](entry.Payload)
+			writeReportSnapshotHeaders(c, entry)
+		}
+	} else {
+		stats, hit, err = h.getModelStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, modelSource, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	}
 	if err != nil {
 		response.Error(c, 500, "Failed to get model statistics")
 		return
@@ -573,7 +614,21 @@ func (h *DashboardHandler) GetUserUsageTrend(c *gin.Context) {
 	if metric != "tokens" && metric != "actual_cost" {
 		metric = "tokens"
 	}
-	trend, hit, err := h.getUserUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, limit, metric)
+	var trend []usagestats.UserUsageTrendPoint
+	var hit bool
+	if mode := reportSnapshotMode(c); mode != "" {
+		key := mustMarshalDashboardCacheKey([]any{startTime, endTime, c.Query("timezone"), granularity, limit, metric})
+		entry, cached, loadErr := dashboardUsersTrendReportCache.LoadReport(c.Request.Context(), key, mode, func(ctx context.Context) (any, error) {
+			return h.dashboardService.GetUserUsageTrend(ctx, startTime, endTime, granularity, limit, metric)
+		})
+		hit, err = cached, loadErr
+		if err == nil {
+			trend, err = snapshotPayloadAs[[]usagestats.UserUsageTrendPoint](entry.Payload)
+			writeReportSnapshotHeaders(c, entry)
+		}
+	} else {
+		trend, hit, err = h.getUserUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, limit, metric)
+	}
 	if err != nil {
 		response.Error(c, 500, "Failed to get user usage trend")
 		return
@@ -602,6 +657,13 @@ var dashboardUsersUsageQueryTimeout = 10 * time.Second
 var dashboardUsersRankingCache = newSnapshotCache(5 * time.Minute)
 var dashboardBatchUsersUsageCache = newBoundedSnapshotCache(30*time.Second, dashboardUsersUsageCacheEntries)
 var dashboardBatchAPIKeysUsageCache = newSnapshotCache(30 * time.Second)
+var (
+	dashboardStatsReportCache           = newBoundedSnapshotCache(reportSnapshotRetention, 16)
+	dashboardModelsReportCache          = newBoundedSnapshotCache(reportSnapshotRetention, 128)
+	dashboardUsersTrendReportCache      = newBoundedSnapshotCache(reportSnapshotRetention, 128)
+	dashboardUsersRankingReportCache    = newBoundedSnapshotCache(reportSnapshotRetention, 128)
+	dashboardBatchUsersUsageReportCache = newBoundedSnapshotCache(reportSnapshotRetention, dashboardUsersUsageCacheEntries)
+)
 
 func parseRankingLimit(raw string) int {
 	limit, err := strconv.Atoi(strings.TrimSpace(raw))
@@ -630,29 +692,49 @@ func (h *DashboardHandler) GetUserSpendingRanking(c *gin.Context) {
 		Limit: limit,
 	})
 	cacheKey := string(keyRaw)
+	if mode := reportSnapshotMode(c); mode != "" {
+		entry, hit, err := dashboardUsersRankingReportCache.LoadReport(c.Request.Context(), cacheKey+"|"+c.Query("timezone"), mode, func(ctx context.Context) (any, error) {
+			return h.loadUserSpendingRanking(ctx, startTime, endTime, limit)
+		})
+		if err != nil {
+			response.Error(c, 500, "Failed to get user spending ranking")
+			return
+		}
+		writeReportSnapshotHeaders(c, entry)
+		c.Header("X-Snapshot-Cache", cacheStatusValue(hit))
+		response.Success(c, entry.Payload)
+		return
+	}
 	if cached, ok := dashboardUsersRankingCache.Get(cacheKey); ok {
 		c.Header("X-Snapshot-Cache", "hit")
 		response.Success(c, cached.Payload)
 		return
 	}
 
-	ranking, err := h.dashboardService.GetUserSpendingRanking(c.Request.Context(), startTime, endTime, limit)
+	payload, err := h.loadUserSpendingRanking(c.Request.Context(), startTime, endTime, limit)
 	if err != nil {
 		response.Error(c, 500, "Failed to get user spending ranking")
 		return
 	}
 
-	payload := gin.H{
+	dashboardUsersRankingCache.Set(cacheKey, payload)
+	c.Header("X-Snapshot-Cache", "miss")
+	response.Success(c, payload)
+}
+
+func (h *DashboardHandler) loadUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (gin.H, error) {
+	ranking, err := h.dashboardService.GetUserSpendingRanking(ctx, startTime, endTime, limit)
+	if err != nil {
+		return nil, err
+	}
+	return gin.H{
 		"ranking":           ranking.Ranking,
 		"total_actual_cost": ranking.TotalActualCost,
 		"total_requests":    ranking.TotalRequests,
 		"total_tokens":      ranking.TotalTokens,
 		"start_date":        startTime.Format("2006-01-02"),
 		"end_date":          endTime.Add(-24 * time.Hour).Format("2006-01-02"),
-	}
-	dashboardUsersRankingCache.Set(cacheKey, payload)
-	c.Header("X-Snapshot-Cache", "miss")
-	response.Success(c, payload)
+	}, nil
 }
 
 // GetBatchUsersUsage handles getting usage stats for multiple users
@@ -684,15 +766,28 @@ func (h *DashboardHandler) GetBatchUsersUsage(c *gin.Context) {
 		UserIDs: userIDs,
 	})
 	cacheKey := string(keyRaw)
-	cached, hit, err := dashboardBatchUsersUsageCache.GetOrLoad(cacheKey, func() (any, error) {
-		queryCtx, cancel := context.WithTimeout(c.Request.Context(), dashboardUsersUsageQueryTimeout)
+	load := func(ctx context.Context) (any, error) {
+		queryCtx, cancel := context.WithTimeout(ctx, dashboardUsersUsageQueryTimeout)
 		defer cancel()
 		stats, loadErr := h.dashboardService.GetBatchUserUsageStats(queryCtx, userIDs, time.Time{}, time.Time{})
 		if loadErr != nil {
 			return nil, loadErr
 		}
 		return gin.H{"stats": stats}, nil
-	})
+	}
+	var cached snapshotCacheEntry
+	var hit bool
+	var err error
+	if mode := reportSnapshotMode(c); mode != "" {
+		cached, hit, err = dashboardBatchUsersUsageReportCache.LoadReport(c.Request.Context(), cacheKey, mode, load)
+		if err == nil {
+			writeReportSnapshotHeaders(c, cached)
+		}
+	} else {
+		cached, hit, err = dashboardBatchUsersUsageCache.GetOrLoad(cacheKey, func() (any, error) {
+			return load(c.Request.Context())
+		})
+	}
 	if err != nil {
 		response.Error(c, 500, "Failed to get user usage stats")
 		return

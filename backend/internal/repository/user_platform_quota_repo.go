@@ -8,6 +8,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	dbuser "github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/ent/userplatformquota"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -155,11 +156,19 @@ func (r *userPlatformQuotaRepository) GetByUserPlatform(ctx context.Context, use
 
 // ListByUser 查询用户的所有平台配额记录（排除软删除）。
 func (r *userPlatformQuotaRepository) ListByUser(ctx context.Context, userID int64) ([]UserPlatformQuotaRecord, error) {
+	return r.ListByUserIDs(ctx, []int64{userID})
+}
+
+func (r *userPlatformQuotaRepository) ListByUserIDs(ctx context.Context, userIDs []int64) ([]UserPlatformQuotaRecord, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
 	client := clientFromContext(ctx, r.client)
 	rows, err := client.UserPlatformQuota.Query().
 		Where(
-			userplatformquota.UserIDEQ(userID),
+			userplatformquota.UserIDIn(userIDs...),
 			userplatformquota.DeletedAtIsNil(),
+			userplatformquota.HasUserWith(dbuser.DeletedAtIsNil()),
 		).
 		All(ctx)
 	if err != nil {

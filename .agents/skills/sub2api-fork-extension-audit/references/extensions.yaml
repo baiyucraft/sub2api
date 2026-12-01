@@ -1479,6 +1479,56 @@
       ]
     },
     {
+      "id": "admin-report-load-performance",
+      "title": "管理后台四页加载与统计快照",
+      "description": "使用记录、仪表盘、上游看板和用户管理按需加载并复用展示数据，账务和权限操作读取当前权威数据。",
+      "ownership": "fork",
+      "risk_level": "high",
+      "paths": [
+        "backend/internal/handler/admin/snapshot_cache.go",
+        "backend/internal/handler/admin/dashboard_cache_invalidation.go",
+        "backend/internal/handler/admin/dashboard_handler.go",
+        "backend/internal/handler/admin/dashboard_snapshot_v2_handler.go",
+        "backend/internal/handler/admin/usage_handler.go",
+        "backend/internal/handler/admin/usage_query_cache.go",
+        "backend/internal/handler/admin/upstream_config_handler.go",
+        "backend/internal/handler/admin/user_handler.go",
+        "backend/internal/repository/usage_log_repo_stats.go",
+        "backend/internal/repository/usage_log_repo_trend.go",
+        "backend/internal/repository/upstream_dashboard_repo.go",
+        "backend/internal/repository/user_repo.go",
+        "backend/internal/repository/user_platform_quota_repo.go",
+        "backend/internal/repository/user_platform_quota_service_adapter.go",
+        "frontend/src/views/admin/UsageView.vue",
+        "frontend/src/views/admin/DashboardView.vue",
+        "frontend/src/views/admin/UpstreamDashboardView.vue",
+        "frontend/src/views/admin/UsersView.vue",
+        "frontend/src/components/admin/user/UserPlatformQuotaModal.vue"
+      ],
+      "symbols": ["LoadReport", "InvalidateDashboardQueryCaches", "GetSnapshotV2", "BatchUserPlatformQuotas"],
+      "api_routes": ["/admin/usage/stats", "/admin/dashboard/stats", "/admin/dashboard/snapshot-v2", "/admin/dashboard/users-usage", "/admin/upstream-dashboard", "/admin/upstream-dashboard/:id", "/admin/users/platform-quotas/batch"],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": [
+        "backend/internal/handler/admin/snapshot_cache_test.go",
+        "backend/internal/handler/admin/dashboard_handler_cache_test.go",
+        "backend/internal/handler/admin/user_platform_quotas_handler_test.go",
+        "backend/internal/repository/upstream_cost_reporting_integration_test.go",
+        "backend/internal/repository/user_repo_sort_test.go",
+        "frontend/src/views/admin/__tests__/UsageView.spec.ts",
+        "frontend/src/views/admin/__tests__/DashboardView.spec.ts",
+        "frontend/src/views/admin/__tests__/UpstreamDashboardView.spec.ts",
+        "frontend/src/views/admin/__tests__/UsersView.spec.ts",
+        "frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts"
+      ],
+      "invariants": [
+        "展示型统计按完整筛选、时间窗、时区、权限及响应分区隔离。同条件 60 秒内复用，15 分钟内可先返回成功旧值，后台并发上限 2、单次截止 20 秒。手动刷新等待查询，取消单个请求不影响共享查询，账本写入清缓存后旧结果不可回填。",
+        "使用记录翻页只查明细，汇总同扫区分业务和托管监控。仪表盘基础卡片独立加载，排行榜按需。成本开关省略时兼容原行为，日级人工成本保留按日与归属口径。",
+        "上游看板详情按卡片截止时间读取所选上游的流量或运营分区，同时保留完整详情合同、站内美元、历史归属、托管和错误去重。",
+        "用户管理按可见列批量加载用量和额度。今日平台消费批量聚合，近 30 天沿用按用户索引汇总，均在筛选后排序再分页。额度读取权限、窗口归零与单用户接口一致，余额和额度操作使用当前数据。"
+      ]
+    },
+    {
       "id": "upstream-operational-cost-accounting",
       "title": "上游运营调用成本",
       "description": "按上游尝试保存运营调用和业务重试成本证据，以站内美元提供业务收入、总成本及毛利，并保留额度消耗和零成本诊断。批量图片结算在事务内保存待写统计记录。",

@@ -7,8 +7,10 @@ import DashboardView from '../DashboardView.vue'
 import AccountCostAmount from '@/components/admin/usage/AccountCostAmount.vue'
 import ExtraCostsDialog from '@/components/admin/usage/ExtraCostsDialog.vue'
 
-const { getSnapshotV2, getUserUsageTrend, getUserSpendingRanking } = vi.hoisted(() => ({
+const { getStats, getSnapshotV2, getModelStats, getUserUsageTrend, getUserSpendingRanking } = vi.hoisted(() => ({
+  getStats: vi.fn(),
   getSnapshotV2: vi.fn(),
+  getModelStats: vi.fn(),
   getUserUsageTrend: vi.fn(),
   getUserSpendingRanking: vi.fn()
 }))
@@ -20,7 +22,9 @@ vi.mock('vue-chartjs', () => ({
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     dashboard: {
+      getStats,
       getSnapshotV2,
+      getModelStats,
       getUserUsageTrend,
       getUserSpendingRanking
     }
@@ -97,14 +101,14 @@ describe('admin DashboardView', () => {
     setActivePinia(createPinia())
 
     getSnapshotV2.mockReset()
+    getStats.mockReset()
+    getModelStats.mockReset()
     getUserUsageTrend.mockReset()
     getUserSpendingRanking.mockReset()
 
-    getSnapshotV2.mockResolvedValue({
-      stats: createDashboardStats(),
-      trend: [],
-      models: []
-    })
+    getStats.mockResolvedValue(createDashboardStats())
+    getSnapshotV2.mockResolvedValue({ trend: [] })
+    getModelStats.mockResolvedValue({ models: [] })
     getUserUsageTrend.mockResolvedValue({
       trend: [],
       start_date: '',
@@ -122,18 +126,14 @@ describe('admin DashboardView', () => {
   })
 
   it('shows today and total combined costs without a prefix and with separate hover details', async () => {
-    getSnapshotV2.mockResolvedValueOnce({
-      stats: {
-        ...createDashboardStats(),
-        today_usage_account_cost: 2,
-        today_extra_cost: 3,
-        today_total_account_cost: 5,
-        total_usage_account_cost: 12,
-        total_extra_cost: 6,
-        total_total_account_cost: 18,
-      },
-      trend: [],
-      models: [],
+    getStats.mockResolvedValueOnce({
+      ...createDashboardStats(),
+      today_usage_account_cost: 2,
+      today_extra_cost: 3,
+      today_total_account_cost: 5,
+      total_usage_account_cost: 12,
+      total_extra_cost: 6,
+      total_total_account_cost: 18,
     })
     const wrapper = mount(DashboardView, {
       global: {
@@ -172,12 +172,14 @@ describe('admin DashboardView', () => {
       } }
     })
     await flushPromises()
-    expect(getUserUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ metric: 'tokens', limit: 12 }))
+    expect(getUserUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ metric: 'tokens', limit: 12 }), expect.objectContaining({ snapshotMode: 'prefer' }))
     await wrapper.findAll('button').find(button => button.text() === 'admin.dashboard.actualSpending')!.trigger('click')
-    expect(getUserUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ metric: 'actual_cost', limit: 12 }))
+    expect(getUserUsageTrend).toHaveBeenCalledWith(expect.objectContaining({ metric: 'actual_cost', limit: 12 }), expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(getUserUsageTrend.mock.calls[0][1].signal.aborted).toBe(true)
     await flushPromises()
     const chart = wrapper.findComponent({ name: 'Line' })
     expect(chart.props('data').datasets[0].data).toEqual([5])
+    wrapper.unmount()
     expect(chart.props('options').scales.y.ticks.callback(5)).toBe('$5.00')
     resolveTokens({ trend: [{ date: '2026-01-01', user_id: 1, username: 'tokens', email: '', requests: 1, tokens: 100, cost: 1, actual_cost: 1 }] })
     await flushPromises()
@@ -205,14 +207,23 @@ describe('admin DashboardView', () => {
     const now = new Date()
     const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000)
 
-    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshotV2).toHaveBeenCalledTimes(2)
     expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
       start_date: formatLocalDate(yesterday),
       end_date: formatLocalDate(now),
-      granularity: 'hour'
-    }))
+      granularity: 'hour',
+      include_trend: true,
+      include_upstream_costs: false,
+      include_upstream_cost_trend: false
+    }), expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
+      include_trend: false,
+      include_upstream_costs: true,
+      include_upstream_cost_trend: false
+    }), expect.objectContaining({ snapshotMode: 'prefer' }))
     const extraCostsDialog = wrapper.findComponent(ExtraCostsDialog)
     expect(extraCostsDialog.props()).toEqual({ show: false })
+    wrapper.unmount()
   })
 
   it('distinguishes a recent usage request failure from an empty result', async () => {
@@ -238,5 +249,88 @@ describe('admin DashboardView', () => {
 
     expect(wrapper.text()).toContain('admin.dashboard.userTrendLoadFailed')
     consoleError.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('shows basic cards while independent charts are still loading and defers ranking', async () => {
+    getSnapshotV2.mockImplementation(() => new Promise(() => undefined))
+    const wrapper = mount(DashboardView, {
+      global: { stubs: {
+        AppLayout: { template: '<div><slot /></div>' }, LoadingSpinner: true,
+        Icon: true, DateRangePicker: true, Select: true, ModelDistributionChart: true,
+        TokenUsageTrend: true
+      } }
+    })
+    await flushPromises()
+
+    expect(wrapper.findAllComponents(AccountCostAmount)).toHaveLength(2)
+    expect(getUserSpendingRanking).not.toHaveBeenCalled()
+    wrapper.findComponent({ name: 'ModelDistributionChart' }).vm.$emit('update:view', 'spending_ranking')
+    await flushPromises()
+    expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+
+    const trendSignal = getSnapshotV2.mock.calls[0][1].signal
+    wrapper.unmount()
+    expect(trendSignal.aborted).toBe(true)
+  })
+
+  it('changes chart buckets without recalculating cost totals or model distribution', async () => {
+    const wrapper = mount(DashboardView, {
+      global: { stubs: {
+        AppLayout: { template: '<div><slot /></div>' }, LoadingSpinner: true,
+        Icon: true, DateRangePicker: true, Select: true, ModelDistributionChart: true,
+        TokenUsageTrend: true
+      } }
+    })
+    await flushPromises()
+
+    const select = wrapper.findComponent({ name: 'Select' })
+    select.vm.$emit('update:modelValue', 'day')
+    select.vm.$emit('change', 'day')
+    await flushPromises()
+
+    expect(getStats).toHaveBeenCalledTimes(1)
+    expect(getModelStats).toHaveBeenCalledTimes(1)
+    expect(getSnapshotV2).toHaveBeenCalledTimes(3)
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(
+      expect.objectContaining({ granularity: 'day', include_trend: true, include_upstream_costs: false }),
+      expect.objectContaining({ snapshotMode: 'prefer' })
+    )
+    expect(getUserUsageTrend).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('requests the new date when the today preset stays open across midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime(new Date(2026, 11, 1, 23, 59, 59))
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const wrapper = mount(DashboardView, {
+      global: { stubs: {
+        AppLayout: { template: '<div><slot /></div>' }, LoadingSpinner: true,
+        Icon: true, DateRangePicker: true, Select: true, ModelDistributionChart: true,
+        TokenUsageTrend: true
+      } }
+    })
+    try {
+      await flushPromises()
+      const picker = wrapper.findComponent({ name: 'DateRangePicker' })
+      picker.vm.$emit('update:startDate', '2026-12-01')
+      picker.vm.$emit('update:endDate', '2026-12-01')
+      picker.vm.$emit('change', { startDate: '2026-12-01', endDate: '2026-12-01', preset: 'today' })
+      await flushPromises()
+      getSnapshotV2.mockClear()
+
+      await vi.advanceTimersByTimeAsync(1000)
+
+      expect(getStats).toHaveBeenCalledTimes(2)
+      expect(getSnapshotV2).toHaveBeenCalledTimes(2)
+      for (const [params] of getSnapshotV2.mock.calls) {
+        expect(params).toMatchObject({ start_date: '2026-12-02', end_date: '2026-12-02' })
+      }
+    } finally {
+      wrapper.unmount()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
   })
 })

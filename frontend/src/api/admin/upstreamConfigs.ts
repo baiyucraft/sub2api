@@ -403,6 +403,10 @@ export interface UpstreamDashboardDetail extends UpstreamDashboardCard {
   profit_reason?: string
   recent_operational_costs?: UpstreamOperationalCostDetail[]
 }
+export interface UpstreamDashboardSections {
+  traffic: Pick<UpstreamDashboardDetail, 'trend' | 'traffic'>
+  operations: Pick<UpstreamDashboardDetail, 'recent_errors' | 'recent_incidents' | 'recent_rate_changes' | 'recent_operational_costs'>
+}
 export interface UpstreamOperationalCostDetail {
   attempt_id: string
   round_id: string
@@ -440,6 +444,7 @@ export interface UpstreamDashboardResponse {
   start_at: string
   end_at: string
   items: UpstreamDashboardCard[]
+  snapshot_generated_at?: string
   summary?: {
     total_configurations: number
     traffic_configurations: number
@@ -619,13 +624,26 @@ export async function getUsageTrend(configId: number, range: UpstreamTrendRange,
   return data
 }
 
-export async function getDashboard(params?: { window?: UpstreamDashboardWindow; provider?: string; status?: string; search?: string }): Promise<UpstreamDashboardResponse> {
-  const { data } = await apiClient.get<UpstreamDashboardResponse>('/admin/upstream-dashboard', { params })
-  return data
+type UpstreamDashboardRequestOptions = { signal?: AbortSignal; snapshotMode?: 'prefer' | 'refresh' }
+
+export async function getDashboard(params?: { window?: UpstreamDashboardWindow; provider?: string; status?: string; search?: string }, options?: UpstreamDashboardRequestOptions): Promise<UpstreamDashboardResponse> {
+  const { data, headers } = await apiClient.get<UpstreamDashboardResponse>('/admin/upstream-dashboard', {
+    params: { ...params, snapshot_mode: options?.snapshotMode }, signal: options?.signal
+  })
+  return { ...data, snapshot_generated_at: headers['x-snapshot-generated-at'] }
 }
 
 export async function getDashboardDetail(id: number, window: UpstreamDashboardWindow = '24h'): Promise<UpstreamDashboardDetail> {
-	const { data } = await apiClient.get<UpstreamDashboardDetail>(`/admin/upstream-dashboard/${id}`, { params: { window } })
+  const { data } = await apiClient.get<UpstreamDashboardDetail>(`/admin/upstream-dashboard/${id}`, { params: { window } })
+  return data
+}
+
+export async function getDashboardDetailSection<S extends keyof UpstreamDashboardSections>(
+  id: number, window: UpstreamDashboardWindow, section: S, windowEnd: string, options?: UpstreamDashboardRequestOptions
+): Promise<UpstreamDashboardSections[S]> {
+  const { data } = await apiClient.get<UpstreamDashboardSections[S]>(`/admin/upstream-dashboard/${id}`, {
+    params: { window, section, window_end: windowEnd, snapshot_mode: options?.snapshotMode }, signal: options?.signal
+  })
   return data
 }
 

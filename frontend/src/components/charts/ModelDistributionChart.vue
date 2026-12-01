@@ -76,7 +76,7 @@
                 ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
                 : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
             "
-            @click="activeView = 'model_distribution'"
+            @click="setActiveView('model_distribution')"
           >
             {{ t('admin.dashboard.viewModelDistribution') }}
           </button>
@@ -88,7 +88,7 @@
                 ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
                 : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
             "
-            @click="activeView = 'spending_ranking'"
+            @click="setActiveView('spending_ranking')"
           >
             {{ t('admin.dashboard.viewSpendingRanking') }}
           </button>
@@ -331,6 +331,7 @@ const toggleBreakdown = async (type: string, id: string) => {
 const emit = defineEmits<{
   'update:metric': [value: DistributionMetric]
   'update:source': [value: ModelSource]
+  'update:view': [value: 'model_distribution' | 'spending_ranking']
   'ranking-click': [item: UserSpendingRankingItem]
 }>()
 
@@ -338,6 +339,11 @@ const enableRankingView = computed(() => props.enableRankingView)
 const showAccountCost = computed(() => props.showAccountCost)
 const distributionColspan = computed(() => showAccountCost.value ? 6 : 5)
 const activeView = ref<'model_distribution' | 'spending_ranking'>('model_distribution')
+const setActiveView = (view: typeof activeView.value) => {
+  if (activeView.value === view) return
+  activeView.value = view
+  emit('update:view', view)
+}
 
 const chartColors = [
   '#3b82f6',

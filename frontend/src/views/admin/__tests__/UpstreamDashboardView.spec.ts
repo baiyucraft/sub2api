@@ -8,7 +8,8 @@ const source = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..
 describe('UpstreamDashboardView contract', () => {
   it('offers the six supported windows and automatic refresh', () => {
     expect(source).toContain("['1h','24h','today','7d','15d','30d']")
-    expect(source).toContain('setInterval(load, 60000)')
+    expect(source).toContain('if (!document.hidden && !listRequest && !detailRequest) void load()')
+    expect(source).toContain('}, 60000)')
   })
 
   it('keeps the summary icon frames and responsive six-item layout consistent', () => {

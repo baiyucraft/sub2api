@@ -12,11 +12,11 @@
         </div>
         <div class="filter-row">
           <div class="filter-control filter-window-control"><span>{{ t('admin.upstreamDashboard.filters.window') }}</span><div class="window-tabs" role="tablist" :aria-label="t('admin.upstreamDashboard.filters.window')"><button v-for="item in windows" :key="item" type="button" class="window-tab" :class="{ 'window-tab-active': rangeWindow === item }" role="tab" :aria-selected="rangeWindow === item" @click="selectWindow(item)">{{ t(`admin.upstreamDashboard.windows.${item}`) }}</button></div></div>
-          <label class="filter-control"><span>{{ t('admin.upstreamDashboard.filters.status') }}</span><Select v-model="status" :options="statusOptions" :aria-label="t('admin.upstreamDashboard.filters.status')" @change="load" /></label>
+          <label class="filter-control"><span>{{ t('admin.upstreamDashboard.filters.status') }}</span><Select v-model="status" :options="statusOptions" :aria-label="t('admin.upstreamDashboard.filters.status')" @change="load()" /></label>
           <label class="filter-control sort-field-control"><span>{{ t('admin.upstreamDashboard.filters.sort') }}</span><Select v-model="sortField" :options="sortOptions" :aria-label="t('admin.upstreamDashboard.filters.sort')" @change="onSortFieldChange" /></label>
           <div class="filter-control sort-control"><span>{{ t('admin.upstreamDashboard.filters.direction') }}</span><button type="button" class="sort-toggle" :aria-label="sortDirection === 'asc' ? t('admin.upstreamDashboard.filters.sortDesc') : t('admin.upstreamDashboard.filters.sortAsc')" :title="sortDirection === 'asc' ? t('admin.upstreamDashboard.filters.sortDesc') : t('admin.upstreamDashboard.filters.sortAsc')" @click="toggleSortDirection"><Icon :name="sortDirection === 'asc' ? 'arrowUp' : 'arrowDown'" size="sm" /></button></div>
-          <label class="filter-control filter-search"><span>{{ t('admin.upstreamDashboard.filters.searchLabel') }}</span><input v-model="search" class="input" :placeholder="t('common.search')" @keyup.enter="load" /></label>
-          <div class="filter-actions"><small v-if="lastLoadedAt" class="last-updated">{{ t('admin.upstreamDashboard.lastUpdated', { time: formatClock(lastLoadedAt) }) }}</small><button class="refresh-button" :disabled="loading" :aria-label="t('common.refresh')" @click="load"><Icon name="refresh" size="sm" :class="loading ? 'animate-spin' : ''" /></button></div>
+          <label class="filter-control filter-search"><span>{{ t('admin.upstreamDashboard.filters.searchLabel') }}</span><input v-model="search" class="input" :placeholder="t('common.search')" @keyup.enter="load()" /></label>
+          <div class="filter-actions"><small v-if="lastLoadedAt" class="last-updated">{{ t('admin.upstreamDashboard.lastUpdated', { time: formatObservedAt(lastLoadedAt) }) }}</small><button class="refresh-button" :disabled="loading" :aria-label="t('common.refresh')" @click="load('refresh')"><Icon name="refresh" size="sm" :class="loading ? 'animate-spin' : ''" /></button></div>
         </div>
       </section>
 
@@ -69,9 +69,7 @@
       <template v-if="selected">
         <div class="detail-modal-content">
           <div class="detail-context"><div class="min-w-0"><p class="provider-label"><span class="provider-mark" aria-hidden="true">{{ providerInitial(selected.provider) }}</span>{{ selected.provider }}</p><p class="detail-context-endpoint" :title="selected.site_url">{{ selected.site_url }}</p></div><div class="detail-context-side"><span class="status-badge" :class="statusClass(selected.overall_status)"><span class="status-dot" />{{ t(`admin.upstreamDashboard.status.${selected.overall_status}`) }}</span><span class="detail-context-window">{{ t('admin.upstreamDashboard.windowLabel', { window: t(`admin.upstreamDashboard.windows.${rangeWindow}`) }) }}</span></div></div>
-          <div v-if="detailLoading" class="detail-loading">{{ t('common.loading') }}</div>
-          <div v-else-if="detailError" class="detail-error">{{ detailError }}</div>
-          <template v-else-if="detail">
+          <template v-if="detail">
             <div class="detail-body">
               <div class="detail-kpis"><Metric :label="t('admin.upstreamDashboard.metrics.requests')" :value="formatNumber(detail.requests)" /><Metric :label="t('admin.upstreamDashboard.metrics.failed')" :value="formatNumber(detail.failed_requests)" /><Metric :label="t('admin.upstreamDashboard.metrics.p95ttft')" :value="formatMs(detail.p95_ttft_ms)" /><Metric :label="t('admin.upstreamDashboard.metrics.p95latency')" :value="formatMs(detail.p95_latency_ms)" /></div>
               <div class="financial-metrics detail-financial-metrics" data-test="detail-financials">
@@ -81,6 +79,8 @@
                 <div class="financial-metric" data-test="financial-margin"><span>{{ t('admin.upstreamDashboard.metrics.grossProfitRate') }}</span><strong :class="profitClass(detail.profit_unavailable ? null : detail.estimated_gross_profit)">{{ formatProfitRate(detail) }}</strong></div>
               </div>
               <UpstreamCostBreakdown v-if="detail.costs" :costs="detail.costs" />
+              <p v-if="operationsLoading" class="detail-loading">{{ t('common.loading') }}</p>
+              <p v-else-if="operationsError" class="detail-error">{{ operationsError }}</p>
               <section v-if="detail.recent_operational_costs?.length" class="detail-section">
                 <div class="section-heading"><h3>{{ t('admin.upstreamCostAccounting.recentAttempts') }}</h3></div>
                 <ul class="model-list">
@@ -97,7 +97,7 @@
                   </li>
                 </ul>
               </section>
-              <section class="detail-section trend-section"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.trend') }}</h3></div><TrendBars v-if="detail.trend?.length" :points="detail.trend" compact /><p v-else class="detail-empty trend-empty">{{ t('admin.upstreamDashboard.noTrendData') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.requests') }} {{ formatNumber(detail.requests) }} <span>·</span> {{ t('admin.upstreamDashboard.metrics.failed') }} {{ formatNumber(detail.failed_requests) }}</p></section>
+              <section class="detail-section trend-section"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.trend') }}</h3></div><TrendBars v-if="detail.trend?.length" :points="detail.trend" compact /><p v-else-if="trafficLoading" class="detail-loading">{{ t('common.loading') }}</p><p v-else-if="trafficError" class="detail-error">{{ trafficError }}</p><p v-else class="detail-empty trend-empty">{{ t('admin.upstreamDashboard.noTrendData') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.requests') }} {{ formatNumber(detail.requests) }} <span>·</span> {{ t('admin.upstreamDashboard.metrics.failed') }} {{ formatNumber(detail.failed_requests) }}</p></section>
               <section class="detail-section">
                 <div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.traffic') }}</h3></div>
                 <div class="detail-inline-metrics">
@@ -109,7 +109,7 @@
                   <Metric :label="t('admin.upstreamDashboard.metrics.latency')" :value="formatMs(detail.p50_latency_ms)" />
                 </div>
                 <ul v-if="detail.traffic?.models?.length" class="model-list"><li v-for="model in detail.traffic.models" :key="model.model"><span class="truncate">{{ model.model }}</span><span>{{ formatNumber(model.requests) }}</span></li></ul>
-                <p v-else class="detail-empty">{{ t('admin.upstreamDashboard.noTrafficData') }}</p>
+                <p v-else-if="!trafficLoading && !trafficError" class="detail-empty">{{ t('admin.upstreamDashboard.noTrafficData') }}</p>
               </section>
               <section class="detail-section detail-section-probe"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.probe') }}</h3></div><p class="detail-callout">{{ stateLabel(detail.probe.latest_state) }}<span>·</span>{{ stateLabel(detail.probe.latest_reason) || t('admin.upstreamDashboard.noReason') }}</p><p class="detail-meta">{{ t('admin.upstreamDashboard.metrics.probeSamples') }} {{ detail.probe.samples }} <span>·</span> TTFT {{ formatMs(detail.probe.average_ttft_ms) }} <span>·</span> {{ formatMs(detail.probe.average_duration_ms) }}</p><p v-if="detail.probe.latest_observed_at" class="detail-meta">{{ t('admin.upstreamDashboard.lastProbe', { time: formatObservedAt(detail.probe.latest_observed_at) }) }}</p><p v-if="detail.probe.confidence_status" class="detail-meta">{{ t('admin.upstreamDashboard.metrics.confidence') }}: {{ stateLabel(detail.probe.confidence_status) }}</p></section>
               <section class="detail-section detail-section-ops"><div class="section-heading"><h3>{{ t('admin.upstreamDashboard.sections.operations') }}</h3></div><div class="ops-detail-grid"><Metric :label="t('admin.upstreamDashboard.metrics.balance')" :value="detail.balance_available && detail.balance_cny != null ? formatUSD(detail.balance_cny) : '-'" /><Metric :label="t('admin.upstreamDashboard.metrics.openIncidents')" :value="formatNumber(detail.open_incident_count)" /></div>
@@ -138,7 +138,7 @@ import Select from '@/components/common/Select.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
 import { buildUpstreamRechargeURL } from '@/utils/upstreamRecharge'
-import { getDashboard, getDashboardDetail, type UpstreamDashboardCard, type UpstreamDashboardDetail, type UpstreamDashboardTrendPoint, type UpstreamDashboardWindow, type UpstreamOperationalCostDetail } from '@/api/admin/upstreamConfigs'
+import { getDashboard, getDashboardDetailSection, type UpstreamDashboardCard, type UpstreamDashboardDetail, type UpstreamDashboardTrendPoint, type UpstreamDashboardWindow, type UpstreamOperationalCostDetail } from '@/api/admin/upstreamConfigs'
 
 const Metric = defineComponent({ props: { label: { type: String, required: true }, value: { type: String, required: true } }, setup: (props) => () => h('div', { class: 'min-w-0' }, [h('div', { class: 'truncate text-[11px] uppercase tracking-wide text-gray-400 dark:text-dark-500' }, props.label), h('div', { class: 'mt-1 text-lg font-semibold text-gray-900 dark:text-white' }, props.value)]) })
 const TrendBars = defineComponent({
@@ -158,8 +158,10 @@ const router = useRouter()
 const items = ref<UpstreamDashboardCard[]>([])
 const selected = ref<UpstreamDashboardCard | null>(null)
 const detail = ref<UpstreamDashboardDetail | null>(null)
-const detailLoading = ref(false)
-const detailError = ref('')
+const trafficLoading = ref(false)
+const trafficError = ref('')
+const operationsLoading = ref(false)
+const operationsError = ref('')
 const loading = ref(false)
 const error = ref('')
 const search = ref('')
@@ -224,10 +226,12 @@ const summary = computed(() => ({
   openIncidents: items.value.reduce((sum, item) => sum + (Number.isFinite(item.open_incident_count) ? item.open_incident_count : 0), 0),
   balanceLowConfigs: items.value.reduce((sum, item) => sum + (item.balance_low === true ? 1 : 0), 0)
 }))
-const lastLoadedAt = ref<Date | null>(null)
+const lastLoadedAt = ref<string>()
 let timer: number | undefined
-let loadSeq = 0
-let detailSeq = 0
+let listRequest: AbortController | undefined
+let detailRequest: AbortController | undefined
+let loadedFilter = ''
+let windowEnd = ''
 const statusClass = (status: string) => ({ operational: 'status-badge-operational', degraded: 'status-badge-degraded', critical: 'status-badge-critical', disabled: 'status-badge-disabled', data_insufficient: 'status-badge-data-insufficient' }[status] || 'status-badge-unknown')
 const statusCardClass = (status: string) => `status-${status || 'unknown'}`
 const providerInitial = (value: string | null | undefined) => (value || '?').trim().charAt(0).toUpperCase()
@@ -250,7 +254,6 @@ const formatProfitRate = (item: UpstreamDashboardCard & { profit_unavailable?: b
 }
 const formatMultiplier = (value: number | null | undefined) => value == null || !Number.isFinite(value) || value < 0 ? '-' : value.toFixed(4)
 const profitClass = (value: number | null | undefined) => value == null || !Number.isFinite(value) ? 'muted-value' : value < 0 ? 'profit-value-negative' : 'profit-value'
-const formatClock = (value: Date) => new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(value)
 const formatObservedAt = (value?: string | null) => {
   if (!value) return '-'
   const date = new Date(value)
@@ -282,7 +285,42 @@ function stateLabel(value?: string | null) {
   if (t(eventKey) !== eventKey) return t(eventKey)
   return value.split('_').join(' ')
 }
-async function load() { const seq = ++loadSeq; loading.value = true; error.value = ''; try { const data = await getDashboard({ window: rangeWindow.value, status: status.value || undefined, search: search.value || undefined }); if (seq !== loadSeq) return; items.value = data.items || []; lastLoadedAt.value = new Date(); if (selected.value && !items.value.some(item => item.id === selected.value?.id)) closeDetail() } catch (e: any) { if (seq === loadSeq) error.value = e?.message || t('common.loadFailed') } finally { if (seq === loadSeq) loading.value = false } }
+async function load(snapshotMode: 'prefer' | 'refresh' = 'prefer') {
+  const params = { window: rangeWindow.value, status: status.value || undefined, search: search.value.trim() || undefined }
+  const filter = JSON.stringify(params)
+  if (filter !== loadedFilter) {
+    items.value = []
+    lastLoadedAt.value = undefined
+    windowEnd = ''
+    closeDetail()
+  }
+  listRequest?.abort()
+  const controller = new AbortController()
+  listRequest = controller
+  loading.value = true
+  error.value = ''
+  try {
+    const data = await getDashboard(params, { signal: controller.signal, snapshotMode })
+    if (controller.signal.aborted) return
+    const previousWindowEnd = windowEnd
+    items.value = data.items || []
+    loadedFilter = filter
+    lastLoadedAt.value = data.snapshot_generated_at || data.end_at
+    windowEnd = data.end_at
+    if (selected.value) {
+      const current = items.value.find(item => item.id === selected.value?.id)
+      if (!current) closeDetail()
+      else if (previousWindowEnd !== windowEnd) void openDetail(current)
+    }
+  } catch (e) {
+    if (!controller.signal.aborted) error.value = (e as Error)?.message || t('common.loadFailed')
+  } finally {
+    if (listRequest === controller) {
+      listRequest = undefined
+      loading.value = false
+    }
+  }
+}
 function selectWindow(value: UpstreamDashboardWindow) {
   if (rangeWindow.value === value) return
   rangeWindow.value = value
@@ -295,9 +333,61 @@ function onSortFieldChange() {
   if (sortField.value === 'upstream_cost') sortDirection.value = 'desc'
   else if (sortField.value === 'status') sortDirection.value = 'asc'
 }
-async function openDetail(item: UpstreamDashboardCard) { selected.value = item; detail.value = null; detailError.value = ''; const seq = ++detailSeq; detailLoading.value = true; try { const value = await getDashboardDetail(item.id, rangeWindow.value); if (seq === detailSeq) detail.value = value } catch (e: any) { if (seq === detailSeq) detailError.value = e?.message || t('common.loadFailed') } finally { if (seq === detailSeq) detailLoading.value = false } }
-function closeDetail() { selected.value = null; detail.value = null; detailError.value = ''; detailSeq += 1 }
-onMounted(() => { load(); timer = window.setInterval(load, 60000) }); onUnmounted(() => { if (timer) window.clearInterval(timer) })
+async function openDetail(item: UpstreamDashboardCard) {
+  detailRequest?.abort()
+  const controller = new AbortController()
+  detailRequest = controller
+  selected.value = item
+  detail.value = { ...item, traffic: { models: [] }, recent_errors: [] }
+  trafficError.value = ''
+  operationsError.value = ''
+  trafficLoading.value = true
+  operationsLoading.value = true
+  const window = rangeWindow.value
+  const end = windowEnd
+  const options = { signal: controller.signal, snapshotMode: 'prefer' as const }
+  const traffic = getDashboardDetailSection(item.id, window, 'traffic', end, options).then(data => {
+    if (!controller.signal.aborted && detail.value) {
+      detail.value.trend = data.trend
+      detail.value.traffic = data.traffic
+    }
+  }).catch(e => {
+    if (!controller.signal.aborted) trafficError.value = e?.message || t('common.loadFailed')
+  }).finally(() => {
+    if (detailRequest === controller) trafficLoading.value = false
+  })
+  const operations = getDashboardDetailSection(item.id, window, 'operations', end, options).then(data => {
+    if (!controller.signal.aborted && detail.value) {
+      detail.value.recent_errors = data.recent_errors
+      detail.value.recent_incidents = data.recent_incidents
+      detail.value.recent_rate_changes = data.recent_rate_changes
+      detail.value.recent_operational_costs = data.recent_operational_costs
+    }
+  }).catch(e => {
+    if (!controller.signal.aborted) operationsError.value = e?.message || t('common.loadFailed')
+  }).finally(() => {
+    if (detailRequest === controller) operationsLoading.value = false
+  })
+  await Promise.all([traffic, operations])
+  if (detailRequest === controller) detailRequest = undefined
+}
+function closeDetail() {
+  detailRequest?.abort()
+  detailRequest = undefined
+  selected.value = null
+  detail.value = null
+}
+onMounted(() => {
+  void load()
+  timer = window.setInterval(() => {
+    if (!document.hidden && !listRequest && !detailRequest) void load()
+  }, 60000)
+})
+onUnmounted(() => {
+  if (timer !== undefined) window.clearInterval(timer)
+  listRequest?.abort()
+  detailRequest?.abort()
+})
 </script>
 
 <style scoped>

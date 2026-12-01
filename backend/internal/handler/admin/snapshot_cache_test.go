@@ -3,13 +3,143 @@
 package admin
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReportSnapshotWaiterCancellation(t *testing.T) {
+	cache := newSnapshotCache(reportSnapshotRetention)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	first := make(chan error, 1)
+	var loads atomic.Int32
+	load := func(ctx context.Context) (any, error) {
+		loads.Add(1)
+		close(started)
+		select {
+		case <-release:
+			return "result", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	go func() {
+		_, _, err := cache.LoadReport(ctx, "shared", "prefer", load)
+		first <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shared query did not start")
+	}
+	cancel()
+	require.ErrorIs(t, <-first, context.Canceled)
+	go func() {
+		// Let the waiting request release the query while it is still in flight.
+		<-time.After(20 * time.Millisecond)
+		close(release)
+	}()
+	entry, _, err := cache.LoadReport(context.Background(), "shared", "refresh", load)
+	require.NoError(t, err)
+	require.Equal(t, "result", entry.Payload)
+	require.Equal(t, int32(1), loads.Load())
+}
+
+func TestReportSnapshotStaleFailureAndRefresh(t *testing.T) {
+	cache := newSnapshotCache(reportSnapshotRetention)
+	ctx := context.Background()
+	initial, _, err := cache.LoadReport(ctx, "report", "prefer", func(context.Context) (any, error) { return "old", nil })
+	require.NoError(t, err)
+	key := mustMarshalDashboardCacheKey([]string{"report"})
+	initial.GeneratedAt = initial.GeneratedAt.Add(-2 * time.Minute)
+	cache.items[key] = initial
+	failure := errors.New("query failed")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	load := func(context.Context) (any, error) {
+		close(started)
+		<-release
+		return nil, failure
+	}
+	stale, hit, err := cache.LoadReport(ctx, "report", "prefer", load)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Equal(t, initial, stale)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background query did not start")
+	}
+	cache.mu.RLock()
+	pending := cache.reports[key]
+	cache.mu.RUnlock()
+	close(release)
+	<-pending.done
+	require.ErrorIs(t, pending.err, failure)
+	stored, ok := cache.Get(key)
+	require.True(t, ok)
+	require.Equal(t, initial, stored)
+
+	// Fill the background limit. A manual refresh still waits for a new query.
+	for range cap(reportSnapshotBackground) {
+		reportSnapshotBackground <- struct{}{}
+		defer func() { <-reportSnapshotBackground }()
+	}
+	stale, hit, err = cache.LoadReport(ctx, "report", "prefer", func(context.Context) (any, error) { return "unexpected", nil })
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Equal(t, initial, stale)
+	refreshed, hit, err := cache.LoadReport(ctx, "report", "refresh", func(context.Context) (any, error) { return "new", nil })
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.Equal(t, "new", refreshed.Payload)
+	require.True(t, refreshed.GeneratedAt.After(initial.GeneratedAt))
+}
+
+func TestReportSnapshotInvalidationAndPermissionIsolation(t *testing.T) {
+	cache := newSnapshotCache(reportSnapshotRetention)
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	old := make(chan error, 1)
+	go func() {
+		_, _, err := cache.LoadReport(ctx, "report", "prefer", func(context.Context) (any, error) {
+			close(started)
+			<-release
+			return "previous cost", nil
+		})
+		old <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial query did not start")
+	}
+	cache.Clear()
+	updated, _, err := cache.LoadReport(ctx, "report", "prefer", func(context.Context) (any, error) { return "new cost", nil })
+	close(release)
+	require.NoError(t, err)
+	require.ErrorIs(t, <-old, errReportSnapshotInvalidated)
+
+	restricted := adminaccess.WithPrincipal(ctx, &adminaccess.Principal{KeyID: "test-key"})
+	entry, hit, err := cache.LoadReport(restricted, "report", "prefer", func(context.Context) (any, error) { return "restricted", nil })
+	require.NoError(t, err)
+	require.False(t, hit)
+	require.Equal(t, "restricted", entry.Payload)
+	entry, hit, err = cache.LoadReport(ctx, "report", "prefer", func(context.Context) (any, error) { return "unexpected", nil })
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Equal(t, updated, entry)
+}
 
 func TestSnapshotCache_SetAndGet(t *testing.T) {
 	c := newSnapshotCache(5 * time.Second)

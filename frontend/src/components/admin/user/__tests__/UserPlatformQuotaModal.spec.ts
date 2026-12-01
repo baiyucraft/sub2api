@@ -7,6 +7,7 @@ const apiMocks = vi.hoisted(() => ({
   getPlatformQuotas: vi.fn(),
   updatePlatformQuotas: vi.fn(),
   resetPlatformQuotaWindow: vi.fn(),
+  listSubscriptions: vi.fn(),
 }))
 
 vi.mock('@/api/admin', () => ({
@@ -16,6 +17,7 @@ vi.mock('@/api/admin', () => ({
       updatePlatformQuotas: apiMocks.updatePlatformQuotas,
       resetPlatformQuotaWindow: apiMocks.resetPlatformQuotaWindow,
     },
+    subscriptions: { listByUser: apiMocks.listSubscriptions },
   },
 }))
 
@@ -72,6 +74,7 @@ beforeEach(() => {
   apiMocks.getPlatformQuotas.mockResolvedValue({ platform_quotas: [] })
   apiMocks.updatePlatformQuotas.mockResolvedValue({ platform_quotas: [] })
   apiMocks.resetPlatformQuotaWindow.mockResolvedValue({ platform_quotas: [] })
+  apiMocks.listSubscriptions.mockResolvedValue([])
 })
 
 describe('UserPlatformQuotaModal', () => {
@@ -98,7 +101,7 @@ describe('UserPlatformQuotaModal', () => {
 
   it('挂载并 show=true 时调用 getPlatformQuotas', async () => {
     await mountAndOpen()
-    expect(apiMocks.getPlatformQuotas).toHaveBeenCalledWith(99)
+    expect(apiMocks.getPlatformQuotas).toHaveBeenCalledWith(99, expect.any(AbortSignal))
   })
 
   it('renders all thirteen supported platforms with empty limits', async () => {
@@ -281,6 +284,7 @@ describe('UserPlatformQuotaModal', () => {
 
   describe('subscription warning banner', () => {
     it('displays subscription warning when user has active subscription', async () => {
+      apiMocks.listSubscriptions.mockResolvedValue([{ status: 'active' }])
       const w = mount(UserPlatformQuotaModal, {
         props: {
           show: true,

@@ -75,6 +75,7 @@ export async function list(
     api_key_group_id?: number   // filter users by the group their API keys are bound to
     attributes?: Record<number, string>  // attributeId -> value
     include_subscriptions?: boolean
+    include_concurrency?: boolean
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -92,6 +93,7 @@ export async function list(
     group_name: filters?.group_name,
     api_key_group_id: filters?.api_key_group_id,
     include_subscriptions: filters?.include_subscriptions,
+    include_concurrency: filters?.include_concurrency,
     sort_by: filters?.sort_by,
     sort_order: filters?.sort_order
   }
@@ -115,11 +117,12 @@ export async function list(
  * Get user by ID
  * @param id - User ID
  * @param includeDeleted - Whether to include soft-deleted users
+ * @param signal - Cancellation signal for modal reads
  * @returns User details
  */
-export async function getById(id: number, includeDeleted = false): Promise<AdminUser> {
+export async function getById(id: number, includeDeleted = false, signal?: AbortSignal): Promise<AdminUser> {
   const url = includeDeleted ? `/admin/users/${id}?include_deleted=true` : `/admin/users/${id}`
-  const { data } = await apiClient.get<AdminUser>(url)
+  const { data } = await apiClient.get<AdminUser>(url, { signal })
   return data
 }
 
@@ -457,9 +460,22 @@ export interface PlatformQuotasResponse {
 /**
  * Get user's platform quotas
  */
-export async function getPlatformQuotas(id: number): Promise<PlatformQuotasResponse> {
+export async function getPlatformQuotas(id: number, signal?: AbortSignal): Promise<PlatformQuotasResponse> {
   const { data } = await apiClient.get<PlatformQuotasResponse>(
-    `/admin/users/${id}/platform-quotas`
+    `/admin/users/${id}/platform-quotas`,
+    { signal }
+  )
+  return data
+}
+
+export async function getBatchPlatformQuotas(
+  userIds: number[],
+  signal?: AbortSignal
+): Promise<{ platform_quotas: Record<number, PlatformQuotaItem[]> }> {
+  const { data } = await apiClient.post<{ platform_quotas: Record<number, PlatformQuotaItem[]> }>(
+    '/admin/users/platform-quotas/batch',
+    { user_ids: userIds },
+    { signal }
   )
   return data
 }
@@ -515,6 +531,7 @@ export const usersAPI = {
   replaceGroup,
   bindUserAuthIdentity,
   getPlatformQuotas,
+  getBatchPlatformQuotas,
   updatePlatformQuotas,
   resetPlatformQuotaWindow,
 }

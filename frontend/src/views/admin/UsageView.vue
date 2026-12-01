@@ -2,6 +2,9 @@
   <AppLayout>
     <div class="space-y-6">
       <UsageStatsCards :stats="usageStats" />
+      <p v-if="usageStats?.snapshot_generated_at" class="text-xs text-gray-500 dark:text-dark-400">
+        {{ t('common.snapshotUpdatedAt', { date: formatDateTime(usageStats.snapshot_generated_at) }) }}
+      </p>
       <!-- Charts Section -->
       <div class="space-y-4">
         <div class="card p-4">
@@ -17,7 +20,7 @@
             <div class="ml-auto flex items-center gap-2">
               <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.granularity') }}:</span>
               <div class="w-28">
-                <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
+                <Select v-model="granularity" :options="granularityOptions" @change="loadChartData()" />
               </div>
             </div>
           </div>
@@ -190,7 +193,7 @@ import { saveAs } from 'file-saver'
 import { useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'; import { adminAPI } from '@/api/admin'; import { adminUsageAPI } from '@/api/admin/usage'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
-import { formatReasoningEffort } from '@/utils/format'
+import { formatDateTime, formatReasoningEffort } from '@/utils/format'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import AppLayout from '@/components/layout/AppLayout.vue'; import Pagination from '@/components/common/Pagination.vue'; import Select from '@/components/common/Select.vue'; import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'; import UsageFilters from '@/components/admin/usage/UsageFilters.vue'
@@ -230,9 +233,10 @@ const upstreamEndpointStats = ref<EndpointStat[]>([])
 const endpointPathStats = ref<EndpointStat[]>([])
 const endpointStatsLoading = ref(false)
 let abortController: AbortController | null = null; let exportAbortController: AbortController | null = null
-let chartReqSeq = 0
-let statsReqSeq = 0
-let modelStatsReqSeq = 0
+let chartController: AbortController | undefined
+let statsController: AbortController | undefined
+let modelStatsController: AbortController | undefined
+let reportRequestVersion = 0
 const exportProgress = reactive({ show: false, progress: 0, current: 0, total: 0, estimatedTime: '' })
 const cleanupDialogVisible = ref(false)
 // Balance history modal state
@@ -308,6 +312,9 @@ const getGranularityForRange = (start: string, end: string): 'day' | 'hour' => {
 }
 const defaultRange = getLast24HoursRangeDates()
 const startDate = ref(defaultRange.start); const endDate = ref(defaultRange.end)
+let selectedPreset: string | null = 'last24Hours'
+let currentDay = defaultRange.end
+let midnightTimer: number | undefined
 const filters = ref<AdminUsageQueryParams>({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, native_compaction_v2: null, billing_type: null, start_date: startDate.value, end_date: endDate.value })
 const pagination = reactive({ page: 1, page_size: getPersistedPageSize(), total: 0 })
 const sortState = reactive({
@@ -332,6 +339,8 @@ const applyRouteQueryFilters = () => {
   const queryEndDate = getSingleQueryValue(route.query.end_date)
   const queryUserId = getNumericQueryValue(route.query.user_id)
 	const queryUpstreamConfigID = getNumericQueryValue(route.query.upstream_config_id)
+
+  if (queryStartDate || queryEndDate) selectedPreset = null
 
   if (queryStartDate) {
     startDate.value = queryStartDate
@@ -371,6 +380,7 @@ const loadRouteUserFilterLabel = async () => {
 }
 
 const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
+  selectedPreset = range.preset
   startDate.value = range.startDate
   endDate.value = range.endDate
   filters.value = {
@@ -421,7 +431,9 @@ const loadLogs = async () => {
   } catch (error: any) { if(error?.name !== 'AbortError') console.error('Failed to load usage logs:', error) } finally { if(abortController === c) loading.value = false }
 }
 const loadStats = async (force = false) => {
-  const seq = ++statsReqSeq
+  statsController?.abort()
+  const controller = new AbortController()
+  statsController = controller
   endpointStatsLoading.value = true
   try {
     const requestType = filters.value.request_type
@@ -429,21 +441,18 @@ const loadStats = async (force = false) => {
     const s = await adminAPI.usage.getStats({
       ...buildUsageFilters(),
       stream: legacyStream === null ? undefined : legacyStream,
-      ...(force ? { nocache: 1 } : {}),
-    })
-    if (seq !== statsReqSeq) return
+    }, { signal: controller.signal, snapshotMode: force ? 'refresh' : 'prefer' })
+    if (controller.signal.aborted) return
     usageStats.value = s
     inboundEndpointStats.value = s.endpoints || []
     upstreamEndpointStats.value = s.upstream_endpoints || []
     endpointPathStats.value = s.endpoint_paths || []
   } catch (error) {
-    if (seq !== statsReqSeq) return
+    if (controller.signal.aborted) return
     console.error('Failed to load usage stats:', error)
-    inboundEndpointStats.value = []
-    upstreamEndpointStats.value = []
-    endpointPathStats.value = []
+    appStore.showError(t('common.loadFailed'))
   } finally {
-    if (seq === statsReqSeq) endpointStatsLoading.value = false
+    if (statsController === controller) endpointStatsLoading.value = false
   }
 }
 
@@ -455,11 +464,13 @@ const invalidateModelStatsCache = () => {
 }
 
 const loadModelStats = async (source: ModelDistributionSource, force = false) => {
+  modelStatsController?.abort()
   if (!force && loadedModelSources[source]) {
     return
   }
 
-  const seq = ++modelStatsReqSeq
+  const controller = new AbortController()
+  modelStatsController = controller
   modelStatsLoading.value = true
   try {
     const requestType = filters.value.request_type
@@ -472,6 +483,9 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
       api_key_id: filters.value.api_key_id,
       account_id: filters.value.account_id,
       group_id: filters.value.group_id,
+      upstream_config_id: filters.value.upstream_config_id,
+      request_id: filters.value.request_id,
+      billing_mode: filters.value.billing_mode,
       request_type: requestType,
       stream: legacyStream === null ? undefined : legacyStream,
       native_compaction_v2: filters.value.native_compaction_v2,
@@ -479,9 +493,11 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
 	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
     }
 
-    const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source })
+    const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source }, {
+      signal: controller.signal, snapshotMode: force ? 'refresh' : 'prefer',
+    })
 
-    if (seq !== modelStatsReqSeq) return
+    if (controller.signal.aborted) return
 
     const models = response.models || []
     if (source === 'requested') {
@@ -493,23 +509,19 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
     }
     loadedModelSources[source] = true
   } catch (error) {
-    if (seq !== modelStatsReqSeq) return
+    if (controller.signal.aborted) return
     console.error('Failed to load model stats:', error)
-    if (source === 'requested') {
-      requestedModelStats.value = []
-    } else if (source === 'upstream') {
-      upstreamModelStats.value = []
-    } else {
-      mappingModelStats.value = []
-    }
+    if (force) appStore.showError(t('common.loadFailed'))
     loadedModelSources[source] = false
   } finally {
-    if (seq === modelStatsReqSeq) modelStatsLoading.value = false
+    if (modelStatsController === controller) modelStatsLoading.value = false
   }
 }
 
-const loadChartData = async () => {
-  const seq = ++chartReqSeq
+const loadChartData = async (force = false) => {
+  chartController?.abort()
+  const controller = new AbortController()
+  chartController = controller
   chartsLoading.value = true
   try {
     const requestType = filters.value.request_type
@@ -523,6 +535,9 @@ const loadChartData = async () => {
       api_key_id: filters.value.api_key_id,
       account_id: filters.value.account_id,
       group_id: filters.value.group_id,
+      upstream_config_id: filters.value.upstream_config_id,
+      request_id: filters.value.request_id,
+      billing_mode: filters.value.billing_mode,
       request_type: requestType,
       stream: legacyStream === null ? undefined : legacyStream,
       native_compaction_v2: filters.value.native_compaction_v2,
@@ -532,20 +547,51 @@ const loadChartData = async () => {
       include_trend: true,
       include_model_stats: false,
       include_group_stats: true,
-      include_users_trend: false
-    })
-    if (seq !== chartReqSeq) return
+      include_users_trend: false,
+      include_upstream_costs: false,
+      include_upstream_cost_trend: false,
+    }, { signal: controller.signal, snapshotMode: force ? 'refresh' : 'prefer' })
+    if (controller.signal.aborted) return
     trendData.value = snapshot.trend || []
     groupStats.value = snapshot.groups || []
-  } catch (error) { console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      console.error('Failed to load chart data:', error)
+      if (force) appStore.showError(t('common.loadFailed'))
+    }
+  } finally {
+    if (chartController === controller) chartsLoading.value = false
+  }
 }
+const loadUsageReport = async (force = false) => {
+  const version = ++reportRequestVersion
+  statsController?.abort()
+  chartController?.abort()
+  modelStatsController?.abort()
+  const key = JSON.stringify(buildUsageFilters())
+  if (reportFiltersKey !== key) {
+    reportFiltersKey = key
+    usageStats.value = null
+    requestedModelStats.value = []
+    upstreamModelStats.value = []
+    mappingModelStats.value = []
+    trendData.value = []
+    groupStats.value = []
+    inboundEndpointStats.value = []
+    upstreamEndpointStats.value = []
+    endpointPathStats.value = []
+  }
+  await loadLogs()
+  if (version !== reportRequestVersion) return
+  void loadStats(force)
+  void loadModelStats(modelDistributionSource.value, force)
+  void loadChartData(force)
+}
+let reportFiltersKey = ''
 const applyFilters = () => {
   pagination.page = 1
   invalidateModelStatsCache()
-  loadLogs()
-  loadStats()
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
+  void loadUsageReport()
   errPage.value = 1
   if (activeTab.value === 'errors') {
     loadAdminErrors()
@@ -555,15 +601,13 @@ const applyFilters = () => {
 }
 const refreshData = () => {
   invalidateModelStatsCache()
-  loadLogs()
-  loadStats(true)
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
+  void loadUsageReport(true)
   if (activeTab.value === 'errors') loadAdminErrors()
   if (rankingMounted.value) rankingRef.value?.reload()
 }
 const resetFilters = () => {
   const range = getLast24HoursRangeDates()
+  selectedPreset = 'last24Hours'
   startDate.value = range.start
   endDate.value = range.end
   filters.value = { start_date: startDate.value, end_date: endDate.value, request_type: undefined, native_compaction_v2: null, billing_type: null, billing_mode: undefined }
@@ -888,20 +932,47 @@ const handleColumnClickOutside = (event: MouseEvent) => {
   }
 }
 
+const syncUsageDay = () => {
+  if (midnightTimer !== undefined) window.clearTimeout(midnightTimer)
+  const now = new Date()
+  const nextDay = new Date(now)
+  nextDay.setHours(24, 0, 0, 0)
+  midnightTimer = window.setTimeout(syncUsageDay, nextDay.getTime() - now.getTime())
+
+  const today = formatLD(now)
+  if (document.hidden || currentDay === today) return
+  currentDay = today
+  if (selectedPreset === 'today' || selectedPreset === 'last24Hours') {
+    onDateRangeChange({
+      startDate: selectedPreset === 'today' ? today : getLast24HoursRangeDates().start,
+      endDate: today,
+      preset: selectedPreset,
+    })
+  }
+}
+
 onMounted(() => {
   applyRouteQueryFilters()
   void loadRouteUserFilterLabel()
-  loadLogs()
-  loadStats()
-  loadModelStats(modelDistributionSource.value, true)
-  window.setTimeout(() => {
-    void loadChartData()
-  }, 120)
+  void loadUsageReport()
   loadSavedColumns()
   loadSavedErrColumns()
   document.addEventListener('click', handleColumnClickOutside)
+  document.addEventListener('visibilitychange', syncUsageDay)
+  syncUsageDay()
 })
-onUnmounted(() => { userHistoryRequestVersion++; abortController?.abort(); exportAbortController?.abort(); document.removeEventListener('click', handleColumnClickOutside) })
+onUnmounted(() => {
+  userHistoryRequestVersion++
+  reportRequestVersion++
+  abortController?.abort()
+  exportAbortController?.abort()
+  statsController?.abort()
+  chartController?.abort()
+  modelStatsController?.abort()
+  document.removeEventListener('click', handleColumnClickOutside)
+  document.removeEventListener('visibilitychange', syncUsageDay)
+  if (midnightTimer !== undefined) window.clearTimeout(midnightTimer)
+})
 
 watch(modelDistributionSource, (source) => {
   void loadModelStats(source)

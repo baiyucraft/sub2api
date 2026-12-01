@@ -5,7 +5,7 @@ import zh from '@/i18n/locales/zh/admin/upstreamDashboard'
 import View from '../UpstreamDashboardView.vue'
 
 const { dashboard, detail, push } = vi.hoisted(() => ({ dashboard: vi.fn(), detail: vi.fn(), push: vi.fn() }))
-vi.mock('@/api/admin/upstreamConfigs', () => ({ getDashboard: dashboard, getDashboardDetail: detail }))
+vi.mock('@/api/admin/upstreamConfigs', () => ({ getDashboard: dashboard, getDashboardDetailSection: detail }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({
@@ -27,9 +27,10 @@ const card = (overrides: Partial<UpstreamDashboardCard> = {}): UpstreamDashboard
 })
 
 let wrapper: VueWrapper | undefined
+const windowEnd = '2026-12-01T02:00:00Z'
 async function render(item: UpstreamDashboardCard) {
-  dashboard.mockResolvedValue({ items: [item] })
-  detail.mockResolvedValue({ ...item, traffic: { models: [] }, recent_errors: [], recent_incidents: [], recent_rate_changes: [] })
+  dashboard.mockResolvedValue({ items: [item], end_at: windowEnd })
+  detail.mockResolvedValue({ traffic: { models: [] }, recent_errors: [], recent_incidents: [], recent_rate_changes: [] })
   wrapper = mount(View, { global: { stubs: {
     AppLayout: { template: '<main><slot /></main>' },
     BaseDialog: { props: ['show'], template: '<section v-if="show" role="dialog"><slot /></section>' },
@@ -79,7 +80,7 @@ describe('upstream recharge actions', () => {
     const view = await render(card())
     await view.get('.dashboard-card').trigger('keydown', { key })
     await flushPromises()
-    expect(detail).toHaveBeenCalledWith(42, '24h')
+    expect(detail).toHaveBeenCalledWith(42, '24h', 'traffic', windowEnd, expect.anything())
     expect(view.get('[role="dialog"]').find('[data-test="detail-recharge-link"]').exists()).toBe(true)
   })
 
@@ -87,7 +88,7 @@ describe('upstream recharge actions', () => {
     const view = await render(card({ balance_low: true }))
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
-    expect(detail).toHaveBeenCalledWith(42, '24h')
+    expect(detail).toHaveBeenCalledWith(42, '24h', 'operations', windowEnd, expect.anything())
     const link = view.get('[data-test="detail-recharge-link"]')
     expect(link.attributes('href')).toBe('https://upstream.example/purchase')
     expect(link.classes()).toContain('recharge-link-alert')

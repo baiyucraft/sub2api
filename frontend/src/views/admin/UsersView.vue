@@ -129,7 +129,7 @@
             <div class="flex items-center gap-2 md:contents">
               <!-- Refresh Button -->
               <button
-                @click="loadUsers"
+                @click="loadUsers(true)"
                 :disabled="loading"
                 class="btn btn-secondary px-2 md:px-3"
                 :title="t('common.refresh')"
@@ -274,6 +274,10 @@
 
       <!-- Users Table -->
       <template #table>
+        <div v-if="usageSnapshotUpdatedAt && hasVisibleUsageColumn" class="mb-2 text-xs text-gray-500 dark:text-dark-400">
+          {{ t('admin.users.usageSnapshotUpdatedAt', { time: formatDateTime(usageSnapshotUpdatedAt) }) }}
+          <span v-if="usageStatsFailed"> · {{ t('admin.users.usageSnapshotRefreshFailed') }}</span>
+        </div>
         <DataTable
           :columns="columns"
           :data="sortedUsers"
@@ -572,8 +576,8 @@
           <template #cell-usage="{ row }">
             <UserUsageStatsMatrix
               :stats="usageStats[row.id]"
-              :loading="usageStatsLoading"
-              :failed="usageStatsFailed"
+              :loading="usageStatsLoading && !usageStats[row.id]"
+              :failed="usageStatsFailed && !usageStats[row.id]"
             />
           </template>
 
@@ -808,11 +812,11 @@
       :show="showPlatformQuotaModal"
       :user="platformQuotaUser"
       @close="closePlatformQuotaModal"
-      @success="loadUsers"
+      @success="applyPlatformQuotaUpdate"
     />
     <UserApiKeysModal :show="showApiKeysModal" :user="viewingUser" @close="closeApiKeysModal" />
     <UserAllowedGroupsModal :show="showAllowedGroupsModal" :user="allowedGroupsUser" @close="closeAllowedGroupsModal" @success="loadUsers" />
-    <UserBalanceModal :show="showBalanceModal" :user="balanceUser" :operation="balanceOperation" @close="closeBalanceModal" @success="loadUsers" />
+    <UserBalanceModal :show="showBalanceModal" :user="balanceUser" :operation="balanceOperation" :current="balanceCurrent" @close="closeBalanceModal" @success="applyBalanceUpdate" />
     <UserBalanceHistoryModal :show="showBalanceHistoryModal" :user="balanceHistoryUser" :initial-type="balanceHistoryInitialType" @close="closeBalanceHistoryModal" @deposit="handleDepositFromHistory" @withdraw="handleWithdrawFromHistory" />
     <GroupReplaceModal :show="showGroupReplaceModal" :user="groupReplaceUser" :old-group="groupReplaceOldGroup" :all-groups="allGroups" @close="closeGroupReplaceModal" @success="loadUsers" />
     <UserAttributesConfigModal :show="showAttributesModal" @close="handleAttributesModalClose" />
@@ -1042,7 +1046,7 @@ const toggleColumn = (key: string) => {
   if (wasHidden && (key === 'usage' || key.startsWith('usage_') || key.startsWith('attr_') || key === 'balance_platform_quota')) {
     refreshCurrentPageSecondaryData()
   }
-  if (key === 'subscriptions') {
+  if (wasHidden && (key === 'subscriptions' || key === 'concurrency')) {
     loadUsers()
   }
   if (wasHidden && key === 'groups') {
@@ -1258,14 +1262,52 @@ const usageStats = ref<Record<string, BatchUserUsageStats>>({})
 const usageStatsLoading = ref(false)
 const usageStatsFailed = ref(false)
 const platformQuotaStats = ref<Record<number, PlatformQuotaItem[]>>({})
+const usageSnapshotUpdatedAt = ref<string | null>(null)
 const usageSnapshotCache = new Map<
   string,
   { etag: string | null; stats: Record<string, BatchUserUsageStats> }
 >()
+const usageByUser = new Map<number, { stats: BatchUserUsageStats; generatedAt: string; day: string }>()
+const quotaByUser = new Map<number, { quotas: PlatformQuotaItem[]; receivedAt: number; day: string }>()
 const USAGE_SNAPSHOT_CACHE_LIMIT = 16
+const USER_STATS_CACHE_LIMIT = 1000
+const REPORT_RETENTION_MS = 15 * 60 * 1000
+const QUOTA_REFRESH_MS = 60 * 1000
 
-const usageSnapshotKey = (userIds: number[]) =>
-  [...new Set(userIds)].sort((a, b) => a - b).join(',')
+const userStatsDay = (date = new Date()) =>
+  date.toLocaleDateString('sv-SE', { timeZone: appStore.cachedPublicSettings?.server_timezone })
+
+const usageSnapshotKey = (userIds: number[], day: string) =>
+  day + ':' + [...new Set(userIds)].sort((a, b) => a - b).join(',')
+
+function rememberUserStats<T>(cache: Map<number, T>, userId: number, data: T) {
+  cache.delete(userId)
+  cache.set(userId, data)
+  if (cache.size > USER_STATS_CACHE_LIMIT) {
+    const oldestId = cache.keys().next().value
+    if (oldestId !== undefined) cache.delete(oldestId)
+  }
+}
+
+function showCachedUserStats(userIds: number[]) {
+  const day = userStatsDay()
+  const now = Date.now()
+  const stats: Record<string, BatchUserUsageStats> = {}
+  const quotas: Record<number, PlatformQuotaItem[]> = {}
+  let oldestUsage: string | null = null
+  for (const id of userIds) {
+    const usage = usageByUser.get(id)
+    if (usage?.day === day && now - Date.parse(usage.generatedAt) < REPORT_RETENTION_MS) {
+      stats[id] = usage.stats
+      if (!oldestUsage || Date.parse(usage.generatedAt) < Date.parse(oldestUsage)) oldestUsage = usage.generatedAt
+    }
+    const quota = quotaByUser.get(id)
+    if (quota?.day === day && now - quota.receivedAt < REPORT_RETENTION_MS) quotas[id] = quota.quotas
+  }
+  usageStats.value = stats
+  usageSnapshotUpdatedAt.value = oldestUsage
+  platformQuotaStats.value = quotas
+}
 
 const rememberUsageSnapshot = (
   key: string,
@@ -1472,12 +1514,20 @@ const closePlatformQuotaModal = () => {
   platformQuotaUser.value = null
 }
 let abortController: AbortController | null = null
+let secondaryAbortController: AbortController | null = null
 let secondaryDataSeq = 0
+let secondaryTimer: ReturnType<typeof setTimeout> | undefined
+let statsDayCheck: ReturnType<typeof setInterval> | undefined
+let displayedStatsDay = userStatsDay()
+let attributeReadSignal: AbortSignal | undefined
+const userListPatches = new Map<number, Partial<AdminUser>>()
 
 const loadUsersSecondaryData = async (
   userIds: number[],
-  signal?: AbortSignal,
-  expectedSeq?: number
+  signal: AbortSignal,
+  expectedSeq: number,
+  force: boolean,
+  includeAttributes: boolean
 ) => {
   if (userIds.length === 0) return
 
@@ -1489,35 +1539,35 @@ const loadUsersSecondaryData = async (
         usageStatsLoading.value = true
         usageStatsFailed.value = false
         try {
-          const snapshotKey = usageSnapshotKey(userIds)
+          const day = userStatsDay()
+          const snapshotKey = usageSnapshotKey(userIds, day)
           const cached = usageSnapshotCache.get(snapshotKey)
           const usageResponse = await adminAPI.dashboard.getBatchUsersUsage(userIds, {
             signal,
-            etag: cached?.etag ?? null
+            etag: cached?.etag ?? null,
+            snapshotMode: force ? 'refresh' : 'prefer'
           })
-          if (signal?.aborted) return
-          if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
-          if (usageResponse.notModified) {
-            if (cached) {
-              usageStats.value = cached.stats
-            } else {
-              usageStatsFailed.value = true
-            }
+          if (signal.aborted || expectedSeq !== secondaryDataSeq || day !== userStatsDay()) return
+          const stats = usageResponse.notModified ? cached?.stats : usageResponse.data?.stats
+          if (!stats) {
+            usageStatsFailed.value = true
             return
           }
-          if (!usageResponse.data) return
-          usageStats.value = usageResponse.data.stats
-          rememberUsageSnapshot(
-            snapshotKey,
-            usageResponse.etag ?? cached?.etag ?? null,
-            usageResponse.data.stats
-          )
+          const generatedAt = usageResponse.generatedAt
+          if (generatedAt) {
+            usageSnapshotUpdatedAt.value = generatedAt
+            for (const item of Object.values(stats)) {
+              rememberUserStats(usageByUser, item.user_id, { stats: item, day, generatedAt })
+            }
+          }
+          usageStats.value = stats
+          rememberUsageSnapshot(snapshotKey, usageResponse.etag ?? cached?.etag ?? null, stats)
         } catch (e) {
-          if (signal?.aborted) return
+          if (signal.aborted || expectedSeq !== secondaryDataSeq) return
           usageStatsFailed.value = true
           console.error('Failed to load usage stats:', e)
         } finally {
-          if (typeof expectedSeq !== 'number' || expectedSeq === secondaryDataSeq) {
+          if (!signal.aborted && expectedSeq === secondaryDataSeq) {
             usageStatsLoading.value = false
           }
         }
@@ -1525,45 +1575,32 @@ const loadUsersSecondaryData = async (
     )
   }
 
-  if (attributeDefinitions.value.length > 0 && hasVisibleAttributeColumns.value) {
-    tasks.push(
-      (async () => {
-        try {
-          const attrResponse = await adminAPI.userAttributes.getBatchUserAttributes(userIds)
-          if (signal?.aborted) return
-          if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
-          userAttributeValues.value = attrResponse.attributes
-        } catch (e) {
-          if (signal?.aborted) return
-          console.error('Failed to load user attribute values:', e)
-        }
-      })()
-    )
+  if (includeAttributes && hasVisibleAttributeColumns.value) {
+    tasks.push(loadUserAttributeValues(userIds, signal, expectedSeq))
   }
 
   if (hasVisiblePlatformQuotaColumn.value) {
     tasks.push(
       (async () => {
         try {
-          // 无批量端点：对当前页用户逐个拉取，分块并发（每批 6），批间检查中止条件，避免大 pageSize 时请求洪峰
-          const CHUNK = 6
-          for (let i = 0; i < userIds.length; i += CHUNK) {
-            if (signal?.aborted) return
-            if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
-            const chunk = userIds.slice(i, i + CHUNK)
-            const results = await Promise.allSettled(
-              chunk.map((id) => adminAPI.users.getPlatformQuotas(id))
-            )
-            if (signal?.aborted) return
-            if (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq) return
-            const merged = { ...platformQuotaStats.value }
-            results.forEach((r, idx) => {
-              if (r.status === 'fulfilled') {
-                merged[chunk[idx]] = r.value.platform_quotas || []
-              }
-            })
-            platformQuotaStats.value = merged
+          const day = userStatsDay()
+          const now = Date.now()
+          const pendingIds = userIds.filter(id => {
+            const cached = quotaByUser.get(id)
+            return force || !cached || cached.day !== day || now - cached.receivedAt >= QUOTA_REFRESH_MS
+          })
+          if (!pendingIds.length) return
+          const startingEntries = new Map(pendingIds.map(id => [id, quotaByUser.get(id)]))
+          const data = await adminAPI.users.getBatchPlatformQuotas(pendingIds, signal)
+          if (signal.aborted || expectedSeq !== secondaryDataSeq || day !== userStatsDay()) return
+          const merged = { ...platformQuotaStats.value }
+          for (const id of pendingIds) {
+            if (quotaByUser.get(id) !== startingEntries.get(id)) continue
+            const quotas = data.platform_quotas[id] ?? []
+            rememberUserStats(quotaByUser, id, { quotas, day, receivedAt: Date.now() })
+            merged[id] = quotas
           }
+          platformQuotaStats.value = merged
         } catch (e) {
           if (signal?.aborted) return
           console.error('Failed to load platform quotas:', e)
@@ -1577,11 +1614,47 @@ const loadUsersSecondaryData = async (
   }
 }
 
-const refreshCurrentPageSecondaryData = () => {
+async function loadUserAttributeValues(userIds: number[], signal: AbortSignal, expectedSeq: number) {
+  if (userIds.length === 0 || attributeReadSignal === signal) return
+  attributeReadSignal = signal
+  try {
+    const attrResponse = await adminAPI.userAttributes.getBatchUserAttributes(userIds, signal)
+    if (signal.aborted || expectedSeq !== secondaryDataSeq) return
+    userAttributeValues.value = attrResponse.attributes
+  } catch (error) {
+    if (!signal.aborted) console.error('Failed to load user attribute values:', error)
+  } finally {
+    if (attributeReadSignal === signal) attributeReadSignal = undefined
+  }
+}
+
+const refreshCurrentPageSecondaryData = (force = false, includeAttributes = true) => {
   const userIds = users.value.map((u) => u.id)
+  clearTimeout(secondaryTimer)
+  secondaryAbortController?.abort()
   if (userIds.length === 0) return
+  const controller = new AbortController()
+  secondaryAbortController = controller
   const seq = ++secondaryDataSeq
-  void loadUsersSecondaryData(userIds, undefined, seq)
+  secondaryTimer = setTimeout(() => {
+    secondaryTimer = undefined
+    if (!controller.signal.aborted) {
+      void loadUsersSecondaryData(userIds, controller.signal, seq, force, includeAttributes)
+    }
+  }, 0)
+}
+
+const refreshUserStatsAfterDayChange = () => {
+  if (document.hidden || loading.value) return
+  const day = userStatsDay()
+  if (day === displayedStatsDay) return
+  displayedStatsDay = day
+  showCachedUserStats(users.value.map(user => user.id))
+  if (usageSort.value && usageSort.value.window !== 'lifetime') {
+    void loadUsers()
+  } else {
+    refreshCurrentPageSecondaryData(false, Boolean(secondaryTimer || attributeReadSignal))
+  }
 }
 
 // Action Menu State
@@ -1687,6 +1760,8 @@ const groupReplaceOldGroup = ref<{ id: number; name: string } | null>(null)
 
 // Balance (Deposit/Withdraw) modal state
 const showBalanceModal = ref(false)
+const balanceCurrent = ref(false)
+let balanceReadController: AbortController | undefined
 const balanceUser = ref<AdminUser | null>(null)
 const balanceOperation = ref<'add' | 'subtract'>('add')
 
@@ -1715,13 +1790,16 @@ const loadAttributeDefinitions = async () => {
 const handleAttributesModalClose = async () => {
   showAttributesModal.value = false
   await loadAttributeDefinitions()
-  loadUsers()
+  refreshCurrentPageSecondaryData()
 }
 
-const loadUsers = async () => {
+const loadUsers = async (force = false) => {
   abortController?.abort()
+  secondaryAbortController?.abort()
+  clearTimeout(secondaryTimer)
   const currentAbortController = new AbortController()
   abortController = currentAbortController
+  userListPatches.clear()
   const { signal } = currentAbortController
   loading.value = true
   try {
@@ -1743,8 +1821,8 @@ const loadUsers = async () => {
         group_name: filters.group || undefined,
         api_key_group_id: filters.apiKeyGroup ?? undefined,
         attributes: Object.keys(attrFilters).length > 0 ? attrFilters : undefined,
-        // 始终请求 subscriptions：列隐藏时仍需用于 UserPlatformQuotaModal 的 active-subscription 警示 banner
-        include_subscriptions: true,
+        include_subscriptions: !hiddenColumns.has('subscriptions'),
+        include_concurrency: !hiddenColumns.has('concurrency'),
         sort_by: usageSort.value ? usageSortToServerSortKey(usageSort.value) : sortState.sort_by,
         sort_order: usageSort.value ? usageSort.value.order : sortState.sort_order
       },
@@ -1753,24 +1831,15 @@ const loadUsers = async () => {
     if (signal.aborted) {
       return
     }
-    users.value = response.items
+    users.value = response.items.map(user => ({ ...user, ...userListPatches.get(user.id) }))
     pagination.total = response.total
     pagination.pages = response.pages
-    usageStats.value = {}
+    displayedStatsDay = userStatsDay()
+    showCachedUserStats(response.items.map(user => user.id))
     usageStatsLoading.value = hasVisibleUsageColumn.value
     usageStatsFailed.value = false
     userAttributeValues.value = {}
-    platformQuotaStats.value = {}
-
-    // Defer heavy secondary data so table can render first.
-    if (response.items.length > 0) {
-      const userIds = response.items.map((u) => u.id)
-      const seq = ++secondaryDataSeq
-      window.setTimeout(() => {
-        if (signal.aborted || seq !== secondaryDataSeq) return
-        void loadUsersSecondaryData(userIds, signal, seq)
-      }, 50)
-    }
+    refreshCurrentPageSecondaryData(force)
   } catch (error: any) {
     const errorInfo = error as { name?: string; code?: string }
     if (errorInfo?.name === 'AbortError' || errorInfo?.name === 'CanceledError' || errorInfo?.code === 'ERR_CANCELED') {
@@ -1887,17 +1956,8 @@ const handleToggleStatus = async (user: AdminUser) => {
     appStore.showSuccess(
       newStatus === 'active' ? t('admin.users.userEnabled') : t('admin.users.userDisabled')
     )
-    if (loading.value) {
-      // 与本次更新并发的列表请求可能读到更新前的状态，重新拉取保证一致。
-      loadUsers()
-      return
-    }
-    // 更新接口的响应不含 current_concurrency、subscriptions 等列表专属字段，只回写状态相关字段。
-    const row = users.value.find((u) => u.id === user.id)
-    if (row) {
-      row.status = updated.status
-      row.updated_at = updated.updated_at
-    }
+    updateUserRow(user.id, { status: updated.status, updated_at: updated.updated_at })
+    if (filters.status || sortState.sort_by === 'status') void loadUsers()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.users.failedToToggle'))
     console.error('Error toggling user status:', error)
@@ -1980,21 +2040,54 @@ const confirmBulkDelete = async () => {
   bulkDeleting.value = false
 }
 
-const handleDeposit = (user: AdminUser) => {
+const openBalanceModal = async (user: AdminUser, operation: 'add' | 'subtract') => {
+  balanceReadController?.abort()
+  const controller = new AbortController()
+  balanceReadController = controller
+  const { signal } = controller
   balanceUser.value = user
-  balanceOperation.value = 'add'
+  balanceCurrent.value = false
+  balanceOperation.value = operation
   showBalanceModal.value = true
+  try {
+    const current = await adminAPI.users.getById(user.id, false, signal)
+    if (signal.aborted) return
+    balanceUser.value = current
+    balanceCurrent.value = true
+  } catch (error) {
+    if (signal.aborted) return
+    console.error('Failed to load current balance:', error)
+    appStore.showError(t('common.loadFailed'))
+  } finally {
+    if (balanceReadController === controller) balanceReadController = undefined
+  }
 }
 
-const handleWithdraw = (user: AdminUser) => {
-  balanceUser.value = user
-  balanceOperation.value = 'subtract'
-  showBalanceModal.value = true
-}
+const handleDeposit = (user: AdminUser) => openBalanceModal(user, 'add')
+const handleWithdraw = (user: AdminUser) => openBalanceModal(user, 'subtract')
 
 const closeBalanceModal = () => {
+  balanceReadController?.abort()
   showBalanceModal.value = false
   balanceUser.value = null
+}
+
+const updateUserRow = (id: number, patch: Partial<AdminUser>) => {
+  if (loading.value) userListPatches.set(id, { ...userListPatches.get(id), ...patch })
+  const row = users.value.find((user) => user.id === id)
+  if (row) Object.assign(row, patch)
+}
+
+const applyBalanceUpdate = (updated: AdminUser) => {
+  updateUserRow(updated.id, { balance: updated.balance, updated_at: updated.updated_at })
+  if (sortState.sort_by === 'balance') void loadUsers()
+}
+
+const applyPlatformQuotaUpdate = (userId: number, quotas: PlatformQuotaItem[]) => {
+  rememberUserStats(quotaByUser, userId, { quotas, day: userStatsDay(), receivedAt: Date.now() })
+  if (users.value.some(user => user.id === userId)) {
+    platformQuotaStats.value = { ...platformQuotaStats.value, [userId]: quotas }
+  }
 }
 
 const handleBalanceHistory = (user: AdminUser, initialType = '') => {
@@ -2027,11 +2120,16 @@ const handleScroll = () => {
   closeActionMenu()
 }
 
-onMounted(async () => {
-  await loadAttributeDefinitions()
+onMounted(() => {
   loadSavedFilters()
   loadSavedColumns()
-  loadUsers()
+  void loadUsers()
+  void loadAttributeDefinitions().then(() => {
+    const signal = secondaryAbortController?.signal
+    if (signal && !signal.aborted && !loading.value && hasVisibleAttributeColumns.value && !secondaryTimer) {
+      void loadUserAttributeValues(users.value.map(user => user.id), signal, secondaryDataSeq)
+    }
+  })
   if (hasVisibleGroupsColumn.value || visibleFilters.has('group')) {
     loadAllGroups()
   }
@@ -2039,13 +2137,20 @@ onMounted(async () => {
     loadAllGroupsForApiKeyFilter()
   }
   document.addEventListener('click', handleClickOutside)
+  document.addEventListener('visibilitychange', refreshUserStatsAfterDayChange)
   window.addEventListener('scroll', handleScroll, true)
+  statsDayCheck = setInterval(refreshUserStatsAfterDayChange, 60_000)
 })
 
 onUnmounted(() => {
   document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('visibilitychange', refreshUserStatsAfterDayChange)
   window.removeEventListener('scroll', handleScroll, true)
   clearTimeout(searchTimeout)
+  clearTimeout(secondaryTimer)
+  clearInterval(statsDayCheck)
   abortController?.abort()
+  secondaryAbortController?.abort()
+  balanceReadController?.abort()
 })
 </script>

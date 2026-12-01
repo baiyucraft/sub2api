@@ -474,6 +474,17 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 
 缓存 WS 逐轮入口执行 `upstream_cache_usage_ws_seed_test.go`：首帧缺可靠会话或非文本后，后续合格文本轮次须在真实 frame write 前取得 admission 并记录一次完成；覆盖嵌套 response 图片资格、握手头优先、正文会话不跨轮泄漏、同轮重试身份与换桥 failover 继承、后续 trial/newAllocation 清理。保留既有 WS 完成冻结、独立轮次诊断和保护预算回归。
 
+## 管理后台四页加载与数据新鲜度
+
+| 范围 | 最低回归合同 |
+| --- | --- |
+| 快照 | `snapshot_cache_test.go` 覆盖同键共享、取消单个等待者、刷新失败保留、后台并发上限、手动刷新及清缓存后拒绝旧结果写回。使用限定权限的管理密钥校验快照隔离。 |
+| 使用记录与仪表盘 | `UsageView.spec.ts`、`DashboardView.spec.ts` 和 `dashboard_handler_cache_test.go` 覆盖首屏、翻页、切换筛选、分桶切换、成本开关兼容及仅有人工成本的日期。使用记录汇总的业务和托管统计共享用量扫描，独立汇总运营账本。 |
+| 上游看板 | `UpstreamDashboardView.spec.ts` 与 `upstream_cost_reporting_integration_test.go` 核对卡片与分区详情的窗口截止、仅有探针成本的配置、托管去重、历史归属及错误去重。验证筛选下推和页面不可见时停止自动刷新。 |
+| 用户管理 | `UsersView.spec.ts`、`UserPlatformQuotaModal.spec.ts`、`user_platform_quotas_handler_test.go` 与 `user_repo_sort_test.go` 覆盖列按需加载、批量额度读取权限、窗口归零、今日与近 30 天平台消费在分页前排序，以及编辑时读取当前数据。 |
+
+使用现有索引进行 PostgreSQL 金额和排序对账。按相同筛选、时间窗和样本记录冷缓存与快照命中的请求数、首屏及完整加载 P50/P95。
+
 ## 上游运营调用成本与 Profile 290
 
 | 范围 | 最低回归合同 |

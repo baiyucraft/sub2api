@@ -6,7 +6,7 @@ import UsersView from '../UsersView.vue'
 
 const {
   listUsers,
-  getPlatformQuotas,
+  getBatchPlatformQuotas,
   toggleStatus,
   deleteUser,
   showError,
@@ -17,7 +17,7 @@ const {
   getBatchUserAttributes
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
-  getPlatformQuotas: vi.fn(),
+  getBatchPlatformQuotas: vi.fn(),
   toggleStatus: vi.fn(),
   deleteUser: vi.fn(),
   showError: vi.fn(),
@@ -32,7 +32,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     users: {
       list: listUsers,
-      getPlatformQuotas,
+      getBatchPlatformQuotas,
       toggleStatus,
       delete: deleteUser
     },
@@ -208,7 +208,7 @@ describe('admin UsersView', () => {
     localStorage.clear()
 
     listUsers.mockReset()
-    getPlatformQuotas.mockReset()
+    getBatchPlatformQuotas.mockReset()
     toggleStatus.mockReset()
     deleteUser.mockReset()
     showError.mockReset()
@@ -226,14 +226,14 @@ describe('admin UsersView', () => {
       pages: 1
     })
     getAllGroups.mockResolvedValue([])
-    getPlatformQuotas.mockResolvedValue({ platform_quotas: [] })
+    getBatchPlatformQuotas.mockResolvedValue({ platform_quotas: {} })
     getBatchUsersUsage.mockResolvedValue({
       notModified: false,
       etag: null,
       data: { stats: {} }
     })
     listEnabledDefinitions.mockResolvedValue([])
-    getBatchUserAttributes.mockResolvedValue({ values: {} })
+    getBatchUserAttributes.mockResolvedValue({ attributes: {} })
   })
 
   afterEach(() => {
@@ -357,26 +357,28 @@ describe('admin UsersView', () => {
     wrapper.unmount()
   })
 
-  it('reloads the list when a list request is in flight as the toggle resolves', async () => {
+  it('preserves the status update when an in-flight list returns older data', async () => {
     let finishToggle!: (user: AdminUser) => void
+    let finishList!: (page: { items: AdminUser[]; total: number; page: number; page_size: number; pages: number }) => void
     toggleStatus.mockImplementation(() => new Promise<AdminUser>(resolve => { finishToggle = resolve }))
     const wrapper = mountBulkDeleteView()
     await flushPromises()
 
     await getToggleStatusButton(wrapper, 42).trigger('click')
-    listUsers.mockImplementationOnce(() => new Promise(() => {}))
+    listUsers.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
     await wrapper.get('[data-test="sort-last-used"]').trigger('click')
     await flushPromises()
     expect(listUsers).toHaveBeenCalledTimes(2)
 
-    listUsers.mockResolvedValue({
-      items: [createAdminUser({ status: 'disabled' })],
-      total: 1, page: 1, page_size: 20, pages: 1
-    })
     finishToggle(createAdminUser({ status: 'disabled' }))
     await flushPromises()
+    finishList({
+      items: [createAdminUser({ status: 'active' })],
+      total: 1, page: 1, page_size: 20, pages: 1
+    })
+    await flushPromises()
 
-    expect(listUsers).toHaveBeenCalledTimes(3)
+    expect(listUsers).toHaveBeenCalledTimes(2)
     expect(wrapper.get('[data-test="row-state"]').text()).toBe('42:disabled:0')
     wrapper.unmount()
   })
@@ -679,6 +681,30 @@ describe('admin UsersView', () => {
       })
     ])
     expect(wrapper.get('[data-test="stats-user"]').text()).toBe('42')
+  })
+
+  it('refreshes the current users’ display statistics at midnight without reloading the list', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 1, 23, 59, 30))
+    getBatchUsersUsage.mockResolvedValue({
+      notModified: false,
+      etag: '"previous-day"',
+      generatedAt: new Date().toISOString(),
+      data: { stats: {} }
+    })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5)
+    expect(getBatchUsersUsage).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(listUsers).toHaveBeenCalledTimes(1)
+    expect(getBatchUsersUsage).toHaveBeenCalledTimes(2)
+    expect(getBatchUsersUsage).toHaveBeenLastCalledWith(
+      [42],
+      expect.objectContaining({ etag: null, snapshotMode: 'prefer' })
+    )
+    wrapper.unmount()
   })
 
   it('keeps selected user IDs across pages and clears them after a successful bulk update', async () => {

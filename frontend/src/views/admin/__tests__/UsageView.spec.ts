@@ -255,6 +255,37 @@ describe('admin UsageView route filters', () => {
     expect(wrapper.find('[data-test="user-filter-label"]').text()).toBe('route-user@test.com')
   })
 
+  it('applies the routed upstream and billing filters to both chart requests', async () => {
+    routeQuery.upstream_config_id = '42'
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    wrapper.findComponent(UsageFiltersStub).vm.$emit('update:modelValue', {
+      upstream_config_id: 42, request_id: 'request-1', billing_mode: 'token'
+    })
+    wrapper.findComponent(UsageFiltersStub).vm.$emit('change')
+    await flushPromises()
+    const filters = { upstream_config_id: 42, request_id: 'request-1', billing_mode: 'token' }
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining(filters), expect.anything())
+    expect(getModelStats).toHaveBeenLastCalledWith(expect.objectContaining(filters), expect.anything())
+    wrapper.unmount()
+  })
+
+  it('reloads the today preset after midnight', async () => {
+    vi.setSystemTime(new Date(2026, 11, 1, 23, 59, 59))
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    wrapper.findComponent({ name: 'DateRangePicker' }).vm.$emit('change', {
+      startDate: '2026-12-01', endDate: '2026-12-01', preset: 'today'
+    })
+    await flushPromises()
+    vi.advanceTimersByTime(1000)
+    await flushPromises()
+    const window = { start_date: '2026-12-02', end_date: '2026-12-02' }
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining(window), expect.anything())
+    expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining(window), expect.anything())
+    wrapper.unmount()
+  })
+
   it('does not apply a stale routed user label after user_id changes', async () => {
     routeQuery.user_id = '42'
     let resolveLookup!: (user: { id: number; email: string }) => void
@@ -356,9 +387,9 @@ describe('admin UsageView native compaction filter', () => {
       expect.objectContaining({ native_compaction_v2: true }),
       expect.anything()
     )
-    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
-    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }))
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }), expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }), expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: true }), expect.objectContaining({ snapshotMode: 'prefer' }))
 
     list.mockClear()
     getStats.mockClear()
@@ -374,9 +405,9 @@ describe('admin UsageView native compaction filter', () => {
       expect.objectContaining({ native_compaction_v2: null }),
       expect.anything()
     )
-    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
-    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
-    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }), expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }), expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }), expect.objectContaining({ snapshotMode: 'prefer' }))
   })
 })
 
@@ -479,8 +510,10 @@ describe('admin UsageView distribution metric toggles', () => {
     expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
       start_date: formatLocalDate(yesterday),
       end_date: formatLocalDate(now),
-      granularity: 'hour'
-    }))
+      granularity: 'hour',
+      include_upstream_costs: false,
+      include_upstream_cost_trend: false,
+    }), expect.objectContaining({ snapshotMode: 'prefer' }))
 
     const modelChart = wrapper.find('[data-test="model-chart"]')
     const groupChart = wrapper.find('[data-test="group-chart"]')

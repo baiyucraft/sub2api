@@ -45,23 +45,23 @@ func (a *userPlatformQuotaServiceAdapter) ListByUser(ctx context.Context, userID
 	if err != nil {
 		return nil, err
 	}
-	out := make([]service.UserPlatformQuotaRecord, len(rows))
-	for i, r := range rows {
-		out[i] = service.UserPlatformQuotaRecord{
-			UserID:             r.UserID,
-			Platform:           r.Platform,
-			DailyLimitUSD:      r.DailyLimitUSD,
-			WeeklyLimitUSD:     r.WeeklyLimitUSD,
-			MonthlyLimitUSD:    r.MonthlyLimitUSD,
-			DailyUsageUSD:      r.DailyUsageUSD,
-			WeeklyUsageUSD:     r.WeeklyUsageUSD,
-			MonthlyUsageUSD:    r.MonthlyUsageUSD,
-			DailyWindowStart:   r.DailyWindowStart,
-			WeeklyWindowStart:  r.WeeklyWindowStart,
-			MonthlyWindowStart: r.MonthlyWindowStart,
-		}
+	return toServiceRecords(rows), nil
+}
+
+func (a *userPlatformQuotaServiceAdapter) ListByUserIDs(ctx context.Context, userIDs []int64) ([]service.UserPlatformQuotaRecord, error) {
+	rows, err := a.inner.ListByUserIDs(ctx, userIDs)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return toServiceRecords(rows), nil
+}
+
+func toServiceRecords(rows []UserPlatformQuotaRecord) []service.UserPlatformQuotaRecord {
+	out := make([]service.UserPlatformQuotaRecord, len(rows))
+	for i := range rows {
+		out[i] = *toServiceRecord(&rows[i])
+	}
+	return out
 }
 
 // BulkInsertInitial 将 service.UserPlatformQuotaRecord 切片转换后调用底层 repo。

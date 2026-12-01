@@ -106,7 +106,7 @@
         <button type="button" class="btn btn-secondary" @click="$emit('close')">
           {{ t('admin.users.platformQuota.cancel') }}
         </button>
-        <button type="button" class="btn btn-primary" :disabled="submitting || loading" @click="onSave">
+        <button type="button" class="btn btn-primary" :disabled="submitting || loading || !quotaReady" @click="onSave">
           {{ submitting ? t('admin.users.platformQuota.saving') : t('admin.users.platformQuota.save') }}
         </button>
       </div>
@@ -115,7 +115,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch, computed } from 'vue'
+import { ref, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
@@ -124,7 +124,10 @@ import type { AdminUser, PlatformQuotaItem, PlatformQuotaPlatform, PlatformQuota
 import BaseDialog from '@/components/common/BaseDialog.vue'
 
 const props = defineProps<{ show: boolean; user: AdminUser | null }>()
-const emit = defineEmits(['close', 'success'])
+const emit = defineEmits<{
+  close: []
+  success: [userId: number, quotas: PlatformQuotaItem[]]
+}>()
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -139,11 +142,10 @@ interface QuotaRow {
   monthly_usage_usd: number
 }
 
-const hasActiveSubscription = computed(() =>
-  props.user?.subscriptions?.some((s) => s.status === 'active') ?? false
-)
+const hasActiveSubscription = ref(false)
 
 const loading = ref(false)
+const quotaReady = ref(false)
 const submitting = ref(false)
 const resetting = reactive<Record<string, boolean>>({})
 const quotas = ref<QuotaRow[]>([])
@@ -195,25 +197,42 @@ function formatUsage(n: number): string {
   return n.toFixed(2)
 }
 
-async function load() {
-  if (!props.user) return
+async function load(userId: number, signal: AbortSignal) {
   loading.value = true
+  quotaReady.value = false
   try {
-    const data = await adminAPI.users.getPlatformQuotas(props.user.id)
+    const data = await adminAPI.users.getPlatformQuotas(userId, signal)
+    if (signal.aborted) return
     quotas.value = normalize(data.platform_quotas || [])
     savedConfigured.value = configuredPlatforms(data.platform_quotas || [])
+    quotaReady.value = true
   } catch {
+    if (signal.aborted) return
     appStore.showError(t('admin.users.platformQuota.loadFailed'))
     quotas.value = platformQuotaPlatforms().map(emptyRow)
     savedConfigured.value = new Set()
   } finally {
-    loading.value = false
+    if (!signal.aborted) loading.value = false
   }
 }
 
 watch(
-  () => props.show,
-  (s) => { if (s && props.user) load() },
+  () => [props.show, props.user?.id] as const,
+  ([show, userId], _, onCleanup) => {
+    if (!show || !userId) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    hasActiveSubscription.value = false
+    void load(userId, controller.signal)
+    void adminAPI.subscriptions.listByUser(userId, controller.signal).then(subscriptions => {
+      if (!controller.signal.aborted) {
+        hasActiveSubscription.value = subscriptions.some(subscription => subscription.status === 'active')
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) appStore.showError(t('admin.users.platformQuota.subscriptionLoadFailed'))
+    })
+  },
+  { immediate: true }
 )
 
 function onClearAll() {
@@ -229,7 +248,8 @@ function onClearAll() {
 }
 
 async function onSave() {
-  if (!props.user) return
+  if (!props.user || !quotaReady.value) return
+  const userId = props.user.id
   // 拒绝非法数值，避免 normalizeLimit 将其静默转换为 null（无限额）。
   const invalid: string[] = []
   for (const row of quotas.value) {
@@ -253,10 +273,10 @@ async function onSave() {
       weekly_limit_usd: normalizeLimit(r.weekly_limit_usd),
       monthly_limit_usd: normalizeLimit(r.monthly_limit_usd),
     }))
-    await adminAPI.users.updatePlatformQuotas(props.user.id, payload)
+    const data = await adminAPI.users.updatePlatformQuotas(userId, payload)
     appStore.showSuccess(t('admin.users.platformQuota.updateSuccess'))
-    emit('success')
-    emit('close')
+    emit('success', userId, data.platform_quotas || [])
+    if (props.user?.id === userId) emit('close')
   } catch (e: any) {
     appStore.showError(e?.response?.data?.message || t('admin.users.platformQuota.updateFailed'))
   } finally {
@@ -273,7 +293,8 @@ function normalizeLimit(v: number | null | undefined): number | null {
 }
 
 async function onReset(platform: PlatformQuotaPlatform, quotaWindow: PlatformQuotaWindow) {
-  if (!props.user) return
+  if (!props.user || !quotaReady.value) return
+  const userId = props.user.id
   const windowLabel = t(`admin.users.platformQuota.window${quotaWindow.charAt(0).toUpperCase() + quotaWindow.slice(1)}`)
   const confirmed = window.confirm(
     t('admin.users.platformQuota.reset.confirm', { platform, window: windowLabel })
@@ -282,9 +303,13 @@ async function onReset(platform: PlatformQuotaPlatform, quotaWindow: PlatformQuo
   const key = `${platform}.${quotaWindow}`
   resetting[key] = true
   try {
-    const data = await adminAPI.users.resetPlatformQuotaWindow(props.user.id, platform, quotaWindow)
-    quotas.value = normalize(data.platform_quotas || [])
-    savedConfigured.value = configuredPlatforms(data.platform_quotas || [])
+    const data = await adminAPI.users.resetPlatformQuotaWindow(userId, platform, quotaWindow)
+    const items = data.platform_quotas || []
+    emit('success', userId, items)
+    if (props.user?.id === userId && props.show) {
+      quotas.value = normalize(items)
+      savedConfigured.value = configuredPlatforms(items)
+    }
     appStore.showSuccess(t('admin.users.platformQuota.reset.success', { platform, window: windowLabel }))
   } catch (e: any) {
     appStore.showError(e?.response?.data?.message || t('admin.users.platformQuota.reset.failed'))

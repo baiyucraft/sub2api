@@ -3,6 +3,7 @@
  * Provides system-wide statistics and metrics
  */
 
+import type { AxiosResponse } from 'axios'
 import { apiClient } from '../client'
 import type { UpstreamCostBreakdown } from './upstreamConfigs'
 import type {
@@ -17,13 +18,38 @@ import type {
   UsageRequestType
 } from '@/types'
 
+export type ReportSnapshotMode = 'prefer' | 'refresh'
+
+export interface ReportRequestOptions {
+  signal?: AbortSignal
+  snapshotMode?: ReportSnapshotMode
+}
+
+export interface ReportSnapshotMetadata {
+  snapshot_generated_at?: string
+}
+
+function reportConfig(params: object | undefined, options?: ReportRequestOptions) {
+  return {
+    params: options?.snapshotMode ? { ...params, snapshot_mode: options.snapshotMode } : params,
+    signal: options?.signal
+  }
+}
+
+function reportData<T extends object>(response: AxiosResponse<T>): T & ReportSnapshotMetadata {
+  const generatedAt = response.headers?.['x-snapshot-generated-at']
+  return typeof generatedAt === 'string'
+    ? { ...response.data, snapshot_generated_at: generatedAt }
+    : response.data
+}
+
 /**
  * Get dashboard statistics
  * @returns Dashboard statistics including users, keys, accounts, and token usage
  */
-export async function getStats(): Promise<DashboardStats> {
-  const { data } = await apiClient.get<DashboardStats>('/admin/dashboard/stats')
-  return data
+export async function getStats(options?: ReportRequestOptions): Promise<DashboardStats & ReportSnapshotMetadata> {
+  const response = await apiClient.get<DashboardStats>('/admin/dashboard/stats', reportConfig(undefined, options))
+  return reportData(response)
 }
 
 /**
@@ -87,6 +113,9 @@ export interface ModelStatsParams {
   model_source?: 'requested' | 'upstream' | 'mapping'
   account_id?: number
   group_id?: number
+  upstream_config_id?: number
+  request_id?: string
+  billing_mode?: string
   request_type?: UsageRequestType
   stream?: boolean
   native_compaction_v2?: boolean | null
@@ -105,9 +134,9 @@ export interface ModelStatsResponse {
  * @param params - Query parameters for filtering
  * @returns Model usage statistics
  */
-export async function getModelStats(params?: ModelStatsParams): Promise<ModelStatsResponse> {
-  const { data } = await apiClient.get<ModelStatsResponse>('/admin/dashboard/models', { params })
-  return data
+export async function getModelStats(params?: ModelStatsParams, options?: ReportRequestOptions): Promise<ModelStatsResponse & ReportSnapshotMetadata> {
+  const response = await apiClient.get<ModelStatsResponse>('/admin/dashboard/models', reportConfig(params, options))
+  return reportData(response)
 }
 
 export interface GroupStatsParams {
@@ -131,8 +160,13 @@ export interface GroupStatsResponse {
 }
 
 export interface DashboardSnapshotV2Params extends TrendParams {
+  upstream_config_id?: number
+  request_id?: string
+  billing_mode?: string
   include_stats?: boolean
   include_trend?: boolean
+  include_upstream_costs?: boolean
+  include_upstream_cost_trend?: boolean
   include_model_stats?: boolean
   include_group_stats?: boolean
   include_users_trend?: boolean
@@ -203,11 +237,9 @@ export async function getUserBreakdown(params: UserBreakdownParams): Promise<Use
 /**
  * Get dashboard snapshot v2 (aggregated response for heavy admin pages).
  */
-export async function getSnapshotV2(params?: DashboardSnapshotV2Params): Promise<DashboardSnapshotV2Response> {
-  const { data } = await apiClient.get<DashboardSnapshotV2Response>('/admin/dashboard/snapshot-v2', {
-    params
-  })
-  return data
+export async function getSnapshotV2(params?: DashboardSnapshotV2Params, options?: ReportRequestOptions): Promise<DashboardSnapshotV2Response & ReportSnapshotMetadata> {
+  const response = await apiClient.get<DashboardSnapshotV2Response>('/admin/dashboard/snapshot-v2', reportConfig(params, options))
+  return reportData(response)
 }
 
 export interface ApiKeyTrendParams extends TrendParams {
@@ -257,11 +289,9 @@ export interface UserSpendingRankingParams
  * @param params - Query parameters for filtering
  * @returns User usage trend data
  */
-export async function getUserUsageTrend(params?: UserTrendParams): Promise<UserTrendResponse> {
-  const { data } = await apiClient.get<UserTrendResponse>('/admin/dashboard/users-trend', {
-    params
-  })
-  return data
+export async function getUserUsageTrend(params?: UserTrendParams, options?: ReportRequestOptions): Promise<UserTrendResponse & ReportSnapshotMetadata> {
+  const response = await apiClient.get<UserTrendResponse>('/admin/dashboard/users-trend', reportConfig(params, options))
+  return reportData(response)
 }
 
 /**
@@ -270,12 +300,11 @@ export async function getUserUsageTrend(params?: UserTrendParams): Promise<UserT
  * @returns User spending ranking data
  */
 export async function getUserSpendingRanking(
-  params?: UserSpendingRankingParams
-): Promise<UserSpendingRankingResponse> {
-  const { data } = await apiClient.get<UserSpendingRankingResponse>('/admin/dashboard/users-ranking', {
-    params
-  })
-  return data
+  params?: UserSpendingRankingParams,
+  options?: ReportRequestOptions
+): Promise<UserSpendingRankingResponse & ReportSnapshotMetadata> {
+  const response = await apiClient.get<UserSpendingRankingResponse>('/admin/dashboard/users-ranking', reportConfig(params, options))
+  return reportData(response)
 }
 
 export interface PlatformUsage {
@@ -323,6 +352,7 @@ export interface BatchUsersUsageResult {
   notModified: boolean
   etag: string | null
   data: BatchUsersUsageResponse | null
+  generatedAt?: string
 }
 
 /**
@@ -333,7 +363,7 @@ export interface BatchUsersUsageResult {
  */
 export async function getBatchUsersUsage(
   userIds: number[],
-  options?: { signal?: AbortSignal; etag?: string | null }
+  options?: ReportRequestOptions & { etag?: string | null }
 ): Promise<BatchUsersUsageResult> {
   const headers: Record<string, string> = {}
   if (options?.etag) headers['If-None-Match'] = options.etag
@@ -343,14 +373,16 @@ export async function getBatchUsersUsage(
     { user_ids: userIds },
     {
       headers,
-      signal: options?.signal,
+      ...reportConfig(undefined, options),
       validateStatus: (status) => (status >= 200 && status < 300) || status === 304
     }
   )
   const etag = typeof response.headers?.etag === 'string' ? response.headers.etag : null
+  const generatedAt = response.headers?.['x-snapshot-generated-at']
+  const metadata = typeof generatedAt === 'string' ? { generatedAt } : {}
   return response.status === 304
-    ? { notModified: true, etag, data: null }
-    : { notModified: false, etag, data: response.data }
+    ? { notModified: true, etag, data: null, ...metadata }
+    : { notModified: false, etag, data: response.data, ...metadata }
 }
 
 export interface BatchApiKeyUsageStats {

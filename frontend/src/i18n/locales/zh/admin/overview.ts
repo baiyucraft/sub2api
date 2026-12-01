@@ -540,6 +540,8 @@ export default {
     users: {
       title: '用户管理',
       description: '管理用户账户和权限',
+      usageSnapshotUpdatedAt: '用量更新于 {time}',
+      usageSnapshotRefreshFailed: '刷新失败，显示上次结果',
       createUser: '创建用户',
       bulkDelete: {
         action: '批量删除（{count}）',
@@ -960,6 +962,7 @@ export default {
         cellNotConfigured: '未配置',
         cellColumnTooltip: '仅展示已设限额的平台',
         subscriptionWarning: '此用户有活跃订阅，平台限额仅在余额（标准）模式下生效，订阅模式请求不受此限额约束。',
+        subscriptionLoadFailed: '读取用户当前订阅失败',
         invalidNumber: '以下字段填写不是合法数字，请修正后再保存：{fields}',
       }
     },

@@ -2,11 +2,14 @@
   <AppLayout>
     <div class="space-y-6">
       <!-- Loading State -->
-      <div v-if="loading" class="flex items-center justify-center py-12">
+      <div v-if="loading && !stats" class="flex items-center justify-center py-12">
         <LoadingSpinner />
       </div>
 
       <template v-else-if="stats">
+        <p v-if="statsGeneratedAt" class="text-xs text-gray-500 dark:text-gray-400">
+          {{ t('common.snapshotUpdatedAt', { date: formatDateTime(statsGeneratedAt) }) }}
+        </p>
         <!-- Row 1: Core Stats -->
         <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <!-- Total API Keys -->
@@ -299,7 +302,7 @@
                   @change="onDateRangeChange"
                 />
               </div>
-              <button @click="loadDashboardStats" :disabled="chartsLoading" class="btn btn-secondary">
+              <button @click="refreshDashboard" :disabled="refreshing" class="btn btn-secondary">
                 {{ t('common.refresh') }}
               </button>
               <div class="ml-auto flex items-center gap-2">
@@ -310,7 +313,7 @@
                   <Select
                     v-model="granularity"
                     :options="granularityOptions"
-                    @change="loadChartData"
+                    @change="loadBucketedCharts()"
                   />
                 </div>
               </div>
@@ -319,24 +322,39 @@
 
           <!-- Charts Grid -->
           <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <ModelDistributionChart
-              :model-stats="modelStats"
-              :enable-ranking-view="true"
-              :ranking-items="rankingItems"
-              :ranking-total-actual-cost="rankingTotalActualCost"
-              :ranking-total-requests="rankingTotalRequests"
-              :ranking-total-tokens="rankingTotalTokens"
-              :loading="chartsLoading"
-              :ranking-loading="rankingLoading"
-              :ranking-error="rankingError"
-              :start-date="startDate"
-              :end-date="endDate"
-              @ranking-click="goToUserUsage"
-            />
-            <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
+            <div>
+              <ModelDistributionChart
+                :model-stats="modelStats"
+                :enable-ranking-view="true"
+                :ranking-items="rankingItems"
+                :ranking-total-actual-cost="rankingTotalActualCost"
+                :ranking-total-requests="rankingTotalRequests"
+                :ranking-total-tokens="rankingTotalTokens"
+                :loading="modelsRequest.loading.value && !modelStats.length"
+                :ranking-loading="rankingRequest.loading.value && !rankingItems.length"
+                :ranking-error="rankingError && !rankingItems.length"
+                :start-date="startDate"
+                :end-date="endDate"
+                @ranking-click="goToUserUsage"
+                @update:view="setDistributionView"
+              />
+              <p v-if="distributionGeneratedAt" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('common.snapshotUpdatedAt', { date: formatDateTime(distributionGeneratedAt) }) }}
+              </p>
+            </div>
+            <div>
+              <TokenUsageTrend :trend-data="trendData" :loading="trendRequest.loading.value && !trendData.length" />
+              <p v-if="trendGeneratedAt" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('common.snapshotUpdatedAt', { date: formatDateTime(trendGeneratedAt) }) }}
+              </p>
+            </div>
           </div>
-          <div v-if="upstreamCosts" class="card p-4">
-            <UpstreamCostBreakdown :costs="upstreamCosts" />
+          <div v-if="upstreamCosts || costRequest.loading.value" class="card p-4">
+            <UpstreamCostBreakdown v-if="upstreamCosts" :costs="upstreamCosts" />
+            <LoadingSpinner v-else size="md" />
+            <p v-if="costGeneratedAt" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('common.snapshotUpdatedAt', { date: formatDateTime(costGeneratedAt) }) }}
+            </p>
           </div>
 
           <!-- User Usage Trend (Full Width) -->
@@ -352,11 +370,11 @@
               </div>
             </div>
             <div class="h-64">
-              <div v-if="userTrendLoading" class="flex h-full items-center justify-center">
+              <div v-if="userTrendRequest.loading.value && !userTrendChartData" class="flex h-full items-center justify-center">
                 <LoadingSpinner size="md" />
               </div>
               <div
-                v-else-if="userTrendError"
+                v-else-if="userTrendError && !userTrendChartData"
                 class="flex h-full items-center justify-center text-sm text-red-500 dark:text-red-400"
               >
                 {{ t('admin.dashboard.userTrendLoadFailed') }}
@@ -369,26 +387,37 @@
                 {{ t('admin.dashboard.noDataAvailable') }}
               </div>
             </div>
+            <p v-if="userTrendError && userTrendChartData" class="text-xs text-red-500 dark:text-red-400">
+              {{ t('admin.dashboard.userTrendLoadFailed') }}
+            </p>
+            <p v-if="userTrendGeneratedAt" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('common.snapshotUpdatedAt', { date: formatDateTime(userTrendGeneratedAt) }) }}
+            </p>
           </div>
         </div>
       </template>
+      <button v-else class="btn btn-secondary" @click="refreshDashboard">
+        {{ t('common.refresh') }}
+      </button>
     </div>
     <ExtraCostsDialog
       :show="showExtraCostsDialog"
       @close="showExtraCostsDialog = false"
-      @changed="loadDashboardStats"
+      @changed="refreshDashboard"
     />
   </AppLayout>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 
 const { t } = useI18n()
 import { adminAPI } from '@/api/admin'
+import type { ReportRequestOptions, ReportSnapshotMode } from '@/api/admin/dashboard'
+import { formatDateTime } from '@/utils/format'
 import type {
   DashboardStats,
   TrendDataPoint,
@@ -436,12 +465,20 @@ const appStore = useAppStore()
 const router = useRouter()
 const { canUseBatchImage, refreshBatchImageAccess } = useBatchImageAccess()
 const stats = ref<DashboardStats | null>(null)
-const loading = ref(false)
-const chartsLoading = ref(false)
-const userTrendLoading = ref(false)
+const statsGeneratedAt = ref<string>()
+const costGeneratedAt = ref<string>()
+const trendGeneratedAt = ref<string>()
+const modelsGeneratedAt = ref<string>()
+const rankingGeneratedAt = ref<string>()
+const userTrendGeneratedAt = ref<string>()
+const refreshing = ref(false)
 const userTrendError = ref(false)
-const rankingLoading = ref(false)
 const rankingError = ref(false)
+const distributionView = ref<'model_distribution' | 'spending_ranking'>('model_distribution')
+const distributionGeneratedAt = computed(() => distributionView.value === 'spending_ranking'
+  ? rankingGeneratedAt.value
+  : modelsGeneratedAt.value
+)
 const showExtraCostsDialog = ref(false)
 
 // Chart data
@@ -454,9 +491,6 @@ const rankingItems = ref<UserSpendingRankingItem[]>([])
 const rankingTotalActualCost = ref(0)
 const rankingTotalRequests = ref(0)
 const rankingTotalTokens = ref(0)
-let chartLoadSeq = 0
-let usersTrendLoadSeq = 0
-let rankingLoadSeq = 0
 const rankingLimit = 12
 
 const usageAccountCost = (scope: 'today' | 'total'): number => {
@@ -512,6 +546,7 @@ const granularity = ref<'day' | 'hour'>('hour')
 const defaultRange = getLast24HoursRangeDates()
 const startDate = ref(defaultRange.start)
 const endDate = ref(defaultRange.end)
+let selectedPreset: string | null = 'last24Hours'
 
 // Granularity options for Select component
 const granularityOptions = computed(() => [
@@ -714,6 +749,7 @@ const onDateRangeChange = (range: {
   endDate: string
   preset: string | null
 }) => {
+  selectedPreset = range.preset
   // Auto-select granularity based on date range
   const start = new Date(range.startDate)
   const end = new Date(range.endDate)
@@ -726,128 +762,254 @@ const onDateRangeChange = (range: {
     granularity.value = 'day'
   }
 
-  loadChartData()
+  reloadSelectedDates()
 }
 
-// Load data
-const loadDashboardSnapshot = async (includeStats: boolean) => {
-  const currentSeq = ++chartLoadSeq
-  if (includeStats && !stats.value) {
+function createReportRequest() {
+  const loading = ref(false)
+  let current: AbortController | undefined
+  const cancel = () => {
+    current?.abort()
+    current = undefined
+    loading.value = false
+  }
+  const run = async <T>(
+    mode: ReportSnapshotMode,
+    load: (options: ReportRequestOptions) => Promise<T>,
+    apply: (result: T) => void,
+    fail: () => void = () => { appStore.showError(t('admin.dashboard.failedToLoad')) }
+  ) => {
+    cancel()
+    const controller = new AbortController()
+    current = controller
     loading.value = true
-  }
-  chartsLoading.value = true
-  try {
-    const response = await adminAPI.dashboard.getSnapshotV2({
-      start_date: startDate.value,
-      end_date: endDate.value,
-      granularity: granularity.value,
-      include_stats: includeStats,
-      include_trend: true,
-      include_model_stats: true,
-      include_group_stats: false,
-      include_users_trend: false
-    })
-    if (currentSeq !== chartLoadSeq) return
-    if (includeStats && response.stats) {
-      stats.value = response.stats
-    }
-    trendData.value = response.trend || []
-    upstreamCosts.value = response.upstream_costs ?? null
-    modelStats.value = response.models || []
-  } catch (error) {
-    if (currentSeq !== chartLoadSeq) return
-    appStore.showError(t('admin.dashboard.failedToLoad'))
-    console.error('Error loading dashboard snapshot:', error)
-  } finally {
-    if (currentSeq === chartLoadSeq) {
-      loading.value = false
-      chartsLoading.value = false
+    try {
+      const result = await load({ signal: controller.signal, snapshotMode: mode })
+      if (!controller.signal.aborted) apply(result)
+    } catch {
+      if (!controller.signal.aborted) fail()
+    } finally {
+      if (current === controller) {
+        current = undefined
+        loading.value = false
+      }
     }
   }
+  return { loading, run, cancel }
 }
+
+const basicRequest = createReportRequest()
+const trendRequest = createReportRequest()
+const costRequest = createReportRequest()
+const modelsRequest = createReportRequest()
+const rankingRequest = createReportRequest()
+const userTrendRequest = createReportRequest()
+const loading = basicRequest.loading
+
+const selectedDates = () => ({ start_date: startDate.value, end_date: endDate.value })
+const snapshotSections = {
+  include_stats: false,
+  include_trend: false,
+  include_model_stats: false,
+  include_upstream_costs: false,
+  include_upstream_cost_trend: false
+}
+
+const loadBasicStats = (mode: ReportSnapshotMode) => basicRequest.run(
+  mode,
+  options => adminAPI.dashboard.getStats(options),
+  response => {
+    stats.value = response
+    statsGeneratedAt.value = response.snapshot_generated_at || response.stats_updated_at
+  }
+)
+
+const loadTrend = (mode: ReportSnapshotMode) => trendRequest.run(
+  mode,
+  options => adminAPI.dashboard.getSnapshotV2({
+    ...selectedDates(),
+    ...snapshotSections,
+    granularity: granularity.value,
+    include_trend: true
+  }, options),
+  response => {
+    trendData.value = response.trend || []
+    trendGeneratedAt.value = response.snapshot_generated_at || response.generated_at
+  }
+)
+
+const loadCost = (mode: ReportSnapshotMode) => costRequest.run(
+  mode,
+  options => adminAPI.dashboard.getSnapshotV2({
+    ...selectedDates(),
+    ...snapshotSections,
+    include_upstream_costs: true
+  }, options),
+  response => {
+    upstreamCosts.value = response.upstream_costs ?? null
+    costGeneratedAt.value = response.snapshot_generated_at || response.generated_at
+  }
+)
+
+const loadModels = (mode: ReportSnapshotMode) => modelsRequest.run(
+  mode,
+  options => adminAPI.dashboard.getModelStats(selectedDates(), options),
+  response => {
+    modelStats.value = response.models || []
+    modelsGeneratedAt.value = response.snapshot_generated_at
+  }
+)
 
 const setUserTrendMetric = (metric: 'tokens' | 'actual_cost') => {
   if (userTrendMetric.value === metric) return
   userTrendMetric.value = metric
   userTrend.value = []
-  loadUsersTrend()
+  userTrendGeneratedAt.value = undefined
+  void loadUsersTrend('prefer')
 }
 
-const loadUsersTrend = async () => {
-  const currentSeq = ++usersTrendLoadSeq
-  userTrendLoading.value = true
+const loadUsersTrend = (mode: ReportSnapshotMode) => {
   userTrendError.value = false
-  try {
-    const response = await adminAPI.dashboard.getUserUsageTrend({
-      start_date: startDate.value,
-      end_date: endDate.value,
+  return userTrendRequest.run(
+    mode,
+    options => adminAPI.dashboard.getUserUsageTrend({
+      ...selectedDates(),
       granularity: granularity.value,
       limit: 12,
       metric: userTrendMetric.value
-    })
-    if (currentSeq !== usersTrendLoadSeq) return
-    userTrend.value = response.trend || []
-  } catch (error) {
-    if (currentSeq !== usersTrendLoadSeq) return
-    console.error('Error loading users trend:', error)
-    userTrend.value = []
-    userTrendError.value = true
-  } finally {
-    if (currentSeq === usersTrendLoadSeq) {
-      userTrendLoading.value = false
-    }
-  }
+    }, options),
+    response => {
+      userTrend.value = response.trend || []
+      userTrendGeneratedAt.value = response.snapshot_generated_at
+    },
+    () => { userTrendError.value = true }
+  )
 }
 
-const loadUserSpendingRanking = async () => {
-  const currentSeq = ++rankingLoadSeq
-  rankingLoading.value = true
+const loadUserSpendingRanking = (mode: ReportSnapshotMode) => {
   rankingError.value = false
-  try {
-    const response = await adminAPI.dashboard.getUserSpendingRanking({
-      start_date: startDate.value,
-      end_date: endDate.value,
+  return rankingRequest.run(
+    mode,
+    options => adminAPI.dashboard.getUserSpendingRanking({
+      ...selectedDates(),
       limit: rankingLimit
-    })
-    if (currentSeq !== rankingLoadSeq) return
-    rankingItems.value = response.ranking || []
-    rankingTotalActualCost.value = response.total_actual_cost || 0
-    rankingTotalRequests.value = response.total_requests || 0
-    rankingTotalTokens.value = response.total_tokens || 0
-  } catch (error) {
-    if (currentSeq !== rankingLoadSeq) return
-    console.error('Error loading user spending ranking:', error)
-    rankingItems.value = []
-    rankingTotalActualCost.value = 0
-    rankingTotalRequests.value = 0
-    rankingTotalTokens.value = 0
-    rankingError.value = true
-  } finally {
-    if (currentSeq === rankingLoadSeq) {
-      rankingLoading.value = false
+    }, options),
+    response => {
+      rankingItems.value = response.ranking || []
+      rankingTotalActualCost.value = response.total_actual_cost || 0
+      rankingTotalRequests.value = response.total_requests || 0
+      rankingTotalTokens.value = response.total_tokens || 0
+      rankingGeneratedAt.value = response.snapshot_generated_at
+    },
+    () => {
+      rankingError.value = true
+      if (rankingItems.value.length) appStore.showError(t('admin.dashboard.failedToLoad'))
     }
+  )
+}
+
+const clearRanking = () => {
+  rankingRequest.cancel()
+  rankingItems.value = []
+  rankingTotalActualCost.value = 0
+  rankingTotalRequests.value = 0
+  rankingTotalTokens.value = 0
+  rankingGeneratedAt.value = undefined
+}
+
+const setDistributionView = (view: typeof distributionView.value) => {
+  distributionView.value = view
+  if (view === 'spending_ranking') {
+    void loadUserSpendingRanking('prefer')
+  } else {
+    rankingRequest.cancel()
   }
 }
 
-const loadDashboardStats = async () => {
-  await Promise.all([
-    loadDashboardSnapshot(true),
-    loadUsersTrend(),
-    loadUserSpendingRanking()
-  ])
+const loadBucketedCharts = (mode: ReportSnapshotMode = 'prefer') => {
+  if (mode === 'prefer') {
+    trendData.value = []
+    trendGeneratedAt.value = undefined
+    userTrend.value = []
+    userTrendGeneratedAt.value = undefined
+  }
+  return Promise.all([loadTrend(mode), loadUsersTrend(mode)])
 }
 
-const loadChartData = async () => {
-  await Promise.all([
-    loadDashboardSnapshot(false),
-    loadUsersTrend(),
-    loadUserSpendingRanking()
+const loadDateRange = (mode: ReportSnapshotMode = 'prefer') => (
+  Promise.all([
+    loadBucketedCharts(mode),
+    loadCost(mode),
+    loadModels(mode),
+    distributionView.value === 'spending_ranking' ? loadUserSpendingRanking(mode) : undefined
   ])
+)
+
+const reloadSelectedDates = () => {
+  upstreamCosts.value = null
+  costGeneratedAt.value = undefined
+  modelStats.value = []
+  modelsGeneratedAt.value = undefined
+  clearRanking()
+  void loadDateRange()
 }
 
-onMounted(() => {
+let disposed = false
+let currentDay = defaultRange.end
+let midnightTimer: number | undefined
+
+const syncDashboardDay = () => {
+  if (midnightTimer !== undefined) window.clearTimeout(midnightTimer)
+  const now = new Date()
+  const nextDay = new Date(now)
+  nextDay.setHours(24, 0, 0, 0)
+  midnightTimer = window.setTimeout(syncDashboardDay, nextDay.getTime() - now.getTime())
+
+  const today = formatLocalDate(now)
+  if (document.hidden || currentDay === today) return
+  currentDay = today
+  const relativeWindow = selectedPreset === 'today' || selectedPreset === 'last24Hours'
+  if (relativeWindow) {
+    startDate.value = selectedPreset === 'today' ? today : getLast24HoursRangeDates().start
+    endDate.value = today
+  }
+  const hadCards = stats.value !== null
+  void loadBasicStats('prefer').then(() => {
+    if (!disposed && !hadCards && stats.value) reloadSelectedDates()
+  })
+  if (hadCards && relativeWindow) reloadSelectedDates()
+}
+
+const refreshDashboard = async () => {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    if (stats.value) {
+      await Promise.all([loadBasicStats('refresh'), loadDateRange('refresh')])
+    } else {
+      await loadBasicStats('refresh')
+      if (!disposed && stats.value) await loadDateRange('refresh')
+    }
+  } finally {
+    refreshing.value = false
+  }
+}
+
+onMounted(async () => {
+  document.addEventListener('visibilitychange', syncDashboardDay)
+  syncDashboardDay()
   void refreshBatchImageAccess()
-  loadDashboardStats()
+  await loadBasicStats('prefer')
+  if (!disposed && stats.value) void loadDateRange()
+})
+
+onUnmounted(() => {
+  disposed = true
+  document.removeEventListener('visibilitychange', syncDashboardDay)
+  if (midnightTimer !== undefined) window.clearTimeout(midnightTimer)
+  for (const request of [basicRequest, trendRequest, costRequest, modelsRequest, rankingRequest, userTrendRequest]) {
+    request.cancel()
+  }
 })
 </script>
 

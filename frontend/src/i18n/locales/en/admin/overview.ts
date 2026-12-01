@@ -540,6 +540,8 @@ export default {
     users: {
       title: 'User Management',
       description: 'Manage users and their permissions',
+      usageSnapshotUpdatedAt: 'Usage updated at {time}',
+      usageSnapshotRefreshFailed: 'Refresh failed. Showing the previous result.',
       createUser: 'Create User',
       bulkDelete: {
         action: 'Delete selected ({count})',
@@ -963,6 +965,7 @@ export default {
         cellNotConfigured: 'Not configured',
         cellColumnTooltip: 'Only platforms with a limit are shown',
         subscriptionWarning: 'This user has an active subscription. Platform quotas only apply to balance (standard) mode requests; subscription mode requests are not subject to these limits.',
+        subscriptionLoadFailed: 'Failed to load current user subscriptions',
         invalidNumber: 'The following fields contain invalid numbers. Please fix them before saving: {fields}',
       }
     },

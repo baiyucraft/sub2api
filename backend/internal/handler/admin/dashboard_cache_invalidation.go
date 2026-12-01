@@ -11,9 +11,18 @@ func InvalidateDashboardQueryCaches() {
 		dashboardUsersTrendCache,
 		dashboardAPIKeysTrendCache,
 		dashboardSnapshotV2Cache,
+		dashboardSnapshotV2ReportCache,
+		usageStatsReportCache,
+		dashboardStatsReportCache,
+		dashboardModelsReportCache,
+		dashboardUsersTrendReportCache,
+		dashboardUsersRankingReportCache,
+		dashboardBatchUsersUsageReportCache,
 		dashboardUsersRankingCache,
 		dashboardBatchUsersUsageCache,
 		dashboardBatchAPIKeysUsageCache,
+		upstreamDashboardListCache,
+		upstreamDashboardDetailCache,
 	} {
 		cache.Clear()
 	}

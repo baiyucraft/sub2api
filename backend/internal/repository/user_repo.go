@@ -608,8 +608,12 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 	}
 
 	usersQuery := q
-	for _, order := range userListOrder(params) {
-		usersQuery = usersQuery.Order(order)
+	if platform, start, end, ok := userPlatformSpendSort(params.SortBy); ok && start.AddDate(0, 0, 1).Equal(end) {
+		usersQuery = usersQuery.Where(orderUsersByPlatformSpend(platform, start, end, params, filters.IncludeDeleted))
+	} else {
+		for _, order := range userListOrder(params) {
+			usersQuery = usersQuery.Order(order)
+		}
 	}
 	// Apply ordering before pagination so usage aggregates are evaluated over
 	// the complete filtered user set, not merely the current page.
@@ -666,6 +670,58 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 	}
 
 	return outUsers, paginationResultFromTotal(int64(total), params), nil
+}
+
+func userPlatformSpendSort(sortBy string) (string, time.Time, time.Time, bool) {
+	sortBy = strings.ToLower(strings.TrimSpace(sortBy))
+	today := timezone.Today()
+	for _, platform := range []string{"anthropic", "openai", "gemini", "antigravity"} {
+		switch sortBy {
+		case "usage_" + platform + "_today_spend":
+			return platform, today, today.AddDate(0, 0, 1), true
+		case "usage_" + platform + "_last_30d_spend":
+			return platform, today.AddDate(0, 0, -29), today.AddDate(0, 0, 1), true
+		}
+	}
+	return "", time.Time{}, time.Time{}, false
+}
+
+func orderUsersByPlatformSpend(platform string, start, end time.Time, params pagination.PaginationParams, includeDeleted bool) predicate.User {
+	return func(users *entsql.Selector) {
+		builder := entsql.Dialect(users.Dialect())
+		candidates := users.Clone().Select(users.C(dbuser.FieldID))
+		if !includeDeleted {
+			// The soft-delete interceptor may append its predicate after this callback.
+			candidates.Where(entsql.IsNull(users.C(dbuser.FieldDeletedAt)))
+		}
+		candidates.As("candidate_users")
+		usage := builder.Table("usage_logs").As("ul")
+		groups := builder.Table("groups").As("g")
+		accounts := builder.Table("accounts").As("a")
+		spend := builder.Select(usage.C("user_id")).
+			AppendSelectExprAs(entsql.Expr("SUM(ul.actual_cost)"), "amount").
+			From(usage).
+			Join(candidates).On(usage.C("user_id"), candidates.C(dbuser.FieldID)).
+			LeftJoin(groups).On(usage.C("group_id"), groups.C("id")).
+			LeftJoin(accounts).On(usage.C("account_id"), accounts.C("id")).
+			Where(entsql.And(
+				entsql.GTE(usage.C("created_at"), start),
+				entsql.LT(usage.C("created_at"), end),
+				entsql.ExprP(usageLogSuccessFilterUL),
+				entsql.P(func(b *entsql.Builder) {
+					b.WriteString("lower(" + usageLogEffectivePlatformExpr + ") = ").Arg(platform)
+				}),
+			)).
+			GroupBy(usage.C("user_id")).
+			As("platform_spend")
+		users.LeftJoin(spend).On(users.C(dbuser.FieldID), spend.C("user_id"))
+		amount := "COALESCE(" + spend.C("amount") + ", 0)"
+		if params.NormalizedSortOrder(pagination.SortOrderDesc) == pagination.SortOrderAsc {
+			users.OrderExpr(entsql.Expr(amount + " ASC")).OrderBy(entsql.Asc(users.C(dbuser.FieldID)))
+		} else {
+			users.OrderExpr(entsql.Expr(amount + " DESC")).OrderBy(entsql.Desc(users.C(dbuser.FieldID)))
+		}
+	}
 }
 
 func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) {
@@ -752,19 +808,24 @@ func userListOrder(params pagination.PaginationParams) []func(*entsql.Selector) 
 // Keeping all SQL fragments in this allowlist prevents sort_by from becoming
 // dynamic SQL.
 func userUsageSortExpression(sortBy string) (func(*entsql.Selector) string, bool) {
+	if platform, start, end, ok := userPlatformSpendSort(sortBy); ok {
+		// The per-user index performs better for the wider date range.
+		return func(s *entsql.Selector) string {
+			return fmt.Sprintf(`COALESCE((SELECT SUM(ul.actual_cost)
+				FROM usage_logs ul LEFT JOIN groups g ON g.id = ul.group_id
+				LEFT JOIN accounts a ON a.id = ul.account_id
+				WHERE ul.user_id = %s AND %s AND lower(%s) = '%s'
+				AND ul.created_at >= TIMESTAMPTZ '%s' AND ul.created_at < TIMESTAMPTZ '%s'), 0)`,
+				s.C(dbuser.FieldID), usageLogSuccessFilterUL, usageLogEffectivePlatformExpr, platform,
+				start.Format(time.RFC3339), end.Format(time.RFC3339))
+		}, true
+	}
 	today := timezone.Today()
 	tomorrow := today.AddDate(0, 0, 1)
 	last30 := today.AddDate(0, 0, -29)
 	todayDate := today.Format("2006-01-02")
 	last30Date := last30.Format("2006-01-02")
 	tomorrowDate := tomorrow.Format("2006-01-02")
-	// Quote timestamp literals rather than relying on the database session
-	// timezone. This keeps the application's day boundaries stable on hosts
-	// configured with UTC or another timezone.
-	todayTS := today.Format(time.RFC3339)
-	last30TS := last30.Format(time.RFC3339)
-	tomorrowTS := tomorrow.Format(time.RFC3339)
-
 	daily := func(column, start, end string) func(*entsql.Selector) string {
 		return func(s *entsql.Selector) string {
 			userID := s.C(dbuser.FieldID)
@@ -779,20 +840,6 @@ func userUsageSortExpression(sortBy string) (func(*entsql.Selector) string, bool
 		}
 	}
 	tokens := "(d.input_tokens + d.output_tokens + d.cache_creation_tokens + d.cache_read_tokens)"
-	platform := func(name, startTS, endTS string) func(*entsql.Selector) string {
-		return func(s *entsql.Selector) string {
-			userID := s.C(dbuser.FieldID)
-			where := fmt.Sprintf("ul.user_id = %s AND %s AND lower(%s) = '%s'", userID, usageLogSuccessFilterUL, usageLogEffectivePlatformExpr, name)
-			if startTS != "" {
-				where += fmt.Sprintf(" AND ul.created_at >= TIMESTAMPTZ '%s'", startTS)
-			}
-			if endTS != "" {
-				where += fmt.Sprintf(" AND ul.created_at < TIMESTAMPTZ '%s'", endTS)
-			}
-			return fmt.Sprintf("COALESCE((SELECT SUM(ul.actual_cost) FROM usage_logs ul LEFT JOIN groups g ON g.id = ul.group_id LEFT JOIN accounts a ON a.id = ul.account_id WHERE %s), 0)", where)
-		}
-	}
-
 	switch {
 	case sortBy == "usage_today_tokens":
 		return daily(tokens, todayDate, tomorrowDate), true
@@ -814,15 +861,6 @@ func userUsageSortExpression(sortBy string) (func(*entsql.Selector) string, bool
 		return daily("d.account_cost", "", ""), true
 	}
 
-	platforms := []string{"anthropic", "openai", "gemini", "antigravity"}
-	for _, name := range platforms {
-		if sortBy == "usage_"+name+"_today_spend" {
-			return platform(name, todayTS, tomorrowTS), true
-		}
-		if sortBy == "usage_"+name+"_last_30d_spend" {
-			return platform(name, last30TS, tomorrowTS), true
-		}
-	}
 	return nil, false
 }
 
@@ -836,10 +874,13 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 	}
 
 	const query = `
-		SELECT user_id, MAX(created_at) AS last_used_at
-		FROM usage_logs
-		WHERE user_id = ANY($1)
-		GROUP BY user_id
+		SELECT selected.user_id, latest.created_at
+		FROM unnest($1::bigint[]) AS selected(user_id)
+		CROSS JOIN LATERAL (
+			SELECT created_at FROM usage_logs
+			WHERE user_id = selected.user_id AND created_at IS NOT NULL
+			ORDER BY created_at DESC LIMIT 1
+		) latest
 	`
 
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs))

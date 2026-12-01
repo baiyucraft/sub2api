@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"math"
@@ -12,6 +13,7 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
@@ -91,9 +93,54 @@ type upstreamConfigDeleteRequest struct {
 	DeleteSyncManagedAccounts bool `json:"delete_sync_managed_accounts"`
 }
 
+var (
+	upstreamDashboardListCache   = newBoundedSnapshotCache(reportSnapshotRetention, 128)
+	upstreamDashboardDetailCache = newBoundedSnapshotCache(reportSnapshotRetention, 128)
+)
+
+func clearUpstreamDashboardSnapshots() {
+	upstreamDashboardListCache.Clear()
+	upstreamDashboardDetailCache.Clear()
+}
+
+func upstreamDashboardWindow(c *gin.Context) service.UpstreamDashboardWindow {
+	switch window := service.UpstreamDashboardWindow(c.Query("window")); window {
+	case service.UpstreamDashboardWindow1h, service.UpstreamDashboardWindowToday,
+		service.UpstreamDashboardWindow7d, service.UpstreamDashboardWindow15d, service.UpstreamDashboardWindow30d:
+		return window
+	default:
+		return service.UpstreamDashboardWindow24h
+	}
+}
+
 func (h *UpstreamConfigHandler) Dashboard(c *gin.Context) {
-	window := service.UpstreamDashboardWindow(c.DefaultQuery("window", string(service.UpstreamDashboardWindow24h)))
-	result, err := h.service.GetUpstreamDashboard(c.Request.Context(), service.UpstreamDashboardFilter{Window: window, Provider: c.Query("provider"), Status: c.Query("status"), Search: c.Query("search"), Now: time.Now().UTC()})
+	filter := service.UpstreamDashboardFilter{
+		Window: upstreamDashboardWindow(c), Provider: strings.TrimSpace(c.Query("provider")),
+		Status: c.Query("status"), Search: strings.TrimSpace(c.Query("search")), Now: time.Now().UTC(),
+	}
+	load := func(ctx context.Context) (any, error) { return h.service.GetUpstreamDashboard(ctx, filter) }
+	cacheFilter := filter
+	cacheFilter.Now = time.Time{}
+	if filter.Window == service.UpstreamDashboardWindowToday {
+		cacheFilter.Now = timezone.StartOfDay(filter.Now).UTC()
+	}
+	h.writeUpstreamDashboardReport(c, upstreamDashboardListCache, mustMarshalDashboardCacheKey(cacheFilter), load)
+}
+
+func (h *UpstreamConfigHandler) writeUpstreamDashboardReport(c *gin.Context, cache *snapshotCache, key string, load func(context.Context) (any, error)) {
+	ctx := c.Request.Context()
+	if mode := reportSnapshotMode(c); mode != "" {
+		entry, hit, err := cache.LoadReport(ctx, key, mode, load)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		writeReportSnapshotHeaders(c, entry)
+		c.Header("X-Snapshot-Cache", cacheStatusValue(hit))
+		response.Success(c, entry.Payload)
+		return
+	}
+	result, err := load(ctx)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -106,12 +153,42 @@ func (h *UpstreamConfigHandler) DashboardDetail(c *gin.Context) {
 	if !ok {
 		return
 	}
-	result, err := h.service.GetUpstreamDashboardDetail(c.Request.Context(), id, service.UpstreamDashboardFilter{Window: service.UpstreamDashboardWindow(c.DefaultQuery("window", "24h")), Now: time.Now().UTC()})
-	if err != nil {
-		response.ErrorFrom(c, err)
+	filter := service.UpstreamDashboardFilter{ConfigID: id, Window: upstreamDashboardWindow(c), Now: time.Now().UTC(), Section: c.Query("section")}
+	switch filter.Section {
+	case "", service.UpstreamDashboardTrafficSection, service.UpstreamDashboardOperationsSection:
+	default:
+		response.BadRequest(c, "Invalid upstream dashboard section")
 		return
 	}
-	response.Success(c, result)
+	cacheFilter := filter
+	cacheFilter.Now = time.Time{}
+	if raw := c.Query("window_end"); raw != "" {
+		end, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || end.IsZero() || end.After(filter.Now) {
+			response.BadRequest(c, "Invalid window_end")
+			return
+		}
+		filter.Now = end.UTC()
+		cacheFilter.Now = filter.Now
+	} else if filter.Window == service.UpstreamDashboardWindowToday {
+		cacheFilter.Now = timezone.StartOfDay(filter.Now).UTC()
+	}
+	load := func(ctx context.Context) (any, error) {
+		result, err := h.service.GetUpstreamDashboardDetail(ctx, id, filter)
+		if err != nil {
+			return nil, err
+		}
+		switch filter.Section {
+		case service.UpstreamDashboardTrafficSection:
+			return gin.H{"trend": result.Trend, "traffic": result.Traffic}, nil
+		case service.UpstreamDashboardOperationsSection:
+			return gin.H{"recent_errors": result.Errors, "recent_incidents": result.RecentIncidents,
+				"recent_rate_changes": result.RecentRateChanges, "recent_operational_costs": result.RecentOperationalCosts}, nil
+		default:
+			return result, nil
+		}
+	}
+	h.writeUpstreamDashboardReport(c, upstreamDashboardDetailCache, mustMarshalDashboardCacheKey(cacheFilter), load)
 }
 
 func (h *UpstreamConfigHandler) ListOperationalCosts(c *gin.Context) {
@@ -203,6 +280,7 @@ func (h *UpstreamConfigHandler) Create(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	clearUpstreamDashboardSnapshots()
 	response.Success(c, sanitizeUpstreamConfig(created))
 }
 
@@ -221,6 +299,7 @@ func (h *UpstreamConfigHandler) Update(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	clearUpstreamDashboardSnapshots()
 	response.Success(c, sanitizeUpstreamConfig(updated))
 }
 
@@ -239,6 +318,7 @@ func (h *UpstreamConfigHandler) UpdateScheduling(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	clearUpstreamDashboardSnapshots()
 	response.Success(c, sanitizeUpstreamConfig(updated))
 }
 
@@ -278,6 +358,7 @@ func (h *UpstreamConfigHandler) Delete(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	clearUpstreamDashboardSnapshots()
 	response.Success(c, gin.H{
 		"message":               "upstream config deleted",
 		"deleted_account_count": result.DeletedAccountCount,
@@ -398,6 +479,7 @@ func (h *UpstreamConfigHandler) UpdateSettings(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	clearUpstreamDashboardSnapshots()
 	response.Success(c, settings)
 }
 

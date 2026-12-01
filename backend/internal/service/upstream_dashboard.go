@@ -25,7 +25,13 @@ type UpstreamDashboardFilter struct {
 	Status   string
 	Search   string
 	Now      time.Time
+	Section  string
 }
+
+const (
+	UpstreamDashboardTrafficSection    = "traffic"
+	UpstreamDashboardOperationsSection = "operations"
+)
 
 type UpstreamDashboardResponse struct {
 	Window  string                   `json:"window"`

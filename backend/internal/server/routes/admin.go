@@ -358,6 +358,7 @@ func registerUserManagementRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		users.POST("/batch-limits", h.Admin.User.BatchUpdateLimits)
 		users.POST("/batch-disable", h.Admin.User.BatchDisable)
 		users.POST("/blacklist-matches", h.Admin.User.FindBlacklistedEmailUsers)
+		users.POST("/platform-quotas/batch", middleware.RequestBodyLimit(64<<10), h.Admin.User.BatchUserPlatformQuotas)
 		users.GET("/:id/platform-quotas", h.Admin.User.GetUserPlatformQuotas)
 		users.PUT("/:id/platform-quotas", h.Admin.User.UpdateUserPlatformQuotas)
 		users.POST("/:id/platform-quotas/reset", h.Admin.User.ResetUserPlatformQuotaWindow)

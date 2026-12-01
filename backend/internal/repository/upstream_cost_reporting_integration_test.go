@@ -153,6 +153,20 @@ func testUpstreamCostReportingProbeAndBusinessAttribution(t *testing.T, tx *dben
 	require.Equal(t, *costs, *card.Costs)
 	require.Len(t, card.Trend, 1)
 	require.Equal(t, *costs, *card.Trend[0].Costs)
+	trafficFilter := filter
+	trafficFilter.Section = service.UpstreamDashboardTrafficSection
+	traffic, err := upstream.GetUpstreamDashboardDetail(ctx, config.ID, trafficFilter)
+	require.NoError(t, err)
+	require.Equal(t, card.Trend, traffic.Trend)
+	require.Equal(t, card.Traffic, traffic.Traffic)
+	require.Empty(t, traffic.RecentOperationalCosts)
+	operationsFilter := filter
+	operationsFilter.Section = service.UpstreamDashboardOperationsSection
+	operations, err := upstream.GetUpstreamDashboardDetail(ctx, config.ID, operationsFilter)
+	require.NoError(t, err)
+	require.Equal(t, card.RecentOperationalCosts, operations.RecentOperationalCosts)
+	require.Empty(t, operations.Trend)
+	require.Empty(t, operations.Traffic.Models)
 	points, err := usage.GetUpstreamCostTrend(ctx, start, now, "hour")
 	require.NoError(t, err)
 	require.Len(t, points, 1)

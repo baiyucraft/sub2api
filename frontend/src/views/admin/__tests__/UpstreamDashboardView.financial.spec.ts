@@ -5,7 +5,7 @@ import zh from '@/i18n/locales/zh/admin/upstreamDashboard'
 import View from '../UpstreamDashboardView.vue'
 
 const { dashboard, detail, push } = vi.hoisted(() => ({ dashboard: vi.fn(), detail: vi.fn(), push: vi.fn() }))
-vi.mock('@/api/admin/upstreamConfigs', () => ({ getDashboard: dashboard, getDashboardDetail: detail }))
+vi.mock('@/api/admin/upstreamConfigs', () => ({ getDashboard: dashboard, getDashboardDetailSection: detail }))
 vi.mock('@/components/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
 function lookupMessage(key: string) {
@@ -34,9 +34,10 @@ const card = (overrides: Partial<UpstreamDashboardCard> = {}): UpstreamDashboard
 })
 
 let wrapper: VueWrapper | undefined
+const windowEnd = '2026-12-01T02:00:00Z'
 async function render(item: UpstreamDashboardCard, detailOverrides: Record<string, unknown> = {}) {
-  dashboard.mockResolvedValue({ items: [item] })
-  detail.mockResolvedValue({ ...item, traffic: { models: [] }, recent_errors: [], recent_incidents: [], recent_rate_changes: [], ...detailOverrides })
+  dashboard.mockResolvedValue({ items: [item], end_at: windowEnd })
+  detail.mockResolvedValue({ traffic: { models: [] }, recent_errors: [], recent_incidents: [], recent_rate_changes: [], ...detailOverrides })
   wrapper = mount(View, { global: { stubs: {
     AppLayout: { template: '<main><slot /></main>' },
     BaseDialog: { props: ['show'], template: '<section v-if="show" role="dialog"><slot /></section>' },
@@ -97,7 +98,8 @@ describe('upstream financial metrics', () => {
     await flushPromises()
     await view.get('.dashboard-card').trigger('click')
     await flushPromises()
-    expect(detail).toHaveBeenCalledWith(42, '7d')
+    expect(detail).toHaveBeenCalledWith(42, '7d', 'traffic', windowEnd, expect.objectContaining({ snapshotMode: 'prefer' }))
+    expect(detail).toHaveBeenCalledWith(42, '7d', 'operations', windowEnd, expect.objectContaining({ snapshotMode: 'prefer' }))
     expectFinancials(view, ['$425.26', '$220.96', '$204.30', '48.0%'])
     expect(view.get('[role="dialog"]').text()).toContain('13,260')
     expect(view.get('[role="dialog"]').text()).toContain('$67.63')
@@ -163,10 +165,10 @@ describe('upstream financial metrics', () => {
     expectFinancials(view, ['$0.00', '$2.00', '$-2.00', '-'])
   })
 
-  it('honors unavailable profit evidence in details without hiding known income and spending', async () => {
-    const view = await render(card(), { profit_unavailable: true })
+  it('opens details with known income and spending while both sections load', async () => {
+    const view = await render(card({ estimated_gross_profit: null, estimated_gross_profit_rate: null }))
+    detail.mockImplementation(() => new Promise(() => {}))
     await view.get('.dashboard-card').trigger('click')
-    await flushPromises()
     expectFinancials(view, ['$425.26', '$220.96', '-', '-'])
     expect(view.get('[role="dialog"]').text()).toContain('估算不可用')
   })

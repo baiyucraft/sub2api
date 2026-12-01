@@ -20,6 +20,7 @@ export interface UsageAccountCostBreakdown {
 }
 
 export interface AdminUsageStatsResponse {
+  snapshot_generated_at?: string
   total_requests: number
   total_input_tokens: number
   total_output_tokens: number
@@ -95,6 +96,7 @@ export interface CreateUsageCleanupTaskRequest {
 }
 
 export interface AdminUsageQueryParams extends UsageQueryParams {
+  request_id?: string
 	user_id?: number
   exact_total?: boolean
   billing_mode?: string
@@ -148,11 +150,13 @@ export async function getStats(params: {
   end_date?: string
   timezone?: string
   nocache?: number
-}): Promise<AdminUsageStatsResponse> {
-  const { data } = await apiClient.get<AdminUsageStatsResponse>('/admin/usage/stats', {
-    params
+}, options?: { signal?: AbortSignal; snapshotMode?: 'prefer' | 'refresh' }): Promise<AdminUsageStatsResponse> {
+  const { data, headers } = await apiClient.get<AdminUsageStatsResponse>('/admin/usage/stats', {
+    params: { ...params, snapshot_mode: options?.snapshotMode },
+    signal: options?.signal
   })
-  return data
+  const generatedAt = headers?.['x-snapshot-generated-at']
+  return generatedAt ? { ...data, snapshot_generated_at: generatedAt } : data
 }
 
 /**
