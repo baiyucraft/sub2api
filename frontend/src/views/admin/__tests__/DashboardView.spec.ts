@@ -274,6 +274,49 @@ describe('admin DashboardView', () => {
     expect(trendSignal.aborted).toBe(true)
   })
 
+  it('shows selected section timestamps on demand and retains them after a failed refresh', async () => {
+    getStats.mockResolvedValue({
+      ...createDashboardStats(),
+      snapshot_generated_at: '2026-12-02T17:00:00Z'
+    })
+    getModelStats.mockResolvedValue({ models: [], snapshot_generated_at: '2026-12-02T17:01:00Z' })
+    getUserSpendingRanking.mockResolvedValue({ ranking: [], snapshot_generated_at: '2026-12-02T17:02:00Z' })
+    const wrapper = mount(DashboardView, {
+      global: { stubs: {
+        AppLayout: { template: '<div><slot /></div>' }, LoadingSpinner: true,
+        Icon: true, DateRangePicker: true, Select: true, ModelDistributionChart: true,
+        TokenUsageTrend: true, Teleport: true
+      } }
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.find('time').exists()).toBe(false)
+
+      const trigger = wrapper.get('button[aria-label="common.snapshotDetails"]')
+      await trigger.trigger('focusin')
+      const tooltip = () => wrapper.get('[role="tooltip"]')
+      expect(tooltip().text()).toContain('admin.dashboard.modelDistribution')
+      expect(tooltip().get('time[datetime="2026-12-02T17:01:00Z"]').exists()).toBe(true)
+
+      wrapper.findComponent({ name: 'ModelDistributionChart' }).vm.$emit('update:view', 'spending_ranking')
+      await flushPromises()
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+      expect(tooltip().text()).toContain('admin.dashboard.spendingRankingTitle')
+      expect(tooltip().text()).not.toContain('admin.dashboard.modelDistribution')
+
+      getStats.mockRejectedValueOnce(new Error('refresh failed'))
+      getUserSpendingRanking.mockRejectedValueOnce(new Error('refresh failed'))
+      await wrapper.findAll('button').find(button => button.text() === 'common.refresh')!.trigger('click')
+      await flushPromises()
+      expect(tooltip().findAll('time').map(time => time.attributes('datetime'))).toEqual([
+        '2026-12-02T17:00:00Z',
+        '2026-12-02T17:02:00Z'
+      ])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('changes chart buckets without recalculating cost totals or model distribution', async () => {
     const wrapper = mount(DashboardView, {
       global: { stubs: {

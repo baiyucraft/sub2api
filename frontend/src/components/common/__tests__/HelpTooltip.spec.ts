@@ -198,6 +198,27 @@ describe('HelpTooltip', () => {
     wrapper.unmount()
   })
 
+  it('keeps adaptive details open on the first tap after compatibility mouse events', async () => {
+    vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: true } as MediaQueryList)
+    const wrapper = mount(HelpTooltip, {
+      attachTo: document.body,
+      props: { trigger: 'adaptive', content: 'touch details' },
+      slots: { trigger: '<button type="button">Report time</button>' },
+    })
+    const trigger = wrapper.get('.group')
+    const button = wrapper.get('button')
+    await trigger.trigger('mouseenter')
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull()
+    button.element.focus()
+    button.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    await nextTick()
+    expect(getTooltipElement().textContent).toContain('touch details')
+    button.element.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    await nextTick()
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull()
+    wrapper.unmount()
+  })
+
   it('only attaches viewport and document listeners while open', async () => {
     const documentAddSpy = vi.spyOn(document, 'addEventListener')
     const documentRemoveSpy = vi.spyOn(document, 'removeEventListener')

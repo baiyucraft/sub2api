@@ -2,9 +2,6 @@
   <AppLayout>
     <div class="space-y-6">
       <UsageStatsCards :stats="usageStats" />
-      <p v-if="usageStats?.snapshot_generated_at" class="text-xs text-gray-500 dark:text-dark-400">
-        {{ t('common.snapshotUpdatedAt', { date: formatDateTime(usageStats.snapshot_generated_at) }) }}
-      </p>
       <!-- Charts Section -->
       <div class="space-y-4">
         <div class="card p-4">
@@ -87,6 +84,25 @@
         </div>
 
         <UsageFilters v-model="filters" ref="usageFiltersRef" flat :mode="activeTab" class="border-b border-gray-100 dark:border-dark-700/50" :start-date="startDate" :end-date="endDate" :exporting="exporting" :model-options="modelNameOptions" @change="applyFilters" @refresh="refreshData" @reset="resetFilters" @cleanup="openCleanupDialog" @export="exportToExcel">
+          <template #after-refresh>
+            <HelpTooltip
+              v-if="usageStats?.snapshot_generated_at"
+              trigger="adaptive"
+              trigger-class="!ml-0"
+              width-class="w-max"
+            >
+              <template #trigger>
+                <button
+                  type="button"
+                  class="grid h-9 w-9 place-items-center rounded-lg text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:text-gray-400 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                  :aria-label="t('common.snapshotDetails')"
+                >
+                  <Icon name="infoCircle" size="sm" aria-hidden="true" />
+                </button>
+              </template>
+              <span class="block pr-6">{{ t('common.snapshotUpdatedAt', { date: formatDateTime(usageStats.snapshot_generated_at) }) }}</span>
+            </HelpTooltip>
+          </template>
           <template #after-reset>
             <div v-if="activeTab !== 'ranking'" class="relative" ref="columnDropdownRef">
               <button
@@ -197,6 +213,7 @@ import { formatDateTime, formatReasoningEffort } from '@/utils/format'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usageRequestType'
 import AppLayout from '@/components/layout/AppLayout.vue'; import Pagination from '@/components/common/Pagination.vue'; import Select from '@/components/common/Select.vue'; import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'; import UsageFilters from '@/components/admin/usage/UsageFilters.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'; import UsageExportProgress from '@/components/admin/usage/UsageExportProgress.vue'
 import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
 import UsageCleanupDialog from '@/components/admin/usage/UsageCleanupDialog.vue'

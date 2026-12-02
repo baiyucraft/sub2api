@@ -3,6 +3,7 @@ export default {
     loading: 'Loading...',
     submitting: 'Submitting...',
     justNow: 'just now',
+    snapshotDetails: 'Data update times',
     snapshotUpdatedAt: 'Updated {date}',
     peakRateTooltip: 'Peak rate: {window}',
     peakRateImageNote: '; image tokens billed as tokens are also affected, per-image billing is unaffected',

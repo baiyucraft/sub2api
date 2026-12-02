@@ -16,7 +16,23 @@
           <label class="filter-control sort-field-control"><span>{{ t('admin.upstreamDashboard.filters.sort') }}</span><Select v-model="sortField" :options="sortOptions" :aria-label="t('admin.upstreamDashboard.filters.sort')" @change="onSortFieldChange" /></label>
           <div class="filter-control sort-control"><span>{{ t('admin.upstreamDashboard.filters.direction') }}</span><button type="button" class="sort-toggle" :aria-label="sortDirection === 'asc' ? t('admin.upstreamDashboard.filters.sortDesc') : t('admin.upstreamDashboard.filters.sortAsc')" :title="sortDirection === 'asc' ? t('admin.upstreamDashboard.filters.sortDesc') : t('admin.upstreamDashboard.filters.sortAsc')" @click="toggleSortDirection"><Icon :name="sortDirection === 'asc' ? 'arrowUp' : 'arrowDown'" size="sm" /></button></div>
           <label class="filter-control filter-search"><span>{{ t('admin.upstreamDashboard.filters.searchLabel') }}</span><input v-model="search" class="input" :placeholder="t('common.search')" @keyup.enter="load()" /></label>
-          <div class="filter-actions"><small v-if="lastLoadedAt" class="last-updated">{{ t('admin.upstreamDashboard.lastUpdated', { time: formatObservedAt(lastLoadedAt) }) }}</small><button class="refresh-button" :disabled="loading" :aria-label="t('common.refresh')" @click="load('refresh')"><Icon name="refresh" size="sm" :class="loading ? 'animate-spin' : ''" /></button></div>
+          <div class="filter-actions">
+            <button type="button" class="refresh-button" :disabled="loading" :aria-label="t('common.refresh')" @click="load('refresh')">
+              <Icon name="refresh" size="sm" :class="loading ? 'animate-spin' : ''" />
+            </button>
+            <HelpTooltip v-if="lastLoadedAt" trigger="adaptive" trigger-class="!ml-0" width-class="w-max">
+              <template #trigger>
+                <button
+                  type="button"
+                  class="grid h-9 w-9 place-items-center rounded-lg text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:text-gray-400 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                  :aria-label="t('common.snapshotDetails')"
+                >
+                  <Icon name="infoCircle" size="sm" aria-hidden="true" />
+                </button>
+              </template>
+              <span class="block pr-6">{{ t('admin.upstreamDashboard.lastUpdated', { time: formatObservedAt(lastLoadedAt) }) }}</span>
+            </HelpTooltip>
+          </div>
         </div>
       </section>
 
@@ -136,6 +152,7 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import Select from '@/components/common/Select.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
 import { buildUpstreamRechargeURL } from '@/utils/upstreamRecharge'
 import { getDashboard, getDashboardDetailSection, type UpstreamDashboardCard, type UpstreamDashboardDetail, type UpstreamDashboardTrendPoint, type UpstreamDashboardWindow, type UpstreamOperationalCostDetail } from '@/api/admin/upstreamConfigs'
@@ -447,7 +464,6 @@ onUnmounted(() => {
 .filter-control .input { width: 100%; min-height: 2.35rem; border-color: rgb(203 213 225); background: white; font-size: .8rem; }
 .filter-control :deep(.select-trigger) { width: 100%; min-height: 2.35rem; border-color: rgb(203 213 225); background: white; font-size: .8rem; }
 .filter-actions { display: flex; min-height: 2.35rem; align-items: center; justify-content: flex-end; gap: .65rem; }
-.last-updated { white-space: nowrap; font-size: .62rem; color: rgb(148 163 184); }
 .refresh-button, .sort-toggle { display: grid; width: 2.35rem; height: 2.35rem; place-items: center; border: 1px solid rgb(203 213 225); border-radius: 7px; background: white; color: rgb(13 148 136); transition: background .15s ease, border-color .15s ease; }
 .refresh-button:hover:not(:disabled), .sort-toggle:hover { border-color: rgb(20 184 166); background: rgb(240 253 250); }
 .refresh-button:focus-visible, .sort-toggle:focus-visible { outline: 2px solid rgb(20 184 166); outline-offset: 2px; }

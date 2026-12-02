@@ -30,9 +30,12 @@ function closeTooltip() {
   openedOnFocus = false
 }
 
-function onEnter() {
-  if (props.trigger !== 'hover' && props.trigger !== 'adaptive') return
-  openTooltip()
+function onMouseEnter() {
+  if (props.trigger === 'hover') openTooltip()
+}
+
+function onPointerEnter(event: PointerEvent) {
+  if (props.trigger === 'adaptive' && event.pointerType === 'mouse') openTooltip()
 }
 
 function isInside(container: HTMLElement | null, target: EventTarget | null): boolean {
@@ -162,7 +165,8 @@ onBeforeUnmount(() => {
   <div
     ref="trigger"
     :class="['group relative ml-1 inline-flex items-center align-middle', props.triggerClass]"
-    @mouseenter="onEnter"
+    @mouseenter="onMouseEnter"
+    @pointerenter="onPointerEnter"
     @mouseleave="onLeave"
     @focusin="onFocusIn"
     @focusout="onFocusOut"

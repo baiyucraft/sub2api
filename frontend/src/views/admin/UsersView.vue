@@ -136,6 +136,25 @@
               >
                 <Icon name="refresh" size="md" :class="loading ? 'animate-spin' : ''" />
               </button>
+              <HelpTooltip
+                v-if="usageSnapshotUpdatedAt && hasVisibleUsageColumn"
+                trigger="adaptive"
+                trigger-class="!ml-0 md:!hidden"
+                width-class="w-max"
+              >
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="grid h-9 w-9 place-items-center rounded-lg transition-colors hover:bg-gray-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:hover:bg-dark-700"
+                    :class="usageSnapshotIconClass"
+                    :aria-label="usageSnapshotLabel"
+                  >
+                    <Icon :name="usageStatsFailed ? 'exclamationCircle' : 'infoCircle'" size="sm" aria-hidden="true" />
+                  </button>
+                </template>
+                <span class="block pr-6">{{ usageSnapshotText }}</span>
+                <span v-if="usageStatsFailed" class="mt-1 block text-amber-200">{{ t('admin.users.usageSnapshotRefreshFailed') }}</span>
+              </HelpTooltip>
               <!-- Filter Settings Dropdown -->
               <div class="relative" ref="filterDropdownRef">
                 <button
@@ -274,10 +293,6 @@
 
       <!-- Users Table -->
       <template #table>
-        <div v-if="usageSnapshotUpdatedAt && hasVisibleUsageColumn" class="mb-2 text-xs text-gray-500 dark:text-dark-400">
-          {{ t('admin.users.usageSnapshotUpdatedAt', { time: formatDateTime(usageSnapshotUpdatedAt) }) }}
-          <span v-if="usageStatsFailed"> · {{ t('admin.users.usageSnapshotRefreshFailed') }}</span>
-        </div>
         <DataTable
           :columns="columns"
           :data="sortedUsers"
@@ -484,6 +499,26 @@
             <div :class="usageKey === 'usage' ? 'w-full' : 'flex items-center gap-1.5'">
               <div class="flex items-center gap-1.5">
                 <span>{{ column.label }}</span>
+                <HelpTooltip
+                  v-if="usageKey === firstVisibleUsageColumn && usageSnapshotUpdatedAt"
+                  trigger="adaptive"
+                  trigger-class="!ml-0"
+                  width-class="w-max"
+                  @click.stop
+                >
+                  <template #trigger>
+                    <button
+                      type="button"
+                      class="grid h-6 w-6 place-items-center rounded transition-colors hover:bg-gray-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:hover:bg-dark-700"
+                      :class="usageSnapshotIconClass"
+                      :aria-label="usageSnapshotLabel"
+                    >
+                      <Icon :name="usageStatsFailed ? 'exclamationCircle' : 'infoCircle'" size="sm" aria-hidden="true" />
+                    </button>
+                  </template>
+                  <span class="block pr-6">{{ usageSnapshotText }}</span>
+                  <span v-if="usageStatsFailed" class="mt-1 block text-amber-200">{{ t('admin.users.usageSnapshotRefreshFailed') }}</span>
+                </HelpTooltip>
               <div class="usage-sort-trigger relative">
                 <button
                   type="button"
@@ -846,6 +881,7 @@ import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Select from '@/components/common/Select.vue'
 import { buildApiKeyGroupFilterOptions } from './apiKeyGroupFilterOptions'
 import UserAttributesConfigModal from '@/components/user/UserAttributesConfigModal.vue'
@@ -1068,10 +1104,8 @@ const USAGE_COLUMN_PLATFORMS: Record<string, string | null> = {
   usage_gemini: 'gemini',
   usage_antigravity: 'antigravity'
 }
-const PLATFORM_USAGE_COLUMNS = USAGE_COLUMN_KEYS.filter((k) => k !== 'usage')
-const hasVisibleUsageColumn = computed(
-  () => !hiddenColumns.has('usage') || PLATFORM_USAGE_COLUMNS.some((k) => !hiddenColumns.has(k))
-)
+const firstVisibleUsageColumn = computed(() => USAGE_COLUMN_KEYS.find(isColumnVisible))
+const hasVisibleUsageColumn = computed(() => firstVisibleUsageColumn.value !== undefined)
 const hasVisibleGroupsColumn = computed(() => !hiddenColumns.has('groups'))
 const hasVisiblePlatformQuotaColumn = computed(() => !hiddenColumns.has('balance_platform_quota'))
 const hasVisibleAttributeColumns = computed(() =>
@@ -1263,6 +1297,15 @@ const usageStatsLoading = ref(false)
 const usageStatsFailed = ref(false)
 const platformQuotaStats = ref<Record<number, PlatformQuotaItem[]>>({})
 const usageSnapshotUpdatedAt = ref<string | null>(null)
+const usageSnapshotText = computed(() => usageSnapshotUpdatedAt.value
+  ? t('admin.users.usageSnapshotUpdatedAt', { time: formatDateTime(usageSnapshotUpdatedAt.value) })
+  : '')
+const usageSnapshotLabel = computed(() => usageStatsFailed.value
+  ? t('admin.users.usageSnapshotRefreshFailed')
+  : t('common.snapshotDetails'))
+const usageSnapshotIconClass = computed(() => usageStatsFailed.value
+  ? 'text-amber-600 dark:text-amber-400'
+  : 'text-gray-500 hover:text-primary-600 dark:text-gray-400 dark:hover:text-primary-400')
 const usageSnapshotCache = new Map<
   string,
   { etag: string | null; stats: Record<string, BatchUserUsageStats> }

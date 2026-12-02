@@ -479,6 +479,7 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 | 范围 | 最低回归合同 |
 | --- | --- |
 | 快照 | `snapshot_cache_test.go` 覆盖同键共享、取消单个等待者、刷新失败保留、后台并发上限、手动刷新及清缓存后拒绝旧结果写回。使用限定权限的管理密钥校验快照隔离。 |
+| 更新时间入口 | 四页通过信息图标查看最近成功时间，刷新失败后仍可查看原时间。仪表盘按当前分布或排行榜页签显示时间。用户管理的桌面端入口随可见统计列移动，窄屏入口在刷新旁。验证鼠标悬停、键盘与首次触屏点击。 |
 | 使用记录与仪表盘 | `UsageView.spec.ts`、`DashboardView.spec.ts` 和 `dashboard_handler_cache_test.go` 覆盖首屏、翻页、切换筛选、分桶切换、成本开关兼容及仅有人工成本的日期。使用记录汇总的业务和托管统计共享用量扫描，独立汇总运营账本。 |
 | 上游看板 | `UpstreamDashboardView.spec.ts` 与 `upstream_cost_reporting_integration_test.go` 核对卡片与分区详情的窗口截止、仅有探针成本的配置、托管去重、历史归属及错误去重。验证筛选下推和页面不可见时停止自动刷新。 |
 | 用户管理 | `UsersView.spec.ts`、`UserPlatformQuotaModal.spec.ts`、`user_platform_quotas_handler_test.go` 与 `user_repo_sort_test.go` 覆盖列按需加载、批量额度读取权限、窗口归零、今日与近 30 天平台消费在分页前排序，以及编辑时读取当前数据。 |

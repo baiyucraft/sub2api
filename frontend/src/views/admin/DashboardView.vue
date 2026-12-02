@@ -7,9 +7,6 @@
       </div>
 
       <template v-else-if="stats">
-        <p v-if="statsGeneratedAt" class="text-xs text-gray-500 dark:text-gray-400">
-          {{ t('common.snapshotUpdatedAt', { date: formatDateTime(statsGeneratedAt) }) }}
-        </p>
         <!-- Row 1: Core Stats -->
         <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
           <!-- Total API Keys -->
@@ -302,9 +299,38 @@
                   @change="onDateRangeChange"
                 />
               </div>
-              <button @click="refreshDashboard" :disabled="refreshing" class="btn btn-secondary">
-                {{ t('common.refresh') }}
-              </button>
+              <div class="flex items-center gap-1">
+                <button @click="refreshDashboard" :disabled="refreshing" class="btn btn-secondary">
+                  {{ t('common.refresh') }}
+                </button>
+                <HelpTooltip
+                  v-if="snapshotTimes.length"
+                  trigger="adaptive"
+                  width-class="w-80"
+                  trigger-class="!ml-0"
+                >
+                  <template #trigger>
+                    <button
+                      type="button"
+                      :aria-label="t('common.snapshotDetails')"
+                      class="grid h-9 w-9 place-items-center rounded-lg text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:text-gray-400 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                    >
+                      <Icon name="infoCircle" size="sm" aria-hidden="true" />
+                    </button>
+                  </template>
+                  <div class="pr-5">
+                    <p class="font-semibold">{{ t('common.snapshotDetails') }}</p>
+                    <dl class="mt-2 space-y-1.5 border-t border-white/10 pt-2">
+                      <div v-for="{ label, timestamp } in snapshotTimes" :key="label" class="flex flex-wrap items-baseline justify-between gap-x-3">
+                        <dt class="text-gray-300">{{ t(label) }}</dt>
+                        <dd class="shrink-0 tabular-nums">
+                          <time :datetime="timestamp">{{ formatDateTime(timestamp) }}</time>
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+                </HelpTooltip>
+              </div>
               <div class="ml-auto flex items-center gap-2">
                 <span class="text-sm font-medium text-gray-700 dark:text-gray-300"
                   >{{ t('admin.dashboard.granularity') }}:</span
@@ -338,23 +364,14 @@
                 @ranking-click="goToUserUsage"
                 @update:view="setDistributionView"
               />
-              <p v-if="distributionGeneratedAt" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                {{ t('common.snapshotUpdatedAt', { date: formatDateTime(distributionGeneratedAt) }) }}
-              </p>
             </div>
             <div>
               <TokenUsageTrend :trend-data="trendData" :loading="trendRequest.loading.value && !trendData.length" />
-              <p v-if="trendGeneratedAt" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                {{ t('common.snapshotUpdatedAt', { date: formatDateTime(trendGeneratedAt) }) }}
-              </p>
             </div>
           </div>
           <div v-if="upstreamCosts || costRequest.loading.value" class="card p-4">
             <UpstreamCostBreakdown v-if="upstreamCosts" :costs="upstreamCosts" />
             <LoadingSpinner v-else size="md" />
-            <p v-if="costGeneratedAt" class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('common.snapshotUpdatedAt', { date: formatDateTime(costGeneratedAt) }) }}
-            </p>
           </div>
 
           <!-- User Usage Trend (Full Width) -->
@@ -389,9 +406,6 @@
             </div>
             <p v-if="userTrendError && userTrendChartData" class="text-xs text-red-500 dark:text-red-400">
               {{ t('admin.dashboard.userTrendLoadFailed') }}
-            </p>
-            <p v-if="userTrendGeneratedAt" class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('common.snapshotUpdatedAt', { date: formatDateTime(userTrendGeneratedAt) }) }}
             </p>
           </div>
         </div>
@@ -429,6 +443,7 @@ import type { UpstreamCostBreakdown as UpstreamCostTotals } from '@/api/admin/up
 import UpstreamCostBreakdown from './upstream/UpstreamCostBreakdown.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Icon from '@/components/icons/Icon.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import Select from '@/components/common/Select.vue'
@@ -475,10 +490,15 @@ const refreshing = ref(false)
 const userTrendError = ref(false)
 const rankingError = ref(false)
 const distributionView = ref<'model_distribution' | 'spending_ranking'>('model_distribution')
-const distributionGeneratedAt = computed(() => distributionView.value === 'spending_ranking'
-  ? rankingGeneratedAt.value
-  : modelsGeneratedAt.value
-)
+const snapshotTimes = computed(() => [
+  { label: 'admin.dashboard.title', timestamp: statsGeneratedAt.value },
+  distributionView.value === 'spending_ranking'
+    ? { label: 'admin.dashboard.spendingRankingTitle', timestamp: rankingGeneratedAt.value }
+    : { label: 'admin.dashboard.modelDistribution', timestamp: modelsGeneratedAt.value },
+  { label: 'admin.dashboard.tokenUsageTrend', timestamp: trendGeneratedAt.value },
+  { label: 'admin.upstreamCostAccounting.summary', timestamp: costGeneratedAt.value },
+  { label: 'admin.dashboard.recentUsage', timestamp: userTrendGeneratedAt.value }
+].filter(({ timestamp }) => timestamp))
 const showExtraCostsDialog = ref(false)
 
 // Chart data
