@@ -74,7 +74,7 @@ func TestCacheGuardWSTerminalPresenceThroughNativeAndBridge(t *testing.T) {
 							StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
 							Body: io.NopCloser(strings.NewReader(sse)),
 						}}
-						result, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "gpt-5.1", "", "", "", "", 1, func([]byte) error { return nil })
+						result, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "gpt-5.1", "", "", "", "", 1, nil, func([]byte) error { return nil })
 					} else {
 						pool := newOpenAIWSConnPool(cfg)
 						pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: &openAIWSCaptureConn{events: [][]byte{progressive, terminal}}})
@@ -123,7 +123,7 @@ func TestCacheGuardWSBridgeDisconnectedDrainDoesNotSample(t *testing.T) {
 	payload := []byte(`{"type":"response.create","model":"gpt-5.1","input":"hi"}`)
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c,
 		&Account{ID: 14, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1},
-		"sk-test", payload, len(payload), "gpt-5.1", "", "", "", "", 1, func([]byte) error { return io.EOF })
+		"sk-test", payload, len(payload), "gpt-5.1", "", "", "", "", 1, nil, func([]byte) error { return io.EOF })
 	require.NoError(t, err, "upstream billing is drained after a client disconnect")
 	require.NotNil(t, result)
 	require.True(t, result.ClientDisconnect)

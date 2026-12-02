@@ -249,10 +249,14 @@ func parseCapacityRetryAfter(headers http.Header) (int, bool) {
 		return 0, false
 	}
 	value := strings.TrimSpace(headers.Get("Retry-After"))
-	if value == "" || len(value) > 128 || strings.ContainsAny(value, "\r\n") || !isSafeRetryAfter(value) {
+	if value == "" || len(value) > 128 || strings.ContainsAny(value, "\r\n") {
 		return 0, false
 	}
+	const maxCapacityRetryAfter = 7 * 24 * time.Hour
 	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		if seconds > uint64(maxCapacityRetryAfter/time.Second) {
+			return 0, false
+		}
 		if seconds == 0 {
 			return 1, true
 		}
@@ -263,6 +267,9 @@ func parseCapacityRetryAfter(headers http.Header) (int, bool) {
 		return 0, false
 	}
 	remaining := time.Until(retryAt)
+	if remaining > maxCapacityRetryAfter {
+		return 0, false
+	}
 	if remaining <= 0 {
 		return 1, true
 	}

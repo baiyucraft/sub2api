@@ -1149,6 +1149,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	httpInvalidEncryptedContentRetryTried := false
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
+	// #8933: the whole request gets at most one extra attempt after an upstream
+	// connection reset that happened before any byte reached the client. The
+	// retry stays on the same account and is invisible to failover accounting.
+	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	forceUpstreamStream := shouldForceOpenAIResponsesUpstreamStream(c, account)
 	for {
@@ -1192,7 +1196,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// Send request
 		upstreamStart := time.Now()
 		PrepareOpenAIUpstreamCacheGuardSend(upstreamReq.Context(), account, gjson.GetBytes(body, "model").String(), "openai")
-		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		// Snapshot the client-visible byte count before the attempt so the reset
+		// retry below can prove this attempt wrote nothing (keepalive comments are
+		// excluded, matching the first-output failover accounting).
+		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		attemptReq, resp, err := s.doOpenAIUpstreamAttempt(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
@@ -1211,6 +1219,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			if headerGuard != nil {
 				headerGuard.close()
+			}
+			// #8933: a reset/EOF on the established upstream connection failed this
+			// request before the first client byte. The same account is still healthy
+			// (the shared connection died), so replay once on a fresh connection
+			// instead of turning the incident into an account failure / 502.
+			if !connectionResetRetryUsed && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
+				c, attemptReq, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
+			) {
+				connectionResetRetryUsed = true
+				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream connection reset before any client output (account: %s): %v", account.Name, err)
+				continue
 			}
 			// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
 			// a failover so the handler switches to a healthy account, and temporarily
@@ -1360,6 +1379,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if err != nil {
 				if streamResult != nil {
 					noteDiscardedResponsesCost(ctx, c, account, upstreamModel, resp, err, streamResult.usage)
+				}
+				// #8933: the upstream stream was reset after the connection was
+				// established but before any byte reached the client. Replay once on
+				// the same account; the reset is a transport incident, not an account
+				// failure, so no failover/health bookkeeping is involved.
+				var resetFailoverErr *UpstreamFailoverError
+				if !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
+					c, attemptReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
+				) {
+					connectionResetRetryUsed = true
+					if resp.Body != nil {
+						_ = resp.Body.Close()
+					}
+					logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying once on the same account after upstream stream connection reset before any client output (account: %s): %v", account.Name, err)
+					continue
 				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(

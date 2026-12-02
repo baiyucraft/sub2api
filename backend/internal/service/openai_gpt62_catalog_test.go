@@ -91,7 +91,7 @@ func TestGPT62StaleUpstreamFallbackIsRebuilt(t *testing.T) {
 	manifest := &OpenAIModelsResponse{Body: []byte(legacyGPT62Catalog)}
 	s := &OpenAIGatewayService{}
 	require.NoError(t, s.CompleteAPIKeyCodexModelsManifestForClient(manifest, account))
-	body, changed, err := mergeConfiguredCodexModelsManifest(manifest.Body, []string{"gpt-6.2-sol"}, nil, false)
+	body, changed, err := mergeConfiguredCodexModelsManifest(manifest.Body, []string{"gpt-6.2-sol"}, nil, false, false)
 	require.NoError(t, err)
 	require.True(t, changed)
 	models := decodeCodexManifestModels(t, body)

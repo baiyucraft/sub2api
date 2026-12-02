@@ -40,7 +40,7 @@ func TestPluginAdmissionBridgeNewlyManagedModelRejectedBeforeLaterTurnOutput(t *
 	var frames [][]byte
 	forward := func(model string, turn int) error {
 		payload := []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"input":"test"}`, model))
-		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "test-token", payload, len(payload), model, "", "", "", "", turn, func(frame []byte) error {
+		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "test-token", payload, len(payload), model, "", "", "", "", turn, nil, func(frame []byte) error {
 			frames = append(frames, append([]byte(nil), frame...))
 			return nil
 		})

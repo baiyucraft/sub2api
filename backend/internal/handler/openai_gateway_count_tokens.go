@@ -243,6 +243,9 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 			h.errorResponse(c, status, errType, message)
 		},
 		func(account *service.Account) error {
+			if rejectSelectedAccountIfModerated(c, account.ID, nil, h.openAISecurityAuditError) {
+				return nil
+			}
 			err := h.gatewayService.ForwardResponsesInputTokens(c.Request.Context(), c, account, forwardBody)
 			if err != nil {
 				reqLog.Error("openai_input_tokens.forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -428,6 +431,9 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 			h.anthropicErrorResponse(c, status, errType, message)
 		},
 		func(account *service.Account) error {
+			if rejectSelectedAccountIfModerated(c, account.ID, nil, h.anthropicSecurityAuditError) {
+				return nil
+			}
 			err := h.gatewayService.ForwardCountTokensAsAnthropic(c.Request.Context(), c, account, forwardBody, defaultMappedModel)
 			if err != nil {
 				reqLog.Error("openai_count_tokens.forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))

@@ -263,6 +263,7 @@ describe('CreateAccountModal upstream account name', () => {
     const wrapper = await mountOpenedModal()
 
     expect(wrapper.find('[data-testid="account-name-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="create-account-scheduling-threshold"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('admin.accounts.concurrency')
     expect(wrapper.text()).not.toContain('admin.accounts.loadFactor')
     expect(wrapper.text()).not.toContain('admin.accounts.priority')

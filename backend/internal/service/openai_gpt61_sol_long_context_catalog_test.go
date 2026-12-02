@@ -30,7 +30,7 @@ func TestGPT61SolLongContextCatalogDefaults(t *testing.T) {
 		[]byte(`{"object":"list","data":[{"id":"gpt-6.1-sol"}]}`), account)
 	require.EqualValues(t, 500000, decodeCodexManifestModels(t, converted)[0]["context_window"])
 	merged, _, err := mergeConfiguredCodexModelsManifest(
-		[]byte(`{"models":[]}`), []string{"openai/GPT_6.1_SOL-max"}, nil, false)
+		[]byte(`{"models":[]}`), []string{"openai/GPT_6.1_SOL-max"}, nil, false, false)
 	require.NoError(t, err)
 	require.EqualValues(t, 500000, decodeCodexManifestModels(t, merged)[0]["context_window"])
 	for _, window := range []int{272000, 300000, 1000000} {

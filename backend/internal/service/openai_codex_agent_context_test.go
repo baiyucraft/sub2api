@@ -269,7 +269,7 @@ func TestProxyOpenAIWSHTTPBridgeTurn_ForwardsAPIKeyCodexAgentContextAsText(t *te
 
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 		context.Background(), c, newOpenAIRejectedFieldTestAccount(), "test-token", payload, len(payload),
-		"gpt-5.4", "", "", "", "", 1, func([]byte) error { return nil },
+		"gpt-5.4", "", "", "", "", 1, nil, func([]byte) error { return nil },
 	)
 	require.NoError(t, err)
 	require.Equal(t, "resp_1", result.RequestID)

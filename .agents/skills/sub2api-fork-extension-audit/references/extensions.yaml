@@ -172,15 +172,16 @@
     "286": {"version": "0.2.23-baiyu", "parent": "285", "gate_schema": 2, "new_migrations": ["313_channel_pricing_ultrafast_multiplier.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "287": {"version": "0.2.24-baiyu", "parent": "286", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "288": {"version": "0.2.25-baiyu", "parent": "287", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "289": {"version": "0.2.26-baiyu", "parent": "288", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "289": {"version": "0.2.26-baiyu", "parent": "288", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "290": {"version": "0.2.26-baiyu", "parent": "289", "gate_schema": 2, "new_migrations": ["314_upstream_operational_costs.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "290",
+    "id": "291",
     "status": "pending",
-    "version": "0.2.26-baiyu",
-    "parent": "289",
+    "version": "0.2.27-baiyu",
+    "parent": "290",
     "gate_schema": 2,
-    "new_migrations": ["314_upstream_operational_costs.sql"],
+    "new_migrations": [],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
@@ -526,6 +527,7 @@
     "backend/internal/service/openai_codex_models_service.go": "逐块合并后与官方 ab99d56e9626e6cd731592dae8553c9758a0efa2 一致：官方 Astra 识别、默认目录与 live/pinned 能力已覆盖 fork workaround，删除重复 helper；保留专项 Astra 清单、别名、metadata、pinned 和推理策略回归。"
   },
   "composed_marker_evidence": {
+    "/admin/upstream-dashboard/:id": ["admin := v1.Group(\"/admin\")", "admin.GET(\"/upstream-dashboard/:id\", h.Admin.UpstreamConfig.DashboardDetail)"],
     "GET /api/v1/admin/users/:id/invoices": ["users := admin.Group(\"/users\")", "users.GET(\"/:id/invoices\", h.Admin.User.ListInvoices)"],
     "POST /api/v1/admin/users/:id/invoices": ["users := admin.Group(\"/users\")", "users.POST(\"/:id/invoices\", middleware.RequestBodyLimit(32<<10), h.Admin.User.CreateInvoice)"],
     "PUT /api/v1/admin/users/:id/invoices/:invoice_id": ["users := admin.Group(\"/users\")", "users.PUT(\"/:id/invoices/:invoice_id\", middleware.RequestBodyLimit(32<<10), h.Admin.User.UpdateInvoice)"],
@@ -3867,6 +3869,7 @@
       ],
       "invariants": [
         "仅 function_call_output、agent 命名空间、合规名称、字符串 output 且 call_id 缺失或为空白字符串的独立上下文可跳过 HTTP/WS 工具配对校验。",
+        "官方 0.2.27 的 #9152 与 #9194 部分覆盖 browser_tabs 和合法新名称。Fork 保留按出站协议转换、接受空字符串正文及缺失或非法名称仍适用普通工具配对校验的行为。",
         "真实工具输出沿用原配对校验，独立上下文的 id 不得派生为 call_id。",
         "#9019 引入时，OpenAI OAuth 或 API Key 的兼容 Responses 路径保留命名空间和正文；后续 API Key HTTP 出站兼容见 openai-codex-agent-context-as-text。Compact 省略命名空间和 ID，Chat Completions 与 Anthropic 转换在原位置投影为带外部上下文标签的文本。",
         "Grok、DeepSeek、Kimi 的原生 Responses 适配和映射到官方 DeepSeek 主机的链路采用外部上下文文本，工具结果继续配对。",
