@@ -800,6 +800,48 @@ class RecoveryGateTest(unittest.TestCase):
         self.assertIn("reviewed_gate_policy_changed", report["reason_codes"])
         self.assertNotIn("recovery_change_requires_review", report["reason_codes"])
 
+    def test_terminal_archive_retention_review_is_exact(self) -> None:
+        from release.paths import WORKSPACE
+
+        base = "b8982cda4a18a33c0fa42c6d9353d30b40ab9dba"
+        target = "5fef26ce572d42b921a0198dbde0b1eb145aad52"
+        reason = "reviewed_terminal_archive_retention_changed"
+        report = classify(WORKSPACE, base, target)
+        self.assertEqual(report["mode"], "specialized")
+        self.assertIn(reason, report["reason_codes"])
+        recovery_gate.assert_release_allowed(report)
+
+        original_tree = recovery_gate._tree_blobs
+        after = original_tree(WORKSPACE, target)
+        reviewed = recovery_gate._reviewed_compatibility_paths(WORKSPACE, base, target)
+        expected = {SCRIPTS_PREFIX + "release/" + name for name in (
+            "production-capture-clean.py", "production-space-clean.sh", "production.py",
+            "production_cleanup.py", "supervisor.py",
+        )}
+        self.assertEqual({path for path, value in reviewed.items() if value == reason}, expected)
+        trees = {target: after}
+
+        def tree_blobs(workspace: Path, commit: str) -> dict[str, str]:
+            if commit not in trees:
+                trees[commit] = original_tree(workspace, commit)
+            return trees[commit]
+
+        with mock.patch.object(recovery_gate, "_tree_blobs", side_effect=tree_blobs):
+            for path in sorted(expected):
+                mode_drift = "120000:" + after[path].split(":", 1)[1]
+                for object_id in (None, "100644:" + "0" * 40, mode_drift):
+                    with self.subTest(path=path, object_id=object_id):
+                        modified = dict(after)
+                        if object_id is None:
+                            del modified[path]
+                        else:
+                            modified[path] = object_id
+                        trees[target] = modified
+                        drift = classify(WORKSPACE, base, target)
+                        self.assertEqual(drift["mode"], "full")
+                        with self.assertRaisesRegex(RuntimeError, "recovery changes require review"):
+                            recovery_gate.assert_release_allowed(drift)
+
     def test_full_mode_requires_explicit_escalation(self) -> None:
         target = self.commit_change("backend/internal/service/example.go")
         report = require_full(classify(self.root, self.base, target))

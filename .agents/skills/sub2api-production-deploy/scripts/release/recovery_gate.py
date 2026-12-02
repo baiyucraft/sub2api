@@ -288,6 +288,14 @@ _DEPLOY_CONFIG_REVIEW_PATHS = frozenset({
         "release/vm_lifecycle.py", "release/vm_restore_probe_preserve.py",
     )
 })
+# Terminal release archive retention and receipt verification. Match only the
+# reviewed objects at the same paths, including their Git modes.
+_TERMINAL_ARCHIVE_RETENTION_REVIEW_PATHS = frozenset({
+    _SCRIPTS_PREFIX + "release/" + name for name in (
+        "production-capture-clean.py", "production-space-clean.sh", "production.py",
+        "production_cleanup.py", "supervisor.py",
+    )
+})
 # Independently reviewed pre-state claim closure and backup path validation.
 # Exactly these before/after objects and modes; historical reviews stay frozen.
 _PRE_STATE_CLAIM_RECOVERY_REVIEW_PATHS = frozenset({
@@ -580,6 +588,12 @@ _REVIEWED_SCOPED_TRANCHES = (
         "f966171623f8ace8ad1594169d97070e60ba525f",
         "reviewed_failed_release_closure_changed",
         _FAILED_RELEASE_CLOSURE_REVIEW_PATHS,
+    ),
+    (
+        "b8982cda4a18a33c0fa42c6d9353d30b40ab9dba",
+        "db919593eaf3f7861bd7320a3cee7b0e7c237fe5",
+        "reviewed_terminal_archive_retention_changed",
+        _TERMINAL_ARCHIVE_RETENTION_REVIEW_PATHS,
     ),
 )
 _RELEASE_STATE_MACHINE_FILES = frozenset(
