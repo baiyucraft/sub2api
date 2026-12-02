@@ -139,6 +139,11 @@ func (r pluginAdmissionHandlerRepo) ListModelAvailabilityCandidates(_ context.Co
 
 func newPluginAdmissionHandler(t *testing.T, upstream service.HTTPUpstream, accounts []service.Account, budget int) *OpenAIGatewayHandler {
 	t.Helper()
+	return newPluginAdmissionHandlerWithChannel(t, upstream, accounts, budget, nil)
+}
+
+func newPluginAdmissionHandlerWithChannel(t *testing.T, upstream service.HTTPUpstream, accounts []service.Account, budget int, channel *service.ChannelService) *OpenAIGatewayHandler {
+	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.OpenAIWS.Enabled = true
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true
@@ -151,7 +156,7 @@ func newPluginAdmissionHandler(t *testing.T, upstream service.HTTPUpstream, acco
 	gateway := service.NewOpenAIGatewayService(
 		pluginAdmissionHandlerRepo{openAIImagesFailoverAccountRepo{accounts: accounts}}, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billing, upstream, &service.DeferredService{},
-		nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, channel, nil, nil, nil,
 	)
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },

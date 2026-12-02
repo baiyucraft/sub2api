@@ -2485,7 +2485,7 @@ func TestOpenAIResponses_APIKeyPassthroughSSERateLimitUsesConfiguredPoolRetry(t 
 func TestOpenAIResponsesWebSocket_FailoverOnUpstreamUsageLimitEvent(t *testing.T) {
 	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeCtxPool} {
 		t.Run(mode, func(t *testing.T) {
-			runOpenAIResponsesWebSocketUsageLimitCase(t, mode, nil, false)
+			runOpenAIResponsesWebSocketUsageLimitCase(t, mode, nil, false, "")
 		})
 	}
 }
@@ -2504,14 +2504,28 @@ func TestOpenAIResponsesWebSocket_NativeLaterTurnUsageLimitDoesNotReplayFirstMes
 			runOpenAIResponsesWebSocketUsageLimitCase(t, service.OpenAIWSIngressModeCtxPool, []string{
 				`{"type":"response.create","model":"gpt-5.1","instructions":"Inspect the project before editing it.","tools":[{"type":"function","name":"inspect","parameters":{"type":"object"}}],"input":[{"role":"user","content":"fix the project"}]}`,
 				fmt.Sprintf(`{"type":"response.create","model":"gpt-5.1","store":%t,"previous_response_id":"resp_ws_turn_2","input":%s}`, continuation.handshakeLimit, continuation.input),
-			}, continuation.handshakeLimit)
+			}, continuation.handshakeLimit, "")
 		})
 	}
 }
 
-func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, followups []string, handshakeLimit bool) {
+func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, followups []string, handshakeLimit bool, channelAlias string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+
+	const upstreamModel = "gpt-5.1"
+	groupID := int64(4202)
+	var channelSvc *service.ChannelService
+	channelUpdateErr := make(chan error, 1)
+	if channelAlias != "" {
+		channelSvc = service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
+			channels: []service.Channel{{
+				ID: 7701, Status: service.StatusActive, GroupIDs: []int64{groupID},
+				ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {channelAlias: upstreamModel}},
+			}},
+			groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
+		}, nil, nil, nil, nil)
+	}
 
 	firstHitCh := make(chan []byte, len(followups)+1)
 	secondHitCh := make(chan []byte, 1)
@@ -2537,6 +2551,12 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 				return
 			}
 			firstHitCh <- payload
+			if turn == 0 && channelSvc != nil {
+				_, err := channelSvc.Update(r.Context(), 7701, &service.UpdateChannelInput{
+					ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {channelAlias: "gpt-5.6-terra"}},
+				})
+				channelUpdateErr <- err
+			}
 			if turn < len(followups) {
 				output := `[]`
 				if turn > 0 {
@@ -2583,7 +2603,6 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 	}))
 	defer secondUpstream.Close()
 
-	groupID := int64(4202)
 	accounts := []service.Account{
 		{
 			ID:          9902,
@@ -2660,7 +2679,7 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 		nil,
 		nil,
 		nil,
-		nil,
+		channelSvc,
 		nil,
 		nil,
 		nil,
@@ -2712,8 +2731,12 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 	require.NoError(t, err)
 	defer func() { _ = clientConn.CloseNow() }()
 
+	requestedModel := upstreamModel
+	if channelAlias != "" {
+		requestedModel = channelAlias
+	}
 	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
-	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`))
+	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"stream":false}`, requestedModel)))
 	cancelWrite()
 	require.NoError(t, err)
 
@@ -2759,7 +2782,13 @@ func runOpenAIResponsesWebSocketUsageLimitCase(t *testing.T, mode string, follow
 		require.Empty(t, secondHitCh)
 	} else {
 		select {
-		case <-secondHitCh:
+		case payload := <-secondHitCh:
+			if channelSvc != nil {
+				require.NoError(t, <-channelUpdateErr)
+				require.Equal(t, "gpt-5.6-terra", channelSvc.ResolveChannelMapping(context.Background(), groupID, channelAlias).MappedModel)
+				require.Equal(t, upstreamModel, gjson.GetBytes(<-firstHitCh, "model").String())
+				require.Equal(t, upstreamModel, gjson.GetBytes(payload, "model").String())
+			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("等待第二个上游收到重放首帧超时")
 		}

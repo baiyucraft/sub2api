@@ -991,15 +991,7 @@ func (s *GatewayService) ResolveChannelMappingAndRestrict(ctx context.Context, g
 // 供调度阶段预检查（requested / channel_mapped）。
 // upstream 需逐账号检查，此处返回 false。
 func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
-	if groupID == nil || s.channelService == nil || requestedModel == "" {
-		return false
-	}
-	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
-	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
-	if billingModel == "" {
-		return false
-	}
-	return s.channelService.IsModelRestricted(ctx, *groupID, billingModel)
+	return s.channelService.isRoutingPriceRestricted(ctx, groupID, requestedModel)
 }
 
 // billingModelForRestriction 根据计费基准确定限制检查使用的模型。

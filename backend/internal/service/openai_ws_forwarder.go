@@ -295,7 +295,9 @@ type OpenAIWSIngressHooks struct {
 	// MapRequestModelWithPayload receives the unmodified response.create frame
 	// before upstream model replacement. It supersedes MapRequestModel when set.
 	MapRequestModelWithPayload func(turn int, originalModel string, payload []byte) (string, error)
-	AfterTurn                  func(turn int, result *OpenAIForwardResult, turnErr error)
+	// ValidateMappedModel checks the model in the upstream frame before the turn is sent.
+	ValidateMappedModel func(turn int, upstreamModel string) error
+	AfterTurn           func(turn int, result *OpenAIForwardResult, turnErr error)
 }
 
 func (s *OpenAIGatewayService) getOpenAIWSConnPool() *openAIWSConnPool {

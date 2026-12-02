@@ -394,6 +394,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if actualModel == "" {
 			actualModel = reqModel
 		}
+		if isOpenAIResponsesCompactPath(c) && s.isCompactOutboundModelRestricted(c, actualModel) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "api_error", "message": "No available accounts"}})
+			return nil, fmt.Errorf("%w (channel pricing restriction)", ErrNoAvailableAccounts)
+		}
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		syncOpenAIResponsesInstructionsEcho(c, body)

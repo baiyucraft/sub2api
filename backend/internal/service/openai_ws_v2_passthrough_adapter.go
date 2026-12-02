@@ -767,6 +767,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 		}
 	}
+	if hooks != nil && hooks.ValidateMappedModel != nil {
+		if err := hooks.ValidateMappedModel(1, capturedSessionModel); err != nil {
+			return err
+		}
+	}
 	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite); normalizeErr != nil {
 		return fmt.Errorf("normalize first websocket response.create: %w", normalizeErr)
 	} else if compatibilityChanged {
@@ -1123,11 +1128,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return payload, nil, err
 					}
 				}
-				if hooks != nil && hooks.BeforeTurn != nil {
-					if err := hooks.BeforeTurn(turnNo); err != nil {
-						return payload, nil, err
-					}
-				}
 				if hooks != nil && (hooks.MapRequestModelWithPayload != nil || hooks.MapRequestModel != nil) {
 					var upstreamModel string
 					var err error
@@ -1179,6 +1179,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if gpt62ModelEffortSuffix(model) != "" {
 					model = normalizeKnownOpenAICodexModel(model)
 					payload = s.ReplaceModelInBody(payload, model)
+				}
+			}
+			if isResponseCreate && hooks != nil {
+				if hooks.ValidateMappedModel != nil {
+					if err := hooks.ValidateMappedModel(turnNo, model); err != nil {
+						return payload, nil, err
+					}
+				}
+				if hooks.BeforeTurn != nil {
+					if err := hooks.BeforeTurn(turnNo); err != nil {
+						return payload, nil, err
+					}
 				}
 			}
 			out, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, payload)

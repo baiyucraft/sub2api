@@ -580,6 +580,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return err
 				}
 			}
+			if hooks != nil && hooks.ValidateMappedModel != nil {
+				model := gjson.GetBytes(currentBridgePayload.payloadRaw, "model").String()
+				if account.Platform == PlatformGrok {
+					model = resolveGrokWSUpstreamModel(account, currentBridgePayload.payloadRaw, currentBridgePayload.originalModel)
+				}
+				if err := hooks.ValidateMappedModel(turn, model); err != nil {
+					return err
+				}
+			}
 			if hooks != nil && hooks.BeforeTurn != nil {
 				if err := hooks.BeforeTurn(turn); err != nil {
 					return err
@@ -1523,6 +1532,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				return err
 			}
 		}
+		if !skipBeforeTurn && hooks != nil && hooks.ValidateMappedModel != nil {
+			if err := hooks.ValidateMappedModel(turn, gjson.GetBytes(currentPayload, "model").String()); err != nil {
+				return err
+			}
+		}
 		if !skipBeforeTurn && hooks != nil && hooks.BeforeTurn != nil {
 			if err := hooks.BeforeTurn(turn); err != nil {
 				return err
@@ -2074,6 +2088,34 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 }
 
 // Managed accounts use HTTP so each turn evaluates the current plugin policy.
+type openAIWSChannelPricingKey struct{}
+
+// WithOpenAIWSChannelPricing records whether the first frame would move a
+// passthrough account to the HTTP bridge. The scheduler uses this to price the
+// same model that the selected account sends.
+func (s *OpenAIGatewayService) WithOpenAIWSChannelPricing(ctx context.Context, firstPayload []byte) context.Context {
+	return context.WithValue(ctx, openAIWSChannelPricingKey{}, s.shouldBridgeOpenAIWSPassthroughFirstMessage(nil, firstPayload))
+}
+
+func (s *OpenAIGatewayService) openAIWSChannelOutboundModel(ctx context.Context, account *Account, routingModel string) (string, bool) {
+	if ctx == nil || account == nil {
+		return "", false
+	}
+	bridgePassthrough, ok := ctx.Value(openAIWSChannelPricingKey{}).(bool)
+	if !ok {
+		return "", false
+	}
+	if !bridgePassthrough && account.Platform != PlatformGrok && !s.shouldBridgeOpenAIPluginAccount(account) &&
+		s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled &&
+		account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == OpenAIWSIngressModePassthrough {
+		if account.IsOpenAI() && gpt62ModelEffortSuffix(routingModel) != "" {
+			routingModel = normalizeKnownOpenAICodexModel(routingModel)
+		}
+		return routingModel, true
+	}
+	return normalizeOpenAIModelForUpstream(account, account.GetMappedModel(routingModel)), true
+}
+
 func (s *OpenAIGatewayService) shouldBridgeOpenAIPluginAccount(account *Account) bool {
 	return s != nil && s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account)
 }

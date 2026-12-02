@@ -212,6 +212,33 @@ func (r *OpenAIImagesRequest) StickySessionSeed() string {
 }
 
 func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []byte) (*OpenAIImagesRequest, error) {
+	request, _, err := s.ParseOpenAIImagesRequestForRouting(c, body, nil)
+	return request, err
+}
+
+// ParseOpenAIImagesRequestForRouting validates the model that will be routed
+// and preserves the original request for moderation and usage attribution.
+func (s *OpenAIGatewayService) ParseOpenAIImagesRequestForRouting(c *gin.Context, body []byte, groupID *int64) (*OpenAIImagesRequest, ChannelMappingResult, error) {
+	req, err := parseOpenAIImagesRequest(c, body)
+	if err != nil {
+		return nil, ChannelMappingResult{}, err
+	}
+	ctx := c.Request.Context()
+	if _, resolved := ResolvedTargetPlatformFromContext(ctx); groupID != nil && !resolved {
+		if platform, ok := DetectModelPlatform(req.Model); ok {
+			ctx = WithResolvedTargetPlatform(ctx, platform)
+		}
+	}
+	mapping, _ := s.ResolveChannelMappingAndRestrict(ctx, groupID, req.Model)
+	model := strings.TrimSpace(mapping.MappedModel)
+	if err := validateCompatibleImagesModel(model); err != nil {
+		return nil, mapping, err
+	}
+	req.RequiredCapability = req.RequiredCapabilityForModel(model)
+	return req, mapping, nil
+}
+
+func parseOpenAIImagesRequest(c *gin.Context, body []byte) (*OpenAIImagesRequest, error) {
 	if c == nil || c.Request == nil {
 		return nil, fmt.Errorf("missing request context")
 	}
@@ -258,11 +285,7 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 			req.Model = model
 		}
 	}
-	if err := validateCompatibleImagesModel(req.Model); err != nil {
-		return nil, err
-	}
 	req.SizeTier = normalizeOpenAIImageSizeTier(req.Size)
-	req.RequiredCapability = classifyOpenAIImagesCapability(req)
 	return req, nil
 }
 
@@ -596,38 +619,18 @@ func validateCompatibleImagesModel(model string) error {
 	return validateOpenAIImagesModel(model)
 }
 
-// RequiredCapabilityForModel also applies the API-key-only fence when channel
-// mapping introduces a compatible provider model after request parsing.
+// RequiredCapabilityForModel classifies the request using the routed model.
 func (req *OpenAIImagesRequest) RequiredCapabilityForModel(model string) OpenAIImagesCapability {
-	if isGeminiCompatibleImageModel(model) {
-		return OpenAIImagesCapabilityAPIKey
-	}
-	return req.RequiredCapability
-}
-
-func normalizeOpenAIImagesEndpointPath(path string) string {
-	trimmed := strings.TrimSpace(path)
-	switch {
-	case strings.Contains(trimmed, "/images/generations"):
-		return openAIImagesGenerationsEndpoint
-	case strings.Contains(trimmed, "/images/edits"):
-		return openAIImagesEditsEndpoint
-	default:
-		return ""
-	}
-}
-
-func classifyOpenAIImagesCapability(req *OpenAIImagesRequest) OpenAIImagesCapability {
 	if req == nil {
 		return OpenAIImagesCapabilityNative
 	}
-	if isGeminiCompatibleImageModel(req.Model) {
+	if isGeminiCompatibleImageModel(model) {
 		return OpenAIImagesCapabilityAPIKey
 	}
 	if req.ExplicitModel || req.ExplicitSize {
 		return OpenAIImagesCapabilityNative
 	}
-	model := strings.ToLower(strings.TrimSpace(req.Model))
+	model = strings.ToLower(strings.TrimSpace(model))
 	if !strings.HasPrefix(model, "gpt-image-") {
 		return OpenAIImagesCapabilityNative
 	}
@@ -641,6 +644,18 @@ func classifyOpenAIImagesCapability(req *OpenAIImagesRequest) OpenAIImagesCapabi
 		return OpenAIImagesCapabilityNative
 	}
 	return OpenAIImagesCapabilityBasic
+}
+
+func normalizeOpenAIImagesEndpointPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	switch {
+	case strings.Contains(trimmed, "/images/generations"):
+		return openAIImagesGenerationsEndpoint
+	case strings.Contains(trimmed, "/images/edits"):
+		return openAIImagesEditsEndpoint
+	default:
+		return ""
+	}
 }
 
 func hasOpenAINativeImageOptions(exists func(path string) bool) bool {

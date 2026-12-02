@@ -24,7 +24,7 @@ const (
 
 type gatewaySchedulingModelContextKey struct{}
 
-// WithGatewaySchedulingModel 记录选号时使用的客户端模型。请求经渠道模型映射改写模型后转发时，
+// WithGatewaySchedulingModel 记录账号能力筛选使用的模型。请求经渠道模型映射改写模型后转发时，
 // Bedrock 账号的模型级状态按该模型推导调度器读取的键。
 func WithGatewaySchedulingModel(ctx context.Context, model string) context.Context {
 	if ctx == nil {

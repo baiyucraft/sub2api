@@ -709,26 +709,44 @@ func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.C
 }
 
 func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
-	if groupID == nil || s.channelService == nil || requestedModel == "" {
-		return false
-	}
-	mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, requestedModel)
-	billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
-	if billingModel == "" {
-		return false
-	}
-	return s.channelService.IsModelRestricted(ctx, *groupID, billingModel)
+	return s.channelService.isRoutingPriceRestricted(ctx, groupID, requestedModel)
+}
+
+// IsChannelRoutingOutboundModelAllowed checks a request whose final wire
+// model is already known, including WebSocket frames.
+func (s *OpenAIGatewayService) IsChannelRoutingOutboundModelAllowed(ctx context.Context, groupID *int64, routingModel, outboundModel string) bool {
+	return !s.checkChannelPricingRestriction(ctx, groupID, routingModel) &&
+		!s.isOutboundModelRestrictedByChannel(ctx, groupID, outboundModel)
+}
+
+func (s *OpenAIGatewayService) isOutboundModelRestrictedByChannel(ctx context.Context, groupID *int64, model string) bool {
+	return model != "" && s.needsUpstreamChannelRestrictionCheck(ctx, groupID) &&
+		s.channelService.IsModelRestricted(ctx, *groupID, model)
 }
 
 func (s *OpenAIGatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context, groupID int64, account *Account, requestedModel string, requireCompact bool) bool {
 	if s.channelService == nil {
 		return false
 	}
+	if upstreamModel, ok := s.openAIMessagesUpstreamModelFromContext(ctx, account); ok {
+		return upstreamModel != "" && s.channelService.IsModelRestricted(ctx, groupID, upstreamModel)
+	}
+	if upstreamModel, ok := openAIEndpointUpstreamModelFromContext(ctx, account, requestedModel); ok {
+		return upstreamModel != "" && s.channelService.IsModelRestricted(ctx, groupID, upstreamModel)
+	}
+	if upstreamModel, ok := s.openAIWSChannelOutboundModel(ctx, account, requestedModel); ok {
+		return upstreamModel != "" && s.channelService.IsModelRestricted(ctx, groupID, upstreamModel)
+	}
 	if compactForwardModel, ok := openAIForwardModelFromContext(ctx); ok {
 		requestedModel = compactForwardModel.model
 		requireCompact = compactForwardModel.useCompactModelMapping
 	}
 	upstreamModel := resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+	if requireCompact && !shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+		if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
+			upstreamModel = compactModel
+		}
+	}
 	if upstreamModel == "" {
 		return false
 	}

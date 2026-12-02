@@ -235,6 +235,18 @@ func resolveOpenAIMessagesDispatchMappedModel(c *gin.Context, apiKey *service.AP
 	return strings.TrimSpace(apiKey.Group.ResolveMessagesDispatchModel(requestedModel))
 }
 
+func resolveOpenAIMessagesRoutingModels(c *gin.Context, apiKey *service.APIKey, requestedModel string, mapping service.ChannelMappingResult) (routingModel, dispatchModel string) {
+	routingModel = service.NormalizeOpenAICompatRequestedModel(openAIChannelForwardModel(mapping, requestedModel))
+	if mapping.Mapped {
+		return routingModel, ""
+	}
+	dispatchModel = resolveOpenAIMessagesDispatchMappedModel(c, apiKey, requestedModel)
+	if dispatchModel != "" {
+		routingModel = dispatchModel
+	}
+	return routingModel, dispatchModel
+}
+
 type openAIModelBodyReplaceFunc func([]byte, string) []byte
 
 func openAIModelMappedBody(body []byte, mapped bool, mappedModel string, replace openAIModelBodyReplaceFunc) []byte {
@@ -617,6 +629,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// Apply group policy before permission checks, concurrency and account selection.
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+	c.Request = c.Request.WithContext(service.WithChannelRoutingModel(c.Request.Context(), apiKey.GroupID, reqModel, channelMapping))
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
 	imageRequest := service.DescribeOpenAIImageRequest("/v1/responses", forwardModel, body, false)
 	var imagePolicyChanged bool
@@ -822,7 +835,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 				}
-				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
 				cls = classifySelectionFailureError(err, cls)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -848,7 +861,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if h.handleOpenAICapacitySelectionExhausted(c, streamStarted, reqLog, failedAccountIDs, lastFailoverErr) {
 				return
 			}
-			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
+			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
@@ -1459,7 +1472,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	bindOpenAIReasoningEffortPolicyForMessagesRequest(c, apiKey, body)
-	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
 
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
@@ -1474,11 +1486,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	// 解析渠道级模型映射
 	channelMappingMsg, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+	c.Request = c.Request.WithContext(service.WithChannelRoutingModel(c.Request.Context(), apiKey.GroupID, reqModel, channelMappingMsg))
 	mappedBodyForMessages := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
-	// Schedule by the channel-mapped model, as the Responses and Chat Completions
-	// paths do: the forwarded body carries that model, so account model filters
-	// must judge it rather than the client's alias.
-	routingModel := service.NormalizeOpenAICompatRequestedModel(openAIChannelForwardModel(channelMappingMsg, reqModel))
+	currentRoutingModel, defaultMappedModel := resolveOpenAIMessagesRoutingModels(c, apiKey, reqModel, channelMappingMsg)
+	c.Request = c.Request.WithContext(service.WithOpenAIMessagesRoutingModels(c.Request.Context(), openAIChannelForwardModel(channelMappingMsg, reqModel), defaultMappedModel, false))
 
 	// 绑定错误透传服务，允许 service 层在非 failover 错误场景复用规则。
 	if h.errorPassthroughService != nil {
@@ -1538,7 +1549,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
-	effectiveMappedModel := preferredMappedModel
 	var pendingFixedRetry *openAIFixedAccountRetry
 	upstreamAttempts := make(openAIUpstreamAttemptBudget)
 	abandonFixedRetry := func(retry *openAIFixedAccountRetry) bool {
@@ -1558,10 +1568,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	for {
 		if failoverClientGone(c) {
 			return
-		}
-		currentRoutingModel := routingModel
-		if effectiveMappedModel != "" {
-			currentRoutingModel = effectiveMappedModel
 		}
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		fixedRetry := pendingFixedRetry
@@ -1676,7 +1682,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 
-		defaultMappedModel := strings.TrimSpace(effectiveMappedModel)
 		// 应用渠道模型映射到请求体
 		forwardBody := mappedBodyForMessages(channelMappingMsg.Mapped, channelMappingMsg.MappedModel)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
@@ -3613,11 +3618,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 继续按建连时刻的谷价计费。生图意图只影响能力路由与图片计费，不关门。
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
-	ctx = wsPricingCtx
+	ctx = service.WithChannelRoutingModel(wsPricingCtx, apiKey.GroupID, wsRouteModel, channelMappingWS)
+	ctx = h.gatewayService.WithOpenAIWSChannelPricing(ctx, wsAttemptMessage)
 	ctx = h.openAIImageRoutingContext(ctx, c, apiKey.Group, wsForwardModel, firstMessage)
 	c.Request = c.Request.WithContext(ctx)
 
-	currentTurnRetryAsFirst := false
 	firstTurnBilling := openAIWSTurnBilling{key: apiKey, rate: firstRate}
 	for {
 		if ctx.Err() != nil {
@@ -3921,14 +3926,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return nil
 			},
 			MapRequestModelWithPayload: func(turn int, originalModel string, payload []byte) (string, error) {
+				if snapshot := turnChannelMapping.Load(); snapshot != nil && snapshot.turn == turn {
+					setOpsRequestContext(c, snapshot.original, true)
+					return snapshot.mapping.MappedModel, nil
+				}
 				model := strings.TrimSpace(originalModel)
 				if model == "" {
 					model = clientFirstModel
 				}
 				targetModel := model
-				if turn == 1 && !currentTurnRetryAsFirst {
-					model, targetModel = clientFirstModel, firstTargetModel
-				} else if wsCustomization != nil {
+				if wsCustomization != nil {
 					mapped, customized, mapErr := wsCustomization.ApplyTurn(c, payload, model, false)
 					if mapErr != nil {
 						return "", service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, mapErr.Error(), mapErr)
@@ -3948,15 +3955,25 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					routeModel = wsRouteModel
 				}
 				mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, routeModel)
-				mappedModelUnchanged := false
-				if previous := turnChannelMapping.Load(); previous != nil && previous.turn < turn {
-					mappedModelUnchanged = strings.TrimSpace(previous.mapping.MappedModel) == strings.TrimSpace(mapping.MappedModel)
-				}
-				if turn > 1 && !mappedModelUnchanged && !account.IsModelSupported(targetModel) && !account.IsModelSupported(mapping.MappedModel) {
-					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
-				}
 				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping, original: model, target: targetModel})
 				return mapping.MappedModel, nil
+			},
+			ValidateMappedModel: func(turn int, outboundModel string) error {
+				snapshot := turnChannelMapping.Load()
+				if snapshot == nil || snapshot.turn != turn {
+					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "could not resolve model for this turn", nil)
+				}
+				routeModel := snapshot.target
+				if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+					routeModel = wsRouteModel
+				}
+				routingModel := openAIChannelForwardModel(snapshot.mapping, routeModel)
+				turnCtx := service.WithChannelRoutingModel(ctx, apiKey.GroupID, routeModel, snapshot.mapping)
+				if !account.IsModelSupported(routingModel) ||
+					!h.gatewayService.IsChannelRoutingOutboundModelAllowed(turnCtx, apiKey.GroupID, routingModel, outboundModel) {
+					return newOpenAIWSUnsupportedModelSwitchError(snapshot.original)
+				}
+				return nil
 			},
 			BeforeTurn: func(turn int) error {
 				// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
@@ -4075,8 +4092,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					turnMapping = snapshot.mapping
 					turnRequestedModel = snapshot.original
 					turnTargetModel = snapshot.target
-				} else {
-					turnMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, turnRequestedModel)
 				}
 				if turnUpstreamModel == "" {
 					turnUpstreamModel = turnRequestedModel
@@ -4227,6 +4242,11 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				wsAttemptMessage = nextAttemptMessage
 				if retryCurrentTurn {
+					snapshot := turnChannelMapping.Load()
+					if snapshot == nil || snapshot.turn <= 1 {
+						h.closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+						return
+					}
 					ctx = service.ContextWithOpenAIWSCurrentTurnRetryIdentity(ctx, err, apiKey.ID)
 					if retryTurnBilling.key != nil {
 						firstTurnBilling = retryTurnBilling
@@ -4236,18 +4256,22 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 						ctx, _ = h.gatewayService.WithOpenAITurnPricingContextAt(ctx, apiKey.GroupID, firstTurnBilling.at)
 					}
 					previousResponseID = ""
-					// Reselection must admit the current turn's model, including when a
-					// plugin starts managing that model after the connection was opened.
-					if model := strings.TrimSpace(gjson.GetBytes(retryPayload, "model").String()); model != "" {
-						reqModel = model
+					// The failed turn becomes the first frame of the replacement bridge.
+					// Reuse its channel and customization mapping for every retry.
+					clientFirstModel = snapshot.original
+					firstTargetModel = snapshot.target
+					reqModel = firstTargetModel
+					if apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
+						wsRouteModel = firstTargetModel
 					}
-					// A later turn becomes the first frame of the replacement bridge.
-					// Do not reuse the original connection's first-turn model.
-					clientFirstModel = reqModel
-					firstTargetModel = reqModel
-					currentTurnRetryAsFirst = true
-					channelMappingWS, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, reqModel)
-					wsForwardModel = openAIChannelForwardModel(channelMappingWS, reqModel)
+					channelMappingWS = snapshot.mapping
+					retrySnapshot := *snapshot
+					retrySnapshot.turn = 1
+					turnChannelMapping.Store(&retrySnapshot)
+					hooks.InitialRequestModel = clientFirstModel
+					wsForwardModel = openAIChannelForwardModel(channelMappingWS, wsRouteModel)
+					ctx = service.WithChannelRoutingModel(ctx, apiKey.GroupID, wsRouteModel, channelMappingWS)
+					ctx = h.gatewayService.WithOpenAIWSChannelPricing(ctx, retryPayload)
 					ctx = h.openAIImageRoutingContext(ctx, c, apiKey.Group, wsForwardModel, retryPayload)
 					c.Request = c.Request.WithContext(ctx)
 					imageIntent = openAIImageCapabilityRequested(ctx)

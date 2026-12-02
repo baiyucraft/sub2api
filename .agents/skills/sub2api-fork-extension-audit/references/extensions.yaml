@@ -1365,6 +1365,36 @@
       "id": "gateway-request-model-mapping", "title": "渠道定制请求级模型映射", "description": "首条渠道定制规则可将客户端模型 A 映射到目标分组的 B，再进入该分组已有渠道映射 B→C；可与请求级分组映射组合，用户计费固定使用映射前分组和模型 A。", "ownership": "fork", "risk_level": "critical", "paths": ["backend/internal/service/gateway_channel_customization_settings.go", "backend/internal/service/gateway_customization_model.go", "backend/internal/service/gateway_usage_billing.go", "backend/internal/service/openai_gateway_usage.go", "backend/internal/observer/gateway_customization.go", "backend/internal/handler/openai_gateway_handler.go", "backend/internal/handler/channel_customization_pricing.go", "backend/internal/server/routes/gateway.go", "frontend/src/views/admin/ChannelCustomizationView.vue"], "symbols": ["GatewayChannelCustomizationActionModelMapping", "CustomizationService.ModelMappingMiddleware", "WebSocketTurnCustomizer.ApplyTurn", "WithChannelCustomizationModel", "WithChannelCustomizationBillingSnapshot", "CustomizedChannelUsageFields"], "api_routes": ["/admin/settings/channel-customization", "/v1/responses", "/v1/chat/completions", "/v1/messages", "/backend-api/codex/responses"], "settings_keys": ["gateway_channel_customization_settings"], "migration_files": [], "required_tests": ["backend/internal/observer/gateway_customization_model_mapping_test.go", "backend/internal/service/gateway_customization_model_test.go", "backend/internal/service/gateway_customization_model_unit_test.go", "backend/internal/service/gateway_channel_customization_group_mapping_test.go", "frontend/src/views/admin/__tests__/ChannelCustomizationView.spec.ts"], "invariants": ["仅明确 JSON 模型入口可改写，Gemini URL 与 multipart 暂不改写；来源模型精确比较但忽略大小写和首尾空白，目标保留管理员原大小写", "目标分组先用 A 检查公开模型白名单与路由定价准入，再改写 B 并进入既有渠道映射及账号调度；目标或定价缺失不得静默回退", "用户计费、倍率、余额/订阅归属和配额计量基于映射前分组与原始 A；上游审计保留 B→C→实际转发链，异步记账必须传播计费快照", "WebSocket 首轮可在发起上游前改组并固定连接，后续 turn 只可改模型且按原分组/原模型计费，跨组须明确拒绝", "保留旧配置、本地响应优先级、规则页面顺序和每次命中统计，不新增迁移、不修改生产规则"]
     },
     {
+      "id": "channel-mapped-account-routing",
+      "title": "渠道映射目标与账号调度",
+      "description": "使用实际调度分组的一次渠道映射，使账号筛选、重试、出站模型与渠道定价校验使用同一映射结果。",
+      "ownership": "fork",
+      "risk_level": "high",
+      "paths": [
+        "backend/internal/service/channel_routing_model.go",
+        "backend/internal/service/gateway_scheduling.go",
+        "backend/internal/service/openai_gateway_service.go",
+        "backend/internal/handler/gateway_handler.go",
+        "backend/internal/handler/openai_gateway_handler.go"
+      ],
+      "symbols": ["WithChannelRoutingModel", "checkChannelPricingRestriction", "IsChannelRoutingOutboundModelAllowed"],
+      "api_routes": ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/images/generations", "/v1/images/edits", "/v1/alpha/search"],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": [
+        "backend/internal/service/channel_routing_model_test.go",
+        "backend/internal/handler/gateway_channel_routing_unit_test.go",
+        "backend/internal/handler/openai_http_channel_routing_test.go",
+        "backend/internal/handler/openai_gateway_ws_channel_routing_test.go"
+      ],
+      "invariants": [
+        "渠道 A→B 单次生效，先按 B 过滤账号再应用优先池，账号 B→C 仍决定实际出站模型",
+        "渠道定价预检使用映射前模型与渠道目标，按上游定价时使用实际出站模型",
+        "回退分组独立解析渠道映射，Claude Code-only 回退扣费归认证分组",
+        "WebSocket 同轮重试沿用同一映射，后续轮次切换目标时复核已绑定账号"
+      ]
+    },
+    {
       "id": "upstream-config-management",
       "title": "上游配置、Key、看板与账号入口",
       "description": "管理 upstream config、Key、配置聚合看板和账号入口；派生账号生命周期、模型能力同步、编辑白名单、余额告警与运行态策略由独立扩展合同维护。",

@@ -881,6 +881,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageSizeTier = imageCfg.SizeTier
 		imageInputSize = imageCfg.InputSize
 	}
+	if isCompactRequest && s.isCompactOutboundModelRestricted(c, upstreamModel) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "api_error", "message": "No available accounts"}})
+		return nil, fmt.Errorf("%w (channel pricing restriction)", ErrNoAvailableAccounts)
+	}
 	// Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {

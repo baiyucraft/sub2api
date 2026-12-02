@@ -261,11 +261,20 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	if fallbackModel == "" || strings.EqualFold(fallbackModel, currentModel) {
 		return currentBody, "", false
 	}
+	if s.isCompactOutboundModelRestricted(c, fallbackModel) {
+		return currentBody, "", false
+	}
 	retryBody := ReplaceModelInBody(currentBody, fallbackModel)
 	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(retryBody, "model").String()), currentModel) {
 		return currentBody, "", false
 	}
 	return retryBody, fallbackModel, true
+}
+
+func (s *OpenAIGatewayService) isCompactOutboundModelRestricted(c *gin.Context, model string) bool {
+	groupID := getOpenAIGroupIDFromContext(c)
+	return groupID != 0 && c.Request != nil &&
+		s.isOutboundModelRestrictedByChannel(c.Request.Context(), &groupID, model)
 }
 
 func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(

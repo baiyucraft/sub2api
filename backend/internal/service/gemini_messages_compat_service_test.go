@@ -26,6 +26,35 @@ type geminiCompatHTTPUpstreamStub struct {
 	lastReq  *http.Request
 }
 
+func TestGeminiMessagesChannelMappingUsesMappedUpstreamModel(t *testing.T) {
+	const requestedModel, mappedModel = "gemini-public-alias", "gemini-2.5-flash"
+	body := []byte(`{"model":"` + mappedModel + `","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`)
+	upstream := &geminiCompatHTTPUpstreamStub{response: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"Hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`)),
+	}}
+	svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+	c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/messages", body)
+	groupID := int64(1)
+	ctx := WithChannelRoutingModel(c.Request.Context(), &groupID, requestedModel, ChannelMappingResult{Mapped: true, MappedModel: mappedModel})
+	c.Request = c.Request.WithContext(ctx)
+
+	result, err := svc.Forward(ctx, c, geminiCompatThinkingTestAccount(), body)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, upstream.calls)
+	require.Equal(t, "/v1beta/models/"+mappedModel+":generateContent", upstream.lastReq.URL.Path)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Model string `json:"model"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, requestedModel, response.Model)
+	require.Equal(t, requestedModel, result.Model)
+	require.Equal(t, mappedModel, result.UpstreamModel)
+}
+
 func (s *geminiCompatHTTPUpstreamStub) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
 	s.calls++
 	s.lastReq = req
