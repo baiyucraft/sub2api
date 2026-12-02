@@ -34,12 +34,15 @@ PRODUCTION_CLEAN_FIELDS = {
     "candidate_archive_min_count",
     "candidate_archive_cutoff_epoch",
     "candidate_archive_count_before",
+    "candidate_archive_bytes_before",
     "candidate_archive_count_after",
     "candidate_archive_candidate_count",
     "candidate_archive_candidate_count_after",
     "candidate_archive_candidate_bytes",
     "candidate_archive_removed",
     "candidate_archive_removed_bytes",
+    "capture_count_before",
+    "capture_bytes_before",
     "capture_candidate_count",
     "capture_candidate_bytes",
     "capture_removed",
@@ -92,12 +95,15 @@ def validate_cleanup_evidence(
         "candidate_archive_min_count",
         "candidate_archive_cutoff_epoch",
         "candidate_archive_count_before",
+        "candidate_archive_bytes_before",
         "candidate_archive_count_after",
         "candidate_archive_candidate_count",
         "candidate_archive_candidate_count_after",
         "candidate_archive_candidate_bytes",
         "candidate_archive_removed",
         "candidate_archive_removed_bytes",
+        "capture_count_before",
+        "capture_bytes_before",
         "capture_candidate_count",
         "capture_candidate_bytes",
         "capture_removed",
@@ -120,6 +126,12 @@ def validate_cleanup_evidence(
     if any(not re.fullmatch(r"-?[0-9]+", values[field]) for field in signed_fields):
         raise RuntimeError("production cleanup returned an invalid signed measurement")
     numbers = {field: int(values[field]) for field in unsigned_fields | signed_fields}
+    if (
+        numbers["capture_candidate_count"] > numbers["capture_count_before"]
+        or numbers["capture_candidate_bytes"] > numbers["capture_bytes_before"]
+        or (numbers["capture_candidate_count"] == 0) != (numbers["capture_candidate_bytes"] == 0)
+    ):
+        raise RuntimeError("production cleanup returned an inconsistent capture inventory")
     expected_capture_count = numbers["capture_candidate_count"] if mode == "apply" else 0
     expected_capture_bytes = numbers["capture_candidate_bytes"] if mode == "apply" else 0
     if (numbers["capture_removed"] != expected_capture_count
@@ -129,6 +141,11 @@ def validate_cleanup_evidence(
         raise RuntimeError("production cleanup returned an invalid candidate archive retention policy")
     if numbers["candidate_archive_count_after"] != numbers["candidate_archive_count_before"] - numbers["candidate_archive_removed"]:
         raise RuntimeError("production cleanup returned an inconsistent candidate archive count")
+    if (
+        numbers["candidate_archive_candidate_count"] > numbers["candidate_archive_count_before"]
+        or numbers["candidate_archive_candidate_bytes"] > numbers["candidate_archive_bytes_before"]
+    ):
+        raise RuntimeError("production cleanup returned an inconsistent candidate archive inventory")
     if numbers["candidate_archive_removed"] > numbers["candidate_archive_candidate_count"]:
         raise RuntimeError("production cleanup removed more candidate archives than planned")
     if numbers["candidate_archive_removed_bytes"] > numbers["candidate_archive_candidate_bytes"]:
@@ -254,20 +271,18 @@ def cleanup_production(
         candidates = load_capture_candidates(capture_sessions) if capture_sessions else []
         remote_root = runner.create_temp_dir("racknerd", "/tmp", "production-clean")
         remote_cleaner = f"{remote_root}/production-space-clean.sh"
+        remote_helper = f"{remote_root}/production-capture-clean.py"
+        capture_input = f"{remote_root}/capture-input.jsonl"
         try:
+            data = b"".join(canonical_json(row) + b"\n" for row in candidates)
             runner.upload_file("racknerd", PRODUCTION_SPACE_CLEANER, remote_cleaner, 0o700)
-            checksums = [(sha256_file(PRODUCTION_SPACE_CLEANER), remote_cleaner)]
-            capture_input = "-"
-            if candidates:
-                remote_helper = f"{remote_root}/production-capture-clean.py"
-                capture_input = f"{remote_root}/capture-input.jsonl"
-                data = b"".join(canonical_json(row) + b"\n" for row in candidates)
-                runner.upload_file("racknerd", PRODUCTION_CAPTURE_CLEANER, remote_helper, 0o600)
-                runner.upload("racknerd", data, capture_input)
-                checksums.extend([
-                    (sha256_file(PRODUCTION_CAPTURE_CLEANER), remote_helper),
-                    (hashlib.sha256(data).hexdigest(), capture_input),
-                ])
+            runner.upload_file("racknerd", PRODUCTION_CAPTURE_CLEANER, remote_helper, 0o600)
+            runner.upload("racknerd", data, capture_input)
+            checksums = [
+                (sha256_file(PRODUCTION_SPACE_CLEANER), remote_cleaner),
+                (sha256_file(PRODUCTION_CAPTURE_CLEANER), remote_helper),
+                (hashlib.sha256(data).hexdigest(), capture_input),
+            ]
             checksum_input = "".join(f"{digest}  {path}\n" for digest, path in checksums)
             runner.run(
                 "racknerd",
@@ -290,12 +305,6 @@ def cleanup_production(
             )
             values = runner.run("racknerd", command, PRODUCTION_CLEAN_FIELDS, timeout=1200).values
             validate_cleanup_evidence(values, identity, mode, plan_sha256)
-            candidate_count = int(values["capture_candidate_count"])
-            candidate_bytes = int(values["capture_candidate_bytes"])
-            if (candidate_count > len(candidates)
-                    or candidate_bytes > sum(row["bytes"] for row in candidates)
-                    or (candidate_count == 0) != (candidate_bytes == 0)):
-                raise RuntimeError("production cleanup exceeded the authorized capture inventory")
             return values
         finally:
             runner.run(

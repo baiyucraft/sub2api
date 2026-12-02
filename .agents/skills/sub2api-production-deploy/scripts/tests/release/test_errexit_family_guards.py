@@ -29,7 +29,7 @@ def test_image_removal_formal_entry_propagates_failure(bash, failure):
     script = '''set -Eeuo pipefail
 work_dir=$(mktemp -d)
 trap 'rm -rf -- "$work_dir"' EXIT
-mode=apply; plan_sha256=x; expected_plan_sha256=x; build_cache_records_before=0; capture_input=-
+mode=apply; plan_sha256=x; expected_plan_sha256=x; build_cache_records_before=0; capture_candidate_count=0
 remove_candidate_archives() { printf '0 0\n'; }
 list_image_candidates() { printf 'sha256:fixture\n'; }
 write_protected_images() { :; }
@@ -96,6 +96,57 @@ remove_image_candidates() { printf '0\n'; }
     assert ("archive_attempted" in result.stderr) == (failure == "none")
 
 
+@pytest.mark.parametrize("failure", ["none", "services", "replaced"])
+def test_candidate_archive_inventory_includes_all_release_locations(bash, failure):
+    source = (ROOT / 'release/production-space-clean.sh').read_text()
+    functions = '\n'.join(shell_function(source, name) for name in (
+        'write_candidate_archive_records', 'verify_consumed_archive_owner',
+        'select_candidate_archive_sets', 'remove_candidate_archives',
+    ))
+    fixture = r"""
+set -Eeuo pipefail
+work_dir=$(mktemp -d)
+release_root="$work_dir/releases"
+release_id=199-aaaaaaaaaaaa-1-deadbeef
+candidate="$release_root/199-aaaaaaaaaaaa-2-deadbeef/.consumed/candidate.tar.gz"
+trap 'if [[ -f $candidate ]]; then printf "archive_retained\n" >&2; fi; rm -rf -- "$work_dir"' EXIT
+candidate_archive_records="$work_dir/archive-records"
+candidate_archive_sorted="$work_dir/archive-sorted"
+candidate_archive_candidates="$work_dir/archive-candidates"
+candidate_archive_min_count=3
+assert_release_idle() { :; }
+assert_release_marker() { :; }
+assert_services() { [[ $failure != services ]]; :; }
+for sequence in 1 2 3 4 5; do
+  mkdir -p "$release_root/199-aaaaaaaaaaaa-$sequence-deadbeef/.consumed"
+  printf archive > "$release_root/199-aaaaaaaaaaaa-$sequence-deadbeef/.consumed/candidate.tar.gz"
+done
+touch -d @1 "$candidate"
+recovered="$release_root/199-aaaaaaaaaaaa-6-deadbeef/.recovered"
+mkdir -p "$recovered"
+printf recovered > "$recovered/candidate.tar.gz"
+printf staged > "$release_root/199-aaaaaaaaaaaa-6-deadbeef/candidate.tar.gz"
+touch -d @1 "$recovered/candidate.tar.gz" "$release_root/199-aaaaaaaaaaaa-6-deadbeef/candidate.tar.gz"
+write_candidate_archive_records
+select_candidate_archive_sets 2
+[[ $(wc -l < "$candidate_archive_records") == 7 ]]
+[[ $(wc -l < "$candidate_archive_candidates") == 1 ]]
+if [[ $failure == replaced ]]; then
+  mv "$candidate" "$work_dir/original"
+  printf archive > "$candidate"
+  touch -d @1 "$candidate"
+fi
+remove_candidate_archives > "$work_dir/removed-archives"
+[[ $(< "$work_dir/removed-archives") == $'1\t7' ]]
+[[ -f $recovered/candidate.tar.gz ]]
+[[ -f $release_root/199-aaaaaaaaaaaa-6-deadbeef/candidate.tar.gz ]]
+""".replace("$failure", failure)
+    result = subprocess.run([bash, "-c", functions + "\n" + fixture],
+                            capture_output=True, text=True, timeout=15)
+    assert (result.returncode == 0) == (failure == "none"), result.stderr
+    assert ("archive_retained" in result.stderr) == (failure != "none")
+
+
 @pytest.mark.parametrize('result,expected', [(70, False), (0, True)])
 def test_log_collection_status_is_required(bash, result, expected):
     function = shell_function((ROOT / 'maintenance/release/context.sh').read_text(), 'critical_startup_log_count')
@@ -107,11 +158,11 @@ def test_log_collection_status_is_required(bash, result, expected):
 
 def test_production_cleaner_required_producers_cannot_hide_nonzero(bash):
     source = (ROOT / 'release/production-space-clean.sh').read_text()
-    captures = re.findall(r'^\s*required_value=\$\(.*\)$', source, re.M)
+    captures = re.findall(r'^\s*required_value=\$\(.*\)(?: \|\| return 1)?$', source, re.M)
     assert len(captures) >= 15
     stubs = '\n'.join(name+'() { printf "expected-output\\n"; return 70; }' for name in ('ps','awk','tr','docker','systemctl','curl','stat'))
     for capture in captures:
-        script='set -Eeuo pipefail\nactive_container=fixture; pre_switch_image=fixture; active_port=18080; release_state_dir=/tmp; path=/tmp\n'+stubs+'\n'+capture+'\nprintf "unsafe=true\\n"\n'
+        script='set -Eeuo pipefail\nactive_container=fixture; pre_switch_image=fixture; active_port=18080; release_state_dir=/tmp; path=/tmp\n'+stubs+'\ncapture() {\n'+capture+'\n}\ncapture\nprintf "unsafe=true\\n"\n'
         outcome=subprocess.run([bash,'-c',script],capture_output=True,text=True,timeout=15)
         assert outcome.returncode != 0
         assert 'unsafe=true' not in outcome.stdout

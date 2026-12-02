@@ -2,7 +2,7 @@
 
 | 扩展域 | 最低回归要求 |
 | --- | --- |
-| 生产灾备中转副本清理 | 标准 `cleanup-production --capture-session` 与现有计划共用哈希；已完成签名、保留副本 SHA、窄路径、挂载与打开文件、计划漂移、双锁和 dry-run 零删除。见 `test_production_capture_evidence.py`、`test_production_capture_clean.py`、`test_production_space_clean.py`。 |
+| 生产归档与灾备中转清理 | 标准 `cleanup-production` 默认扫描各发布状态的候选包、新旧演练镜像导出和加密归档，分别报告总量与计划量。保护恢复验真用包、无可校验副本的密文、挂载和进程引用。覆盖双锁、计划漂移及 dry-run 零删除。见 `test_production_capture_evidence.py`、`test_production_capture_clean.py`、`test_production_space_clean.py`、`test_errexit_family_guards.py`。 |
 | 上游配置与管理 | provider 同步、缺失 Key 对账、派生账号绑定、账号编辑白名单、两个一级菜单、局部运行态刷新；合并时若 upstream/main 变更账号管理/编辑，必须同步对比上游管理后端、编辑 modal、白名单、payload 与回归测试 |
 | Sub2API 停用 Key | `sub2api_upstream_disabled_keys_test.go`：active、inactive/disabled 大小写与空白、缺失/空 status、expired/quota_exhausted/其他状态兼容；原始分页校验后再过滤、全停用完整空快照、停用的掩码/无倍率/未知平台记录不触发回填或探测；停用复用缺失生命周期，宽限期不立即暂停，失败/不完整同步不推进删除；`upstream_key_reconcile_integration_test.go`：连续缺失至少 3 次且满 30 分钟边界、停用与真正缺失共用计数、同 ID 恢复、手动暂停/删除、混合所有权、平台冲突与事务回滚；其他 provider 不变 |
 | LCodex 退场与历史安全兼容 | `upstream_config_test.go`：新建/更新显式 `lcodex` 返回 `UPSTREAM_PROVIDER_REMOVED`、旧配置读取不改 provider、旧 `lcodex_login_password` 保存时清理、Sub2API/NewAPI 正常行为保留；`upstream_config_handler_redaction_test.go`：旧 `lcodex_login_password` 脱敏与图片快照隐藏；`upstream_auth_session_test.go` 的 `TestUpstreamAuthFingerprintRetiredProviderRemovalPreservesActiveSessions`：保留旧认证指纹材料遗留字段，仅用于内部摘要兼容，Sub2API/NewAPI 现有持久会话不因退场整体失效；`openai_image_request_policy_test.go` 的 `TestOpenAIImagePolicyRetiredLCodexSnapshotFallback`：旧 negative/stale negative 原始快照回退、`DeriveUpstreamKeyImagePricingForAccount` 仅旧 provider 的只读仓储 hydration、Sub2API 混合快照优先、nil 参数；`upstream_key_image_pricing_test.go`：Sub2API 定价回归；前端无专用入口/充值规则；历史 migration/profile/checksum 与发布断言不改写、不批量清理历史数据 |

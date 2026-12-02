@@ -38,12 +38,15 @@ def cleanup_report(release_id: str = "199-aaaaaaaaaaaa-1-deadbeef") -> dict[str,
         "candidate_archive_min_count": "3",
         "candidate_archive_cutoff_epoch": "1000",
         "candidate_archive_count_before": "12",
+        "candidate_archive_bytes_before": "1200",
         "candidate_archive_count_after": "12",
         "candidate_archive_candidate_count": "9",
         "candidate_archive_candidate_count_after": "9",
         "candidate_archive_candidate_bytes": "900",
         "candidate_archive_removed": "0",
         "candidate_archive_removed_bytes": "0",
+        "capture_count_before": "0",
+        "capture_bytes_before": "0",
         "capture_candidate_count": "0",
         "capture_candidate_bytes": "0",
         "capture_removed": "0",
@@ -226,7 +229,22 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertIn(f" dry-run {identity.release_id} {identity.current_image_id} {identity.pre_switch_image_id}", cleanup_calls[0][1])
         self.assertEqual(cleanup_calls[0][3], 1200)
         self.assertEqual(values["image_candidates"], "30")
-        self.assertEqual(len(runner.uploads), 1)
+        self.assertEqual(len(runner.uploads), 2)
+        self.assertEqual(runner.payloads, [b""])
+
+    def test_cleanup_includes_discovered_captures_without_a_session(self) -> None:
+        values = cleanup_report()
+        identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
+        values.update(capture_count_before="2", capture_bytes_before="102",
+                      capture_candidate_count="1", capture_candidate_bytes="42")
+        runner = FakeRunner(values)
+        with (
+            mock.patch("release.production_cleanup.load_cleanup_identity", return_value=identity),
+            mock.patch("release.production_cleanup.RunLock"),
+        ):
+            result = cleanup_production(identity.release_id, "dry-run", runner=runner)
+        self.assertEqual(result["capture_candidate_count"], "1")
+        self.assertEqual(result["capture_count_before"], "2")
 
     def test_cleanup_rejects_remote_identity_mismatch(self) -> None:
         identity = CleanupIdentity(
@@ -246,7 +264,8 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
         row = {"path": "/opt/sub2api/releases/full-dr-capture.ABCDEF12/source-transfer-current/app.tar",
                "sha256": "a" * 64, "bytes": 42}
-        values.update(capture_candidate_count="1", capture_candidate_bytes="42")
+        values.update(capture_count_before="1", capture_bytes_before="42",
+                      capture_candidate_count="1", capture_candidate_bytes="42")
         runner = FakeRunner(values)
         session = Path("completed-drill")
         with (
@@ -264,7 +283,8 @@ class ProductionSpaceCleanTest(unittest.TestCase):
     def test_capture_dry_run_rejects_report_of_deletion(self) -> None:
         values = cleanup_report()
         identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
-        values.update(capture_candidate_count="1", capture_candidate_bytes="42",
+        values.update(capture_count_before="1", capture_bytes_before="42",
+                      capture_candidate_count="1", capture_candidate_bytes="42",
                       capture_removed="1", capture_removed_bytes="42")
         with self.assertRaisesRegex(RuntimeError, "inconsistent capture results"):
             validate_cleanup_evidence(values, identity, "dry-run", None)
@@ -344,7 +364,7 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertIn('openssl pkeyutl -verify', script)
         self.assertIn('.manifest.profile_contract_sha256', script)
         self.assertIn('verify_configured_cleanup_gate "$release_id" "$consumed_dir" || return 1', script)
-        self.assertIn('verify_configured_cleanup_gate "$candidate_release" "$release_root/$candidate_release/.consumed" || exit 1', script)
+        self.assertIn('verify_configured_cleanup_gate "$candidate_release" "$directory/.consumed" || return 1', script)
         self.assertIsNotNone(RELEASE_ID.fullmatch("259-aaaaaaaaaaaa-1-deadbeef"))
         self.assertIsNotNone(RELEASE_ID.fullmatch("260-aaaaaaaaaaaa-1-deadbeef"))
         self.assertIsNotNone(RELEASE_ID.fullmatch("258-aaaaaaaaaaaa-1-deadbeef"))
@@ -382,9 +402,8 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertIn("candidate_archive_cutoff_epoch", script)
         self.assertIn("candidate_archive_candidates", script)
         self.assertIn("candidate_archive_removed_bytes", script)
-        self.assertIn("find \"$release_root\" -mindepth 3 -maxdepth 3 -type f -path '*/.consumed/candidate.tar.gz'", script)
-        self.assertIn('path="$release_root/$candidate_release/.consumed/candidate.tar.gz"', script)
-        self.assertIn("stat -c '%h'", script)
+        self.assertIn('find "$release_root" -xdev -mindepth 2 -maxdepth 3 -type f -name candidate.tar.gz', script)
+        self.assertIn('[[ $relative == "$candidate_release/.consumed/candidate.tar.gz" && $links == 1 ]]', script)
         self.assertIn(".recovered", script)
         self.assertIn(".reconciliation", script)
         self.assertIn("rm -f -- \"$path\"", script)

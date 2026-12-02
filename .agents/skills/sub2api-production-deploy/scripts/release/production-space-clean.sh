@@ -7,7 +7,7 @@ release_id=${2:?release ID is required}
 expected_current_image=${3:?current image ID is required}
 pre_switch_image=${4:?pre-switch image ID is required}
 expected_plan_sha256=${5:--}
-capture_input=${6:--}
+capture_input=${6:?capture input is required}
 [[ $mode == dry-run || $mode == apply ]]
 [[ $release_id =~ ^(182|187|191|192|194|195|197|198|199|202|206|207|208|209|210|212|213|215|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255|256|257|258|259|260|261|262|263|264|265|266|267|268|269|270|271|272|273|274|275|276|277|278|279|280|281|282|283|284|285|286|28[7-9]|29[0-9]|[3-9][0-9]{2}|[1-9][0-9]{3,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
 [[ $expected_current_image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -19,10 +19,7 @@ else
   [[ $expected_plan_sha256 == - ]]
 fi
 
-required_commands=(awk curl cut date df docker find flock grep jq mktemp openssl ps rm sha256sum sort stat systemctl tr wc)
-if [[ $capture_input != - ]]; then
-  required_commands+=(dirname python3)
-fi
+required_commands=(awk curl cut date df dirname docker find flock grep jq mktemp openssl ps python3 rm sha256sum sort stat systemctl tr wc)
 for command_name in "${required_commands[@]}"; do
   command -v "$command_name" >/dev/null 2>&1 || exit 127
 done
@@ -51,6 +48,7 @@ candidate_archive_retention_days=3
 candidate_archive_min_count=3
 candidate_archive_cutoff_epoch=0
 candidate_archive_count_before=0
+candidate_archive_bytes_before=0
 candidate_archive_count_after=0
 candidate_archive_candidate_count=0
 candidate_archive_candidate_count_after=0
@@ -61,6 +59,7 @@ candidate_archive_records="$work_dir/candidate-archive-records"
 candidate_archive_sorted="$work_dir/candidate-archive-sorted"
 candidate_archive_candidates="$work_dir/candidate-archive-candidates"
 capture_plan="$work_dir/capture-plan.jsonl"
+capture_inventory="$work_dir/capture-inventory.json"
 capture_candidate_count=0
 capture_candidate_bytes=0
 capture_removed=0
@@ -169,47 +168,45 @@ assert_services() {
 }
 
 write_candidate_archive_records() {
-  local path relative evidence_path release_dir candidate_release mtime size links
+  local path relative candidate_release
   : > "$candidate_archive_records"
-  find "$release_root" -mindepth 3 -maxdepth 3 -type f -path '*/.consumed/candidate.tar.gz' -print0 | LC_ALL=C sort -z > "$work_dir/archive-inventory" || return 1
+  find "$release_root" -xdev -mindepth 2 -maxdepth 3 -type f -name candidate.tar.gz -print0 > "$work_dir/archive-inventory" || return 1
   while IFS= read -r -d '' path; do
     [[ -f $path && ! -L $path ]] || continue
     relative=${path#"$release_root/"}
     candidate_release=${relative%%/*}
-    evidence_path=${relative#*/}
-    evidence_path=${evidence_path%/candidate.tar.gz}
-    [[ $evidence_path == .consumed ]] || continue
-    release_dir="$release_root/$candidate_release"
-    [[ -d $release_dir && ! -L $release_dir ]] || continue
-    [[ $candidate_release =~ ^(182|187|191|192|194|195|197|198|199|202|206|207|208|209|210|212|213|215|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255|256|257|258|259|260|261|262|263|264|265|266|267|268|269|270|271|272|273|274|275|276|277|278|279|280|281|282|283|284|285|286|28[7-9]|29[0-9]|[3-9][0-9]{2}|[1-9][0-9]{3,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]] || continue
-    [[ -d "$release_dir/.consumed" && ! -L "$release_dir/.consumed" ]] || continue
-    if (( ${candidate_release%%-*} > 286 )); then
-      [[ -f "$release_dir/.consumed/marker" && ! -L "$release_dir/.consumed/marker" ]] || continue
-      grep -Fxq "release_id=$candidate_release" "$release_dir/.consumed/marker" || continue
-      verify_configured_cleanup_gate "$candidate_release" "$release_dir/.consumed" || continue
-    fi
-    mtime=$(stat -c '%Y' "$path") || return 1
-    size=$(stat -c '%s' "$path") || return 1
-    links=$(stat -c '%h' "$path") || return 1
-    [[ $mtime =~ ^[0-9]+$ && $size =~ ^[0-9]+$ && $links =~ ^[0-9]+$ ]] || exit 1
-    # A hard-linked archive has another evidence owner; leave it untouched.
-    printf '%s\t%s\t%s\t%s\n' "$mtime" "$size" "$links" "$candidate_release" >> "$candidate_archive_records" || return 1
+    [[ $candidate_release =~ ^[0-9]+-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]] || continue
+    [[ $relative =~ ^[A-Za-z0-9._/-]+$ ]] || continue
+    TZ=UTC0 stat --printf "%Y\t%s\t%h\t$relative\t%d:%i:%z\n" -- "$path" >> "$candidate_archive_records" || return 1
   done < "$work_dir/archive-inventory"
+}
+
+verify_consumed_archive_owner() {
+  local candidate_release=$1 directory="$release_root/$1"
+  [[ $candidate_release =~ ^(182|187|191|192|194|195|197|198|199|202|206|207|208|209|210|212|213|215|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255|256|257|258|259|260|261|262|263|264|265|266|267|268|269|270|271|272|273|274|275|276|277|278|279|280|281|282|283|284|285|286|28[7-9]|29[0-9]|[3-9][0-9]{2}|[1-9][0-9]{3,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]] || return 1
+  [[ -d $directory && ! -L $directory && -d $directory/.consumed && ! -L $directory/.consumed ]] || return 1
+  if (( ${candidate_release%%-*} > 286 )); then
+    [[ -f $directory/.consumed/marker && ! -L $directory/.consumed/marker ]] || return 1
+    grep -Fxq "release_id=$candidate_release" "$directory/.consumed/marker" || return 1
+    verify_configured_cleanup_gate "$candidate_release" "$directory/.consumed" || return 1
+  fi
 }
 
 select_candidate_archive_sets() {
   local cutoff_epoch=$1
-  local rank=0 mtime size links candidate_release
+  local rank=0 mtime size links relative identity candidate_release
   : > "$candidate_archive_sorted"
   : > "$candidate_archive_candidates"
   LC_ALL=C sort -t $'\t' -k1,1nr -k4,4r "$candidate_archive_records" > "$candidate_archive_sorted"
-  while IFS=$'\t' read -r mtime size links candidate_release; do
-    [[ -n $candidate_release ]] || continue
+  while IFS=$'\t' read -r mtime size links relative identity; do
+    candidate_release=${relative%%/*}
+    [[ $relative == "$candidate_release/.consumed/candidate.tar.gz" ]] || continue
+    verify_consumed_archive_owner "$candidate_release" || continue
     rank=$((rank + 1))
     if [[ $links != 1 ]] || (( mtime >= cutoff_epoch )) || (( rank <= candidate_archive_min_count )) || [[ $candidate_release == "$release_id" ]] || [[ -e "$release_root/$candidate_release/.recovered" || -L "$release_root/$candidate_release/.recovered" ]] || [[ -e "$release_root/$candidate_release/.reconciliation" || -L "$release_root/$candidate_release/.reconciliation" ]]; then
       continue
     fi
-    printf '%s\t%s\t%s\t%s\n' "$mtime" "$size" "$links" "$candidate_release" >> "$candidate_archive_candidates"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$mtime" "$size" "$links" "$relative" "$identity" >> "$candidate_archive_candidates"
   done < "$candidate_archive_sorted"
 }
 
@@ -220,30 +217,26 @@ build_candidate_archive_plan() {
   write_candidate_archive_records
   select_candidate_archive_sets "$candidate_archive_cutoff_epoch"
   candidate_archive_count_before=$(awk 'NF {count++} END {print count+0}' "$candidate_archive_records")
+  candidate_archive_bytes_before=$(awk -F '\t' '{total += $2} END {printf "%.0f\n", total+0}' "$candidate_archive_records")
   candidate_archive_candidate_count=$(awk 'NF {count++} END {print count+0}' "$candidate_archive_candidates")
   candidate_archive_candidate_bytes=$(awk -F '\t' '{total += $2} END {printf "%.0f\n", total+0}' "$candidate_archive_candidates")
 }
 
 remove_candidate_archives() {
-  local mtime size links candidate_release path removed=0 removed_bytes=0
-  while IFS=$'\t' read -r mtime size links candidate_release; do
-    [[ -n $candidate_release ]] || continue
-    path="$release_root/$candidate_release/.consumed/candidate.tar.gz"
-    [[ -f $path && ! -L $path ]] || exit 1
-    required_value=$(stat -c '%Y' "$path")
-    [[ $required_value == "$mtime" ]] || exit 1
-    required_value=$(stat -c '%s' "$path")
-    [[ $required_value == "$size" ]] || exit 1
-    required_value=$(stat -c '%h' "$path")
-    [[ $required_value == "$links" && $links == 1 ]] || exit 1
+  local mtime size links relative identity candidate_release path removed=0 removed_bytes=0
+  while IFS=$'\t' read -r mtime size links relative identity; do
+    candidate_release=${relative%%/*}
+    [[ $relative == "$candidate_release/.consumed/candidate.tar.gz" && $links == 1 ]] || return 1
     assert_release_idle
     assert_release_marker
     assert_services
-    if (( ${candidate_release%%-*} > 286 )); then
-      verify_configured_cleanup_gate "$candidate_release" "$release_root/$candidate_release/.consumed" || exit 1
-    fi
-    rm -f -- "$path"
-    [[ ! -e $path && ! -L $path ]] || exit 1
+    verify_consumed_archive_owner "$candidate_release" || return 1
+    path="$release_root/$relative"
+    [[ -f $path && ! -L $path ]] || return 1
+    required_value=$(TZ=UTC0 stat --printf '%Y\t%s\t%h\t%d:%i:%z' -- "$path") || return 1
+    [[ $required_value == "$mtime"$'\t'"$size"$'\t'"$links"$'\t'"$identity" ]] || return 1
+    rm -f -- "$path" || return 1
+    [[ ! -e $path && ! -L $path ]] || return 1
     removed=$((removed + 1))
     removed_bytes=$((removed_bytes + size))
   done < "$candidate_archive_candidates"
@@ -365,17 +358,19 @@ list_image_candidates > "$work_dir/image-candidate-ids"
 image_candidates=$(awk 'NF {count++} END {print count+0}' "$work_dir/image-candidate-ids")
 image_candidate_logical_bytes=$(awk -F '\t' '{total += $2} END {printf "%.0f\n", total+0}' "$work_dir/image-candidates")
 build_candidate_archive_plan
-if [[ $capture_input != - ]]; then
-  cleaner_dir=$(dirname -- "$0")
-  [[ $capture_input == "$cleaner_dir/capture-input.jsonl" ]]
-  capture_helper="$cleaner_dir/production-capture-clean.py"
-  capture_input_sha256=$(sha256sum "$capture_input" | awk '{print $1}')
-  [[ $capture_input_sha256 =~ ^[0-9a-f]{64}$ ]]
-  python3 -I -S -B "$capture_helper" plan "$capture_input" > "$capture_plan"
-  capture_candidate_count=$(wc -l < "$capture_plan" | tr -d ' ')
-  capture_candidate_bytes=$(jq -s 'map(.bytes) | add // 0' "$capture_plan")
-  [[ $capture_candidate_count =~ ^[0-9]+$ && $capture_candidate_bytes =~ ^[0-9]+$ ]]
-fi
+cleaner_dir=$(dirname -- "$0")
+[[ $capture_input == "$cleaner_dir/capture-input.jsonl" ]]
+capture_helper="$cleaner_dir/production-capture-clean.py"
+capture_input_sha256=$(sha256sum "$capture_input" | awk '{print $1}')
+[[ $capture_input_sha256 =~ ^[0-9a-f]{64}$ ]]
+python3 -I -S -B "$capture_helper" plan "$capture_input" --inventory "$capture_inventory" > "$capture_plan"
+capture_count_before=$(jq -er '.count' "$capture_inventory")
+capture_bytes_before=$(jq -er '.bytes' "$capture_inventory")
+capture_candidate_count=$(wc -l < "$capture_plan" | tr -d ' ')
+capture_candidate_bytes=$(jq -s 'map(.bytes) | add // 0' "$capture_plan")
+[[ $capture_count_before =~ ^[0-9]+$ && $capture_bytes_before =~ ^[0-9]+$ ]]
+[[ $capture_candidate_count =~ ^[0-9]+$ && $capture_candidate_bytes =~ ^[0-9]+$ ]]
+(( capture_candidate_count <= capture_count_before && capture_candidate_bytes <= capture_bytes_before ))
 {
   printf 'release_id=%s\n' "$release_id"
   printf 'current_image_id=%s\n' "$expected_current_image"
@@ -388,11 +383,9 @@ fi
   cat "$candidate_archive_candidates"
   printf '%s\n' image_candidates
   cat "$work_dir/image-candidate-ids"
-  if [[ $capture_input != - ]]; then
-    printf 'capture_input_sha256=%s\n' "$capture_input_sha256"
-    printf '%s\n' capture_candidates
-    cat "$capture_plan"
-  fi
+  printf 'capture_input_sha256=%s\n' "$capture_input_sha256"
+  printf '%s\n' capture_candidates
+  cat "$capture_plan"
 } > "$work_dir/cleanup-plan"
 plan_sha256=$(sha256sum "$work_dir/cleanup-plan" | awk '{print $1}')
 [[ $plan_sha256 =~ ^[0-9a-f]{64}$ ]]
@@ -403,7 +396,7 @@ build_cache_gc_attempted=false
 
 if [[ $mode == apply ]]; then
   [[ $plan_sha256 == "$expected_plan_sha256" ]]
-  if [[ $capture_input != - ]]; then
+  if (( capture_candidate_count > 0 )); then
     assert_release_idle
     assert_release_marker
     assert_services
@@ -477,12 +470,15 @@ printf 'candidate_archive_retention_days=%s\n' "$candidate_archive_retention_day
 printf 'candidate_archive_min_count=%s\n' "$candidate_archive_min_count"
 printf 'candidate_archive_cutoff_epoch=%s\n' "$candidate_archive_cutoff_epoch"
 printf 'candidate_archive_count_before=%s\n' "$candidate_archive_count_before"
+printf 'candidate_archive_bytes_before=%s\n' "$candidate_archive_bytes_before"
 printf 'candidate_archive_count_after=%s\n' "$candidate_archive_count_after"
 printf 'candidate_archive_candidate_count=%s\n' "$candidate_archive_candidate_count"
 printf 'candidate_archive_candidate_count_after=%s\n' "$candidate_archive_candidate_count_after"
 printf 'candidate_archive_candidate_bytes=%s\n' "$candidate_archive_candidate_bytes"
 printf 'candidate_archive_removed=%s\n' "$candidate_archive_removed"
 printf 'candidate_archive_removed_bytes=%s\n' "$candidate_archive_removed_bytes"
+printf 'capture_count_before=%s\n' "$capture_count_before"
+printf 'capture_bytes_before=%s\n' "$capture_bytes_before"
 printf 'capture_candidate_count=%s\n' "$capture_candidate_count"
 printf 'capture_candidate_bytes=%s\n' "$capture_candidate_bytes"
 printf 'capture_removed=%s\n' "$capture_removed"

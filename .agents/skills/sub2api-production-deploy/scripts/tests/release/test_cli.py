@@ -614,16 +614,18 @@ class DeployCommandTest(unittest.TestCase):
         bootstrap.assert_called_once_with("182")
 
     def test_production_cleanup_forwards_plan_checksum(self) -> None:
-        args = argparse.Namespace(
-            release_id="202-aaaaaaaaaaaa-1-deadbeef",
-            mode="apply",
-            plan_sha256="d" * 64,
-        )
-        with mock.patch("release.production_cleanup.cleanup_production", return_value={"cleanup_status": "completed"}) as cleanup, mock.patch(
-            "builtins.print"
+        release_id = "202-aaaaaaaaaaaa-1-deadbeef"
+        plan = "d" * 64
+        argv = ["release.py", "cleanup-production", release_id, "--mode", "apply", "--plan-sha256", plan]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(cli, "pin_deployment_environment"),
+            mock.patch("release.production_cleanup.cleanup_production",
+                       return_value={"cleanup_status": "completed"}) as cleanup,
+            mock.patch("builtins.print"),
         ):
-            cli.production_cleanup(args)
-        cleanup.assert_called_once_with(args.release_id, "apply", "d" * 64)
+            cli.main()
+        cleanup.assert_called_once_with(release_id, "apply", plan, capture_sessions=[])
 
     def test_vm_gate_accepts_matching_supervisor_preallocation(self) -> None:
         identifier = "199-aaaaaaaaaaaa-1-deadbeef"

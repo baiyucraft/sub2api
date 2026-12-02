@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan and remove verified Full DR staging files under the caller's production locks."""
+"""Inventory and remove Full DR staging files under the caller's production locks."""
 from __future__ import annotations
 
 import argparse
@@ -14,10 +14,11 @@ import stat
 
 RELEASES = Path("/opt/sub2api/releases")
 PROC = Path("/proc")
-CAPTURE_PATH = re.compile(
-    r"full-dr-capture\.[A-Za-z0-9]{8}/"
-    r"(?:sub2api-[0-9]{8}T[0-9]{6}Z\.tar\.age|source-transfer-current/(?:app|postgres|redis)\.tar)"
-)
+CAPTURE_ROOT = r"(?:full-dr-capture|fullcapture[0-9]+)\.[A-Za-z0-9]{8}"
+CAPTURE_ARCHIVE = r"sub2api-[0-9]{8}T[0-9]{6}Z\.tar\.age"
+EXPORT_DIR = "source-transfer-current"
+EXPORT_FILES = ("app.tar", "postgres.tar", "redis.tar")
+CAPTURE_PATH = re.compile(rf"{CAPTURE_ROOT}/(?:{CAPTURE_ARCHIVE}|{EXPORT_DIR}/(?:app|postgres|redis)\.tar)")
 MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
 INPUT_FIELDS = {"path", "sha256", "bytes"}
 IDENTITY_FIELDS = {"device", "inode", "mtime_ns", "ctime_ns"}
@@ -148,6 +149,55 @@ def file_metadata(info):
     }
 
 
+def open_capture_directory(path, parent, stack):
+    try:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        return None
+    return open_directory(path, parent, stack)
+
+
+def scan_capture_files():
+    candidates = {}
+    inventory = {"count": 0, "bytes": 0}
+
+    def observe(path, parent, disposable):
+        try:
+            info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        inventory["count"] += 1
+        inventory["bytes"] += info.st_size
+        if disposable and info.st_uid == info.st_gid == 0 and info.st_nlink == 1 and info.st_size > 0:
+            candidates[path.as_posix()] = {"path": path.as_posix(), **file_metadata(info)}
+
+    with ExitStack() as stack:
+        require(RELEASES.resolve(strict=True) == RELEASES, "unsafe_release_directory")
+        release_fd = open_directory(RELEASES, None, stack)
+        for name in os.listdir(release_fd):
+            if not re.fullmatch(CAPTURE_ROOT, name):
+                continue
+            root = RELEASES / name
+            with ExitStack() as capture_stack:
+                root_fd = open_capture_directory(root, release_fd, capture_stack)
+                if root_fd is None:
+                    continue
+                for entry in os.listdir(root_fd):
+                    if re.fullmatch(CAPTURE_ARCHIVE, entry):
+                        # A capture can be the sole copy of a point-in-time database snapshot.
+                        observe(root / entry, root_fd, disposable=False)
+                export = root / EXPORT_DIR
+                export_fd = open_capture_directory(export, root_fd, capture_stack)
+                if export_fd is not None:
+                    for entry in EXPORT_FILES:
+                        observe(export / entry, export_fd, disposable=True)
+    return candidates, inventory
+
+
 def verify_file(parent, filename, row):
     before = file_metadata(os.stat(filename, dir_fd=parent, follow_symlinks=False))
     require(all(row[key] == value for key, value in before.items() if key in row),
@@ -159,8 +209,9 @@ def verify_file(parent, filename, row):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             checksum.update(block)
         require(before == file_metadata(os.fstat(stream.fileno())), "capture_identity_changed")
-        require(checksum.hexdigest() == row["sha256"], "capture_hash_changed")
-    return before
+        digest = checksum.hexdigest()
+        require("sha256" not in row or digest == row["sha256"], "capture_hash_changed")
+    return {**before, "sha256": digest}
 
 
 def same_directory(path, descriptor):
@@ -222,9 +273,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("plan", "apply"))
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--inventory", type=Path)
     args = parser.parse_args()
+    if args.inventory is not None and args.mode != "plan":
+        parser.error("--inventory requires plan")
     try:
-        verified = execute(read_rows(args.manifest, args.mode), args.mode)
+        rows = read_rows(args.manifest, args.mode)
+        if args.mode == "plan":
+            candidates, inventory = scan_capture_files()
+            candidates.update((row["path"], row) for row in rows)
+            rows = [candidates[name] for name in sorted(candidates)]
+        verified = execute(rows, args.mode)
+        if args.inventory is not None:
+            args.inventory.write_text(json.dumps(inventory), encoding="ascii")
     except CaptureError as error:
         parser.exit(1, f"{error}\n")
     except (json.JSONDecodeError, UnicodeError):

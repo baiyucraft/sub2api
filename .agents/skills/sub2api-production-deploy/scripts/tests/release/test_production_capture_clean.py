@@ -20,6 +20,7 @@ SPEC.loader.exec_module(cleaner)
 CAPTURE = "full-dr-capture.aBCd1234"
 ARCHIVE = CAPTURE + "/sub2api-20261107T033520Z.tar.age"
 MIRROR = CAPTURE + "/source-transfer-current/app.tar"
+LEGACY_CAPTURE = "fullcapture270.XyZa4321"
 
 
 def evidence(name, data=b"staged copy"):
@@ -37,7 +38,8 @@ def manifest(tmp_path, *rows):
 
 
 def test_plan_input_is_sorted_and_unique(tmp_path):
-    rows = [evidence(ARCHIVE), evidence(MIRROR)]
+    legacy = MIRROR.replace(CAPTURE, LEGACY_CAPTURE)
+    rows = [evidence(ARCHIVE), evidence(MIRROR), evidence(legacy)]
     assert cleaner.read_rows(manifest(tmp_path, *reversed(rows)), "plan") == sorted(rows, key=lambda row: row["path"])
     with pytest.raises(cleaner.CaptureError, match="duplicate_capture_path"):
         cleaner.read_rows(manifest(tmp_path, rows[0], rows[0]), "plan")
@@ -201,3 +203,70 @@ def test_rejects_linked_staging_directory(staging):
     mirror.parent.symlink_to(other, target_is_directory=True)
     with pytest.raises(OSError):
         cleaner.execute([evidence(MIRROR)], "plan")
+
+
+def test_default_plan_reports_and_cleans_modern_and_legacy_capture_exports(staging, monkeypatch, capsys):
+    archive, mirror = staging
+    old_mirror = cleaner.RELEASES / MIRROR.replace(CAPTURE, LEGACY_CAPTURE)
+    old_mirror.parent.parent.mkdir(mode=0o700)
+    old_mirror.parent.mkdir(mode=0o700)
+    old_mirror.write_bytes(b"old image")
+    old_archive = old_mirror.parent.parent / archive.name
+    old_archive.write_bytes(b"old snapshot")
+    incomplete = cleaner.RELEASES / "full-dr-capture.FaIL1111"
+    incomplete.mkdir(mode=0o700)
+    failed_mirror = incomplete / "source-transfer-current" / "redis.tar"
+    failed_mirror.parent.mkdir(mode=0o700)
+    failed_mirror.write_bytes(b"partial image export")
+    (cleaner.RELEASES / "full-dr-capture.EmPt2222").mkdir(mode=0o700)
+    (mirror.parent / "ignored.tar").write_bytes(b"unknown file")
+    inventory = cleaner.RELEASES / "inventory.json"
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "plan", str(manifest(cleaner.RELEASES)),
+                                    "--inventory", str(inventory)])
+    cleaner.main()
+    verified = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    mirrors = [mirror, old_mirror, failed_mirror]
+    assert [row["path"] for row in verified] == sorted(file.as_posix() for file in mirrors)
+    assert json.loads(inventory.read_text()) == {
+        "count": 5,
+        "bytes": sum(file.stat().st_size for file in [archive, old_archive, *mirrors]),
+    }
+    assert all(file.is_file() for file in [archive, old_archive, *mirrors])
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "apply", str(manifest(cleaner.RELEASES, *verified))])
+    cleaner.main()
+    assert all(not file.exists() for file in mirrors)
+    assert archive.is_file()
+    assert old_archive.is_file()
+
+
+def test_session_and_automatic_candidates_use_one_row_and_keep_evidence(staging, monkeypatch, capsys):
+    archive, mirror = staging
+    rows = [evidence(ARCHIVE), evidence(MIRROR)]
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "plan", str(manifest(cleaner.RELEASES, *rows))])
+    cleaner.main()
+    assert len(capsys.readouterr().out.splitlines()) == 2
+    mirror.write_bytes(b"wrong bytes")
+    with pytest.raises(SystemExit, match="1"):
+        cleaner.main()
+    assert capsys.readouterr().err == "capture_hash_changed\n"
+    assert archive.is_file()
+    assert mirror.is_file()
+
+
+def test_default_scan_retains_hardlinked_images_and_ignores_symlinks(staging):
+    archive, mirror = staging
+    os.link(mirror, mirror.parent / "other.tar")
+    (mirror.parent / "redis.tar").symlink_to(mirror)
+    (cleaner.RELEASES / LEGACY_CAPTURE).symlink_to(archive.parent, target_is_directory=True)
+    candidates, inventory = cleaner.scan_capture_files()
+    assert candidates == {}
+    assert inventory == {"count": 2, "bytes": archive.stat().st_size + mirror.stat().st_size}
+
+
+def test_default_candidate_rechecks_identity_discovered_by_scan(staging):
+    _, mirror = staging
+    candidates, _ = cleaner.scan_capture_files()
+    mirror.write_bytes(b"wrong bytes")
+    with pytest.raises(cleaner.CaptureError, match="capture_identity_changed"):
+        cleaner.execute(list(candidates.values()), "plan")
+    assert mirror.is_file()

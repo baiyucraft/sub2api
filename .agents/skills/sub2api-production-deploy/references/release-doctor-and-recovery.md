@@ -419,16 +419,16 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 3. 保护 current、pre-switch、所有容器状态引用的 image 和全部 recovery point `pre-image-id`。残留 `sub2api-migrate-*` 是 reconciliation 证据，只报告数量，不删除容器或对应 image。
 4. 候选只允许所有 tag 都匹配 Sub2API full-40-SHA 发布 tag 的零容器引用 image。dry-run 用稳定候选 ID 集生成 `plan_sha256`；apply 缺 checksum、checksum 漂移或删除后候选不为空均失败。
 5. apply 删除候选 image 后，允许执行一次 `docker buildx prune --all --max-used-space 2gb --reserved-space 2gb`。禁止 `docker image prune`、`docker system prune`、强制删 image、删除 volume 或扩大到 migration/container/recovery artifacts。
-6. candidate archive 使用固定 retention：保留最近 3 天内全部 `candidate.tar.gz`，若窗口内不足 3 个则补足最近 3 个；当前 release、带 `.recovered`/`.reconciliation` 标记和非单链接文件的归档不得删除。镜像保护集合仍独立保护 current、pre-switch 和 recovery point 的 image。apply 只删除 dry-run 计划中的归档文件，不删除 release 目录、Gate、marker 或其他证据。
+6. 默认盘点发布目录中的全部 `candidate.tar.gz`，含待导入、`.consumed` 和 `.recovered`。`candidate_archive_count_before` 和 `candidate_archive_bytes_before` 是扫描总量，`candidate_archive_candidate_*` 是清理计划量。已消费归档保留最近 3 天的全部文件，并至少保留最近 3 份。保留当前发布、尚待导入的包、恢复或协调验真所引用的包、非单链接文件、release 目录、Gate 和 marker。执行前核对计划内归档的路径和文件身份。
 7. image inspect size、candidate archive 文件大小和 BuildKit 逻辑大小只作分类观察，不能承诺物理释放量；最终以根文件系统及 containerd 所在文件系统的 `df -PB1` 前后差值验收。释放未达预期不授权自动第二轮或扩大范围。
-8. 已完成 Full DR 的生产中转文件通过可重复传入的 `--capture-session <本地演练目录>` 纳入同一清理计划。控制端复验已签名的演练结果和捕获、导出回执，并逐份读取保留副本的大小与 SHA-256。生产在发布锁与备份锁内复核加密归档及三个镜像 tar 的身份、内容和占用情况，将文件清单写入 `plan_sha256`。apply 使用同一组 `--capture-session` 和预演返回的哈希，逐文件执行，保留演练目录、回执和正式恢复点。省略参数时，中转文件的候选数为零。
+8. 默认扫描 `full-dr-capture.*` 与旧式 `fullcapture<编号>.*` 演练目录下的加密归档和已知镜像导出。镜像导出按文件用途、身份与占用情况纳入计划，演练结果不影响扫描。用 `capture_count_before`、`capture_bytes_before` 查看总量，用 `capture_candidate_count`、`capture_candidate_bytes` 查看计划量。加密归档可通过可重复的 `--capture-session <本地演练目录>` 提供保留副本证明。控制端复验签名、回执及副本 SHA-256，生产在双锁内复核清单、文件身份、内容和占用，再逐文件执行。apply 使用预演返回的哈希和同一组已提供的会话参数。演练目录、回执和正式恢复点继续保留。
 
 ```text
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode dry-run --capture-session <session_dir>
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode apply --capture-session <session_dir> --plan-sha256 <dry-run输出>
 ```
 
-演练目录须保留 `classification.json`、`full-recovery-evidence.json`、`signed-verification.json`、`locks-status.json` 和 `capture-completed.json`，以及 `source/` 下的捕获、下载、镜像导出、VM 上传回执和四份归档副本。已移除的文件在重新预演时跳过，预演后候选发生变化时原哈希失效。
+使用 `--capture-session` 时，演练目录须保留 `classification.json`、`full-recovery-evidence.json`、`signed-verification.json`、`locks-status.json` 和 `capture-completed.json`，以及 `source/` 下的捕获、下载、镜像导出、VM 上传回执和四份归档副本。预演后候选发生变化时原哈希失效。
 
 ### 独立完整灾备审阅证据入口
 

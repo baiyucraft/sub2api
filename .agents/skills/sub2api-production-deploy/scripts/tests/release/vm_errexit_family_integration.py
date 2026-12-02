@@ -62,8 +62,9 @@ def payload(*, full: bool = True, native_backup_boundaries: str | None = None) -
     validator = (ROOT / 'release/vm-validate.sh').read_text()
     scripts['old_tag'] = shell_function(validator, 'cleanup_old_image_tag')
     cleaner = (ROOT / 'release/production-space-clean.sh').read_text()
-    scripts['cleaner'] = '\n'.join(shell_function(cleaner, name) for name in ('remove_candidate_archives', 'remove_image_candidates'))
-    scripts['cleaner_captures'] = re.findall(r'^\s*required_value=\$\(.*\)$', cleaner, re.M)
+    scripts['cleaner'] = '\n'.join(shell_function(cleaner, name) for name in (
+        'verify_consumed_archive_owner', 'remove_candidate_archives', 'remove_image_candidates'))
+    scripts['cleaner_captures'] = re.findall(r'^\s*required_value=\$\(.*\)(?: \|\| return 1)?$', cleaner, re.M)
     scripts['protected_inventory'] = '\n'.join(shell_function(cleaner, name) for name in ('write_container_images','write_protected_images'))
     start = cleaner.index('if [[ $mode == apply ]]; then\n  [[ $plan_sha256 ==')
     end = cleaner.index('\nif [[ $mode == apply ]]; then\n  write_candidate_archive_records', start)
@@ -246,9 +247,14 @@ try:
   for fault in ('none','idle','marker','services','rm_error','inspect_error','list_error','retained'):
    home=case('cleaner_'+kind+'_'+fault)
    work=home/'work';work.mkdir()
-   release=home/'releases/old/.consumed';release.mkdir(parents=True)
+   release_root=home/'releases'
+   release=release_root/'199-aaaaaaaaaaaa-1-deadbeef/.consumed';release.mkdir(parents=True)
    archive=release/'candidate.tar.gz';write(archive,'archive')
-   st=archive.stat();write(work/'archive-candidates',f'{int(st.st_mtime)}\t{st.st_size}\t1\told\n' if kind=='archive' else '')
+   relative=archive.relative_to(release_root)
+   record=subprocess.check_output(
+    ['stat', '--printf', f'%Y\\t%s\\t%h\\t{relative}\\t%d:%i:%z\\n', '--', str(archive)],
+    env={**os.environ, 'TZ':'UTC0'},text=True)
+   write(work/'archive-candidates',record if kind=='archive' else '')
    image='sha256:'+'d'*64
    c={'docker image inspect -f {{range .RepoTags}}{{println .}}{{end}} '+image:[0,'sub2api:273-'+'a'*40+'\n'],'docker image rm sub2api:273-'+'a'*40:[0,''],'docker image ls -a --no-trunc --format {{.ID}}':[0,'']}
    if fault=='rm_error':c['rm_fail']=True;c['docker image rm sub2api:273-'+'a'*40]=[70,'']
@@ -257,7 +263,7 @@ try:
    if fault=='retained':c['docker image ls -a --no-trunc --format {{.ID}}'][1]=image+'\n'
    guards='\n'.join('assert_release_'+name+'() { '+('return 70;' if fault==name else ':;')+' }' for name in ('idle','marker'))
    guards+='\nassert_services() { '+('return 70;' if fault=='services' else ':;')+' }\nassert_release_identity() { :; }\nwrite_protected_images() { :; }\n'
-   setup=f'work_dir={shlex_quote(str(work))}\nrelease_root={shlex_quote(str(home/"releases"))}\ncandidate_archive_candidates="$work_dir/archive-candidates"\nmode=apply\nplan_sha256=x\nexpected_plan_sha256=x\nbuild_cache_records_before=0\n'
+   setup=f'work_dir={shlex_quote(str(work))}\nrelease_root={shlex_quote(str(release_root))}\ncandidate_archive_candidates="$work_dir/archive-candidates"\nmode=apply\nplan_sha256=x\nexpected_plan_sha256=x\nbuild_cache_records_before=0\ncapture_candidate_count=0\n'
    setup+=guards+'\nlist_image_candidates() { '+('printf "%s\\n" '+image+';' if kind=='image' else ':;')+' }\n'
    script='set -Eeuo pipefail\n'+setup+P['scripts']['cleaner']+'\n'+P['scripts']['cleaner_entry']+'\nprintf "fixture_success=true\\n"\n'
    applicable=kind=='image' or fault in ('none','idle','marker','services','rm_error')
@@ -274,7 +280,7 @@ try:
   home=case('cleaner_producer_'+str(index))
   tools='\n'.join(name+'() { printf "expected-output\\n"; return 70; }' for name in ('ps','awk','tr','docker','systemctl','curl','stat'))
   setup='set -Eeuo pipefail\nactive_container=fixture; pre_switch_image=fixture; active_port=18080; release_state_dir=/tmp; path=/tmp\n'
-  run(home,setup+tools+'\n'+capture+'\nprintf "fixture_success=true\\n"\n',{},False,mutations=0)
+  run(home,setup+tools+'\ncapture() {\n'+capture+'\n}\ncapture\nprintf "fixture_success=true\\n"\n',{},False,mutations=0)
  home=case('cleaner_protected_pipeline')
  setup='set -Eeuo pipefail\nexpected_current_image=current; pre_switch_image=previous\n'
  run(home,setup+P['scripts']['protected_inventory']+'\nwrite_protected_images | sort\nprintf "fixture_success=true\\n"\n',{'docker ps -aq --no-trunc':[70,'partial-container\n']},False,mutations=0)
