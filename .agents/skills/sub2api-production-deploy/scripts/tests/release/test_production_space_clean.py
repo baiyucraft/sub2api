@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -98,6 +100,11 @@ class FakeRunner:
 
 
 class ProductionSpaceCleanTest(unittest.TestCase):
+    def setUp(self) -> None:
+        settings = mock.patch("release.production_cleanup.vm_lifecycle.load_settings", return_value=None)
+        self.vm_settings = settings.start()
+        self.addCleanup(settings.stop)
+
     def write_release(
         self,
         root: Path,
@@ -227,10 +234,54 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         cleanup_calls = [call for call in runner.calls if call[2] == PRODUCTION_CLEAN_FIELDS]
         self.assertEqual(len(cleanup_calls), 1)
         self.assertIn(f" dry-run {identity.release_id} {identity.current_image_id} {identity.pre_switch_image_id}", cleanup_calls[0][1])
+        self.assertEqual(shlex.split(cleanup_calls[0][1])[-1], "-")
         self.assertEqual(cleanup_calls[0][3], 1200)
         self.assertEqual(values["image_candidates"], "30")
         self.assertEqual(len(runner.uploads), 2)
         self.assertEqual(runner.payloads, [b""])
+
+    def test_cleanup_protects_retained_recovery_owner_under_shared_lock(self) -> None:
+        values = cleanup_report()
+        identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
+        retained_release = "199-bbbbbbbbbbbb-2-feedface"
+        shared = Path("shared")
+        settings = self.vm_settings.return_value = object()
+        locked = False
+
+        @contextmanager
+        def shared_lock(current_settings, current_shared):
+            nonlocal locked
+            self.assertIs(current_settings, settings)
+            self.assertEqual(current_shared, shared)
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        def snapshot(path):
+            self.assertTrue(locked)
+            self.assertEqual(path, shared / "owner.json")
+            return {"lease_status": "retained", "release_id": retained_release}, b"fixture"
+
+        class LockedRunner(FakeRunner):
+            def run(self, *args, **kwargs):
+                if not locked:
+                    raise AssertionError("production operation escaped the shared VM lock")
+                return super().run(*args, **kwargs)
+
+        runner = LockedRunner(values)
+        with (
+            mock.patch("release.production_cleanup.load_cleanup_identity", return_value=identity),
+            mock.patch("release.production_cleanup.RunLock"),
+            mock.patch("release.production_cleanup.vm_lifecycle._shared_dir", return_value=shared),
+            mock.patch("release.production_cleanup.vm_lifecycle.shared_lock", side_effect=shared_lock),
+            mock.patch("release.production_cleanup.vm_lifecycle._state_snapshot", side_effect=snapshot),
+        ):
+            cleanup_production(identity.release_id, "dry-run", runner=runner)
+        self.assertFalse(locked)
+        command = next(command for _, command, fields, _ in runner.calls if fields == PRODUCTION_CLEAN_FIELDS)
+        self.assertEqual(shlex.split(command)[-1], retained_release)
 
     def test_cleanup_includes_discovered_captures_without_a_session(self) -> None:
         values = cleanup_report()
@@ -278,7 +329,7 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertEqual(json.loads(runner.payloads[0]), row)
         self.assertEqual(len(runner.uploads), 2)
         command = next(command for _, command, fields, _ in runner.calls if fields == PRODUCTION_CLEAN_FIELDS)
-        self.assertTrue(command.endswith("/capture-input.jsonl"))
+        self.assertTrue(shlex.split(command)[-2].endswith("/capture-input.jsonl"))
 
     def test_capture_dry_run_rejects_report_of_deletion(self) -> None:
         values = cleanup_report()
@@ -403,7 +454,8 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertIn("candidate_archive_candidates", script)
         self.assertIn("candidate_archive_removed_bytes", script)
         self.assertIn('find "$release_root" -xdev -mindepth 2 -maxdepth 3 -type f -name candidate.tar.gz', script)
-        self.assertIn('[[ $relative == "$candidate_release/.consumed/candidate.tar.gz" && $links == 1 ]]', script)
+        self.assertIn('"$candidate_release/.consumed/candidate.tar.gz")', script)
+        self.assertIn('"$candidate_release/.recovered/candidate.tar.gz")', script)
         self.assertIn(".recovered", script)
         self.assertIn(".reconciliation", script)
         self.assertIn("rm -f -- \"$path\"", script)

@@ -20,7 +20,9 @@ from release.doctor import ReleaseDoctor
 from release.environment import load_deployment_environment
 from test_deployment_environment import fixture_config
 from release.manifest import canonical_json
-from release.production import ProductionRelease, gate_consumption_probe_script, recovered_claim_probe_script
+from release.production import (
+    ProductionRelease, gate_consumption_probe_script, recovered_claim_probe_script, verify_recovered_archive_script,
+)
 from release.production_bootstrap import bootstrap_production
 
 
@@ -43,6 +45,67 @@ class ObservationShellFailuresTest(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if key not in {'BASH_ENV', 'ENV', 'SHELLOPTS'}}
         env.update(environment or {})
         return subprocess.run([self.bash, '-c', script], env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15)
+
+    def test_terminal_recovered_archive_requires_an_exact_receipt_or_the_original(self):
+        release_id = "289-aaaaaaaaaaaa-1-deadbeef"
+        archive = b"candidate archive"
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        gate_digest = "a" * 64
+        signature_digest = "b" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = Path(temporary)
+            marker = f"release_id={release_id}\n".encode()
+            plaintext = b"cleaned\n"
+            helper = b"recovery helper"
+            entries = f"{digest(archive)}  candidate.tar.gz\n{digest(helper)}  helper.sh\n"
+            script = (
+                'set -Eeuo pipefail\nrecovered=.\n'
+                # Git Bash on Windows uses synthetic numeric owners. The fixture
+                # supplies the expected production ownership for this file.
+                'stat() { printf "%s\\n" "${RECEIPT_METADATA:-0:0:400:1}"; }\n'
+                + verify_recovered_archive_script(release_id, digest(archive), gate_digest, signature_digest)
+                + '\nprintf "verified=true\\n"\n'
+            )
+
+            def attempt(expected, *, metadata="0:0:400:1"):
+                result = subprocess.run(
+                    [self.bash, "-c", script], cwd=fixture, capture_output=True, text=True, timeout=15,
+                    env={**os.environ, "RECEIPT_METADATA": metadata},
+                )
+                self.assertEqual((result.returncode == 0, result.stdout), (expected, "verified=true\n" if expected else ""), result.stderr)
+
+            def write_claim(value, **overrides):
+                (fixture / "CLAIM_SHA256SUMS").write_bytes(value.encode())
+                receipt = {
+                    "schema": 1, "release_id": release_id, "candidate_archive_sha256": digest(archive),
+                    "gate_sha256": gate_digest, "gate_signature_sha256": signature_digest,
+                    "claim_sha256": digest(value.encode()), "recovery_marker_sha256": digest(marker),
+                    "plaintext_cleaned_sha256": digest(plaintext), **overrides,
+                }
+                (fixture / "candidate-archive-retired.json").write_bytes(canonical_json(receipt) + b"\n")
+
+            (fixture / "marker").write_bytes(marker)
+            (fixture / "plaintext-cleaned").write_bytes(plaintext)
+            (fixture / "helper.sh").write_bytes(helper)
+            (fixture / "CLAIM_SHA256SUMS").write_bytes(entries.encode())
+            candidate = fixture / "candidate.tar.gz"
+            candidate.write_bytes(archive)
+            attempt(True)
+            candidate.unlink()
+            attempt(False)
+            write_claim(entries)
+            attempt(True)
+            attempt(False, metadata="0:0:644:1")
+            write_claim(entries, release_id="289-bbbbbbbbbbbb-1-deadbeef")
+            attempt(False)
+            write_claim(entries + entries.splitlines(keepends=True)[0])
+            attempt(False)
+            write_claim(entries)
+            (fixture / "helper.sh").write_bytes(b"changed")
+            attempt(False)
+            (fixture / "helper.sh").write_bytes(helper)
+            candidate.write_bytes(b"changed")
+            attempt(False)
 
     def test_actual_generated_required_comparisons_reject_failed_producers(self):
         source = Path(sys.modules[ProductionRelease.__module__].__file__).read_text()

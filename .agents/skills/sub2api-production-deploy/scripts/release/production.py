@@ -45,14 +45,62 @@ RECOVERED_CLAIM_FIELDS = {
 }
 
 
+def verify_recovered_archive_script(
+    release_id: str, archive_sha256: str, gate_sha256: str, gate_signature_sha256: str,
+    *, strict_claim: bool = False, require_retirement: bool = False,
+) -> str:
+    """Verify a recovered claim after terminal recovery, including retired archives."""
+    if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in (archive_sha256, gate_sha256, gate_signature_sha256)):
+        raise ValueError("recovered claim digest is invalid")
+    check_option = "--strict -c" if strict_claim else "-c"
+    require_missing = 'test ! -e candidate.tar.gz' if require_retirement else ':'
+    return rf'''
+(
+  cd "$recovered"
+  test ! -L candidate.tar.gz
+  {require_missing}
+  if test -e candidate.tar.gz; then
+    test -f candidate.tar.gz
+    archive_sha=$(sha256sum -- candidate.tar.gz)
+    test "${{archive_sha%% *}}" = {archive_sha256}
+    sha256sum {check_option} CLAIM_SHA256SUMS >/dev/null
+  else
+    receipt=candidate-archive-retired.json
+    test -f "$receipt"; test ! -L "$receipt"
+    receipt_metadata=$(stat -c '%u:%g:%a:%h' -- "$receipt")
+    test "$receipt_metadata" = 0:0:400:1
+    claim_sha=$(sha256sum -- CLAIM_SHA256SUMS); claim_sha=${{claim_sha%% *}}
+    marker_sha=$(sha256sum -- marker); marker_sha=${{marker_sha%% *}}
+    plaintext_sha=$(sha256sum -- plaintext-cleaned); plaintext_sha=${{plaintext_sha%% *}}
+    receipt_format='{{"candidate_archive_sha256":"%s","claim_sha256":"%s",'
+    receipt_format+='"gate_sha256":"%s","gate_signature_sha256":"%s","plaintext_cleaned_sha256":"%s",'
+    receipt_format+='"recovery_marker_sha256":"%s","release_id":%s,"schema":1}}\n'
+    printf "$receipt_format" {archive_sha256} "$claim_sha" {gate_sha256} {gate_signature_sha256} \
+      "$plaintext_sha" "$marker_sha" {shlex.quote(json.dumps(release_id))} | cmp -s -- "$receipt" -
+    awk -v expected='{archive_sha256}  candidate.tar.gz' '
+      $0 == expected {{ matches++; next }}
+      {{ print }}
+      END {{ if (matches != 1) exit 1 }}
+    ' CLAIM_SHA256SUMS | sha256sum --strict -c - >/dev/null
+  fi
+)
+'''
+
+
 def recovered_claim_probe_script(
     release_id: str, candidate_image_id: str, gate_sha256: str, gate_signature_sha256: str,
+    *, retired_archive_sha256: str | None = None,
 ) -> str:
     validate_image_id(candidate_image_id)
     if not re.fullmatch(r"[0-9a-f]{64}", gate_sha256) or not re.fullmatch(r"[0-9a-f]{64}", gate_signature_sha256):
         raise ValueError("signed Gate digest is invalid")
     release_dir = f"/opt/sub2api/releases/{release_id}"
     candidate_name = f"sub2api-candidate-{release_id}"
+    archive_check = (
+        verify_recovered_archive_script(release_id, retired_archive_sha256, gate_sha256, gate_signature_sha256)
+        if retired_archive_sha256 is not None
+        else '(cd "$recovered" && sha256sum -c CLAIM_SHA256SUMS >/dev/null)'
+    )
     return f"""set -Eeuo pipefail
 recovered={shlex.quote(release_dir + '/.recovered')}
 test -d "$recovered"
@@ -63,7 +111,6 @@ for file in marker plaintext-cleaned release_id gate.json gate.sig CLAIM_SHA256S
 done
 grep -Fxq {shlex.quote(f'release_id={release_id}')} "$recovered/release_id"
 grep -Fxq {shlex.quote(f'release_id={release_id}')} "$recovered/marker"
-(cd "$recovered" && sha256sum -c CLAIM_SHA256SUMS >/dev/null)
 recovered_gate_sha256=$(sha256sum "$recovered/gate.json" | awk '{{print $1}}')
 test "$recovered_gate_sha256" = {shlex.quote(gate_sha256)}
 recovered_gate_signature_sha256=$(sha256sum "$recovered/gate.sig" | awk '{{print $1}}')
@@ -72,6 +119,7 @@ required_gate_release=$(jq -er '.manifest.release_id' "$recovered/gate.json") ||
 test "$required_gate_release" = {shlex.quote(release_id)}
 required_gate_candidate=$(jq -er '.evidence.candidate_image_id' "$recovered/gate.json") || exit $?
 test "$required_gate_candidate" = {shlex.quote(candidate_image_id)}
+{archive_check}
 test ! -e /opt/sub2api/releases/.active-release
 test ! -L /opt/sub2api/releases/.active-release
 container_names=$(docker ps -a --format '{{{{.Names}}}}')
@@ -229,7 +277,9 @@ observed_systemctl() {
 '''
 
 
-def pre_state_claim_probe_script(document: dict, gate_dir: Path, trusted_key: Path, *, recovered: bool = False) -> str:
+def pre_state_claim_probe_script(
+    document: dict, gate_dir: Path, trusted_key: Path, *, recovered: bool = False, allow_retired_archive: bool = False,
+) -> str:
     """Prove an untouched production baseline without executing claim helpers.
 
     This is only for a verified schema-2 Gate whose freeze failed before its
@@ -237,6 +287,8 @@ def pre_state_claim_probe_script(document: dict, gate_dir: Path, trusted_key: Pa
     compare the returned live snapshot with the signed snapshot digest.
     """
     manifest, evidence = document["manifest"], document["evidence"]
+    if allow_retired_archive and not recovered:
+        raise ValueError("archive retirement requires a recovered claim")
     identifier = manifest.get("release_id", "")
     if manifest.get("schema") != 2 or not re.fullmatch(r"[0-9]+-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}", identifier):
         raise RuntimeError("pre-state claim Gate identity is invalid")
@@ -285,6 +337,19 @@ test -f "$active/plaintext-cleaned"; test ! -L "$active/plaintext-cleaned"
 done
 active=/opt/sub2api/releases/.active-release
 '''
+    gate_sha256 = sha256_file(gate_dir / "gate.json")
+    gate_signature_sha256 = sha256_file(gate_dir / "gate.sig")
+    if allow_retired_archive:
+        archive_check = 'recovered="$active"\n' + verify_recovered_archive_script(
+            identifier, evidence["candidate_archive_sha256"], gate_sha256, gate_signature_sha256, strict_claim=True,
+        )
+    else:
+        archive_check = f'''
+test -f "$active/candidate.tar.gz"; test ! -L "$active/candidate.tar.gz"
+archive_sha=$(sha256sum "$active/candidate.tar.gz"); archive_sha=${{archive_sha%% *}}
+test "$archive_sha" = {evidence['candidate_archive_sha256']}
+(cd "$active"; sha256sum --strict -c CLAIM_SHA256SUMS >/dev/null)
+'''
     return f'''set -Eeuo pipefail
 {observation_shell_helpers()}
 for parent in /opt /opt/sub2api /opt/sub2api/releases /opt/sub2api/backups /opt/sub2api/backups/release-state; do
@@ -319,19 +384,17 @@ for file in release_id gate.json gate.sig CLAIM_SHA256SUMS{' profile-contract.js
 done
 grep -Fxq {shlex.quote('release_id=' + identifier)} "$active/release_id"
 gate_sha=$(sha256sum "$active/gate.json"); gate_sha=${{gate_sha%% *}}
-test "$gate_sha" = {sha256_file(gate_dir / 'gate.json')}
+test "$gate_sha" = {gate_sha256}
 signature_sha=$(sha256sum "$active/gate.sig"); signature_sha=${{signature_sha%% *}}
-test "$signature_sha" = {sha256_file(gate_dir / 'gate.sig')}
-test -f "$active/candidate.tar.gz"; test ! -L "$active/candidate.tar.gz"
-archive_sha=$(sha256sum "$active/candidate.tar.gz"); archive_sha=${{archive_sha%% *}}
-test "$archive_sha" = {evidence['candidate_archive_sha256']}
+test "$signature_sha" = {gate_signature_sha256}
 trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
 test -f "$trust"
 test ! -L "$trust"
 trust_sha=$(sha256sum "$trust"); trust_sha=${{trust_sha%% *}}
 test "$trust_sha" = {sha256_file(trusted_key)}
 openssl pkeyutl -verify -pubin -inkey "$trust" -rawin -in "$active/gate.json" -sigfile "$active/gate.sig" >/dev/null 2>&1
-(cd "$active"; sha256sum --strict -c CLAIM_SHA256SUMS >/dev/null; printf '%s\\n' {shlex.quote(checks)} | sha256sum --strict -c - >/dev/null)
+{archive_check}
+(cd "$active"; printf '%s\\n' {shlex.quote(checks)} | sha256sum --strict -c - >/dev/null)
 containers=$(docker ps -a --format '{{{{.Names}}}}')
 for container in sub2api-candidate-{identifier} sub2api-migrate-{identifier}; do
   if observed_grep -Fxq "$container" <<<"$containers"; then exit 1; fi

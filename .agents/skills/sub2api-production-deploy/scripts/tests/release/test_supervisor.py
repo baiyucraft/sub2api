@@ -359,7 +359,7 @@ class SupervisorTest(unittest.TestCase):
         })
         document = {
             "manifest": {"release_id": identifier, "profile": "198", "commit_sha": "a" * 40, "deployment_mode": "blue-green"},
-            "evidence": {"candidate_image_id": candidate},
+            "evidence": {"candidate_image_id": candidate, "candidate_archive_sha256": "c" * 64},
         }
         return run_dir, document, candidate, restored
 
@@ -404,6 +404,7 @@ class SupervisorTest(unittest.TestCase):
         script = ssh.run.call_args.args[1]
         self.assertIn('grep -Fxq release_id=198-aaaaaaaaaaaa-1-deadbeef "$recovered/marker"', script)
         self.assertIn("sha256sum -c CLAIM_SHA256SUMS", script)
+        self.assertIn('receipt=candidate-archive-retired.json', script)
         self.assertIn('test "$active_slot_image_id" = "$running_image_id"', script)
         self.assertIn('test "$required_capture_running" = true', script)
         self.assertIn("systemctl is-active sub2api-backup.timer", script)
@@ -592,6 +593,7 @@ class SupervisorTest(unittest.TestCase):
         self.assertIn("cleanup-state.sh", ssh.run.call_args_list[0].args[1])
         self.assertIn("CLAIM_SHA256SUMS", ssh.run.call_args_list[1].args[1])
         self.assertNotIn("cleanup-state.sh", ssh.run.call_args_list[1].args[1])
+        self.assertNotIn("candidate-archive-retired.json", ssh.run.call_args_list[1].args[1])
         saved = json.loads((run_dir / "gate" / "production-result.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["status"], "recovered")
         self.assertEqual(saved["history"][-1]["evidence"]["release_claim_reconciled"], "true")
@@ -613,6 +615,7 @@ class SupervisorTest(unittest.TestCase):
         inspection = {
             "decision": "already_recovered", "runner_alive": False,
             "runner_exit_proven": True, "candidate_image_id": candidate,
+            "candidate_archive_sha256": "c" * 64,
         }
         remote = self.recovered_proof(candidate)
         remote["candidate_absent"] = "false"
@@ -625,6 +628,7 @@ class SupervisorTest(unittest.TestCase):
                 supervisor.reconcile(argparse.Namespace(release_id=identifier, mode="interrupted"))
         self.assertEqual(ssh.run.call_count, 1)
         self.assertNotIn("reconcile.sh", ssh.run.call_args.args[1])
+        self.assertIn("candidate-archive-retired.json", ssh.run.call_args.args[1])
         saved = json.loads((run_dir / "gate" / "production-result.json").read_text(encoding="utf-8"))
         self.assertEqual(saved, original)
         self.assertEqual(json.loads((run_dir / "runner.json").read_text(encoding="utf-8"))["status"], "blocked_reconciliation")
@@ -808,6 +812,40 @@ class SupervisorTest(unittest.TestCase):
         self.assertIn('test -f "$RELEASE_DIR/recovery-checkpoints/nginx_restored.done"', command)
         self.assertNotIn("already_restored", command)
         self.assertNotIn(".active-release/assets", command)
+
+    def test_retired_coordinated_recovery_only_verifies_terminal_evidence(self) -> None:
+        identifier, inspection, _, _, _, _ = self.coordinated_recovery_fixture("already_recovered")
+        inspection["recovered_archive"] = "unavailable"
+        args = argparse.Namespace(release_id=identifier, mode="coordinated-recover")
+        with (
+            mock.patch.object(supervisor, "_inspect_reconciliation", return_value=inspection),
+            mock.patch.object(supervisor, "recovered_result_view") as verify,
+            mock.patch.object(supervisor, "stage_recovery_bundle") as stage,
+            mock.patch.object(supervisor, "_write_json") as write,
+            mock.patch("builtins.print") as output,
+        ):
+            supervisor.reconcile(args)
+            verify.assert_called_once_with(identifier, require_coordinated_archive_retirement=True)
+            output.assert_called_once()
+            output.reset_mock()
+            verify.side_effect = RuntimeError("terminal coordinated recovery result is required")
+            with self.assertRaisesRegex(RuntimeError, "terminal coordinated recovery result is required"):
+                supervisor.reconcile(args)
+            output.assert_not_called()
+        stage.assert_not_called()
+        write.assert_not_called()
+
+    def test_retired_coordinated_archive_requires_coordinated_terminal_stage(self) -> None:
+        identifier = "198-aaaaaaaaaaaa-1-deadbeef"
+        _, document, _, _ = self.recovered_release(identifier, stage="recovered_after_interruption")
+        with (
+            mock.patch.object(supervisor, "_runner_alive", return_value=False),
+            mock.patch.object(supervisor, "verify_gate", return_value=document),
+            mock.patch.object(supervisor, "SSHRunner") as ssh,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "terminal coordinated recovery result is required"):
+                supervisor.recovered_result_view(identifier, require_coordinated_archive_retirement=True)
+        ssh.assert_not_called()
 
     def test_coordinated_recovery_cleanup_marker_alone_cannot_skip_checkpoint_validation(self) -> None:
         identifier, inspection, ssh, document, assets, checksum = self.coordinated_recovery_fixture()

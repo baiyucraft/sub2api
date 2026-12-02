@@ -1021,7 +1021,9 @@ def _recovery_evidence(production: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def recovered_result_view(identifier: str) -> dict[str, Any]:
+def recovered_result_view(identifier: str, *, require_coordinated_archive_retirement: bool = False) -> dict[str, Any]:
+    from .production import verify_recovered_archive_script
+
     run_dir = _run_dir(identifier)
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
     runner, runner_raw = _json_snapshot(run_dir / "runner.json", required=True)
@@ -1051,6 +1053,8 @@ def recovered_result_view(identifier: str) -> dict[str, Any]:
         raise RuntimeError("production orchestration state is not recovered")
     if production.get("release_id") != identifier or production.get("status") != "recovered" or production.get("stage") not in RECOVERY_STAGES:
         raise RuntimeError("production result is not recovered")
+    if require_coordinated_archive_retirement and production["stage"] != "recovered_after_coordinated_restore":
+        raise RuntimeError("terminal coordinated recovery result is required for retired candidate archive")
 
     evidence = _recovery_evidence(production)
     expected = {
@@ -1085,6 +1089,10 @@ def recovered_result_view(identifier: str) -> dict[str, Any]:
     candidate_name = f"sub2api-candidate-{identifier}"
     gate_sha256 = sha256_file(run_dir / "gate" / "gate.json")
     gate_signature_sha256 = sha256_file(run_dir / "gate" / "gate.sig")
+    archive_check = verify_recovered_archive_script(
+        identifier, document["evidence"]["candidate_archive_sha256"], gate_sha256, gate_signature_sha256,
+        require_retirement=require_coordinated_archive_retirement,
+    )
     script = f"""set -Eeuo pipefail
 recovered={shlex.quote(release_dir + '/.recovered')}
 test -d "$recovered"
@@ -1096,7 +1104,6 @@ done
 grep -Fxq {shlex.quote(f'release_id={identifier}')} "$recovered/release_id"
 grep -Fxq {shlex.quote(f'release_id={identifier}')} "$recovered/marker"
 test -s "$recovered/plaintext-cleaned"
-(cd "$recovered" && sha256sum -c CLAIM_SHA256SUMS >/dev/null)
 recovered_gate_sha256=$(sha256sum "$recovered/gate.json" | awk '{{print $1}}')
 test "$recovered_gate_sha256" = {shlex.quote(gate_sha256)}
 recovered_gate_signature_sha256=$(sha256sum "$recovered/gate.sig" | awk '{{print $1}}')
@@ -1105,6 +1112,7 @@ required_capture_13=$(jq -er '.manifest.release_id' "$recovered/gate.json") || e
 test "$required_capture_13" = {shlex.quote(identifier)}
 required_capture_14=$(jq -er '.evidence.candidate_image_id' "$recovered/gate.json") || exit $?
 test "$required_capture_14" = {shlex.quote(candidate)}
+{archive_check}
 test ! -e /opt/sub2api/releases/.active-release
 test ! -L /opt/sub2api/releases/.active-release
 if docker inspect {shlex.quote(candidate_name)} >/dev/null 2>&1; then exit 1; fi
@@ -1231,11 +1239,16 @@ def _pre_state_failure_eligible(identifier: str, manifest: dict, runner: dict, p
     )
 
 
-def _prove_pre_state_claim(run_dir: Path, document: dict, *, recovered: bool = False) -> dict:
+def _prove_pre_state_claim(
+    run_dir: Path, document: dict, *, recovered: bool = False, allow_retired_archive: bool = False,
+) -> dict:
     from .production import pre_state_claim_probe_script
     from .production_snapshot import decode_snapshot, snapshot_sha256
 
-    script = pre_state_claim_probe_script(document, run_dir / "gate", TRUSTED_VM_PUBLIC_KEY, recovered=recovered)
+    script = pre_state_claim_probe_script(
+        document, run_dir / "gate", TRUSTED_VM_PUBLIC_KEY,
+        recovered=recovered, allow_retired_archive=allow_retired_archive,
+    )
     values = SSHRunner().run("racknerd", script, {"pre_state_claim", "snapshot_b64"}, timeout=120).values
     snapshot = decode_snapshot(values.get("snapshot_b64", ""))
     evidence = document["evidence"]
@@ -1274,7 +1287,7 @@ printf 'public_health=pass\\n'
     return {"production_doctor": "verified", "direct_route_health": "pass", "dmit_route_health": "pass"}
 
 
-def _inspect_reconciliation(identifier: str) -> dict[str, Any]:
+def _inspect_reconciliation(identifier: str, *, include_archive_state: bool = False) -> dict[str, Any]:
     from .production import observation_shell_helpers
 
     run_dir = _run_dir(identifier)
@@ -1297,6 +1310,8 @@ elif test -e "$active"; then claim=other
 fi
 consumed=false; test -d {release_dir}/.consumed && test ! -L {release_dir}/.consumed && consumed=true
 recovered=false; test -d {release_dir}/.recovered && test ! -L {release_dir}/.recovered && recovered=true
+recovered_archive=unavailable
+if test "$recovered" = true && test -f {release_dir}/.recovered/candidate.tar.gz && test ! -L {release_dir}/.recovered/candidate.tar.gz; then recovered_archive=present; fi
 state_present=false
 if test -L {state_dir}; then state_present=unsafe
 elif test -d {state_dir} && test ! -L {state_dir}; then state_present=true
@@ -1375,9 +1390,9 @@ nginx_state=$(observed_systemctl is-active nginx) || exit $?
 nginx_active=false; if test "$nginx_state" = active; then nginx_active=true; fi
 backup_timer_state=$(observed_systemctl is-enabled sub2api-backup.timer) || exit $?
 backup_timer_enabled=false; if test "$backup_timer_state" = enabled; then backup_timer_enabled=true; fi
-printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_transaction=%s\nplaintext_cleaned=%s\nroute_started=%s\nmigration_started=%s\ncandidate_exists=%s\ncandidate_health=%s\napp_health=%s\nnginx_active=%s\nbackup_timer_enabled=%s\nrunning_image_id=%s\n' "$claim" "$consumed" "$recovered" "$state_present" "$ingress_transaction" "$plaintext_cleaned" "$route_started" "$migration_started" "$candidate_exists" "$candidate_health" "$app_health" "$nginx_active" "$backup_timer_enabled" "$running_image_id"
+printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_transaction=%s\nplaintext_cleaned=%s\nroute_started=%s\nmigration_started=%s\ncandidate_exists=%s\ncandidate_health=%s\napp_health=%s\nnginx_active=%s\nbackup_timer_enabled=%s\nrunning_image_id=%s\nrecovered_archive=%s\n' "$claim" "$consumed" "$recovered" "$state_present" "$ingress_transaction" "$plaintext_cleaned" "$route_started" "$migration_started" "$candidate_exists" "$candidate_health" "$app_health" "$nginx_active" "$backup_timer_enabled" "$running_image_id" "$recovered_archive"
 """
-    remote = SSHRunner().run("racknerd", script, {"active_claim", "consumed", "recovered", "state_present", "ingress_transaction", "plaintext_cleaned", "route_started", "migration_started", "candidate_exists", "candidate_health", "app_health", "nginx_active", "backup_timer_enabled", "running_image_id"}).values
+    remote = SSHRunner().run("racknerd", script, {"active_claim", "consumed", "recovered", "state_present", "ingress_transaction", "plaintext_cleaned", "route_started", "migration_started", "candidate_exists", "candidate_health", "app_health", "nginx_active", "backup_timer_enabled", "running_image_id", "recovered_archive"}).values
     history = production.get("history") if isinstance(production.get("history"), list) else []
     stages = {item.get("stage") for item in history if isinstance(item, dict)}
     runner_alive = _runner_alive(runner)
@@ -1431,7 +1446,7 @@ printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_tr
             pass
         else:
             decision, failure_code = "claim_only_recover", "freeze_failed_before_state"
-    return {
+    inspection = {
         "release_id": identifier, "decision": decision, "failure_code": failure_code,
         "runner_alive": runner_alive, "runner_exit_proven": runner_exit_proven,
         "active_claim": remote["active_claim"],
@@ -1443,6 +1458,10 @@ printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_tr
         "running_image_id": remote["running_image_id"], "candidate_image_id": candidate,
         "candidate_exists": remote.get("candidate_exists", "false"), "candidate_health": remote.get("candidate_health", "absent"),
     }
+    if include_archive_state and decision == "already_recovered":
+        inspection["candidate_archive_sha256"] = document["evidence"]["candidate_archive_sha256"]
+        inspection["recovered_archive"] = remote["recovered_archive"]
+    return inspection
 
 
 def reconcile_inspect(args: argparse.Namespace) -> None:
@@ -1486,7 +1505,8 @@ def _reconcile_pre_state_claim(identifier: str) -> dict:
                 or owner.get("pid") != runner.get("pid") or owner.get("process_token") != runner.get("process_token")
                 or any(owner.get(key) != lease.get(key) or owner.get(key) is None for key in identity_keys)):
             raise RuntimeError("pre-state claim VM owner is unproven")
-        if current_owner != owner:
+        owner_already_released = current_owner != owner
+        if owner_already_released:
             released = {**owner, "lease_status": "released", "vm_power_status": "running", "vm_cleanup_status": "preserved",
                         "updated_at": (prior_result or {}).get("reconciled_at"),
                         "pre_state_claim_result_sha256": hashlib.sha256(canonical_json(prior_result) + b"\n").hexdigest()}
@@ -1551,7 +1571,8 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
                 raise RuntimeError("pre-state claim cleanup reply is unproven")
         elif inspection.get("decision") != "already_recovered":
             raise RuntimeError("pre-state claim recovery is not allowed")
-        proof = {**_prove_pre_state_claim(run_dir, document, recovered=True), **_prove_pre_state_runtime(document)}
+        claim_proof_options = {"recovered": True, "allow_retired_archive": owner_already_released}
+        proof = {**_prove_pre_state_claim(run_dir, document, **claim_proof_options), **_prove_pre_state_runtime(document)}
         unchanged()
         result = {
             "schema": 1, "type": "sub2api-pre-state-claim-result", "release_id": identifier,
@@ -1570,7 +1591,7 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
             raise RuntimeError("pre-state claim result publication failed")
         unchanged()
         def final_proof() -> None:
-            _prove_pre_state_claim(run_dir, document, recovered=True)
+            _prove_pre_state_claim(run_dir, document, **claim_proof_options)
             _prove_pre_state_runtime(document)
             unchanged()
         lifecycle.release_pre_state_claim_owner(run_dir, settings, shared, final_proof)
@@ -1578,7 +1599,7 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
 
 
 def reconcile(args: argparse.Namespace) -> None:
-    inspection = _inspect_reconciliation(args.release_id)
+    inspection = _inspect_reconciliation(args.release_id, include_archive_state=True)
     identifier = args.release_id
     if args.mode == "recover" and (
         inspection.get("failure_code") == "freeze_failed_before_state"
@@ -1595,6 +1616,10 @@ def reconcile(args: argparse.Namespace) -> None:
             or inspection.get("runner_exit_proven") is not True
         ):
             raise RuntimeError(f"coordinated recovery is not allowed: {inspection['decision']}")
+        if inspection["decision"] == "already_recovered" and inspection.get("recovered_archive") == "unavailable":
+            recovered_result_view(identifier, require_coordinated_archive_retirement=True)
+            print(canonical_json({"release_id": identifier, "status": "recovered", "claim_final_state": "recovered"}).decode("ascii"))
+            return
         original_gate = _run_dir(identifier) / "gate"
         helper_gate_arg = getattr(args, "recovery_helper_gate", None)
         helper_gate = Path(helper_gate_arg).resolve() if helper_gate_arg else original_gate
@@ -1672,6 +1697,9 @@ printf 'release_claim_reconciled=true\nplaintext_state_removed=true\n'
                 candidate,
                 hashlib.sha256(local_gate.read_bytes()).hexdigest(),
                 hashlib.sha256(local_signature.read_bytes()).hexdigest(),
+                retired_archive_sha256=(
+                    inspection["candidate_archive_sha256"] if inspection["decision"] == "already_recovered" else None
+                ),
             ),
             RECOVERED_CLAIM_FIELDS,
             timeout=300,

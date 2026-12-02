@@ -8,6 +8,8 @@ expected_current_image=${3:?current image ID is required}
 pre_switch_image=${4:?pre-switch image ID is required}
 expected_plan_sha256=${5:--}
 capture_input=${6:?capture input is required}
+protected_recovery_release=${7:?protected recovery release is required}
+[[ $protected_recovery_release == - || $protected_recovery_release =~ ^[1-9][0-9]{0,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
 [[ $mode == dry-run || $mode == apply ]]
 [[ $release_id =~ ^(182|187|191|192|194|195|197|198|199|202|206|207|208|209|210|212|213|215|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255|256|257|258|259|260|261|262|263|264|265|266|267|268|269|270|271|272|273|274|275|276|277|278|279|280|281|282|283|284|285|286|28[7-9]|29[0-9]|[3-9][0-9]{2}|[1-9][0-9]{3,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
 [[ $expected_current_image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -19,7 +21,7 @@ else
   [[ $expected_plan_sha256 == - ]]
 fi
 
-required_commands=(awk curl cut date df dirname docker find flock grep jq mktemp openssl ps python3 rm sha256sum sort stat systemctl tr wc)
+required_commands=(awk chmod cmp curl cut date df dirname docker find flock grep jq mktemp mv openssl ps python3 rm sed sha256sum sort stat sync systemctl tr wc)
 for command_name in "${required_commands[@]}"; do
   command -v "$command_name" >/dev/null 2>&1 || exit 127
 done
@@ -192,21 +194,142 @@ verify_consumed_archive_owner() {
   fi
 }
 
+file_sha256() {
+  local digest
+  digest=$(sha256sum -- "$1") || return 1
+  printf '%s\n' "${digest%% *}"
+}
+
+recovered_archive_receipt() {
+  local candidate_release=$1 size=$2 cutoff_epoch=$3
+  local parent="$release_root/$1" directory="$release_root/$1/.recovered"
+  local state="$state_root/$1"
+  local gate="$directory/gate.json" signature="$directory/gate.sig"
+  local marker="$directory/marker" cleaned="$directory/plaintext-cleaned"
+  local claim="$directory/CLAIM_SHA256SUMS" trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
+  local metadata file archive_sha image recovered_at recovered_epoch containers candidate_checksum_count
+  local gate_sha signature_sha claim_sha marker_sha cleaned_sha
+  [[ $candidate_release =~ ^[1-9][0-9]{0,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]] || return 1
+  [[ $candidate_release != "$protected_recovery_release" ]] || return 1
+  for file in "$release_root" "$parent" "$directory"; do
+    [[ -d $file && ! -L $file ]] || return 1
+    metadata=$(stat -c '%u:%g:%a' -- "$file") || return 1
+    case "$metadata" in 0:0:700|0:0:750|0:0:755) ;; *) return 1 ;; esac
+  done
+  [[ ! -e $parent/.consumed && ! -L $parent/.consumed &&
+     ! -e $parent/.reconciliation && ! -L $parent/.reconciliation &&
+     ! -L $state ]] || return 1
+  if [[ -e $state ]]; then
+    [[ -d $state ]] || return 1
+    local state_entries
+    state_entries=$(find "$state" -mindepth 1 -maxdepth 1 \
+      ! \( -type f \( -name recovery-point.age -o -name recovery-point.age.sha256 -o -name pre-image-id \
+        -o -name backup-result -o -name backup-result.sha256 -o -name backup-failure \) \) -print -quit) || return 1
+    [[ -z $state_entries ]] || return 1
+  fi
+  for file in "$gate" "$signature" "$claim" "$marker" "$cleaned" "$directory/release_id"; do
+    [[ -f $file && ! -L $file && -s $file ]] || return 1
+    metadata=$(stat -c '%u:%g:%a:%h' -- "$file") || return 1
+    [[ $metadata =~ ^0:0:[46]00:1$ ]] || return 1
+  done
+  if [[ -e $parent/recovery-checkpoints || -L $parent/recovery-checkpoints ]]; then
+    file="$parent/recovery-checkpoints/claim_reconciled.done"
+    [[ -d $parent/recovery-checkpoints && ! -L $parent/recovery-checkpoints &&
+       -f $file && ! -L $file && -s $file ]] || return 1
+  fi
+  grep -Fxq "release_id=$candidate_release" "$marker" || return 1
+  grep -Fxq "release_id=$candidate_release" "$directory/release_id" || return 1
+  recovered_at=$(sed -n 's/^recovered_at=//p' "$marker") || return 1
+  [[ $recovered_at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+  recovered_epoch=$(date -u -d "$recovered_at" +%s) || return 1
+  (( recovered_epoch < cutoff_epoch )) || return 1
+  [[ -f $trust && ! -L $trust ]] || return 1
+  openssl pkeyutl -verify -pubin -inkey "$trust" -rawin -in "$gate" -sigfile "$signature" >/dev/null 2>&1 || return 1
+  archive_sha=$(jq -er --arg release "$candidate_release" --arg size "$size" '
+    select(.manifest.release_id == $release)
+    | select(.manifest.schema == 1 or
+        (.manifest.schema == 2 and (.evidence.candidate_size | tostring) == $size))
+    | .evidence.candidate_archive_sha256 | select(type == "string" and test("^[0-9a-f]{64}$"))
+  ' "$gate") || return 1
+  image=$(jq -er '.evidence.candidate_image_id | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$gate") || return 1
+  [[ $image != "$expected_current_image" && $image != "$pre_switch_image" ]] || return 1
+  containers=$(docker ps -a --format '{{.Names}}') || return 1
+  [[ $'\n'"$containers"$'\n' != *$'\n'"sub2api-candidate-$candidate_release"$'\n'* &&
+     $'\n'"$containers"$'\n' != *$'\n'"sub2api-migrate-$candidate_release"$'\n'* ]] || return 1
+  candidate_checksum_count=$(grep -Fxc "$archive_sha  candidate.tar.gz" "$claim") || return 1
+  [[ $candidate_checksum_count == 1 ]] || return 1
+  gate_sha=$(file_sha256 "$gate") || return 1
+  signature_sha=$(file_sha256 "$signature") || return 1
+  claim_sha=$(file_sha256 "$claim") || return 1
+  marker_sha=$(file_sha256 "$marker") || return 1
+  cleaned_sha=$(file_sha256 "$cleaned") || return 1
+  jq -cnS --arg release_id "$candidate_release" --arg candidate_archive_sha256 "$archive_sha" \
+    --arg gate_sha256 "$gate_sha" --arg gate_signature_sha256 "$signature_sha" \
+    --arg claim_sha256 "$claim_sha" --arg recovery_marker_sha256 "$marker_sha" \
+    --arg plaintext_cleaned_sha256 "$cleaned_sha" \
+    '$ARGS.named + {schema:1}'
+}
+
+verify_recovered_archive_claim() {
+  local directory=$1 line relative
+  local entry_pattern='^[0-9a-f]{64}  (candidate\.tar\.gz|gate\.(json|sig)|profile-contract\.json|assets/[A-Za-z0-9_.-]+)$'
+  [[ -d $directory/assets && ! -L $directory/assets ]] || return 1
+  while IFS= read -r line; do
+    [[ $line =~ $entry_pattern ]] || return 1
+    relative=${BASH_REMATCH[1]}
+    [[ -f $directory/$relative && ! -L $directory/$relative ]] || return 1
+  done < "$directory/CLAIM_SHA256SUMS"
+  (cd -- "$directory" && sha256sum --strict -c CLAIM_SHA256SUMS >/dev/null)
+}
+
+publish_recovered_archive_receipt() {
+  local directory=$1 contents=$2 temp path="$1/candidate-archive-retired.json"
+  if [[ ! -e $path && ! -L $path ]]; then
+    temp=$(mktemp -- "$directory/.candidate-archive-retired.XXXXXXXX") || return 1
+    # The release lock serializes publication. Sync the receipt before the archive can be removed.
+    if ! (printf '%s\n' "$contents" > "$temp" && chmod 400 -- "$temp" &&
+          sync -- "$temp" && mv -T -- "$temp" "$path"); then
+      rm -f -- "$temp"
+      return 1
+    fi
+  fi
+  [[ -f $path && ! -L $path && $(stat -c '%u:%g:%a:%h' -- "$path") == 0:0:400:1 ]] || return 1
+  cmp -s -- "$path" <(printf '%s\n' "$contents") || return 1
+  sync -- "$directory"
+}
+
 select_candidate_archive_sets() {
   local cutoff_epoch=$1
-  local rank=0 mtime size links relative identity candidate_release
+  local rank=0 mtime size links relative identity candidate_release receipt proof
   : > "$candidate_archive_sorted"
   : > "$candidate_archive_candidates"
   LC_ALL=C sort -t $'\t' -k1,1nr -k4,4r "$candidate_archive_records" > "$candidate_archive_sorted"
   while IFS=$'\t' read -r mtime size links relative identity; do
     candidate_release=${relative%%/*}
-    [[ $relative == "$candidate_release/.consumed/candidate.tar.gz" ]] || continue
-    verify_consumed_archive_owner "$candidate_release" || continue
-    rank=$((rank + 1))
-    if [[ $links != 1 ]] || (( mtime >= cutoff_epoch )) || (( rank <= candidate_archive_min_count )) || [[ $candidate_release == "$release_id" ]] || [[ -e "$release_root/$candidate_release/.recovered" || -L "$release_root/$candidate_release/.recovered" ]] || [[ -e "$release_root/$candidate_release/.reconciliation" || -L "$release_root/$candidate_release/.reconciliation" ]]; then
+    proof=-
+    case "$relative" in
+      "$candidate_release/.consumed/candidate.tar.gz")
+        verify_consumed_archive_owner "$candidate_release" || continue
+        rank=$((rank + 1))
+        (( rank > candidate_archive_min_count )) || continue
+        [[ ! -e $release_root/$candidate_release/.recovered && ! -L $release_root/$candidate_release/.recovered &&
+           ! -e $release_root/$candidate_release/.reconciliation && ! -L $release_root/$candidate_release/.reconciliation ]] || continue
+        ;;
+      "$candidate_release/.recovered/candidate.tar.gz")
+        if [[ $links != 1 || $candidate_release == "$release_id" ]] || (( mtime >= cutoff_epoch )); then
+          continue
+        fi
+        receipt=$(recovered_archive_receipt "$candidate_release" "$size" "$cutoff_epoch") || continue
+        verify_recovered_archive_claim "$release_root/$candidate_release/.recovered" || continue
+        proof=$(sha256sum <<<"$receipt") || return 1
+        proof=${proof%% *}
+        ;;
+      *) continue ;;
+    esac
+    if [[ $links != 1 || $candidate_release == "$release_id" ]] || (( mtime >= cutoff_epoch )); then
       continue
     fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$mtime" "$size" "$links" "$relative" "$identity" >> "$candidate_archive_candidates"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$mtime" "$size" "$links" "$relative" "$identity" "$proof" >> "$candidate_archive_candidates" || return 1
   done < "$candidate_archive_sorted"
 }
 
@@ -223,16 +346,29 @@ build_candidate_archive_plan() {
 }
 
 remove_candidate_archives() {
-  local mtime size links relative identity candidate_release path removed=0 removed_bytes=0
-  while IFS=$'\t' read -r mtime size links relative identity; do
+  local mtime size links relative identity proof receipt receipt_sha candidate_release path removed=0 removed_bytes=0
+  while IFS=$'\t' read -r mtime size links relative identity proof; do
     candidate_release=${relative%%/*}
-    [[ $relative == "$candidate_release/.consumed/candidate.tar.gz" && $links == 1 ]] || return 1
+    [[ $links == 1 && $candidate_release != "$release_id" ]] || return 1
     assert_release_idle
     assert_release_marker
     assert_services
-    verify_consumed_archive_owner "$candidate_release" || return 1
     path="$release_root/$relative"
     [[ -f $path && ! -L $path ]] || return 1
+    case "$relative" in
+      "$candidate_release/.consumed/candidate.tar.gz")
+        [[ $proof == - ]] || return 1
+        verify_consumed_archive_owner "$candidate_release" || return 1
+        ;;
+      "$candidate_release/.recovered/candidate.tar.gz")
+        receipt=$(recovered_archive_receipt "$candidate_release" "$size" "$candidate_archive_cutoff_epoch") || return 1
+        receipt_sha=$(sha256sum <<<"$receipt") || return 1
+        [[ ${receipt_sha%% *} == "$proof" ]] || return 1
+        verify_recovered_archive_claim "${path%/*}" || return 1
+        publish_recovered_archive_receipt "${path%/*}" "$receipt" || return 1
+        ;;
+      *) return 1 ;;
+    esac
     required_value=$(TZ=UTC0 stat --printf '%Y\t%s\t%h\t%d:%i:%z' -- "$path") || return 1
     [[ $required_value == "$mtime"$'\t'"$size"$'\t'"$links"$'\t'"$identity" ]] || return 1
     rm -f -- "$path" || return 1
@@ -377,6 +513,7 @@ capture_candidate_bytes=$(jq -s 'map(.bytes) | add // 0' "$capture_plan")
   printf 'pre_switch_image_id=%s\n' "$pre_switch_image"
   printf 'candidate_archive_retention_days=%s\n' "$candidate_archive_retention_days"
   printf 'candidate_archive_min_count=%s\n' "$candidate_archive_min_count"
+  printf 'protected_recovery_release=%s\n' "$protected_recovery_release"
   printf 'candidate_archive_records\n'
   cat "$candidate_archive_sorted"
   printf 'candidate_archive_candidates\n'

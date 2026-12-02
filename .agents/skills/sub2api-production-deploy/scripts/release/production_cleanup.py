@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from .paths import RELEASE_PACKAGE_ROOT, RUN_ROOT, TRUSTED_VM_PUBLIC_KEY, WORKSP
 from .ssh import SSHRunner
 from .state import RunLock
 from .process import run_hidden
+from . import vm_lifecycle
 
 
 PRODUCTION_SPACE_CLEANER = RELEASE_PACKAGE_ROOT / "production-space-clean.sh"
@@ -267,7 +269,17 @@ def cleanup_production(
         raise ValueError("dry-run does not accept a plan SHA-256")
     identity = load_cleanup_identity(release_id)
     runner = runner or SSHRunner()
-    with RunLock(RUN_ROOT / ".release.lock"):
+    with RunLock(RUN_ROOT / ".release.lock"), ExitStack() as locks:
+        protected_recovery_release = "-"
+        settings = vm_lifecycle.load_settings()
+        if settings is not None:
+            shared = vm_lifecycle._shared_dir(settings)
+            locks.enter_context(vm_lifecycle.shared_lock(settings, shared))
+            owner, _ = vm_lifecycle._state_snapshot(shared / "owner.json")
+            if owner and owner.get("lease_status") != "released":
+                protected_recovery_release = owner.get("release_id")
+                if not isinstance(protected_recovery_release, str) or not RELEASE_ID.fullmatch(protected_recovery_release):
+                    raise RuntimeError("production cleanup cannot identify the pending VM release")
         candidates = load_capture_candidates(capture_sessions) if capture_sessions else []
         remote_root = runner.create_temp_dir("racknerd", "/tmp", "production-clean")
         remote_cleaner = f"{remote_root}/production-space-clean.sh"
@@ -301,6 +313,7 @@ def cleanup_production(
                     identity.pre_switch_image_id,
                     plan_sha256 or "-",
                     capture_input,
+                    protected_recovery_release,
                 )
             )
             values = runner.run("racknerd", command, PRODUCTION_CLEAN_FIELDS, timeout=1200).values

@@ -118,12 +118,14 @@ class PreStateClaimTest(unittest.TestCase):
         self.assertLess(script.index('test "$observed_sha"'), script.rindex("/cleanup-state.sh"))
         self.assertNotIn("docker rm", script)
         self.assertTrue(prove.call_args.kwargs["recovered"])
+        self.assertFalse(prove.call_args.kwargs["allow_retired_archive"])
 
     def test_repeated_reconciliation_only_verifies_receipt(self):
         first, _, _ = self.execute()
-        second, _, ssh = self.execute(inspection={"decision": "already_recovered", "failure_code": "none"})
+        second, prove, ssh = self.execute(inspection={"decision": "already_recovered", "failure_code": "none"})
         self.assertEqual(first, second)
         ssh.return_value.run.assert_not_called()
+        self.assertTrue(all(call.kwargs["allow_retired_archive"] for call in prove.call_args_list))
         self.assert_originals()
 
     def test_completed_remote_cleanup_can_resume_after_lost_reply(self):

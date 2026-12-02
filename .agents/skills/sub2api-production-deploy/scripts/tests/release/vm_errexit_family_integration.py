@@ -252,7 +252,7 @@ try:
    archive=release/'candidate.tar.gz';write(archive,'archive')
    relative=archive.relative_to(release_root)
    record=subprocess.check_output(
-    ['stat', '--printf', f'%Y\\t%s\\t%h\\t{relative}\\t%d:%i:%z\\n', '--', str(archive)],
+    ['stat', '--printf', f'%Y\\t%s\\t%h\\t{relative}\\t%d:%i:%z\\t-\\n', '--', str(archive)],
     env={**os.environ, 'TZ':'UTC0'},text=True)
    write(work/'archive-candidates',record if kind=='archive' else '')
    image='sha256:'+'d'*64
@@ -263,7 +263,7 @@ try:
    if fault=='retained':c['docker image ls -a --no-trunc --format {{.ID}}'][1]=image+'\n'
    guards='\n'.join('assert_release_'+name+'() { '+('return 70;' if fault==name else ':;')+' }' for name in ('idle','marker'))
    guards+='\nassert_services() { '+('return 70;' if fault=='services' else ':;')+' }\nassert_release_identity() { :; }\nwrite_protected_images() { :; }\n'
-   setup=f'work_dir={shlex_quote(str(work))}\nrelease_root={shlex_quote(str(release_root))}\ncandidate_archive_candidates="$work_dir/archive-candidates"\nmode=apply\nplan_sha256=x\nexpected_plan_sha256=x\nbuild_cache_records_before=0\ncapture_candidate_count=0\n'
+   setup=f'work_dir={shlex_quote(str(work))}\nrelease_root={shlex_quote(str(release_root))}\nrelease_id=199-aaaaaaaaaaaa-9-deadbeef\ncandidate_archive_candidates="$work_dir/archive-candidates"\nmode=apply\nplan_sha256=x\nexpected_plan_sha256=x\nbuild_cache_records_before=0\ncapture_candidate_count=0\n'
    setup+=guards+'\nlist_image_candidates() { '+('printf "%s\\n" '+image+';' if kind=='image' else ':;')+' }\n'
    script='set -Eeuo pipefail\n'+setup+P['scripts']['cleaner']+'\n'+P['scripts']['cleaner_entry']+'\nprintf "fixture_success=true\\n"\n'
    applicable=kind=='image' or fault in ('none','idle','marker','services','rm_error')
