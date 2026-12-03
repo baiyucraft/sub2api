@@ -1204,6 +1204,11 @@ func (r *upstreamConfigRepository) UpdateKeyPlatform(ctx context.Context, config
 		if err := event.Exec(txCtx); err != nil {
 			return err
 		}
+		if blocksSchedulingForPlatformConflict(key.PlatformSource, key.PlatformDetectionStatus) {
+			for _, account := range accounts {
+				changedIDs = append(changedIDs, account.ID)
+			}
+		}
 		if err := enqueueUpstreamAccountChanges(txCtx, client, changedIDs); err != nil {
 			return err
 		}
@@ -1650,6 +1655,7 @@ func mergeSyncedUpstreamKeyPlatform(ctx context.Context, client *dbent.Client, c
 		copyExistingUpstreamKeyPlatform(key, existing)
 		return nil, nil
 	}
+	wasBlocked := blocksSchedulingForPlatformConflict(existing.PlatformSource, existing.PlatformDetectionStatus)
 	key.PlatformDetectedAt = &checkedAt
 	if existing.PlatformSource == service.UpstreamKeyPlatformSourceManual {
 		key.Platform = copyStringPointer(existing.Platform)
@@ -1660,6 +1666,11 @@ func mergeSyncedUpstreamKeyPlatform(ctx context.Context, client *dbent.Client, c
 		return nil, nil
 	}
 	if key.PlatformDetectionStatus != service.UpstreamKeyPlatformDetectionDetected || key.DetectedPlatform == nil {
+		// Only an authoritative matching detection can clear an automatic conflict.
+		if wasBlocked && len(accounts) > 0 {
+			copyExistingUpstreamKeyPlatform(key, existing)
+			return nil, nil
+		}
 		if len(accounts) > 0 {
 			key.Platform = copyStringPointer(existing.Platform)
 			key.PlatformSource = existing.PlatformSource
@@ -1671,42 +1682,41 @@ func mergeSyncedUpstreamKeyPlatform(ctx context.Context, client *dbent.Client, c
 	}
 
 	candidate := strings.ToLower(strings.TrimSpace(*key.DetectedPlatform))
-	mismatched := make([]*dbent.Account, 0)
+	var mismatched bool
 	for _, account := range accounts {
 		if !strings.EqualFold(strings.TrimSpace(account.Platform), candidate) {
-			mismatched = append(mismatched, account)
+			mismatched = true
+			break
 		}
 	}
-	if len(mismatched) == 0 {
+	if !mismatched {
 		key.Platform = &candidate
 		key.PlatformSource = service.UpstreamKeyPlatformSourceAuto
-		return nil, nil
-	}
-
-	// Existing bindings make an automatic platform switch destructive. Preserve the
-	// current assignment, disable every incompatible account, and require review.
-	key.Platform = copyStringPointer(existing.Platform)
-	key.PlatformSource = existing.PlatformSource
-	key.PlatformDetectionStatus = service.UpstreamKeyPlatformDetectionConflict
-	disabledIDs := make([]int64, 0, len(mismatched))
-	for _, account := range mismatched {
-		if account.Status != service.StatusDisabled || account.Schedulable {
-			if _, err := client.Account.UpdateOneID(account.ID).SetStatus(service.StatusDisabled).SetSchedulable(false).Save(ctx); err != nil {
+	} else {
+		// Preserve the configured identity. Scheduling follows the detected conflict
+		// while the account retains the administrator's status and scheduling settings.
+		key.Platform = copyStringPointer(existing.Platform)
+		key.PlatformSource = existing.PlatformSource
+		key.PlatformDetectionStatus = service.UpstreamKeyPlatformDetectionConflict
+		if !wasBlocked || !sameOptionalPlatform(existing.DetectedPlatform, key.DetectedPlatform) {
+			payload := map[string]any{"detected_platform": candidate, "account_count": len(accounts)}
+			if err := createUpstreamKeyLifecycleEvent(ctx, client, configID, existing.ID, runID, "key_platform_conflict", "warning", "Upstream key platform conflicts with bound accounts", checkedAt, payload); err != nil {
 				return nil, err
 			}
-			disabledIDs = append(disabledIDs, account.ID)
 		}
 	}
-	if len(disabledIDs) > 0 {
-		payload := map[string]any{
-			"detected_platform": candidate,
-			"account_count":     len(disabledIDs),
-		}
-		if err := createUpstreamKeyLifecycleEvent(ctx, client, configID, existing.ID, runID, "key_platform_conflict", "warning", "Upstream key platform conflicts with bound accounts", checkedAt, payload); err != nil {
-			return nil, err
-		}
+	if mismatched == wasBlocked {
+		return nil, nil
 	}
-	return disabledIDs, nil
+	changedIDs := make([]int64, 0, len(accounts))
+	for _, account := range accounts {
+		changedIDs = append(changedIDs, account.ID)
+	}
+	return changedIDs, nil
+}
+
+func blocksSchedulingForPlatformConflict(source, status string) bool {
+	return source != service.UpstreamKeyPlatformSourceManual && status == service.UpstreamKeyPlatformDetectionConflict
 }
 
 func copyExistingUpstreamKeyPlatform(key *service.UpstreamKey, existing *dbent.UpstreamKey) {

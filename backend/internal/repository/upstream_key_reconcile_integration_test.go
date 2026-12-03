@@ -628,26 +628,73 @@ func TestApplySyncSnapshotPreservesManualPlatformAndFlagsDetectionConflict(t *te
 	require.Equal(t, service.UpstreamKeyPlatformDetectionConflict, updated.PlatformDetectionStatus)
 }
 
-func TestApplySyncSnapshotAutoConflictDisablesMismatchedAccount(t *testing.T) {
+func TestApplySyncSnapshotAutoConflictPreservesAccountStatusAndBlocksScheduling(t *testing.T) {
 	ctx := context.Background()
 	client := testEntClient(t)
 	repo := &upstreamConfigRepository{client: client}
 	config, err := client.UpstreamConfig.Create().SetName(fmt.Sprintf("platform-auto-%d", time.Now().UnixNano())).SetProvider(service.UpstreamProviderNewAPI).SetSiteURL("https://example.com").SetAuthMode(service.UpstreamAuthModeCookie).Save(ctx)
 	require.NoError(t, err)
+	group, err := client.Group.Create().
+		SetName(fmt.Sprintf("platform-auto-group-%d", time.Now().UnixNano())).
+		SetPlatform(service.PlatformOpenAI).
+		Save(ctx)
+	require.NoError(t, err)
+	var accountID int64
 	t.Cleanup(func() {
+		if accountID > 0 {
+			_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM scheduler_outbox WHERE payload->'account_ids' @> $1::jsonb", fmt.Sprintf("[%d]", accountID))
+		}
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM account_groups WHERE account_id IN (SELECT id FROM accounts WHERE upstream_config_id = $1)", config.ID)
 		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM upstream_events WHERE upstream_config_id = $1", config.ID)
 		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM accounts WHERE upstream_config_id = $1", config.ID)
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM groups WHERE id = $1", group.ID)
 		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM upstream_keys WHERE upstream_config_id = $1", config.ID)
 		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM upstream_configs WHERE id = $1", config.ID)
 	})
 	remoteID := int64(94002)
 	key, err := client.UpstreamKey.Create().SetUpstreamConfigID(config.ID).SetRemoteKeyID(remoteID).SetName("auto").SetKey("sk-auto").SetKeyHash(service.HashUpstreamKey("sk-auto")).SetPlatform(service.PlatformOpenAI).SetPlatformSource(service.UpstreamKeyPlatformSourceAuto).SetPlatformDetectionStatus(service.UpstreamKeyPlatformDetectionDetected).SetSourceRateMultiplier(1).SetRateMultiplier(1).SetStatus(service.StatusActive).Save(ctx)
 	require.NoError(t, err)
-	_, err = client.Account.Create().SetName("auto-openai").SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeAPIKey).SetCredentials(map[string]any{}).SetExtra(map[string]any{}).SetConcurrency(100).SetPriority(1).SetStatus(service.StatusActive).SetSchedulable(true).SetUpstreamConfigID(config.ID).SetUpstreamKeyID(key.ID).Save(ctx)
+	account, err := client.Account.Create().
+		SetName("auto-openai").
+		SetPlatform(service.PlatformOpenAI).
+		SetType(service.AccountTypeAPIKey).
+		SetCredentials(map[string]any{}).
+		SetExtra(map[string]any{}).
+		SetConcurrency(100).
+		SetPriority(1).
+		SetStatus(service.StatusActive).
+		SetSchedulable(true).
+		SetUpstreamConfigID(config.ID).
+		SetUpstreamKeyID(key.ID).
+		Save(ctx)
+	require.NoError(t, err)
+	accountID = account.ID
+	_, err = client.AccountGroup.Create().SetAccountID(account.ID).SetGroupID(group.ID).SetPriority(1).Save(ctx)
 	require.NoError(t, err)
 	detectedAt := time.Now().UTC()
 	incoming := []service.UpstreamKey{{UpstreamConfigID: config.ID, Name: "auto", Key: "sk-auto", KeyHash: service.HashUpstreamKey("sk-auto"), RemoteKeyID: &remoteID, DetectedPlatform: repoStringPtr(service.PlatformAnthropic), PlatformDetectionStatus: service.UpstreamKeyPlatformDetectionDetected, PlatformDetectedAt: &detectedAt, Status: service.StatusActive, LastSeenAt: &detectedAt}}
 	incoming[0].SourceRateMultiplier = repoTestRatePtr(1)
+	accountRepo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	assertPersistedAndUnschedulable := func() {
+		t.Helper()
+		persisted, getErr := client.Account.Get(ctx, account.ID)
+		require.NoError(t, getErr)
+		require.Equal(t, service.StatusActive, persisted.Status)
+		require.True(t, persisted.Schedulable)
+		schedulable, listErr := accountRepo.ListSchedulableByPlatform(ctx, service.PlatformOpenAI)
+		require.NoError(t, listErr)
+		for _, candidate := range schedulable {
+			require.NotEqual(t, account.ID, candidate.ID)
+		}
+		allowedIDs, allowErr := accountRepo.ListUpstreamSchedulingEnabledAccountIDs(ctx, []int64{account.ID})
+		require.NoError(t, allowErr)
+		require.Empty(t, allowedIDs)
+		capacityRows, capacityErr := accountRepo.ListSchedulableCapacityByGroupIDs(ctx, []int64{group.ID})
+		require.NoError(t, capacityErr)
+		for _, row := range capacityRows {
+			require.NotEqual(t, account.ID, row.AccountID)
+		}
+	}
 
 	_, _, changed, err := repo.ApplySyncSnapshot(ctx, config.ID, 0, incoming, nil, detectedAt, true)
 	require.NoError(t, err)
@@ -659,15 +706,78 @@ func TestApplySyncSnapshotAutoConflictDisablesMismatchedAccount(t *testing.T) {
 	accounts, err := client.Account.Query().Where(dbaccount.UpstreamKeyIDEQ(key.ID)).All(ctx)
 	require.NoError(t, err)
 	require.Len(t, accounts, 1)
-	for _, account := range accounts {
-		if account.UpstreamKeyID != nil && *account.UpstreamKeyID == key.ID {
-			require.Equal(t, service.StatusDisabled, account.Status)
-			require.False(t, account.Schedulable)
+	assertPersistedAndUnschedulable()
+	var outboxCount int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM scheduler_outbox
+		WHERE event_type = $1 AND payload->'account_ids' @> $2::jsonb
+	`, service.SchedulerOutboxEventAccountBulkChanged, fmt.Sprintf("[%d]", account.ID)).Scan(&outboxCount))
+	require.GreaterOrEqual(t, outboxCount, 1)
+
+	// Repeated conflict evidence, partial evidence, and unresolved evidence must
+	// all leave the account's persistent status alone while keeping it out of routing.
+	_, _, _, err = repo.ApplySyncSnapshot(ctx, config.ID, 0, incoming, nil, detectedAt.Add(time.Minute), true)
+	require.NoError(t, err)
+	assertPersistedAndUnschedulable()
+	partial := []service.UpstreamKey{incoming[0]}
+	_, _, _, err = repo.ApplySyncSnapshot(ctx, config.ID, 0, partial, nil, detectedAt.Add(2*time.Minute), false)
+	require.NoError(t, err)
+	assertPersistedAndUnschedulable()
+	unresolved := []service.UpstreamKey{{UpstreamConfigID: config.ID, Name: "auto", Key: "sk-auto", KeyHash: service.HashUpstreamKey("sk-auto"), RemoteKeyID: &remoteID, PlatformDetectionStatus: service.UpstreamKeyPlatformDetectionUnresolved, Status: service.StatusActive, LastSeenAt: &detectedAt}}
+	_, _, _, err = repo.ApplySyncSnapshot(ctx, config.ID, 0, unresolved, nil, detectedAt.Add(3*time.Minute), true)
+	require.NoError(t, err)
+	assertPersistedAndUnschedulable()
+
+	// An authoritative matching result clears the conflict and restores normal
+	// routing for an account that remains enabled.
+	matching := []service.UpstreamKey{{UpstreamConfigID: config.ID, Name: "auto", Key: "sk-auto", KeyHash: service.HashUpstreamKey("sk-auto"), RemoteKeyID: &remoteID, DetectedPlatform: repoStringPtr(service.PlatformOpenAI), PlatformDetectionStatus: service.UpstreamKeyPlatformDetectionDetected, PlatformDetectedAt: &detectedAt, Status: service.StatusActive, LastSeenAt: &detectedAt}}
+	matching[0].SourceRateMultiplier = repoTestRatePtr(1)
+	_, _, _, err = repo.ApplySyncSnapshot(ctx, config.ID, 0, matching, nil, detectedAt.Add(4*time.Minute), true)
+	require.NoError(t, err)
+	resolvedKey, err := client.UpstreamKey.Get(ctx, key.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.PlatformOpenAI, *resolvedKey.Platform)
+	require.Equal(t, service.UpstreamKeyPlatformDetectionDetected, resolvedKey.PlatformDetectionStatus)
+	activeAccount, err := accountRepo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.StatusActive, activeAccount.Status)
+	require.True(t, activeAccount.Schedulable)
+	require.True(t, activeAccount.IsSchedulable())
+	allowedIDs, err := accountRepo.ListUpstreamSchedulingEnabledAccountIDs(ctx, []int64{account.ID})
+	require.NoError(t, err)
+	require.Equal(t, []int64{account.ID}, allowedIDs)
+	schedulable, err := accountRepo.ListSchedulableByPlatform(ctx, service.PlatformOpenAI)
+	require.NoError(t, err)
+	require.Contains(t, accountIDs(schedulable), account.ID)
+	capacityRows, err := accountRepo.ListSchedulableCapacityByGroupIDs(ctx, []int64{group.ID})
+	require.NoError(t, err)
+	require.Len(t, capacityRows, 1)
+	require.Equal(t, account.ID, capacityRows[0].AccountID)
+
+	// A manually disabled account stays disabled when the platform conflict is resolved.
+	require.NoError(t, client.Account.UpdateOneID(account.ID).SetStatus(service.StatusDisabled).Exec(ctx))
+	conflictAgain := []service.UpstreamKey{matching[0]}
+	conflictAgain[0].DetectedPlatform = repoStringPtr(service.PlatformAnthropic)
+	_, _, _, err = repo.ApplySyncSnapshot(ctx, config.ID, 0, conflictAgain, nil, detectedAt.Add(5*time.Minute), true)
+	require.NoError(t, err)
+	assertManuallyDisabledAndUnschedulable := func() {
+		t.Helper()
+		persisted, getErr := client.Account.Get(ctx, account.ID)
+		require.NoError(t, getErr)
+		require.Equal(t, service.StatusDisabled, persisted.Status)
+		require.True(t, persisted.Schedulable)
+		schedulable, listErr := accountRepo.ListSchedulableByPlatform(ctx, service.PlatformOpenAI)
+		require.NoError(t, listErr)
+		for _, candidate := range schedulable {
+			require.NotEqual(t, account.ID, candidate.ID)
 		}
 	}
-	var outboxCount int
-	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM scheduler_outbox WHERE event_type = $1", service.SchedulerOutboxEventAccountBulkChanged).Scan(&outboxCount))
-	require.GreaterOrEqual(t, outboxCount, 1)
+	_, _, _, err = repo.ApplySyncSnapshot(ctx, config.ID, 0, matching, nil, detectedAt.Add(6*time.Minute), true)
+	require.NoError(t, err)
+	assertManuallyDisabledAndUnschedulable()
+	manuallyDisabled, err := client.Account.Get(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.StatusDisabled, manuallyDisabled.Status)
 }
 
 func TestApplySyncSnapshotIncompletePlatformEvidencePreservesAssignmentAndAccounts(t *testing.T) {

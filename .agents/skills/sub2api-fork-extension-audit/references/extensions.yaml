@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "catalog_version": "2026-11-24",
+  "catalog_version": "2026-12-03",
   "version_contract": {
     "upstream_path": "backend/cmd/server/VERSION",
     "fork_suffix": "-baiyu",
@@ -1507,7 +1507,8 @@
         "Sub2API先完整抓取并校验原始分页，再排除status为inactive/disabled的Key，比较忽略大小写和首尾空白；全部停用是完整空有效快照，过滤不影响原始分页总数校验；停用Key不参与密钥回填、计费探测、倍率或平台解析、创建或恢复账号；缺少或空status保持旧兼容，expired/quota_exhausted及其他状态保持原行为，不影响其他provider",
         "compact 列表只暴露清洗后的派生、能力与调度元数据，不暴露凭据；编辑按需加载详情，列表刷新不得用 lite 数据覆盖完整编辑对象",
         "官方模型元数据同步与 fork sync_managed 持久白名单同步分开执行，各自保留 ownership",
-        "上游账号列表按页去重Key并使用可选批量可信度reader和批量缓存保护显示投影，旧single reader兼容；汇总变化仍参与ETag，304不代表跳过列表组装查询"
+        "上游账号列表按页去重Key并使用可选批量可信度reader和批量缓存保护显示投影，旧single reader兼容；汇总变化仍参与ETag，304不代表跳过列表组装查询",
+        "上游 Key 的 active 状态与 Sub2API 本地账号状态独立；自动平台冲突只阻止调度并保留账号 status/schedulable，partial 或 unresolved 证据不解除冲突，只有权威匹配检测解除门禁且不自动恢复人工禁用账号"
       ]
     },
     {

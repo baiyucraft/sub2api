@@ -416,6 +416,7 @@ func (r *accountRepository) ListUpstreamSchedulingEnabledAccountIDs(ctx context.
 					dbupstreamconfig.DeletedAtIsNil(),
 					dbupstreamconfig.SchedulingEnabledEQ(true),
 				),
+				noAutomaticPlatformConflictPredicate(),
 				dbaccount.Not(dbaccount.HasUpstreamKeyWith(func(s *entsql.Selector) {
 					s.Where(sqljson.ValueEQ(dbupstreamkey.FieldExtra, service.UpstreamKeyCredentialStatusRotationRequired,
 						sqljson.Path(service.Sub2APICredentialObservationExtraKey, "status")))
@@ -2806,6 +2807,11 @@ func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Contex
 			AND a.deleted_at IS NULL
 			AND a.status = $2
 			AND a.schedulable = TRUE
+			AND NOT EXISTS (
+				SELECT 1 FROM upstream_keys uk
+				WHERE uk.id = a.upstream_key_id AND uk.deleted_at IS NULL
+					AND uk.platform_detection_status = $4 AND uk.platform_source <> $5
+			)
 			AND (
 				a.upstream_config_id IS NULL
 				OR (
@@ -2819,7 +2825,8 @@ func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Contex
 			AND (a.overload_until IS NULL OR a.overload_until <= $3)
 			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $3)
 		ORDER BY ag.group_id ASC, ag.priority ASC, a.priority ASC, a.id ASC
-	`, pq.Array(groupIDs), service.StatusActive, time.Now())
+	`, pq.Array(groupIDs), service.StatusActive, time.Now(),
+		service.UpstreamKeyPlatformDetectionConflict, service.UpstreamKeyPlatformSourceManual)
 	if err != nil {
 		return nil, err
 	}
@@ -4423,6 +4430,10 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 						out.UpstreamLongContext = service.DeriveUpstreamLongContextForAccount(key, cfg)
 					}
 				}
+				if blocksSchedulingForPlatformConflict(key.PlatformSource, key.PlatformDetectionStatus) {
+					enabled := false
+					out.UpstreamSchedulingEnabled = &enabled
+				}
 				if service.UpstreamKeyCredentialNeedsBinding(key.Extra) {
 					enabled := false
 					out.UpstreamSchedulingEnabled = &enabled
@@ -4483,13 +4494,24 @@ func tempUnschedulablePredicate() dbpredicate.Account {
 }
 
 func upstreamSchedulingEnabledPredicate() dbpredicate.Account {
-	return dbaccount.Or(
-		dbaccount.UpstreamConfigIDIsNil(),
-		dbaccount.HasUpstreamConfigWith(
-			dbupstreamconfig.DeletedAtIsNil(),
-			dbupstreamconfig.SchedulingEnabledEQ(true),
+	return dbaccount.And(
+		noAutomaticPlatformConflictPredicate(),
+		dbaccount.Or(
+			dbaccount.UpstreamConfigIDIsNil(),
+			dbaccount.HasUpstreamConfigWith(
+				dbupstreamconfig.DeletedAtIsNil(),
+				dbupstreamconfig.SchedulingEnabledEQ(true),
+			),
 		),
 	)
+}
+
+func noAutomaticPlatformConflictPredicate() dbpredicate.Account {
+	return dbaccount.Not(dbaccount.HasUpstreamKeyWith(
+		dbupstreamkey.DeletedAtIsNil(),
+		dbupstreamkey.PlatformDetectionStatusEQ(service.UpstreamKeyPlatformDetectionConflict),
+		dbupstreamkey.PlatformSourceNEQ(service.UpstreamKeyPlatformSourceManual),
+	))
 }
 
 func notExpiredPredicate(now time.Time) dbpredicate.Account {
