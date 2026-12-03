@@ -813,10 +813,17 @@ func sanitizeUpstreamConfigWithThreshold(config *service.UpstreamConfig, thresho
 		if balance, ok := finiteExtraFloat(config.Extra, "balance_cny"); ok {
 			config.BalanceCNY = &balance
 			config.BalanceThresholdCNY = &threshold
-			config.BalanceAvailable = true
-			if observedAt, ok := upstreamBalanceObservedAt(config.Extra); ok && time.Since(observedAt) > 24*time.Hour {
+			observedAt, hasObservation := upstreamBalanceObservedAt(config.Provider, config.Extra)
+			switch {
+			case !hasObservation:
+				config.BalanceAvailable = false
+				config.BalanceUnavailableReason = "no_snapshot"
+			case time.Since(observedAt) > 24*time.Hour:
 				config.BalanceAvailable = false
 				config.BalanceUnavailableReason = "stale_snapshot"
+			default:
+				config.BalanceAvailable = true
+				config.BalanceUnavailableReason = ""
 			}
 			config.BalanceLow = config.BalanceAvailable && balance < threshold
 		} else {
@@ -861,25 +868,19 @@ func sanitizeUpstreamConfigWithThreshold(config *service.UpstreamConfig, thresho
 	}
 }
 
-func upstreamBalanceObservedAt(extra map[string]any) (time.Time, bool) {
-	if extra == nil {
+func upstreamBalanceObservedAt(provider string, extra map[string]any) (time.Time, bool) {
+	var value string
+	switch service.UpstreamAccountProtocolProvider(provider) {
+	case service.UpstreamProviderSub2API:
+		value, _ = extra["sub2api_balance_synced_at"].(string)
+	case service.UpstreamProviderNewAPI:
+		snapshot, _ := extra["upstream_provider_snapshot"].(map[string]any)
+		value, _ = snapshot["synced_at"].(string)
+	default:
 		return time.Time{}, false
 	}
-	if snapshot, ok := extra["upstream_provider_snapshot"].(map[string]any); ok {
-		if value, ok := snapshot["synced_at"].(string); ok {
-			at, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
-			if err == nil {
-				return at, true
-			}
-		}
-	}
-	if value, ok := extra["sub2api_balance_synced_at"].(string); ok {
-		at, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
-		if err == nil {
-			return at, true
-		}
-	}
-	return time.Time{}, false
+	observedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
+	return observedAt, err == nil
 }
 
 func (h *UpstreamConfigHandler) upstreamBalanceThreshold(c *gin.Context) float64 {
