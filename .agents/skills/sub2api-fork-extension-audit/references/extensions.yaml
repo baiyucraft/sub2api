@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "catalog_version": "2026-12-03",
+  "catalog_version": "2026-12-06",
   "version_contract": {
     "upstream_path": "backend/cmd/server/VERSION",
     "fork_suffix": "-baiyu",
@@ -173,21 +173,24 @@
     "287": {"version": "0.2.24-baiyu", "parent": "286", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "288": {"version": "0.2.25-baiyu", "parent": "287", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "289": {"version": "0.2.26-baiyu", "parent": "288", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "290": {"version": "0.2.26-baiyu", "parent": "289", "gate_schema": 2, "new_migrations": ["314_upstream_operational_costs.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "290": {"version": "0.2.26-baiyu", "parent": "289", "gate_schema": 2, "new_migrations": ["314_upstream_operational_costs.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "291": {"version": "0.2.27-baiyu", "parent": "290", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "292": {"version": "0.2.27-baiyu", "parent": "291", "gate_schema": 2, "new_migrations": ["315_upstream_key_platform_catalog.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "291",
+    "id": "292",
     "status": "pending",
     "version": "0.2.27-baiyu",
-    "parent": "290",
+    "parent": "291",
     "gate_schema": 2,
-    "new_migrations": [],
+    "new_migrations": ["315_upstream_key_platform_catalog.sql"],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
     }
   },
   "migration_contracts": {
+    "315_upstream_key_platform_catalog.sql": "43c587a3fb203ca45244722502bdcb3726000ad8c45f40a449e22675d07e71b9",
     "314_upstream_operational_costs.sql": "4e1ef92e2ccc190e506674674aa143bfacaf4683cbcb6284862af5affa701928",
     "313_channel_pricing_ultrafast_multiplier.sql": "01eb249a933e5c3bef3a8e2106098abf56d20a5f2890fcc6490b1f83ec05687f",
     "304_upstream_confidence_fingerprint.sql": "fd7e5c4e93e07a41af57f5cd171236e32b869b588a51c33e5959a740334f4d5b",
@@ -2460,6 +2463,11 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/service/upstream_config.go",
+        "backend/internal/service/upstream_config_test.go",
+        "backend/migrations/315_upstream_key_platform_catalog.sql",
+        "backend/migrations/platform_check_constraints_drop_migration_test.go",
+        "backend/internal/repository/migrations_schema_integration_test.go",
         "backend/internal/service/platform_registry.go",
         "backend/internal/service/platform_registry_test.go",
         "backend/internal/service/upstream_protocol_routing.go",
@@ -2479,8 +2487,11 @@
       "symbols": ["RegisteredPlatformCatalog", "registeredPlatformProbeCapabilities", "PlatformTypeSafe", "compositeAvailableModels", "defaultModelIDsForPlatform", "defaultCodexModelIDsForPlatform", "SchedulingConcurrencyTarget", "TryAcquireAccountRPM", "handleGatewayFailoverError", "SystemOne"],
       "api_routes": ["/v1/systemone"],
       "settings_keys": [],
-      "migration_files": [],
+      "migration_files": ["315_upstream_key_platform_catalog.sql"],
       "required_tests": [
+        "backend/internal/service/upstream_config_test.go",
+        "backend/migrations/platform_check_constraints_drop_migration_test.go",
+        "backend/internal/repository/migrations_schema_integration_test.go",
         "backend/internal/service/platform_registry_test.go",
         "backend/internal/service/upstream_protocol_routing_fork_merge_test.go",
         "backend/internal/service/model_protocol_catalog_test.go",
@@ -2496,6 +2507,7 @@
         "绑定 Key 的实际 base_url 优先，缺失时不得向官方默认端点发送第三方凭据；最终 URL 保留自定义前缀并避免重复协议版本段",
         "CN adaptive 原生 Responses/Anthropic 只接受 supported 能力证据，unknown/not_configured/unsupported 回落 Chat；by_model 按显式协议、规则和目录独立解析，不受 CN 能力门禁影响",
         "TypeSafe 为具体平台，默认模型目录仅为 jev-latest，ProbeSupported=false；不得注入 Composite 默认模型或 LLM channel monitor provider",
+        "upstream_keys 的 platform 和 detected_platform 不维护重复的数据库枚举约束；应用使用 domain concrete platform catalog 校验，新增具体平台无须再为 Key 平台添加数据库白名单迁移",
         "保留官方 TypeSafe 只接受 API-key 账号与 System One 原生非流式请求、平台、模型、输入、响应大小和安全校验，不通过管理适配放宽官方业务校验",
         "账号和分组编辑保留 fork 首选分组、私有字段保护、上游派生身份只读、Composite 账号模型映射；代理组仍只支持 OpenAI OAuth/setup-token",
         "System One 使用既有 shared account slot 与 SchedulingConcurrencyTarget，等待与释放使用同一 target，等待队列满或超时须清理已获取的等待计数",
@@ -2548,7 +2560,11 @@
         "backend/migrations/313_channel_pricing_ultrafast_multiplier.sql",
         "backend/migrations/profile_286_migrations_test.go",
         "backend/internal/repository/channel_ultrafast_pricing_integration_test.go",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile286_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile286_release_contract.py",
+        "backend/migrations/315_upstream_key_platform_catalog.sql",
+        "backend/migrations/platform_check_constraints_drop_migration_test.go",
+        "backend/internal/repository/migrations_schema_integration_test.go",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py"
       ],
       "symbols": [
         "PROFILES",
@@ -2649,7 +2665,8 @@
         "309_add_usage_logs_api_key_cost_index_notx.sql",
         "310_openai_cache_write_ttl.sql",
         "311_group_force_openai_ultrafast.sql",
-        "312_group_usage_rollup_nonblocking_build.sql"
+        "312_group_usage_rollup_nonblocking_build.sql",
+        "315_upstream_key_platform_catalog.sql"
       ],
       "required_tests": [
         "backend/migrations/profile_275_migrations_test.go",
@@ -2726,7 +2743,10 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile285_release_contract.py",
         "backend/migrations/profile_286_migrations_test.go",
         "backend/internal/repository/channel_ultrafast_pricing_integration_test.go",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile286_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile286_release_contract.py",
+        "backend/migrations/platform_check_constraints_drop_migration_test.go",
+        "backend/internal/repository/migrations_schema_integration_test.go",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py"
       ],
       "recommended_tests": [
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_signer_assets.py",
@@ -2765,7 +2785,7 @@
         "官方限定管理员密钥PostgreSQL回归只将迁移读取名改为305，原字节305/306与官方247/248一致，旧SQL不回写。",
         "profile282现为历史profile，保持0.2.19-baiyu、parent281、仅新增307_user_default_group_rate_percent.sql；原始profile/SQL/checksum/恢复审阅不变。profile283为0.2.20-baiyu、parent282，仅新增原字节重编号的308_mcp_oauth.sql；目标官方249_mcp_oauth SQL原字节相同。全部入口接纳283并拒绝未知284，current-only仅283；保留downtime和301停旧写者/coordinated_restore，不新增恢复豁免。",
         "Profile285为0.2.22-baiyu、parent284，仅新增原字节重编号311/312。",
-        "历史 profile 286 为0.2.23-baiyu、parent285，仅新增原字节重编号的313渠道 Ultra Fast 倍率；历史 profile 287 为0.2.24-baiyu、parent286，288 为0.2.25-baiyu、parent287，均无新增迁移。当前 pending profile 289 为0.2.26-baiyu、parent288，无新增迁移，在.release/contract.json追加。仍继承downtime、停旧写者和301 coordinated_restore。"
+        "历史 profile 286 为0.2.23-baiyu、parent285，仅新增313渠道 Ultra Fast 倍率；历史 profile 287 为0.2.24-baiyu、parent286，288 为0.2.25-baiyu、parent287，289 为0.2.26-baiyu、parent288，均无新增迁移。profile 290 为0.2.26-baiyu、parent289，仅新增314_upstream_operational_costs.sql；profile 291 为0.2.27-baiyu、parent290，无新增迁移；当前 profile 292 为0.2.27-baiyu、parent291，仅新增315_upstream_key_platform_catalog.sql，原始 SHA-256 与 migration_contracts 一致。后续新增 profile 继续从当前 profile 连续追加并绑定迁移与 checksum。仍继承downtime、停旧写者和301 coordinated_restore。"
       ]
     },
     {

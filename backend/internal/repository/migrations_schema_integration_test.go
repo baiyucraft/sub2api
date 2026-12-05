@@ -69,7 +69,15 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 	requireColumn(t, tx, "upstream_keys", "platform_detection_status", "character varying", 16, false)
 	requireColumn(t, tx, "upstream_keys", "platform_detected_at", "timestamp with time zone", 0, true)
 	requireColumn(t, tx, "upstream_keys", "source_rate_multiplier", "numeric", 0, true)
-	requireConstraintDefinitionContains(t, tx, "upstream_keys", "upstream_keys_platform_valid", "platform", "'anthropic'", "'openai'", "'gemini'", "'grok'")
+	var platformCheckConstraints int
+	require.NoError(t, tx.QueryRowContext(context.Background(), `
+		SELECT COUNT(*)
+		FROM pg_constraint
+		WHERE conrelid = 'upstream_keys'::regclass
+		  AND contype = 'c'
+		  AND pg_get_constraintdef(oid) ~* '(^|[^[:alnum:]_])(platform|detected_platform)([^[:alnum:]_]|$)'
+	`).Scan(&platformCheckConstraints))
+	require.Zero(t, platformCheckConstraints, "upstream key platform membership is validated against the application catalog")
 	requireConstraintDefinitionContains(t, tx, "upstream_keys", "upstream_keys_platform_source_valid", "platform_source", "'legacy'", "'auto'", "'manual'", "'unassigned'")
 	requireConstraintDefinitionContains(t, tx, "upstream_keys", "upstream_keys_platform_detection_status_valid", "platform_detection_status", "'legacy'", "'detected'", "'unresolved'", "'ambiguous'", "'conflict'")
 	requireIndex(t, tx, "upstream_keys", "idx_upstream_keys_config_missing")

@@ -30,6 +30,12 @@
       "parent": "290",
       "version": "0.2.27-baiyu",
       "new_migrations": []
+    },
+    {
+      "profile": "292",
+      "parent": "291",
+      "version": "0.2.27-baiyu",
+      "new_migrations": ["315_upstream_key_platform_catalog.sql"]
     }
   ]
 }

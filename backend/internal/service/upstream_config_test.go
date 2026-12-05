@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
@@ -2141,11 +2142,23 @@ func TestNormalizeAndValidateUpstreamConfig_URLs(t *testing.T) {
 }
 
 func TestIsAssignableUpstreamKeyPlatformUsesRegisteredConcretePlatforms(t *testing.T) {
-	for _, platform := range []string{PlatformOpenAI, PlatformAnthropic, PlatformGemini, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek} {
+	for _, platform := range domain.ConcretePlatformIDs() {
 		require.True(t, isAssignableUpstreamKeyPlatform(platform), platform)
+		platformValue := platform
+		key := &UpstreamKey{
+			UpstreamConfigID: 1,
+			Key:              "sk-platform-catalog-test",
+			Platform:         &platformValue,
+			DetectedPlatform: &platformValue,
+		}
+		require.NoError(t, normalizeAndValidateUpstreamKey(key), platform)
+		require.Equal(t, platform, *key.Platform)
 	}
 	require.False(t, isAssignableUpstreamKeyPlatform(PlatformComposite))
 	require.False(t, isAssignableUpstreamKeyPlatform("future-platform"))
+	unknownPlatform := "future-platform"
+	unknownKey := &UpstreamKey{UpstreamConfigID: 1, Key: "sk-unknown-platform-test", Platform: &unknownPlatform}
+	require.ErrorContains(t, normalizeAndValidateUpstreamKey(unknownKey), "platform is invalid")
 }
 
 func TestUpstreamConfigService_Sub2APILoginOmitsComplianceDeclarationByDefault(t *testing.T) {
