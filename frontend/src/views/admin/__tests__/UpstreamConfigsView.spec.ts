@@ -1482,6 +1482,29 @@ describe('UpstreamConfigsView', () => {
     }))
   })
 
+  it('submits NewAPI PAT authentication without requiring a user ID', async () => {
+    createMock.mockResolvedValueOnce(upstreamConfig({ id: 13, provider: 'newapi', auth_mode: 'access_token' }))
+    const wrapper = mountView()
+    await flushPromises()
+
+    await wrapper.get('button.btn-primary').trigger('click')
+    const dialog = wrapper.get('[data-test="base-dialog"]')
+    await dialog.findAll('select')[0].setValue('newapi')
+    await dialog.get('[data-test="upstream-auth-mode-access_token"]').trigger('click')
+    await dialog.get('[data-test="upstream-name-input"]').setValue('NewAPI PAT')
+    await dialog.get('[data-test="upstream-site-url-input"]').setValue('https://newapi.example.com')
+    expect(dialog.get('[data-test="upstream-newapi-user-id-input"]').attributes('required')).toBeUndefined()
+    await dialog.get('[data-test="upstream-newapi-access-token-input"]').setValue('nap_test_access_token')
+    await dialog.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(createMock).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'newapi',
+      auth_mode: 'access_token',
+      credentials: { newapi_access_token: 'nap_test_access_token' }
+    }))
+  })
+
   it('opens row cost trend with the row id and uses an extra-wide dialog', async () => {
     mockList([upstreamConfig({ id: 42 })])
     const wrapper = mountView()

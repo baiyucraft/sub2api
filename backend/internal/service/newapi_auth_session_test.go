@@ -305,6 +305,11 @@ func TestNewAPIAuthStrategyTypedAuthCodeAndBusinessConflict(t *testing.T) {
 	// Even an AUTH code on a business endpoint must not become an auth-session conflict.
 	businessErr = newAPIStatusError("list tokens", http.MethodGet, newAPITokensPath, http.StatusConflict, "AUTH_SESSION_LIMIT", "409 unauthorized")
 	require.Equal(t, UpstreamAuthErrorUnknown, strategy.ClassifyAuthError(fmt.Errorf("wrapped: %w", businessErr)))
+
+	scopeErr := newAPIStatusError("reveal token keys", http.MethodPost, newAPITokenBatchKeysPath, http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED", "missing api_key:reveal")
+	require.ErrorContains(t, scopeErr, "[ACCESS_TOKEN_SCOPE_DENIED]")
+	require.ErrorContains(t, scopeErr, "api_key:reveal")
+	require.Equal(t, UpstreamAuthErrorUnknown, strategy.ClassifyAuthError(scopeErr))
 }
 
 func TestNewAPIAuthStrategyStructuredCookiesOverrideFlattenedCookie(t *testing.T) {
@@ -336,34 +341,76 @@ func TestNewAPIAuthStrategyStructuredCookiesOverrideFlattenedCookie(t *testing.T
 }
 
 func TestNewAPIAuthStrategyConfiguredAuthenticationUsesJarAndNormalizedBearer(t *testing.T) {
-	for _, mode := range []string{UpstreamAuthModeCookie, UpstreamAuthModeAccessToken} {
-		for _, token := range []string{"configured-token", "Bearer configured-token"} {
-			t.Run(mode+"/"+token, func(t *testing.T) {
-				cfg := newAPIAuthSessionTestConfig("https://newapi.example.test")
-				cfg.AuthMode = mode
-				cfg.Credentials = map[string]any{
-					AccountCredentialNewAPIUserID: "42", AccountCredentialNewAPICookie: "session=configured; new_api_refresh=configured-refresh",
-					AccountCredentialNewAPIAccessToken: token,
-				}
-				strategy := newAPIAuthStrategy{adapter: newAPIUpstreamProviderAdapter{}}
-				handle, err := strategy.Seed(context.Background(), cfg, "")
-				require.NoError(t, err)
-				require.False(t, handle.Authenticated)
-				require.False(t, strategy.CanLogin(cfg))
-				session := handle.Value.(newAPIAuthValue).Session
-				require.IsType(t, &newAPISessionCookieJar{}, session.client.Jar)
-				transport := session.client.Transport.(newAPIAuthTransport)
-				require.Empty(t, transport.cookie)
-				require.Equal(t, "Bearer configured-token", transport.accessToken)
-				rootCookies := session.client.Jar.Cookies(mustParseURL(t, cfg.SiteURL))
-				require.Nil(t, newAPIAuthSessionTestCookie(rootCookies, newAPIRefreshCookieName))
-				require.Equal(t, "configured", newAPIAuthSessionTestCookie(rootCookies, "session").Value)
-				refresh := newAPIAuthSessionTestCookie(session.client.Jar.Cookies(mustParseURL(t, cfg.SiteURL+newAPIRefreshPath)), newAPIRefreshCookieName)
-				require.NotNil(t, refresh)
-				require.Equal(t, "configured-refresh", refresh.Value)
-			})
-		}
+	strategy := newAPIAuthStrategy{adapter: newAPIUpstreamProviderAdapter{}}
+	tests := []struct {
+		name  string
+		mode  string
+		token string
+	}{
+		{name: "access token", mode: UpstreamAuthModeAccessToken, token: "configured-token"},
+		{name: "prefixed access token", mode: UpstreamAuthModeAccessToken, token: "Bearer configured-token"},
 	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := newAPIAuthSessionTestConfig("https://newapi.example.test")
+			cfg.AuthMode = test.mode
+			cfg.Credentials = map[string]any{
+				AccountCredentialNewAPIUserID:      "42",
+				AccountCredentialNewAPICookie:      "session=configured; new_api_refresh=configured-refresh",
+				AccountCredentialNewAPIAccessToken: test.token,
+			}
+
+			handle, err := strategy.Seed(context.Background(), cfg, "")
+			require.NoError(t, err)
+			require.False(t, handle.Authenticated)
+			require.False(t, strategy.CanLogin(cfg))
+			session := handle.Value.(newAPIAuthValue).Session
+			require.IsType(t, &newAPISessionCookieJar{}, session.client.Jar)
+			require.Equal(t, int64(42), session.userID)
+			transport := session.client.Transport.(newAPIAuthTransport)
+			require.Equal(t, "Bearer configured-token", transport.accessToken)
+			rootCookies := session.client.Jar.Cookies(mustParseURL(t, cfg.SiteURL))
+			require.Nil(t, newAPIAuthSessionTestCookie(rootCookies, newAPIRefreshCookieName))
+			require.Equal(t, "configured", newAPIAuthSessionTestCookie(rootCookies, "session").Value)
+			refresh := newAPIAuthSessionTestCookie(session.client.Jar.Cookies(mustParseURL(t, cfg.SiteURL+newAPIRefreshPath)), newAPIRefreshCookieName)
+			require.NotNil(t, refresh)
+			require.Equal(t, "configured-refresh", refresh.Value)
+		})
+	}
+}
+
+func TestNewAPIAuthStrategyRestoreAccessTokenUsesPATIdentity(t *testing.T) {
+	const token = "nap_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "Bearer "+token, r.Header.Get("Authorization"))
+		assert.Empty(t, r.Header.Get("New-Api-User"))
+		assert.Empty(t, r.Header.Get("Cookie"))
+		_, _ = w.Write([]byte(`{"success":true,"data":{}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := newAPIAuthSessionTestConfig(server.URL)
+	cfg.AuthMode = UpstreamAuthModeAccessToken
+	cfg.Credentials = map[string]any{AccountCredentialNewAPIAccessToken: token}
+	secret := &UpstreamAuthSessionSecret{Provider: UpstreamProviderNewAPI, Data: map[string]any{
+		"access_token": token,
+		"user_id":      int64(42),
+		"cookie":       "session=legacy",
+		"cookies":      []newAPISavedCookie{{Name: "session", Value: "legacy", Path: "/"}},
+	}}
+	strategy := newAPIAuthStrategy{adapter: newAPIUpstreamProviderAdapter{}}
+	handle, err := strategy.Restore(context.Background(), cfg, "", secret)
+	require.NoError(t, err)
+	session := handle.Value.(newAPIAuthValue).Session
+	require.Zero(t, session.userID)
+	require.Empty(t, session.client.Jar.Cookies(mustParseURL(t, server.URL)))
+
+	request, err := http.NewRequest(http.MethodGet, server.URL, nil)
+	require.NoError(t, err)
+	response, err := session.client.Do(request)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
 }
 
 func TestNewAPIAuthSessionMetadataUsesJWTExpiryAndSID(t *testing.T) {

@@ -296,16 +296,38 @@ func (e *newAPIHTTPError) Error() string {
 	if e.Code != "" {
 		code = " [" + e.Code + "]"
 	}
-	return fmt.Sprintf("newapi %s returned status %d%s%s", e.Operation, e.Status, code, safeNewAPIMessage(e.Message))
+	message := safeNewAPIMessage(e.Message)
+	if e.Code == "ACCESS_TOKEN_SCOPE_DENIED" {
+		message = ": " + newAPIAccessTokenScopeMessage(e.Message)
+	}
+	return fmt.Sprintf("newapi %s returned status %d%s%s", e.Operation, e.Status, code, message)
 }
 
 func newAPIStatusError(operation, method, path string, status int, rawCode any, message string) error {
 	code, _ := rawCode.(string)
 	// Error codes are untrusted input; only publish reviewed protocol constants.
 	switch code {
-	case "AUTH_SESSION_LIMIT", "AUTH_SESSION_ISSUANCE_LIMIT", "AUTH_SESSION_MISMATCH", "AUTH_REFRESH_RACE", "AUTH_TOKEN_EXPIRED", "AUTH_SESSION_REVOKED", "AUTH_UNAUTHORIZED", "AUTH_ORIGIN_FORBIDDEN", "AUTH_USER_DISABLED", "AUTH_INSUFFICIENT_PRIVILEGE", "AUTH_INTERNAL_ERROR":
+	case "ACCESS_TOKEN_SCOPE_DENIED", "AUTH_SESSION_LIMIT", "AUTH_SESSION_ISSUANCE_LIMIT", "AUTH_SESSION_MISMATCH", "AUTH_REFRESH_RACE", "AUTH_TOKEN_EXPIRED", "AUTH_SESSION_REVOKED", "AUTH_UNAUTHORIZED", "AUTH_ORIGIN_FORBIDDEN", "AUTH_USER_DISABLED", "AUTH_INSUFFICIENT_PRIVILEGE", "AUTH_INTERNAL_ERROR":
 	default:
 		code = ""
 	}
-	return &newAPIHTTPError{Operation: operation, Method: method, Path: path, Status: status, Code: code, Message: strings.TrimPrefix(safeNewAPIMessage(message), ": ")}
+	if code == "ACCESS_TOKEN_SCOPE_DENIED" {
+		message = newAPIAccessTokenScopeMessage(message)
+	}
+	safeMessage := strings.TrimPrefix(safeNewAPIMessage(message), ": ")
+	if code == "ACCESS_TOKEN_SCOPE_DENIED" {
+		// Safe scope names resemble credential fields to the generic redactor.
+		// The message was rebuilt from a fixed allowlist above.
+		safeMessage = message
+	}
+	return &newAPIHTTPError{Operation: operation, Method: method, Path: path, Status: status, Code: code, Message: safeMessage}
+}
+
+func newAPIAccessTokenScopeMessage(message string) string {
+	for _, scope := range []string{"profile:read", "api_key:read", "api_key:reveal", "usage:read"} {
+		if strings.Contains(message, scope) {
+			return "missing required access token permission: " + scope
+		}
+	}
+	return "access token lacks a required permission"
 }

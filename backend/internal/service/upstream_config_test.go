@@ -1862,6 +1862,15 @@ func TestNormalizeAndValidateUpstreamConfig_NewAPIRequiresUsernameAndPassword(t 
 		require.NoError(t, normalizeAndValidateUpstreamConfig(&cfg, true))
 	})
 
+	t.Run("personal access token without user ID", func(t *testing.T) {
+		cfg := base
+		cfg.AuthMode = UpstreamAuthModeAccessToken
+		cfg.Credentials = map[string]any{
+			AccountCredentialNewAPIAccessToken: "nap_testtoken",
+		}
+		require.NoError(t, normalizeAndValidateUpstreamConfig(&cfg, true))
+	})
+
 	t.Run("cookie and token conflict", func(t *testing.T) {
 		cfg := base
 		cfg.AuthMode = UpstreamAuthModeCookie
@@ -2005,14 +2014,15 @@ func TestUpstreamConfigServiceCreatePrunesCredentialsAndRejectsInvalidProviderMo
 
 func TestNewAPIUpstreamProviderAdapter_StaticAuthHeaders(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, credentialKey, credentialValue, expectedHeader, unexpectedHeader string
+		name, mode, credentialKey, credentialValue, expectedHeader, unexpectedHeader, expectedUserID string
 	}{
-		{"cookie", UpstreamAuthModeCookie, AccountCredentialNewAPICookie, "session=secret", "Cookie", "Authorization"},
-		{"access token", UpstreamAuthModeAccessToken, AccountCredentialNewAPIAccessToken, "system-token", "Authorization", "Cookie"},
+		{"cookie", UpstreamAuthModeCookie, AccountCredentialNewAPICookie, "session=secret", "Cookie", "Authorization", "4798"},
+		{"legacy access token", UpstreamAuthModeAccessToken, AccountCredentialNewAPIAccessToken, "system-token", "Authorization", "Cookie", "4798"},
+		{"personal access token", UpstreamAuthModeAccessToken, AccountCredentialNewAPIAccessToken, "nap_testtoken", "Authorization", "Cookie", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				require.Equal(t, "4798", r.Header.Get("New-Api-User"))
+				require.Equal(t, tc.expectedUserID, r.Header.Get("New-Api-User"))
 				expected := tc.credentialValue
 				if tc.mode == UpstreamAuthModeAccessToken {
 					expected = newAPIBearerAuthorization(expected)
@@ -2036,12 +2046,81 @@ func TestNewAPIUpstreamProviderAdapter_StaticAuthHeaders(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			cfg := &UpstreamConfig{ID: 1, Name: "NewAPI", Provider: UpstreamProviderNewAPI, SiteURL: server.URL, AuthMode: tc.mode, Credentials: map[string]any{tc.credentialKey: tc.credentialValue, AccountCredentialNewAPIUserID: "4798"}}
+			credentials := map[string]any{tc.credentialKey: tc.credentialValue}
+			if tc.expectedUserID != "" {
+				credentials[AccountCredentialNewAPIUserID] = tc.expectedUserID
+			}
+			cfg := &UpstreamConfig{ID: 1, Name: "NewAPI", Provider: UpstreamProviderNewAPI, SiteURL: server.URL, AuthMode: tc.mode, Credentials: credentials}
 			snapshot, err := (newAPIUpstreamProviderAdapter{}).SyncSnapshot(context.Background(), cfg, "", true)
 			require.NoError(t, err)
 			require.NotNil(t, snapshot)
 		})
 	}
+}
+
+func TestNewAPIUpstreamProviderAdapterBatchesKeyRevealsAtLimit(t *testing.T) {
+	var batchSizes []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		var request struct {
+			IDs []int64 `json:"ids"`
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		require.NotEmpty(t, request.IDs)
+		require.LessOrEqual(t, len(request.IDs), newAPITokenBatchKeysLimit)
+		batchSizes = append(batchSizes, len(request.IDs))
+
+		keys := make(map[string]string, len(request.IDs))
+		for _, id := range request.IDs {
+			keys[strconv.FormatInt(id, 10)] = fmt.Sprintf("sk-revealed-%d", id)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"data":    map[string]any{"keys": keys},
+		}))
+	}))
+	defer server.Close()
+
+	rows := make([]newAPIKeyRow, 205)
+	for index := range rows {
+		rows[index] = newAPIKeyRow{ID: int64(index + 1), Key: "sk-********"}
+	}
+	session := &newAPISession{rootURL: server.URL, client: server.Client()}
+	result, err := (newAPIUpstreamProviderAdapter{}).fetchMaskedKeySecrets(context.Background(), session, rows)
+
+	require.NoError(t, err)
+	require.Equal(t, []int{100, 100, 5}, batchSizes)
+	require.Len(t, result.Keys, len(rows))
+	for _, row := range rows {
+		require.Equal(t, fmt.Sprintf("sk-revealed-%d", row.ID), result.Keys[row.ID])
+	}
+}
+
+func TestNewAPIUpstreamProviderAdapterFallsBackToPostForSingleKeyReveal(t *testing.T) {
+	var fallbackCalled bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == newAPITokenBatchKeysPath {
+			http.Error(w, "unsupported", http.StatusMethodNotAllowed)
+			return
+		}
+		require.Equal(t, "/api/token/42/key", r.URL.Path)
+		require.Equal(t, http.MethodPost, r.Method)
+		fallbackCalled = true
+		_, _ = w.Write([]byte(`{"success":true,"data":{"key":"sk-revealed-key"}}`))
+	}))
+	defer server.Close()
+
+	session := &newAPISession{rootURL: server.URL, client: server.Client()}
+	result, err := (newAPIUpstreamProviderAdapter{}).fetchMaskedKeySecrets(context.Background(), session, []newAPIKeyRow{{
+		ID: 42, Key: "sk-********",
+	}})
+
+	require.NoError(t, err)
+	require.True(t, fallbackCalled)
+	require.Equal(t, "sk-revealed-key", result.Keys[42])
+	require.Equal(t, 1, result.FallbackCount)
 }
 
 func TestNewAPIUpstreamProviderAdapterMarksGroupSnapshotIncompleteWhenKeysReferenceUnknownGroup(t *testing.T) {

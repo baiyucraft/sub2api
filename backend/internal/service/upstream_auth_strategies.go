@@ -81,16 +81,27 @@ func (s newAPIAuthStrategy) Restore(ctx context.Context, cfg *UpstreamConfig, pr
 		// Structured cookies are authoritative, including explicit deletion.
 		cookie = ""
 	}
+	savedCookies := secret.Data["cookies"]
 	token, _ := secret.Data["access_token"].(string)
 	userID := int64FromAny(secret.Data["user_id"])
-	if userID <= 0 {
+	configuredToken := ""
+	if cfg != nil {
+		configuredToken = stringCredential(cfg.Credentials, AccountCredentialNewAPIAccessToken)
+	}
+	if cfg != nil && cfg.AuthMode == UpstreamAuthModeAccessToken && isNewAPIPersonalAccessToken(configuredToken) {
+		// PAT identity comes from Authorization. A persisted legacy user ID is
+		// intentionally ignored so it cannot reintroduce New-Api-User.
+		userID = 0
+		cookie = ""
+		savedCookies = nil
+	} else if userID <= 0 {
 		return nil, errors.New("newapi session has no user id")
 	}
 	session, err := newAPIAuthSession(ctx, cfg, proxy, userID, cookie, token)
 	if err != nil {
 		return nil, err
 	}
-	if err := restoreNewAPICookies(session, secret.Data["cookies"]); err != nil {
+	if err := restoreNewAPICookies(session, savedCookies); err != nil {
 		return nil, err
 	}
 	if expires := int64FromAny(secret.Data["access_expires_at"]); expires > 0 {
@@ -152,6 +163,9 @@ func (s newAPIAuthStrategy) ClassifyAuthError(err error) UpstreamAuthErrorCatego
 	}
 	var upstream *newAPIHTTPError
 	if errors.As(err, &upstream) {
+		if upstream.Code == "ACCESS_TOKEN_SCOPE_DENIED" {
+			return UpstreamAuthErrorUnknown
+		}
 		switch {
 		case upstream.Status == http.StatusUnauthorized:
 			return UpstreamAuthErrorUnauthorized

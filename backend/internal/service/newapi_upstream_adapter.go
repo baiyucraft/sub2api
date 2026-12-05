@@ -22,18 +22,19 @@ import (
 )
 
 const (
-	newAPILoginPath          = "/api/user/login"
-	newAPITokensPath         = "/api/token/"
-	newAPITokenBatchKeysPath = "/api/token/batch/keys"
-	newAPIUserGroupsPath     = "/api/user/self/groups"
-	newAPIUserProfilePath    = "/api/user/self"
-	newAPIUserStatPath       = "/api/log/self/stat"
-	newAPIStatusPath         = "/api/status"
-	newAPIPricingPath        = "/api/pricing"
-	newAPIKeysPageSize       = 100
-	newAPIMaxKeyListPages    = 1000
-	newAPIMaxRevealWorkers   = 5
-	newAPIErrorBodyMaxBytes  = 64 << 10
+	newAPILoginPath           = "/api/user/login"
+	newAPITokensPath          = "/api/token/"
+	newAPITokenBatchKeysPath  = "/api/token/batch/keys"
+	newAPIUserGroupsPath      = "/api/user/self/groups"
+	newAPIUserProfilePath     = "/api/user/self"
+	newAPIUserStatPath        = "/api/log/self/stat"
+	newAPIStatusPath          = "/api/status"
+	newAPIPricingPath         = "/api/pricing"
+	newAPIKeysPageSize        = 100
+	newAPITokenBatchKeysLimit = 100
+	newAPIMaxKeyListPages     = 1000
+	newAPIMaxRevealWorkers    = 5
+	newAPIErrorBodyMaxBytes   = 64 << 10
 
 	newAPIWarningInvalidRemoteKeyID = "newapi_token_list_invalid_remote_key_id"
 	newAPIWarningTotalChanged       = "newapi_token_list_total_changed"
@@ -364,8 +365,10 @@ func (newAPIUpstreamProviderAdapter) ValidateConfig(config *UpstreamConfig, requ
 		if accessToken == "" {
 			return infraBadRequest("UPSTREAM_NEWAPI_ACCESS_TOKEN_REQUIRED", "newapi access token is required")
 		}
-		if _, err := newAPIConfiguredUserID(config.Credentials); err != nil {
-			return err
+		if !isNewAPIPersonalAccessToken(accessToken) {
+			if _, err := newAPIConfiguredUserID(config.Credentials); err != nil {
+				return err
+			}
 		}
 	default:
 		if username == "" {
@@ -646,14 +649,27 @@ func (a newAPIUpstreamProviderAdapter) login(ctx context.Context, cfg *UpstreamC
 	if baseTransport == nil {
 		baseTransport = http.DefaultTransport
 	}
-	if cfg.AuthMode == UpstreamAuthModeCookie || cfg.AuthMode == UpstreamAuthModeAccessToken {
+	if cfg.AuthMode == UpstreamAuthModeCookie {
 		userID, userErr := newAPIConfiguredUserID(cfg.Credentials)
 		if userErr != nil {
 			return nil, userErr
 		}
 		return newAPIAuthSession(ctx, cfg, proxyURL, userID,
-			strings.TrimSpace(stringCredential(cfg.Credentials, AccountCredentialNewAPICookie)),
-			stringCredential(cfg.Credentials, AccountCredentialNewAPIAccessToken))
+			strings.TrimSpace(stringCredential(cfg.Credentials, AccountCredentialNewAPICookie)), "")
+	}
+	if cfg.AuthMode == UpstreamAuthModeAccessToken {
+		token := stringCredential(cfg.Credentials, AccountCredentialNewAPIAccessToken)
+		if isNewAPIPersonalAccessToken(token) {
+			// NewAPI PATs carry their owner identity. The current dashboard API
+			// no longer needs New-Api-User, so ignore any legacy configured ID.
+			return newAPIAuthSession(ctx, cfg, proxyURL, 0, "", token)
+		}
+		userID, userErr := newAPIConfiguredUserID(cfg.Credentials)
+		if userErr != nil {
+			return nil, userErr
+		}
+		return newAPIAuthSession(ctx, cfg, proxyURL, userID,
+			strings.TrimSpace(stringCredential(cfg.Credentials, AccountCredentialNewAPICookie)), token)
 	}
 	jar, err := newAPICookieJar(rootURL)
 	if err != nil {
@@ -709,6 +725,14 @@ func newAPIConfiguredUserID(credentials map[string]any) (int64, error) {
 		return 0, infraBadRequest("UPSTREAM_NEWAPI_USER_ID_REQUIRED", "newapi user id must be a positive integer")
 	}
 	return userID, nil
+}
+
+func isNewAPIPersonalAccessToken(token string) bool {
+	token = strings.TrimSpace(token)
+	if strings.HasPrefix(strings.ToLower(token), "bearer ") {
+		token = strings.TrimSpace(token[len("bearer "):])
+	}
+	return strings.HasPrefix(token, "nap_")
 }
 
 func (a newAPIUpstreamProviderAdapter) fetchGroups(ctx context.Context, session *newAPISession) (map[string]newAPIGroupInfo, error) {
@@ -1378,32 +1402,50 @@ func (a newAPIUpstreamProviderAdapter) fetchMaskedKeySecrets(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
+	for start := 0; start < len(ids); start += newAPITokenBatchKeysLimit {
+		end := min(start+newAPITokenBatchKeysLimit, len(ids))
+		if err := a.fetchMaskedKeySecretsBatch(ctx, session, endpoint, ids[start:end], result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (a newAPIUpstreamProviderAdapter) fetchMaskedKeySecretsBatch(
+	ctx context.Context,
+	session *newAPISession,
+	endpoint string,
+	ids []int64,
+	result *newAPIRevealResult,
+) error {
 	var payload newAPIWireEnvelope
 	status, err := a.doJSON(ctx, session.client, http.MethodPost, endpoint, session.userID, map[string]any{"ids": ids}, &payload)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		return nil, fmt.Errorf("newapi fetch token keys request failed")
+		return fmt.Errorf("newapi fetch token keys request failed")
 	}
 	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
-		return a.fetchIndividualKeySecrets(ctx, session, ids, result)
+		_, err := a.fetchIndividualKeySecrets(ctx, session, ids, result)
+		return err
 	}
 	if status < 200 || status >= 300 {
-		return nil, newAPIStatusError("fetch token keys", http.MethodPost, newAPITokenBatchKeysPath, status, payload.Code, "")
+		return newAPIStatusError("fetch token keys", http.MethodPost, newAPITokenBatchKeysPath, status, payload.Code, payload.Message)
 	}
 	if payload.Success == nil {
-		return nil, fmt.Errorf("newapi fetch token keys returned incompatible response")
+		return fmt.Errorf("newapi fetch token keys returned incompatible response")
 	}
 	if !*payload.Success {
 		if isNewAPIBatchUnsupportedMessage(payload.Message) {
-			return a.fetchIndividualKeySecrets(ctx, session, ids, result)
+			_, err := a.fetchIndividualKeySecrets(ctx, session, ids, result)
+			return err
 		}
-		return nil, fmt.Errorf("newapi fetch token keys failed")
+		return fmt.Errorf("newapi fetch token keys failed")
 	}
 	batchKeys, err := parseNewAPIBatchKeys(payload.Data)
 	if err != nil {
-		return nil, fmt.Errorf("newapi fetch token keys returned incompatible response")
+		return fmt.Errorf("newapi fetch token keys returned incompatible response")
 	}
 	wanted := make(map[int64]struct{}, len(ids))
 	for _, id := range ids {
@@ -1425,9 +1467,10 @@ func (a newAPIUpstreamProviderAdapter) fetchMaskedKeySecrets(ctx context.Context
 		}
 	}
 	if len(unresolved) == 0 {
-		return result, nil
+		return nil
 	}
-	return a.fetchIndividualKeySecrets(ctx, session, unresolved, result)
+	_, err = a.fetchIndividualKeySecrets(ctx, session, unresolved, result)
+	return err
 }
 
 func (a newAPIUpstreamProviderAdapter) fetchIndividualKeySecrets(
@@ -1482,7 +1525,7 @@ func (a newAPIUpstreamProviderAdapter) fetchIndividualKeySecret(ctx context.Cont
 		return "", false
 	}
 	var payload newAPIWireEnvelope
-	status, err := a.doJSON(ctx, session.client, http.MethodGet, endpoint, session.userID, nil, &payload)
+	status, err := a.doJSON(ctx, session.client, http.MethodPost, endpoint, session.userID, nil, &payload)
 	if err != nil || status < 200 || status >= 300 || payload.Success == nil || !*payload.Success {
 		return "", false
 	}

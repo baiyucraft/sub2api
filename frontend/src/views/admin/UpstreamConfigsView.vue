@@ -648,7 +648,6 @@
                 class="input font-mono"
                 data-test="upstream-newapi-user-id-input"
                 inputmode="numeric"
-                :required="!editing"
                 :placeholder="editing ? t('admin.upstreamConfigs.fields.keepUserIdPlaceholder') : ''"
               />
             </label>
@@ -662,6 +661,9 @@
                 :placeholder="editing ? t('admin.upstreamConfigs.fields.keepNewapiAccessTokenPlaceholder') : ''"
               ></textarea>
             </label>
+            <p class="md:col-span-2 -mt-2 text-xs text-gray-500 dark:text-dark-400">
+              {{ t('admin.upstreamConfigs.fields.newapiAccessTokenHint') }}
+            </p>
           </template>
 
           <template v-if="isSub2APIProvider(form.provider) && form.auth_mode === 'manual_jwt'">
@@ -2627,8 +2629,11 @@ function validateFormBeforeSave(): string {
     return ''
   }
   if (form.auth_mode === 'access_token') {
-    if (!form.newapi_user_id && !status.has_newapi_user_id) return t('admin.upstreamConfigs.messages.newapiUserIdRequired')
     if (!form.newapi_access_token && !status.has_newapi_access_token) return t('admin.upstreamConfigs.messages.newapiAccessTokenRequired')
+    const enteredToken = form.newapi_access_token.replace(/^Bearer\s+/i, '')
+    if (enteredToken && !enteredToken.startsWith('nap_') && !form.newapi_user_id && !status.has_newapi_user_id) {
+      return t('admin.upstreamConfigs.messages.newapiUserIdRequired')
+    }
     return ''
   }
   if (!form.username && !status.has_newapi_login_username) return t('admin.upstreamConfigs.messages.newapiUsernameRequired')
@@ -3780,7 +3785,6 @@ function credentialLines(item: UpstreamConfig) {
     }
     if (item.auth_mode === 'access_token') {
       return [
-        { label: t('admin.upstreamConfigs.credentialStatus.userId', { status: credentialStatusLabel(!!status.has_newapi_user_id) }), ok: !!status.has_newapi_user_id },
         { label: t('admin.upstreamConfigs.credentialStatus.newapiAccessToken', { status: credentialStatusLabel(!!status.has_newapi_access_token) }), ok: !!status.has_newapi_access_token }
       ]
     }
