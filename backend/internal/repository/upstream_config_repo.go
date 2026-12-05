@@ -778,7 +778,7 @@ func (r *upstreamConfigRepository) ListKeys(ctx context.Context, upstreamConfigI
 
 func (r *upstreamConfigRepository) ListAllKeysForHealth(ctx context.Context) ([]service.UpstreamKey, error) {
 	rows, err := r.client.UpstreamKey.Query().
-		WithAccounts(func(q *dbent.AccountQuery) { q.Select(dbaccount.FieldID) }).
+		WithAccounts(func(q *dbent.AccountQuery) { q.Select(dbaccount.FieldID, dbaccount.FieldPlatform) }).
 		Order(dbent.Asc(dbupstreamkey.FieldID)).
 		All(ctx)
 	if err != nil {
@@ -786,7 +786,11 @@ func (r *upstreamConfigRepository) ListAllKeysForHealth(ctx context.Context) ([]
 	}
 	out := make([]service.UpstreamKey, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, *upstreamKeyEntityToService(row))
+		key := upstreamKeyEntityToService(row)
+		if key.BoundAccountCount == 1 {
+			key.BoundAccountPlatform = row.Edges.Accounts[0].Platform
+		}
+		out = append(out, *key)
 	}
 	return out, nil
 }

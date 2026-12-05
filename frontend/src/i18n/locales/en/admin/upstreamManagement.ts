@@ -187,10 +187,13 @@ export default {
       search: 'Search models',
       placeholder: 'Select or enter a model',
       useCustom: 'Use custom model: ',
-      interval: 'Automatic probe interval',
-      intervalTip: 'This interval controls when a Key is due for a health probe or confidence sample. A recent successful request can skip the scheduled health probe. Confidence samples wait for an available slot.',
+      interval: 'Global probe interval',
+      intervalTip: 'Health and confidence probes share an interval. Platforms with a blank interval use the global value. A recent successful request can skip the scheduled health probe. Confidence samples wait for an available slot.',
       minutes: 'min',
-      intervalRange: '1–60 minutes; default 5 minutes'
+      intervalRange: '1–60 minutes, default 5 minutes',
+      platformInterval: 'Probe interval',
+      platformIntervalLabel: '{platform} probe interval (minutes)',
+      platformIntervalInvalid: 'Enter 1–60 minutes for each platform, or leave it blank to use the global value.'
     },
     confidenceProbe: {
       title: 'Model confidence',

@@ -3413,7 +3413,7 @@
     {
       "id": "cross-platform-upstream-confidence-fingerprint",
       "title": "跨平台上游可信度指纹探针",
-      "description": "独立可信度任务按实际基线资格采样，使用精确平台、模型与协议生成统一 confidence_summary。短健康探针负责可用性、暂停与恢复。",
+      "description": "独立可信度任务按实际基线资格采样，使用精确平台、模型与协议生成统一 confidence_summary。短健康探针负责可用性、暂停与恢复。两类自动探针共用按账号平台配置的间隔。",
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
@@ -3490,11 +3490,15 @@
         "BankSHA256"
       ],
       "api_routes": [
-        "/admin/upstream-management"
+        "/admin/upstream-management",
+        "/admin/upstream-management/probe-settings",
+        "/admin/upstream-management/settings"
       ],
       "settings_keys": [
         "upstream_confidence_probe_settings",
-        "upstream_confidence_probe_timeout_seconds"
+        "upstream_confidence_probe_timeout_seconds",
+        "upstream_probe_interval_seconds",
+        "upstream_probe_interval_seconds_by_platform"
       ],
       "migration_files": [
         "304_upstream_confidence_fingerprint.sql"
@@ -3520,6 +3524,7 @@
       "invariants": [
         "实际账号类型、有效模型和协议命中精确分布或参考基线才自动采样；OAuth 和服务账号不做模型身份归因；缺基线只跑健康探针并显示 no_applicable_baseline",
         "可信度预算覆盖请求至 SSE 结束，confidence_probe_timeout_seconds 默认60、整数30–90，与探针配置原子保存；旧客户端省略保留原值，旧启用的 Sol 保留到明确更换型号",
+        "健康和可信度两类定时探针共用有效绑定账号平台的60–3600秒整数间隔，未覆盖的平台沿用全局间隔；入队与健康执行或可信度领取使用同一规则，手动健康探针可立即发起。设置接口省略平台映射保留、提供映射整体替换、空对象清空覆盖",
         "独立采样每30秒检查最多两个 Key、最高两并发，忙时跳过；按每 Key 探针周期、最近尝试时间和 Key ID 排队，120秒 CAS 租约防重，可记录HTTP状态、首字和失败阶段",
         "每次采样至多执行当前轮换选中的一个算法；OpenAI 在既有 128 有效样本分布与指纹方法间轮换，不改变分布窗口与有效样本口径",
         "系列身份绑定 Key/账号绑定、平台、实际映射模型、协议、规范化端点身份摘要、凭据身份摘要、挑战/解析/归一化版本及基线版本；自适应国产协议按已配置端点集合保持稳定系列，每条样本另存实际路由协议；明文凭据不得持久化",

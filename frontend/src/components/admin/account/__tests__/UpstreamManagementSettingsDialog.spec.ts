@@ -352,6 +352,58 @@ describe('UpstreamManagementSettingsDialog', () => {
     expect(wrapper.find('button.btn-primary').attributes('disabled')).toBeDefined()
   })
 
+  it('loads platform overrides, inherits the global interval, and saves whole seconds', async () => {
+    const settings = await getSettings()
+    getProbeSettings.mockResolvedValueOnce({
+      ...settings,
+      probe_interval_seconds: 421,
+      probe_interval_seconds_by_platform: { openai: 61, gemini: 900 }
+    })
+    const wrapper = mountDialog(true, true)
+    await flushPromises()
+    const global = wrapper.get('[data-test="probe-interval-minutes"]')
+    const anthropic = wrapper.get('[data-test="probe-interval-minutes-anthropic"]')
+    const gemini = wrapper.get('[data-test="probe-interval-minutes-gemini"]')
+    expect(global.element).toHaveProperty('value', '7.02')
+    expect(anthropic.element).toHaveProperty('value', '')
+    expect(anthropic.attributes('placeholder')).toBe('7.02')
+    expect(gemini.element).toHaveProperty('value', '15')
+    await gemini.setValue(20)
+    await wrapper.get('button.btn-primary').trigger('click')
+    expect(updateProbeSettings).toHaveBeenCalledWith(expect.objectContaining({
+      probe_interval_seconds: 421,
+      probe_interval_seconds_by_platform: { openai: 61, gemini: 1200 }
+    }))
+  })
+
+  it('rejects out-of-range platform values and clears an override when left blank', async () => {
+    const settings = await getSettings()
+    getProbeSettings.mockResolvedValueOnce({ ...settings, probe_interval_seconds_by_platform: { gemini: 900 } })
+    const wrapper = mountDialog(true, true)
+    await flushPromises()
+    const gemini = wrapper.get('[data-test="probe-interval-minutes-gemini"]')
+    const save = wrapper.get('button.btn-primary')
+    for (const invalid of [0, 61]) {
+      await gemini.setValue(invalid)
+      expect(gemini.attributes('aria-invalid')).toBe('true')
+      expect(save.attributes('disabled')).toBeDefined()
+    }
+    await gemini.setValue('')
+    expect(save.attributes('disabled')).toBeUndefined()
+    await save.trigger('click')
+    expect(updateProbeSettings).toHaveBeenCalledWith(expect.objectContaining({ probe_interval_seconds_by_platform: {} }))
+  })
+
+  it('closes the probe dialog when settings access is denied', async () => {
+    getProbeSettings.mockRejectedValueOnce({ response: { status: 403 } })
+    const wrapper = mountDialog(true, true)
+    await flushPromises()
+    expect(showError).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(wrapper.find('[data-test="probe-interval-minutes-gemini"]').exists()).toBe(false)
+    expect(updateProbeSettings).not.toHaveBeenCalled()
+  })
+
   it('defaults the confidence timeout and saves it without sending the legacy switch', async () => {
     const wrapper = mountDialog(true, true)
     await flushPromises()
@@ -412,9 +464,9 @@ describe('UpstreamManagementSettingsDialog', () => {
     }))
   })
 
-  it('leaves the confidence timeout untouched when saving general upstream settings', async () => {
+  it('leaves probe-only settings untouched when saving general upstream settings', async () => {
     const settings = await getSettings()
-    getSettings.mockResolvedValueOnce({ ...settings, confidence_probe_timeout_seconds: 90 })
+    getSettings.mockResolvedValueOnce({ ...settings, confidence_probe_timeout_seconds: 90, probe_interval_seconds_by_platform: { gemini: 900 } })
     const wrapper = mountDialog()
     await flushPromises()
     expect(wrapper.find('[data-test="confidence-probe-timeout-seconds"]').exists()).toBe(false)
@@ -423,6 +475,7 @@ describe('UpstreamManagementSettingsDialog', () => {
     expect(updateSettings).toHaveBeenCalledOnce()
     expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('confidence_probe_timeout_seconds')
     expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('confidence_probe')
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('probe_interval_seconds_by_platform')
   })
 
   it('retains the explicitly selected confidence model when reopening settings', async () => {

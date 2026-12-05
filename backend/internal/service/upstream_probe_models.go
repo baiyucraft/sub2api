@@ -248,3 +248,39 @@ func (s *SettingService) GetUpstreamProbeIntervalSeconds(ctx context.Context) (i
 	}
 	return seconds, nil
 }
+
+func validateUpstreamProbeIntervalsByPlatform(intervals map[string]int) error {
+	for platform, seconds := range intervals {
+		if !UpstreamProbePlatformSupported(platform) || platform != strings.ToLower(strings.TrimSpace(platform)) {
+			return infraerrors.BadRequest("UPSTREAM_PROBE_PLATFORM_INVALID", fmt.Sprintf("unsupported upstream probe platform: %s", platform))
+		}
+		if err := validateUpstreamProbeIntervalSeconds(seconds); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SettingService) GetUpstreamProbeIntervalsByPlatform(ctx context.Context) (map[string]int, error) {
+	intervals := map[string]int{}
+	if s == nil || s.settingRepo == nil {
+		return intervals, nil
+	}
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeyUpstreamProbeIntervalsByPlatform)
+	if errors.Is(err, ErrSettingNotFound) {
+		return intervals, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(raw), &intervals); err != nil {
+		return nil, fmt.Errorf("parse upstream probe intervals by platform: %w", err)
+	}
+	if err := validateUpstreamProbeIntervalsByPlatform(intervals); err != nil {
+		return nil, err
+	}
+	if intervals == nil {
+		intervals = map[string]int{}
+	}
+	return intervals, nil
+}

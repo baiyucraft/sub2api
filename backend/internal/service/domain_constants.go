@@ -640,8 +640,9 @@ const (
 	SettingKeyGatewayChannelCustomizationSettings = "gateway_channel_customization_settings"
 	// SettingKeyUpstreamProbeModels stores provider-specific models used by key health probes.
 	SettingKeyUpstreamProbeModels = "upstream_probe_models"
-	// SettingKeyUpstreamProbeIntervalSeconds controls active key health probe freshness.
-	SettingKeyUpstreamProbeIntervalSeconds = "upstream_probe_interval_seconds"
+	// SettingKeyUpstreamProbeIntervalSeconds is the default cadence for automatic upstream probes.
+	SettingKeyUpstreamProbeIntervalSeconds     = "upstream_probe_interval_seconds"
+	SettingKeyUpstreamProbeIntervalsByPlatform = "upstream_probe_interval_seconds_by_platform"
 	// SettingKeyUpstreamProbeGuardSettings stores the global health-probe scheduling guard.
 	SettingKeyUpstreamProbeGuardSettings = "upstream_probe_guard_settings"
 	// SettingKeyUpstreamModelAliasRules stores global source -> target model aliases

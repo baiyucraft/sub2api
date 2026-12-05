@@ -48,6 +48,7 @@ export interface UpstreamManagementSettings {
   probe_guard: ProbeGuardSettings
   probe_models: Record<string, string>
   probe_interval_seconds: number
+  probe_interval_seconds_by_platform?: Record<string, number>
   model_alias_rules?: Record<string, string>
   confidence_probe_timeout_seconds?: number
   /** Readable for legacy clients. The settings dialog uses account-level eligibility. */

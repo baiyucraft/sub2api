@@ -115,6 +115,7 @@ type UpstreamManagementSettings struct {
 	TTFTGuard                     OpenAITTFTGuardSettings         `json:"ttft_guard"`
 	ProbeModels                   UpstreamProbeModels             `json:"probe_models"`
 	ProbeIntervalSeconds          int                             `json:"probe_interval_seconds"`
+	ProbeIntervalsByPlatform      map[string]int                  `json:"probe_interval_seconds_by_platform"`
 	ProbeGuard                    UpstreamProbeGuardSettings      `json:"probe_guard"`
 	ModelAliasRules               map[string]string               `json:"model_alias_rules"`
 	ConfidenceProbeTimeoutSeconds int                             `json:"confidence_probe_timeout_seconds"`
@@ -172,6 +173,7 @@ type UpstreamKey struct {
 	PlatformDetectionStatus string
 	PlatformDetectedAt      *time.Time
 	BoundAccountCount       int
+	BoundAccountPlatform    string
 	RateMultiplier          *float64
 	SourceRateMultiplier    *float64
 	Status                  string
@@ -303,6 +305,7 @@ type UpstreamConfigService struct {
 	openAIScheduleReporter     any
 	settingService             *SettingService
 	healthProbeIntervalSeconds atomic.Int64
+	probeIntervalsByPlatform   atomic.Pointer[map[string]int]
 	kedayaRecoveryOffset       atomic.Uint64
 	syncLocks                  sync.Map
 	healthLocks                sync.Map
@@ -587,7 +590,7 @@ func (s *UpstreamConfigService) GetProbePlatformCatalog() []UpstreamProbePlatfor
 func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (UpstreamManagementSettings, error) {
 	if s == nil || s.settingService == nil {
 		cacheGuard := DefaultUpstreamCacheGuardSettings()
-		return UpstreamManagementSettings{SchedulingProtectionPlatforms: DefaultSchedulingProtectionPlatforms(), SchedulingPriority: SchedulingPriorityCacheFirst, CacheGuard: &cacheGuard, TTFTGuard: *DefaultOpenAITTFTGuardSettings(), ProbeModels: DefaultUpstreamProbeModels(), ProbeIntervalSeconds: DefaultUpstreamProbeIntervalSeconds, ProbeGuard: DefaultUpstreamProbeGuardSettings(), ModelAliasRules: map[string]string{}, ConfidenceProbeTimeoutSeconds: DefaultUpstreamConfidenceProbeTimeoutSeconds, ConfidenceProbe: DefaultUpstreamConfidenceProbeSettings(), PoolModeRetryStatusCodes: cloneUpstreamPoolModeRetryStatusCodes(defaultUpstreamPoolModeRetryStatusCodes)}, nil
+		return UpstreamManagementSettings{SchedulingProtectionPlatforms: DefaultSchedulingProtectionPlatforms(), SchedulingPriority: SchedulingPriorityCacheFirst, CacheGuard: &cacheGuard, TTFTGuard: *DefaultOpenAITTFTGuardSettings(), ProbeModels: DefaultUpstreamProbeModels(), ProbeIntervalSeconds: DefaultUpstreamProbeIntervalSeconds, ProbeIntervalsByPlatform: map[string]int{}, ProbeGuard: DefaultUpstreamProbeGuardSettings(), ModelAliasRules: map[string]string{}, ConfidenceProbeTimeoutSeconds: DefaultUpstreamConfidenceProbeTimeoutSeconds, ConfidenceProbe: DefaultUpstreamConfidenceProbeSettings(), PoolModeRetryStatusCodes: cloneUpstreamPoolModeRetryStatusCodes(defaultUpstreamPoolModeRetryStatusCodes)}, nil
 	}
 	ttft, err := s.settingService.GetOpenAITTFTGuardSettings(ctx)
 	if err != nil {
@@ -602,6 +605,10 @@ func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (Upst
 		return UpstreamManagementSettings{}, err
 	}
 	s.healthProbeIntervalSeconds.Store(int64(interval))
+	intervalsByPlatform, err := s.settingService.GetUpstreamProbeIntervalsByPlatform(ctx)
+	if err != nil {
+		return UpstreamManagementSettings{}, err
+	}
 	guard, err := s.settingService.GetUpstreamProbeGuardSettings(ctx)
 	if err != nil {
 		return UpstreamManagementSettings{}, err
@@ -636,7 +643,7 @@ func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (Upst
 	if err != nil {
 		return UpstreamManagementSettings{}, err
 	}
-	return UpstreamManagementSettings{SchedulingProtectionPlatforms: platforms, SchedulingPriority: priority, CacheGuard: &cacheGuard, TTFTGuard: *ttft, ProbeModels: models, ProbeIntervalSeconds: interval, ProbeGuard: guard, ModelAliasRules: aliases, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidence, PoolModeRetryStatusCodes: retryCodes}, nil
+	return UpstreamManagementSettings{SchedulingProtectionPlatforms: platforms, SchedulingPriority: priority, CacheGuard: &cacheGuard, TTFTGuard: *ttft, ProbeModels: models, ProbeIntervalSeconds: interval, ProbeIntervalsByPlatform: intervalsByPlatform, ProbeGuard: guard, ModelAliasRules: aliases, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidence, PoolModeRetryStatusCodes: retryCodes}, nil
 }
 
 func (s *UpstreamConfigService) getManagementRetryStatusCodes(ctx context.Context) ([]int, error) {
@@ -1730,6 +1737,7 @@ func (s *UpstreamConfigService) probeKeyUnlocked(ctx context.Context, keyID int6
 	}
 
 	if background {
+		interval := s.effectiveProbeIntervals(ctx).forPlatform(account.Platform)
 		var current UpstreamHealthSnapshot
 		var skip bool
 		if err := s.withHealthKeyLock(keyID, func() error {
@@ -1737,7 +1745,7 @@ func (s *UpstreamConfigService) probeKeyUnlocked(ctx context.Context, keyID int6
 			if key.ObservationEnabledKnown {
 				applyPersistedObservationPreference(&current, *key)
 			}
-			cutoff := time.Now().UTC().Add(-s.effectiveHealthProbeInterval(ctx))
+			cutoff := time.Now().UTC().Add(-interval)
 			skip = !upstreamKeyIsActive(key) || !current.ObservationEnabled || current.Status == UpstreamHealthDisabled ||
 				(current.LastProbeAt != nil && current.LastProbeAt.After(cutoff)) || hasRecentSuccessfulUpstreamTraffic(current, cutoff)
 			return nil

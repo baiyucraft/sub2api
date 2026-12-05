@@ -114,23 +114,6 @@
           <h4 class="text-base font-semibold text-gray-900 dark:text-white">{{ t('admin.upstreamManagement.probeModels.title') }}</h4>
           <p class="mt-1 text-sm leading-6 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.probeModels.description') }}</p>
         </div>
-        <div class="mt-5 grid gap-4 lg:grid-cols-3">
-          <label v-for="platform in platforms" :key="platform.id" class="space-y-1.5">
-            <span class="flex items-center gap-2 text-sm font-medium text-gray-700 dark:text-gray-200">
-              {{ platform.label }}
-            </span>
-            <Select
-              v-model="draft.probe_models[platform.id]"
-              :options="candidateOptions[platform.id] || []"
-              searchable
-              creatable
-              :creatable-prefix="t('admin.upstreamManagement.probeModels.useCustom')"
-              :search-placeholder="t('admin.upstreamManagement.probeModels.search')"
-              :placeholder="t('admin.upstreamManagement.probeModels.placeholder')"
-            />
-            <span v-if="!platform.probe_supported" class="block text-xs text-gray-400 dark:text-dark-500">{{ platform.probe_reason }}</span>
-          </label>
-        </div>
         <label class="mt-5 block max-w-xs space-y-1.5">
           <span class="flex items-center gap-1.5 text-sm font-medium text-gray-700 dark:text-gray-200">
             {{ t('admin.upstreamManagement.probeModels.interval') }}
@@ -145,7 +128,7 @@
               type="number"
               min="1"
               max="60"
-              step="1"
+              step="any"
               class="input pr-14"
             />
             <span class="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-gray-400 dark:text-dark-400">
@@ -154,6 +137,46 @@
           </div>
           <span class="block text-xs text-gray-400 dark:text-dark-500">{{ t('admin.upstreamManagement.probeModels.intervalRange') }}</span>
         </label>
+        <div class="mt-5 grid gap-x-4 gap-y-5 sm:grid-cols-2 lg:grid-cols-3">
+          <div v-for="platform in platforms" :key="platform.id" class="min-w-0 space-y-2">
+            <label class="block space-y-1.5">
+              <span class="block text-sm font-medium text-gray-700 dark:text-gray-200">{{ platform.label }}</span>
+              <Select
+                v-model="draft.probe_models[platform.id]"
+                :options="candidateOptions[platform.id] || []"
+                searchable
+                creatable
+                :creatable-prefix="t('admin.upstreamManagement.probeModels.useCustom')"
+                :search-placeholder="t('admin.upstreamManagement.probeModels.search')"
+                :placeholder="t('admin.upstreamManagement.probeModels.placeholder')"
+              />
+              <span v-if="!platform.probe_supported" class="block text-xs text-gray-400 dark:text-dark-500">{{ platform.probe_reason }}</span>
+            </label>
+            <label v-if="platform.probe_supported" class="flex items-center justify-between gap-2">
+              <span class="text-xs text-gray-600 dark:text-gray-300">{{ t('admin.upstreamManagement.probeModels.platformInterval') }}</span>
+              <span class="relative block w-28 shrink-0">
+                <input
+                  v-model.number="platformIntervalMinutes[platform.id]"
+                  :data-test="`probe-interval-minutes-${platform.id}`"
+                  :aria-label="t('admin.upstreamManagement.probeModels.platformIntervalLabel', { platform: platform.label })"
+                  :aria-invalid="!isValidPlatformInterval(platformIntervalMinutes[platform.id]) || undefined"
+                  :placeholder="String(probeIntervalMinutes || '')"
+                  type="number"
+                  min="1"
+                  max="60"
+                  step="any"
+                  class="input pr-12"
+                />
+                <span class="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-gray-400 dark:text-dark-400">
+                  {{ t('admin.upstreamManagement.probeModels.minutes') }}
+                </span>
+              </span>
+            </label>
+          </div>
+        </div>
+        <p v-if="!platformIntervalsValid" role="alert" class="mt-3 text-xs text-red-600 dark:text-red-400">
+          {{ t('admin.upstreamManagement.probeModels.platformIntervalInvalid') }}
+        </p>
         <div class="mt-6 border-t border-gray-200 pt-5 dark:border-dark-700">
           <h5 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.upstreamManagement.confidenceProbe.title') }}</h5>
           <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.confidenceProbe.description') }}</p>
@@ -302,7 +325,8 @@ const cacheGuardValid = computed(() => {
     (guard.session_window_migration_threshold_percent == null || (Number.isFinite(guard.session_window_migration_threshold_percent) && guard.session_window_migration_threshold_percent >= 0 && guard.session_window_migration_threshold_percent <= 100)) &&
     guard.recovery_threshold_percent > guard.threshold_percent
 })
-const probeIntervalMinutes = ref(5)
+const probeIntervalMinutes = ref<number | ''>(5)
+const platformIntervalMinutes = ref<Record<string, number | ''>>({})
 const confidenceTimeoutSeconds = ref(DEFAULT_CONFIDENCE_TIMEOUT_SECONDS)
 const candidates = reactive<Record<string, string[]>>({})
 const loading = ref(false)
@@ -316,10 +340,16 @@ const candidateOptions = computed<Record<string, SelectOption[]>>(() => Object.f
   Object.entries(candidates).map(([platform, values]) => [platform, values.map(value => ({ value, label: value }))])
 ))
 
+const isValidInterval = (value: number | '') => typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 60
+const isValidPlatformInterval = (value: number | '' | undefined) => value === undefined || value === '' || isValidInterval(value)
+const platformIntervalsValid = computed(() => Object.values(platformIntervalMinutes.value).every(isValidPlatformInterval))
+
+// Two decimal places keep minutes concise and round-trip every whole second.
+const intervalMinutesDisplay = (seconds: number) => Number((seconds / 60).toFixed(2))
+
 const valid = computed(() => {
   const threshold = Number(draft.ttft_guard.degradation_ttft_seconds)
   const samples = Number(draft.ttft_guard.min_samples)
-  const intervalMinutes = Number(probeIntervalMinutes.value)
   const confidenceTimeout = Number(confidenceTimeoutSeconds.value)
   const suspendAfterFailures = Number(draft.probe_guard.suspend_after_failures)
   const recoverySuccesses = Number(draft.probe_guard.recovery_successes)
@@ -327,7 +357,8 @@ const valid = computed(() => {
   parsePoolModeRetryStatusCodes()
   return Number.isFinite(threshold) && threshold >= 5 && threshold <= 300 &&
     Number.isInteger(samples) && samples >= 2 && samples <= 20 &&
-    Number.isInteger(intervalMinutes) && intervalMinutes >= 1 && intervalMinutes <= 60 &&
+    isValidInterval(probeIntervalMinutes.value) &&
+    (!probeOnly.value || platformIntervalsValid.value) &&
     (!probeOnly.value || (Number.isInteger(confidenceTimeout) && confidenceTimeout >= MIN_CONFIDENCE_TIMEOUT_SECONDS && confidenceTimeout <= MAX_CONFIDENCE_TIMEOUT_SECONDS)) &&
     Number.isInteger(suspendAfterFailures) && suspendAfterFailures >= 1 && suspendAfterFailures <= 20 &&
     Number.isInteger(recoverySuccesses) && recoverySuccesses >= 1 && recoverySuccesses <= 20 &&
@@ -385,7 +416,10 @@ async function load() {
     draft.pool_mode_retry_status_codes = [...loadedRetryStatusCodes]
     poolModeRetryStatusCodesInput.value = loadedRetryStatusCodes.join(', ')
     retryStatusCodesError.value = ''
-    probeIntervalMinutes.value = Math.max(1, Math.min(60, Math.round(draft.probe_interval_seconds / 60)))
+    probeIntervalMinutes.value = Math.max(1, Math.min(60, intervalMinutesDisplay(draft.probe_interval_seconds)))
+    platformIntervalMinutes.value = Object.fromEntries(Object.entries(settings.probe_interval_seconds_by_platform || {}).map(
+      ([platform, seconds]) => [platform, intervalMinutesDisplay(seconds)]
+    ))
     platforms.value = options.platforms?.length ? options.platforms : legacyPlatforms
     for (const platform of platforms.value) {
       candidates[platform.id] = options.candidates[platform.id] || platform.models || []
@@ -428,8 +462,13 @@ async function save() {
         custom_error_codes: Array.from(new Set(draft.probe_guard.custom_error_codes || [])).sort((a, b) => a - b)
       },
       probe_models: Object.fromEntries(Object.entries(draft.probe_models).map(([platform, model]) => [platform, model.trim()])),
-      probe_interval_seconds: probeIntervalMinutes.value * 60,
-      ...(probeOnly.value ? { confidence_probe_timeout_seconds: Number(confidenceTimeoutSeconds.value) } : {}),
+      probe_interval_seconds: Math.round(Number(probeIntervalMinutes.value) * 60),
+      ...(probeOnly.value ? {
+        probe_interval_seconds_by_platform: Object.fromEntries(Object.entries(platformIntervalMinutes.value).flatMap(
+          ([platform, minutes]) => minutes === '' ? [] : [[platform, Math.round(minutes * 60)]]
+        )),
+        confidence_probe_timeout_seconds: Number(confidenceTimeoutSeconds.value)
+      } : {}),
       ...(probeOnly.value ? {} : { pool_mode_retry_status_codes: retryStatusCodes, cache_guard: { ...draft.cache_guard, session_window_migration_threshold_percent: draft.cache_guard.session_window_migration_threshold_percent == null ? null : Number(draft.cache_guard.session_window_migration_threshold_percent), recovery_min_sessions: Number(draft.cache_guard.recovery_min_sessions), group_ids: [...new Set(draft.cache_guard.group_ids)].sort((a, b) => a - b) } })
     }
     const saved = probeOnly.value

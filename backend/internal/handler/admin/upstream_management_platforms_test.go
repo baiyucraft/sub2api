@@ -88,3 +88,46 @@ func TestUpstreamManagementSchedulingPlatformsHTTPDistinguishesOmissionAndEmptyA
 		})
 	}
 }
+
+func TestUpstreamProbeIntervalsByPlatformHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, body, want string
+		status           int
+	}{
+		{"omitted", `{"probe_interval_seconds":600}`, `{"gemini":900}`, http.StatusOK},
+		{"replace", `{"probe_interval_seconds_by_platform":{"openai":60,"anthropic":3600}}`, `{"openai":60,"anthropic":3600}`, http.StatusOK},
+		{"clear", `{"probe_interval_seconds_by_platform":{}}`, `{}`, http.StatusOK},
+		{"invalid interval", `{"probe_interval_seconds_by_platform":{"gemini":59}}`, `{"gemini":900}`, http.StatusBadRequest},
+		{"invalid platform", `{"probe_interval_seconds_by_platform":{"unknown":900}}`, `{"gemini":900}`, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &upstreamManagementPlatformsSettingRepo{values: map[string]string{
+				service.SettingKeyUpstreamProbeIntervalsByPlatform: `{"gemini":900}`,
+			}}
+			svc := service.NewUpstreamConfigService(nil, nil, nil)
+			svc.SetHealthProbeDependencies(nil, service.NewSettingService(repo, nil))
+			h := NewUpstreamConfigHandler(svc)
+			router := gin.New()
+			router.PUT("/probe-settings", h.PutUpstreamManagementSettings)
+			request := httptest.NewRequest(http.MethodPut, "/probe-settings", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
+			require.JSONEq(t, tc.want, repo.values[service.SettingKeyUpstreamProbeIntervalsByPlatform])
+			if tc.status != http.StatusOK {
+				require.Zero(t, repo.writes)
+				return
+			}
+			var payload struct {
+				Data struct {
+					Intervals json.RawMessage `json:"probe_interval_seconds_by_platform"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &payload))
+			require.JSONEq(t, tc.want, string(payload.Data.Intervals))
+		})
+	}
+}

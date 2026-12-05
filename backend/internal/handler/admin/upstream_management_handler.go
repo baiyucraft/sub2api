@@ -24,6 +24,7 @@ type upstreamManagementSettingsRequest struct {
 	TTFTGuard                     *service.OpenAITTFTGuardSettings         `json:"ttft_guard"`
 	ProbeModels                   *service.UpstreamProbeModels             `json:"probe_models"`
 	ProbeIntervalSeconds          *int                                     `json:"probe_interval_seconds"`
+	ProbeIntervalsByPlatform      map[string]int                           `json:"probe_interval_seconds_by_platform"`
 	ProbeGuard                    *service.UpstreamProbeGuardSettings      `json:"probe_guard"`
 	ModelAliasRules               map[string]string                        `json:"model_alias_rules"`
 	ConfidenceProbeTimeoutSeconds *int                                     `json:"confidence_probe_timeout_seconds"`
@@ -194,7 +195,12 @@ func (h *UpstreamConfigHandler) PutUpstreamManagementSettings(c *gin.Context) {
 	if req.SchedulingPriority != nil {
 		priority = *req.SchedulingPriority
 	}
-	settings := service.UpstreamManagementSettings{SchedulingPriority: priority, CacheGuard: cacheGuard, TTFTGuard: ttftGuard, ProbeModels: probeModels, ProbeIntervalSeconds: probeInterval, ProbeGuard: probeGuard, ModelAliasRules: modelAliasRules, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidenceProbe}
+	settings := service.UpstreamManagementSettings{
+		SchedulingPriority: priority, CacheGuard: cacheGuard, TTFTGuard: ttftGuard,
+		ProbeModels: probeModels, ProbeIntervalSeconds: probeInterval, ProbeIntervalsByPlatform: req.ProbeIntervalsByPlatform,
+		ProbeGuard: probeGuard, ModelAliasRules: modelAliasRules,
+		ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidenceProbe,
+	}
 	if req.SchedulingProtectionPlatforms != nil {
 		settings.SchedulingProtectionPlatforms = append([]string{}, (*req.SchedulingProtectionPlatforms)...)
 	}

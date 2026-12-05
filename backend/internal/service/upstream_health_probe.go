@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -233,7 +234,7 @@ func (s *UpstreamConfigService) ListDueHealthProbeKeyIDs(ctx context.Context, no
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	cutoff := now.Add(-s.effectiveHealthProbeInterval(ctx))
+	intervals := s.effectiveProbeIntervals(ctx)
 	type dueHealthProbeCandidate struct {
 		id          int64
 		lastProbeAt *time.Time
@@ -259,6 +260,7 @@ func (s *UpstreamConfigService) ListDueHealthProbeKeyIDs(ctx context.Context, no
 		if !item.ObservationEnabled || item.Status == UpstreamHealthDisabled {
 			continue
 		}
+		cutoff := now.Add(-intervals.forPlatform(key.BoundAccountPlatform))
 		if item.LastProbeAt != nil && item.LastProbeAt.After(cutoff) {
 			continue
 		}
@@ -304,18 +306,38 @@ func hasRecentSuccessfulUpstreamTraffic(item UpstreamHealthSnapshot, cutoff time
 	return item.LastTrafficStatus == "success" || (err == nil && status >= 200 && status < 300)
 }
 
-func (s *UpstreamConfigService) effectiveHealthProbeInterval(ctx context.Context) time.Duration {
+type upstreamProbeIntervals struct {
+	defaultInterval time.Duration
+	byPlatform      map[string]int
+}
+
+func (i upstreamProbeIntervals) forPlatform(platform string) time.Duration {
+	if seconds, ok := i.byPlatform[strings.ToLower(strings.TrimSpace(platform))]; ok {
+		return time.Duration(seconds) * time.Second
+	}
+	return i.defaultInterval
+}
+
+func (s *UpstreamConfigService) effectiveProbeIntervals(ctx context.Context) upstreamProbeIntervals {
 	seconds := int64(DefaultUpstreamProbeIntervalSeconds)
+	var byPlatform map[string]int
 	if s != nil {
 		if cached := s.healthProbeIntervalSeconds.Load(); cached >= MinUpstreamProbeIntervalSeconds && cached <= MaxUpstreamProbeIntervalSeconds {
 			seconds = cached
+		}
+		if cached := s.probeIntervalsByPlatform.Load(); cached != nil {
+			byPlatform = *cached
 		}
 		if s.settingService != nil {
 			if configured, err := s.settingService.GetUpstreamProbeIntervalSeconds(ctx); err == nil {
 				seconds = int64(configured)
 				s.healthProbeIntervalSeconds.Store(seconds)
 			}
+			if configured, err := s.settingService.GetUpstreamProbeIntervalsByPlatform(ctx); err == nil {
+				byPlatform = configured
+				s.probeIntervalsByPlatform.Store(&configured)
+			}
 		}
 	}
-	return time.Duration(seconds) * time.Second
+	return upstreamProbeIntervals{defaultInterval: time.Duration(seconds) * time.Second, byPlatform: byPlatform}
 }

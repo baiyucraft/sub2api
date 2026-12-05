@@ -187,10 +187,13 @@ export default {
       search: '搜索模型',
       placeholder: '选择或输入模型',
       useCustom: '使用自定义模型：',
-      interval: '自动探针间隔',
-      intervalTip: '此间隔用于判断健康探针和可信度采样是否到期。近期业务成功可跳过定时健康探针，可信度任务会按并发额度排队。',
+      interval: '全局探针间隔',
+      intervalTip: '健康探针和可信度探针共用间隔。平台间隔留空时使用全局值。近期业务成功可跳过定时健康探针，可信度任务会按并发额度排队。',
       minutes: '分钟',
-      intervalRange: '1–60 分钟，默认 5 分钟'
+      intervalRange: '1–60 分钟，默认 5 分钟',
+      platformInterval: '探针间隔',
+      platformIntervalLabel: '{platform} 探针间隔（分钟）',
+      platformIntervalInvalid: '平台间隔须在 1–60 分钟之间，留空时使用全局值。'
     },
     confidenceProbe: {
       title: '模型可信度',

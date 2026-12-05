@@ -214,6 +214,16 @@ func (s *SettingService) setUpstreamManagementProbeSettings(ctx context.Context,
 		return err
 	}
 	values := map[string]string{SettingKeyUpstreamConfidenceProbe: string(raw)}
+	if settings.ProbeIntervalsByPlatform != nil {
+		if err := validateUpstreamProbeIntervalsByPlatform(settings.ProbeIntervalsByPlatform); err != nil {
+			return err
+		}
+		intervalsRaw, err := json.Marshal(settings.ProbeIntervalsByPlatform)
+		if err != nil {
+			return err
+		}
+		values[SettingKeyUpstreamProbeIntervalsByPlatform] = string(intervalsRaw)
+	}
 	if settings.ConfidenceProbeTimeoutSeconds != 0 {
 		if err := ValidateUpstreamConfidenceProbeTimeoutSeconds(settings.ConfidenceProbeTimeoutSeconds); err != nil {
 			return err

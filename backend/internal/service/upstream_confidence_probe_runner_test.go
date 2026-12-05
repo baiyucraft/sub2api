@@ -23,6 +23,7 @@ type confidenceRunnerRepository struct {
 	finishedIdentity ConfidenceFingerprintIdentity
 	evidence         ConfidenceFingerprintEvidence
 	claims           int
+	claimInterval    time.Duration
 }
 
 func (r *confidenceRunnerRepository) ListAllKeysForHealth(context.Context) ([]UpstreamKey, error) {
@@ -40,6 +41,7 @@ func (r *confidenceRunnerRepository) LoadConfidenceProbeSchedule(_ context.Conte
 func (r *confidenceRunnerRepository) ClaimDueConfidenceFingerprint(_ context.Context, id int64, identity ConfidenceFingerprintIdentity, now time.Time, interval time.Duration) (*ConfidenceFingerprintAttempt, error) {
 	r.claims++
 	r.claimed = identity
+	r.claimInterval = interval
 	if !r.schedule[id].due(now, interval) {
 		return nil, nil
 	}
@@ -118,6 +120,43 @@ func TestUpstreamConfidenceProbeEligibleOrderAndRecheck(t *testing.T) {
 	repo.schedule[keys[3].ID] = ConfidenceProbeSchedule{LastAttempt: time.Now().UTC()}
 	require.NoError(t, service.probeDueConfidenceKey(ctx, keys[3].ID))
 	require.Equal(t, 1, repo.claims, "the CAS verifies eligibility after queue selection")
+}
+
+func TestUpstreamConfidenceProbeUsesBoundPlatformIntervalForSelectionAndClaim(t *testing.T) {
+	const keyID int64 = 990507
+	ctx := context.Background()
+	now := time.Now().UTC()
+	keyPlatform := PlatformOpenAI
+	key := UpstreamKey{ID: keyID, Status: StatusActive, BoundAccountCount: 1, Platform: &keyPlatform}
+	accounts := &confidenceBatchAccountRepo{healthProbeAccountRepo: &healthProbeAccountRepo{}, accounts: map[int64][]Account{
+		keyID: {confidenceRunnerAccount(keyID)},
+	}}
+	repo := &confidenceRunnerRepository{
+		fingerprintOnlyProbeRepo: &fingerprintOnlyProbeRepo{healthProbeLockRepo: &healthProbeLockRepo{key: key}},
+		keys:                     []UpstreamKey{key},
+		schedule:                 map[int64]ConfidenceProbeSchedule{keyID: {LastAttempt: now.Add(-10 * time.Minute)}},
+	}
+	svc := NewUpstreamConfigService(repo, nil, accounts)
+	settings := confidenceRunnerSettings(t, "60")
+	settingsRepo := settings.settingRepo.(*upstreamManagementSettingRepoStub)
+	settingsRepo.values[SettingKeyUpstreamProbeIntervalSeconds] = "300"
+	svc.SetHealthProbeDependencies(confidenceRunnerProber(func(context.Context, *Account, string) (UpstreamHealthProbeResult, error) {
+		t.Fatal("an ineligible key must not be dispatched")
+		return UpstreamHealthProbeResult{}, nil
+	}), settings)
+
+	ids, err := svc.listDueConfidenceProbeKeys(ctx, now, 2)
+	require.NoError(t, err)
+	require.Equal(t, []int64{keyID}, ids)
+
+	settingsRepo.values[SettingKeyUpstreamProbeIntervalsByPlatform] = `{"grok":900}`
+	require.NoError(t, svc.probeDueConfidenceKey(ctx, keyID))
+	require.Equal(t, 1, repo.claims)
+	require.Equal(t, 15*time.Minute, repo.claimInterval)
+
+	ids, err = svc.listDueConfidenceProbeKeys(ctx, now, 2)
+	require.NoError(t, err)
+	require.Empty(t, ids)
 }
 
 func TestUpstreamConfidenceProbeTimeoutNeverWritesHealth(t *testing.T) {

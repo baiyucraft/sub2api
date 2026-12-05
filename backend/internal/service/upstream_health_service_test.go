@@ -784,6 +784,37 @@ func TestUpstreamConfigServiceListDueHealthProbeKeysReloadsConfiguredInterval(t 
 	require.Equal(t, []int64{keyID}, ids, "the next scan observes the updated interval without restarting the runner")
 }
 
+func TestUpstreamConfigServiceListDueHealthProbeKeysUsesBoundPlatformInterval(t *testing.T) {
+	now := time.Date(2026, 8, 24, 9, 0, 0, 0, time.UTC)
+	const geminiKeyID, openAIKeyID int64 = 92121, 92122
+	keyPlatform := PlatformOpenAI
+	keys := []UpstreamKey{
+		{ID: geminiKeyID, Status: StatusActive, Platform: &keyPlatform, BoundAccountCount: 1, BoundAccountPlatform: PlatformGemini},
+		{ID: openAIKeyID, Status: StatusActive, Platform: &keyPlatform, BoundAccountCount: 1, BoundAccountPlatform: PlatformOpenAI},
+	}
+	for _, key := range keys {
+		item := defaultUpstreamHealthSnapshot(key.ID)
+		item.LastProbeAt = upstreamHealthTimePtr(now.Add(-10 * time.Minute))
+		GlobalUpstreamHealthRegistry().Hydrate(item)
+		defer GlobalUpstreamHealthRegistry().Forget(key.ID)
+	}
+	settingsRepo := &upstreamManagementSettingRepoStub{values: map[string]string{
+		SettingKeyUpstreamProbeIntervalSeconds:     "300",
+		SettingKeyUpstreamProbeIntervalsByPlatform: `{"gemini":900}`,
+	}}
+	svc := NewUpstreamConfigService(&healthEventCaptureRepo{keys: keys}, nil, nil)
+	svc.SetHealthProbeDependencies(nil, NewSettingService(settingsRepo, nil))
+
+	ids, err := svc.ListDueHealthProbeKeyIDs(context.Background(), now, 20)
+	require.NoError(t, err)
+	require.Equal(t, []int64{openAIKeyID}, ids)
+
+	settingsRepo.values[SettingKeyUpstreamProbeIntervalsByPlatform] = `{}`
+	ids, err = svc.ListDueHealthProbeKeyIDs(context.Background(), now, 20)
+	require.NoError(t, err)
+	require.Equal(t, []int64{geminiKeyID, openAIKeyID}, ids)
+}
+
 func TestUpstreamConfigServiceListDueHealthProbeKeysUsesSuccessfulTraffic(t *testing.T) {
 	now := time.Date(2026, 8, 24, 9, 0, 0, 0, time.UTC)
 	cutoff := now.Add(-time.Duration(DefaultUpstreamProbeIntervalSeconds) * time.Second)
@@ -834,6 +865,31 @@ func TestUpstreamConfigServiceProbeDueKeyRechecksTrafficFreshness(t *testing.T) 
 
 	_, err = service.ProbeKey(context.Background(), keyID)
 	require.NoError(t, err, "manual probes remain forceful")
+	require.Len(t, repo.histories[keyID], 1)
+}
+
+func TestUpstreamConfigServiceProbeDueKeyRechecksBoundPlatformInterval(t *testing.T) {
+	const keyID int64 = 92123
+	keyPlatform := PlatformOpenAI
+	previous := defaultUpstreamHealthSnapshot(keyID)
+	previous.LastProbeAt = upstreamHealthTimePtr(time.Now().UTC().Add(-10 * time.Minute))
+	GlobalUpstreamHealthRegistry().Hydrate(previous)
+	t.Cleanup(func() { GlobalUpstreamHealthRegistry().Forget(keyID) })
+	repo := &healthProbeLockRepo{key: UpstreamKey{ID: keyID, UpstreamConfigID: 42, Status: StatusActive, Platform: &keyPlatform}}
+	account := Account{ID: 84, Type: AccountTypeAPIKey, Platform: PlatformGemini, UpstreamKeyID: int64Ptr(keyID)}
+	svc := NewUpstreamConfigService(repo, nil, &healthProbeAccountRepo{account: account})
+	svc.SetHealthProbeDependencies(&successfulUpstreamHealthProber{}, NewSettingService(&upstreamManagementSettingRepoStub{values: map[string]string{
+		SettingKeyUpstreamProbeIntervalSeconds:     "300",
+		SettingKeyUpstreamProbeIntervalsByPlatform: `{"gemini":900}`,
+	}}, nil))
+
+	item, err := svc.ProbeDueKey(context.Background(), keyID)
+	require.NoError(t, err)
+	require.Equal(t, previous, item)
+	require.Empty(t, repo.histories[keyID])
+
+	_, err = svc.ProbeKey(context.Background(), keyID)
+	require.NoError(t, err)
 	require.Len(t, repo.histories[keyID], 1)
 }
 

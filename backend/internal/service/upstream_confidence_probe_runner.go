@@ -141,7 +141,7 @@ func (s *UpstreamConfigService) listDueConfidenceProbeKeys(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	interval := s.effectiveHealthProbeInterval(ctx)
+	intervals := s.effectiveProbeIntervals(ctx)
 	keys, err := keysRepo.ListAllKeysForHealth(ctx)
 	if err != nil {
 		return nil, err
@@ -185,7 +185,7 @@ func (s *UpstreamConfigService) listDueConfidenceProbeKeys(ctx context.Context, 
 	due := eligible[:0]
 	for _, id := range eligible {
 		entry := schedule[id]
-		if entry.due(now, interval) {
+		if entry.due(now, intervals.forPlatform(accountsByID[id][0].Platform)) {
 			due = append(due, id)
 		} else if entry.Err != nil {
 			slog.Warn("upstream confidence probe schedule unavailable", "upstream_key_id", id)
@@ -243,7 +243,7 @@ func (s *UpstreamConfigService) probeDueConfidenceKey(ctx context.Context, keyID
 			return err
 		}
 	}
-	interval := s.effectiveHealthProbeInterval(prepareCtx)
+	interval := s.effectiveProbeIntervals(prepareCtx).forPlatform(account.Platform)
 	attempt, err := repo.ClaimDueConfidenceFingerprint(prepareCtx, keyID, identity, time.Now().UTC(), interval)
 	if err != nil || attempt == nil {
 		return err
