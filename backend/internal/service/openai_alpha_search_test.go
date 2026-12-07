@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -841,4 +842,169 @@ func TestForwardAlphaSearchAPIKeyBadRequestUnrecognizedFailsOverWithoutAccountSt
 	require.Equal(t, upstreamBody, string(failoverErr.ResponseBody))
 	require.Zero(t, repo.setErrorCalls)
 	require.False(t, c.Writer.Written())
+}
+
+const streamOnlyAlphaSearchSSE = `event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_search","object":"response","status":"completed","output":[{"type":"web_search_call","id":"ws_1","status":"completed"},{"type":"message","content":[{"type":"output_text","text":"search result","annotations":[{"type":"url_citation","url":"https://example.com/news","title":"Example News"}]}]}]}}
+
+`
+
+func TestForwardAlphaSearchStreamOnlyAPIKeyRoutesToResponses(t *testing.T) {
+	tests := []struct {
+		name                string
+		configure           func(*Account)
+		upstreamContentType string
+		upstreamBody        string
+		wantEndpoint        string
+		wantResponse        string
+	}{
+		{
+			name:                "bound account with streaming enabled",
+			upstreamContentType: "text/event-stream",
+			upstreamBody:        streamOnlyAlphaSearchSSE,
+			wantEndpoint:        "/v1/responses",
+			wantResponse:        `{"output":"search result","results":[{"type":"text_result","ref_id":"turn0search0","url":"https://example.com/news","title":"Example News"}]}`,
+		},
+		{
+			name:                "missing stream-only option",
+			configure:           func(account *Account) { delete(account.Extra, OpenAIResponsesStreamOnlyExtraKey) },
+			upstreamContentType: "application/json",
+			upstreamBody:        `{"output":"standalone result"}`,
+			wantEndpoint:        "/v1/alpha/search",
+			wantResponse:        `{"output":"standalone result"}`,
+		},
+		{
+			name: "unbound account",
+			configure: func(account *Account) {
+				account.UpstreamConfigID = nil
+				account.UpstreamKeyID = nil
+			},
+			upstreamContentType: "application/json",
+			upstreamBody:        `{"output":"standalone result"}`,
+			wantEndpoint:        "/v1/alpha/search",
+			wantResponse:        `{"output":"standalone result"}`,
+		},
+		{
+			name: "Responses explicitly unsupported",
+			configure: func(account *Account) {
+				account.Extra[openai_compat.ExtraKeyResponsesMode] = string(openai_compat.ResponsesSupportModeForceChatCompletions)
+			},
+			upstreamContentType: "application/json",
+			upstreamBody:        `{"output":"standalone result"}`,
+			wantEndpoint:        "/v1/alpha/search",
+			wantResponse:        `{"output":"standalone result"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, _, account, upstream, c, recorder, body := newStreamOnlyAlphaSearchFixture(tt.upstreamBody, tt.upstreamContentType, http.StatusOK)
+			if tt.configure != nil {
+				tt.configure(account)
+			}
+
+			result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, 1, result.WebSearchCalls)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "https://stream-only.example"+tt.wantEndpoint, upstream.lastReq.URL.String())
+			require.Equal(t, http.MethodPost, upstream.lastReq.Method)
+			require.Equal(t, "Bearer test-api-key", upstream.lastReq.Header.Get("Authorization"))
+			require.Empty(t, upstream.lastReq.Header.Get("ChatGPT-Account-ID"))
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
+			require.JSONEq(t, tt.wantResponse, recorder.Body.String())
+			if tt.wantEndpoint == "/v1/responses" {
+				require.Equal(t, "/v1/responses", result.UpstreamEndpoint)
+				require.Equal(t, "/v1/responses", GetActualOpenAIUpstreamEndpoint(c))
+				require.Equal(t, "text/event-stream", upstream.lastReq.Header.Get("Accept"))
+				require.Equal(t, gjson.True, gjson.GetBytes(upstream.lastBody, "stream").Type)
+				require.Equal(t, "web_search", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
+				require.Equal(t, "required", gjson.GetBytes(upstream.lastBody, "tool_choice").String())
+				require.Contains(t, gjson.GetBytes(upstream.lastBody, "input.0.content.0.text").String(), "OpenAI news today")
+			} else {
+				require.Equal(t, "application/json", upstream.lastReq.Header.Get("Accept"))
+				require.JSONEq(t, string(body), string(upstream.lastBody))
+			}
+		})
+	}
+}
+
+func TestForwardAlphaSearchStreamOnlyAPIKeyReturnsBeforeUpstreamEOF(t *testing.T) {
+	svc, _, account, upstream, c, recorder, body := newStreamOnlyAlphaSearchFixture("", "text/event-stream", http.StatusOK)
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+	upstream.resp.Body = reader
+	deadline := time.AfterFunc(5*time.Second, func() { _ = writer.CloseWithError(context.DeadlineExceeded) })
+	t.Cleanup(func() { deadline.Stop() })
+	go func() { _, _ = io.WriteString(writer, streamOnlyAlphaSearchSSE) }()
+
+	result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 1, result.WebSearchCalls)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, "search result", gjson.Get(recorder.Body.String(), "output").String())
+}
+
+func TestForwardAlphaSearchStreamOnlyAPIKeyRequiresCompletedSearch(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		wire string
+	}{
+		{"truncated", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"},
+		{"text only", alphaSearchResponsesSSE("text without a search call")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, _, account, upstream, c, _, body := newStreamOnlyAlphaSearchFixture(tt.wire, "text/event-stream", http.StatusOK)
+
+			result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
+			require.False(t, c.Writer.Written())
+		})
+	}
+}
+
+func TestForwardAlphaSearchStreamOnlyAPIKeyUnsupportedWebSearchFailsOverWithoutAccountState(t *testing.T) {
+	upstreamBody := `{"error":{"code":"unsupported_value","message":"Unsupported tool type: web_search","param":"tools[0].type"}}`
+	svc, repo, account, upstream, c, _, body := newStreamOnlyAlphaSearchFixture(upstreamBody, "application/json", http.StatusBadRequest)
+
+	result, err := svc.ForwardAlphaSearch(context.Background(), c, account, body)
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Nil(t, result)
+	require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
+	require.Equal(t, OpenAIAlphaSearchRejectedReason, failoverErr.Reason)
+	require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
+	require.JSONEq(t, upstreamBody, string(failoverErr.ResponseBody))
+	require.False(t, failoverErr.RetryableOnSameAccount)
+	require.Zero(t, repo.setErrorCalls)
+	require.False(t, c.Writer.Written())
+}
+
+func newStreamOnlyAlphaSearchFixture(upstreamBody, contentType string, status int) (*OpenAIGatewayService, *alphaSearchAccountStateRepo, *Account, *httpUpstreamRecorder, *gin.Context, *httptest.ResponseRecorder, []byte) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-5.4","query":"OpenAI news today"}`)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", bytes.NewReader(body))
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{contentType}},
+		Body:       io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+	repo := &alphaSearchAccountStateRepo{}
+	cfg := &config.Config{}
+	svc := &OpenAIGatewayService{
+		cfg: cfg, httpUpstream: upstream, accountRepo: repo,
+		rateLimitService: NewRateLimitService(repo, nil, cfg, nil, nil),
+	}
+	account := newResponsesStreamOnlyUpstreamAccount(12, "stream-only.example", true, false)
+	return svc, repo, account, upstream, c, recorder, body
 }

@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +34,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if s == nil || c == nil || account == nil {
 		return nil, fmt.Errorf("service, context, and account are required")
 	}
+	ClearActualOpenAIUpstreamEndpoint(c)
 	if _, err := s.prepareCodexAccountIdentitySource(ctx, c, account); err != nil {
 		return nil, err
 	}
@@ -69,7 +72,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	// /responses，但会被 standalone /alpha/search 的 access enforcement
 	// 拒绝为 no_matching_rule。对 PAT 账号使用等价的 hosted web_search
 	// Responses 路径兜底，避免把可用账号误判为搜索不可用。
-	if account.IsOpenAIPersonalAccessToken() {
+	// 仅支持流式的 API Key 账号也通过该工具承接独立搜索。
+	if account.IsOpenAIPersonalAccessToken() ||
+		(account.isOpenAIResponsesStreamOnly() && !shouldForwardOpenAIResponsesViaRawChatCompletions(account)) {
 		return s.forwardAlphaSearchViaResponsesWebSearch(ctx, c, account, body, token, proxyURL, requestedModel, upstreamModel)
 	}
 
@@ -95,7 +100,6 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) ||
 			isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode) {
-			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			// alpha/search 是独立的工具端点，单次 401 不能证明账号的模型调用
 			// 凭据全局失效。若沿用通用 401 逻辑，PAT 会因没有 refresh_token
 			// 被永久标记为 error；历史导入且缺少 auth_mode 标记的 at- token 也会
@@ -114,19 +118,8 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 			}
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
 		}
-	}
-
-	// API key 中转可能只拒绝独立搜索端点。上面的既有分类（访问状态、transient
-	// 等）保持原有副作用；其余会被直接透传的 400，除 cyber_policy 与上下文
-	// 窗口超限这类请求级错误外，直接换号，不重试同一账号，也不把这次 400
-	// 计入账号健康；耗尽时仍透传最后一次上游响应。
-	if account.Type == AccountTypeAPIKey && resp.StatusCode == http.StatusBadRequest &&
-		!isOpenAIAlphaSearchRequestScoped400(sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody))), respBody) {
-		return nil, &UpstreamFailoverError{
-			StatusCode:      resp.StatusCode,
-			ResponseBody:    respBody,
-			ResponseHeaders: resp.Header,
-			Reason:          OpenAIAlphaSearchRejectedReason,
+		if rejection := openAIAlphaSearchAPIKeyBadRequestFailover(account, resp, upstreamMessage, respBody); rejection != nil {
+			return nil, rejection
 		}
 	}
 
@@ -171,7 +164,8 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	if upstreamModel == "" {
 		upstreamModel = requestedModel
 	}
-	responsesBody, err := buildOpenAIAlphaSearchResponsesWebSearchBody(alphaBody, upstreamModel)
+	apiKey := account.IsOpenAIApiKey()
+	responsesBody, err := buildOpenAIAlphaSearchResponsesWebSearchBody(alphaBody, upstreamModel, apiKey)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +173,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	if err != nil {
 		return nil, err
 	}
-	SetActualOpenAIUpstreamEndpoint(c, "/v1/responses")
+	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
 
 	upstreamStart := time.Now()
 	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
@@ -189,16 +183,27 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
-	if err != nil {
-		return nil, fmt.Errorf("read alpha search responses fallback response: %w", err)
+	var respBody []byte
+	if apiKey && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		maxBytes := resolveUpstreamResponseReadLimit(s.cfg)
+		resp.Body = s.wrapForcedResponsesUpstreamBody(resp.Body, maxBytes)
+		stream, readErr := s.readForcedResponsesStream(resp.Body, maxBytes)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("read alpha search Responses stream: %w", readErr)
+		}
+		respBody = stream.body
+	} else {
+		respBody, err = ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
+		if err != nil {
+			return nil, fmt.Errorf("read alpha search responses fallback response: %w", err)
+		}
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) {
-			resp.Body = io.NopCloser(bytes.NewReader(respBody))
-			// 仍按 alpha/search 工具请求处理：PAT 的工具链路失败不能直接永久置错。
+		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) ||
+			isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode) {
+			// 工具端点的拒绝沿用独立搜索的账号状态判定。
 			shouldDisable := false
 			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
 				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
@@ -211,6 +216,9 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMessage, retryableOnSameAccount)
 			}
 			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+		}
+		if rejection := openAIAlphaSearchAPIKeyBadRequestFailover(account, resp, upstreamMessage, respBody); rejection != nil {
+			return nil, rejection
 		}
 	}
 
@@ -227,7 +235,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	if !account.IsShadow() {
 		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
 	}
-	alphaRespBody, err := openAIAlphaSearchResponseFromResponsesSSE(respBody)
+	alphaRespBody, err := openAIAlphaSearchResponseFromResponsesSSE(respBody, apiKey)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +245,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 		UpstreamHeaders:  resp.Header,
 		Model:            requestedModel,
 		UpstreamModel:    upstreamModel,
-		UpstreamEndpoint: "/v1/responses",
+		UpstreamEndpoint: openAIResponsesUpstreamEndpoint,
 		ResponseHeaders:  resp.Header.Clone(),
 		Duration:         time.Since(upstreamStart),
 		WebSearchCalls:   1,
@@ -249,6 +257,15 @@ func openAIAlphaSearchSchedulingModel(account *Account, requestedModel string) s
 }
 
 func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(ctx context.Context, c *gin.Context, account *Account, alphaBody []byte, body []byte, token string) (*http.Request, error) {
+	if account.IsOpenAIApiKey() {
+		req, err := s.buildUpstreamRequest(ctx, c, account, body, token, true, "", false)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		return req, nil
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatgptCodexURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -311,7 +328,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	return req, nil
 }
 
-func buildOpenAIAlphaSearchResponsesWebSearchBody(alphaBody []byte, model string) ([]byte, error) {
+func buildOpenAIAlphaSearchResponsesWebSearchBody(alphaBody []byte, model string, requireSearch bool) ([]byte, error) {
 	if strings.TrimSpace(model) == "" {
 		return nil, fmt.Errorf("model is required")
 	}
@@ -342,6 +359,9 @@ func buildOpenAIAlphaSearchResponsesWebSearchBody(alphaBody []byte, model string
 		},
 		"tools": []any{tool},
 	}
+	if requireSearch {
+		payload["tool_choice"] = "required"
+	}
 	return json.Marshal(payload)
 }
 
@@ -353,6 +373,9 @@ func openAIAlphaSearchResponsesWebSearchPrompt(alphaBody []byte) string {
 	if commands := strings.TrimSpace(gjson.GetBytes(alphaBody, "commands").Raw); commands != "" {
 		_, _ = b.WriteString("\nCommands JSON:\n")
 		_, _ = b.WriteString(truncateOpenAIAlphaSearchPromptJSON(commands, 12000))
+	} else if query := gjson.GetBytes(alphaBody, "query"); query.Type == gjson.String && strings.TrimSpace(query.String()) != "" {
+		_, _ = b.WriteString("\nSearch query:\n")
+		_, _ = b.WriteString(truncateOpenAIAlphaSearchPromptJSON(query.String(), 12000))
 	}
 	if settings := strings.TrimSpace(gjson.GetBytes(alphaBody, "settings").Raw); settings != "" {
 		_, _ = b.WriteString("\n\nSearch settings JSON:\n")
@@ -567,6 +590,21 @@ func isOpenAIAlphaSearchEndpointUnsupported(account *Account, statusCode int) bo
 	return statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed
 }
 
+// A generic API key search rejection allows another account to handle the request.
+// The handler preserves the last upstream error and leaves account health alone.
+func openAIAlphaSearchAPIKeyBadRequestFailover(account *Account, resp *http.Response, message string, body []byte) *UpstreamFailoverError {
+	if account.Type != AccountTypeAPIKey || resp.StatusCode != http.StatusBadRequest ||
+		isOpenAIAlphaSearchRequestScoped400(message, body) {
+		return nil
+	}
+	return &UpstreamFailoverError{
+		StatusCode:      resp.StatusCode,
+		ResponseBody:    body,
+		ResponseHeaders: resp.Header,
+		Reason:          OpenAIAlphaSearchRejectedReason,
+	}
+}
+
 // isOpenAIAlphaSearchRequestScoped400 reports 400s that blame the request rather
 // than the account/endpoint, which main passes through without rotating.
 func isOpenAIAlphaSearchRequestScoped400(upstreamMessage string, responseBody []byte) bool {
@@ -595,8 +633,8 @@ func shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(statusCode int, upstrea
 	}
 }
 
-func openAIAlphaSearchResponseFromResponsesSSE(body []byte) ([]byte, error) {
-	output, results, err := parseOpenAIResponsesSSEForAlphaSearch(body)
+func openAIAlphaSearchResponseFromResponsesSSE(body []byte, requireSearch bool) ([]byte, error) {
+	output, results, err := parseOpenAIResponsesSSEForAlphaSearch(body, requireSearch)
 	if err != nil {
 		return nil, err
 	}
@@ -609,10 +647,11 @@ func openAIAlphaSearchResponseFromResponsesSSE(body []byte) ([]byte, error) {
 	return json.Marshal(resp)
 }
 
-func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
+func parseOpenAIResponsesSSEForAlphaSearch(body []byte, requireSearch bool) (string, []any, error) {
 	text := strings.ReplaceAll(string(body), "\r\n", "\n")
 	var output strings.Builder
 	var completedResponse any
+	var searchCompleted bool
 	results := make([]any, 0)
 	seenURLs := make(map[string]struct{})
 
@@ -628,6 +667,10 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 		switch event["type"] {
 		case "error", "response.failed", "response.incomplete":
 			return "", nil, fmt.Errorf("alpha search responses stream ended with %s", event["type"])
+		case "response.web_search_call.completed":
+			searchCompleted = true
+		case "response.output_item.done":
+			searchCompleted = searchCompleted || isCompletedAlphaSearchWebSearchCall(event["item"])
 		case "response.completed":
 			response, ok := event["response"].(map[string]any)
 			if !ok || response == nil {
@@ -636,6 +679,8 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 			if status, present := response["status"]; present && status != "completed" {
 				return "", nil, fmt.Errorf("alpha search responses completion has a non-success status")
 			}
+			items, _ := response["output"].([]any)
+			searchCompleted = searchCompleted || slices.ContainsFunc(items, isCompletedAlphaSearchWebSearchCall)
 			completedResponse = response
 		}
 		if delta, _ := event["delta"].(string); delta != "" && event["type"] == "response.output_text.delta" {
@@ -648,6 +693,9 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 	if completedResponse == nil {
 		return "", nil, fmt.Errorf("alpha search responses stream ended before completion")
 	}
+	if requireSearch && !searchCompleted {
+		return "", nil, fmt.Errorf("alpha search responses stream completed without a web search call")
+	}
 
 	out := output.String()
 	if strings.TrimSpace(out) == "" && completedResponse != nil {
@@ -655,6 +703,11 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 		collectOpenAIAlphaSearchURLCitations(completedResponse, &results, seenURLs)
 	}
 	return out, results, nil
+}
+
+func isCompletedAlphaSearchWebSearchCall(item any) bool {
+	call, ok := item.(map[string]any)
+	return ok && call["type"] == "web_search_call" && call["status"] == "completed"
 }
 
 func openAIAlphaSearchSSEData(block string) string {

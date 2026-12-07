@@ -1816,10 +1816,11 @@
     {
       "id": "openai-upstream-responses-stream-only",
       "title": "上游账号仅支持流式",
-      "description": "为绑定渠道的 OpenAI API Key 账号声明原生 HTTP Responses 的上游流式要求，网关向同步客户端返回聚合后的 JSON。",
+      "description": "为绑定渠道的 OpenAI API Key 账号声明原生 HTTP Responses 的上游流式要求，网关向同步生成和独立搜索客户端返回相应的 JSON。",
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/service/openai_alpha_search.go",
         "backend/internal/service/openai_responses_stream_only.go",
         "backend/internal/service/openai_responses_stream_aggregation.go",
         "backend/internal/service/openai_gateway_forward.go",
@@ -1833,12 +1834,15 @@
         "frontend/src/i18n/locales/en/admin/accounts.ts",
         "frontend/src/i18n/locales/zh/admin/accounts.ts"
       ],
-      "symbols": ["OpenAIResponsesStreamOnlyExtraKey", "shouldForceOpenAIResponsesUpstreamStream", "handleForcedResponsesStream"],
-      "api_routes": ["/accounts", "/v1/responses"],
+      "symbols": ["OpenAIResponsesStreamOnlyExtraKey", "shouldForceOpenAIResponsesUpstreamStream", "handleForcedResponsesStream", "ForwardAlphaSearch"],
+      "api_routes": ["/accounts", "/v1/responses", "/v1/alpha/search"],
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/openai_alpha_search_test.go",
         "backend/internal/handler/openai_responses_stream_only_usage_test.go",
+        "backend/internal/service/openai_alpha_search_completion_test.go",
+        "backend/internal/service/openai_alpha_search_test.go",
         "backend/internal/service/openai_gateway_responses_chat_fallback_test.go",
         "backend/internal/service/openai_gateway_responses_stream_only_test.go",
         "backend/internal/service/openai_responses_stream_aggregation_test.go",
@@ -1852,7 +1856,8 @@
       "invariants": [
         "仅绑定渠道和 Key 的 OpenAI API Key 账号在单账号编辑中启用，严格布尔且默认关闭，渠道同步保留账号 extra 与缓存投影。",
         "按实际账号改写原生 HTTP Responses 出站，普通与透传保持客户端响应模式，Chat Completions 回退、WebSocket、compact 与 input_tokens 走原协议。",
-        "同步聚合受响应字节上限和流式空闲超时约束，缺失终态返回 JSON 错误，已确认的部分用量按失败请求结算一次。"
+        "同步生成聚合受响应字节上限和流式空闲超时约束，缺失终态返回 JSON 错误，已确认的部分用量按失败请求结算一次。",
+        "仅已开启开关且支持原生 Responses 的绑定 OpenAI API Key 账号将独立搜索转为同账号上游的流式 Responses web_search。确认搜索工具与响应都完成后返回搜索 JSON 并按次计费，运维日志记录实际出站 /v1/responses。流截断或上游只返回文本时返回 JSON 错误，普通上游 400 拒绝可切换账号。默认的 API Key 搜索走独立搜索端点。"
       ]
     },
     {

@@ -13,12 +13,20 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+type alphaSearchUpstreamRequest struct {
+	url    string
+	accept string
+	body   []byte
+}
 
 type alphaSearchUpstream struct {
 	service.HTTPUpstream
 	successAccount int64
 	calls          []int64
+	requests       []alphaSearchUpstreamRequest
 }
 
 const alphaSearchSuccess = `{"output":"search result"}`
@@ -27,8 +35,13 @@ func alphaSearchRejection(accountID int64) string {
 	return fmt.Sprintf(`{ "error": {"message": "rejected by %d"} }`+"\n", accountID)
 }
 
-func (u *alphaSearchUpstream) Do(_ *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+func (u *alphaSearchUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	requestBody, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
 	u.calls = append(u.calls, accountID)
+	u.requests = append(u.requests, alphaSearchUpstreamRequest{url: req.URL.String(), accept: req.Header.Get("Accept"), body: requestBody})
 	status, contentType, body := http.StatusBadRequest, "application/problem+json", alphaSearchRejection(accountID)
 	if accountID == u.successAccount {
 		status, contentType, body = http.StatusOK, "application/json", alphaSearchSuccess
@@ -43,20 +56,22 @@ func (u *alphaSearchUpstream) Do(_ *http.Request, _ string, accountID int64, _ i
 func TestAlphaSearchBadRequestFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
-		name           string
-		accountCount   int
-		successAccount int64
-		maxSwitches    int
-		firstType      string
-		wantCalls      []int64
-		wantStatus     int
-		wantBody       string
+		name            string
+		accountCount    int
+		successAccount  int64
+		maxSwitches     int
+		firstType       string
+		firstStreamOnly bool
+		wantCalls       []int64
+		wantStatus      int
+		wantBody        string
 	}{
-		{"next account succeeds", 2, 2, 2, service.AccountTypeAPIKey, []int64{1, 2}, http.StatusOK, alphaSearchSuccess},
-		{"single account", 1, 0, 2, service.AccountTypeAPIKey, []int64{1}, http.StatusBadRequest, alphaSearchRejection(1)},
-		{"all accounts reject", 2, 0, 3, service.AccountTypeAPIKey, []int64{1, 2}, http.StatusBadRequest, alphaSearchRejection(2)},
-		{"switch limit", 3, 3, 1, service.AccountTypeAPIKey, []int64{1, 2}, http.StatusBadRequest, alphaSearchRejection(2)},
-		{"oauth passes through", 2, 2, 2, service.AccountTypeOAuth, []int64{1}, http.StatusBadRequest, alphaSearchRejection(1)},
+		{"next account succeeds", 2, 2, 2, service.AccountTypeAPIKey, false, []int64{1, 2}, http.StatusOK, alphaSearchSuccess},
+		{"stream-only account fails over to standalone search", 2, 2, 2, service.AccountTypeAPIKey, true, []int64{1, 2}, http.StatusOK, alphaSearchSuccess},
+		{"single account", 1, 0, 2, service.AccountTypeAPIKey, false, []int64{1}, http.StatusBadRequest, alphaSearchRejection(1)},
+		{"all accounts reject", 2, 0, 3, service.AccountTypeAPIKey, false, []int64{1, 2}, http.StatusBadRequest, alphaSearchRejection(2)},
+		{"switch limit", 3, 3, 1, service.AccountTypeAPIKey, false, []int64{1, 2}, http.StatusBadRequest, alphaSearchRejection(2)},
+		{"oauth passes through", 2, 2, 2, service.AccountTypeOAuth, false, []int64{1}, http.StatusBadRequest, alphaSearchRejection(1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &openAIWSFailoverHandlerAccountRepoStub{}
@@ -70,6 +85,12 @@ func TestAlphaSearchBadRequestFailover(t *testing.T) {
 			if tc.firstType == service.AccountTypeOAuth {
 				repo.accounts[0].Type = tc.firstType
 				repo.accounts[0].Credentials = map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-account"}
+			}
+			if tc.firstStreamOnly {
+				upstreamConfigID, upstreamKeyID := int64(51), int64(52)
+				repo.accounts[0].UpstreamConfigID = &upstreamConfigID
+				repo.accounts[0].UpstreamKeyID = &upstreamKeyID
+				repo.accounts[0].Extra = map[string]any{service.OpenAIResponsesStreamOnlyExtraKey: true}
 			}
 			cfg := &config.Config{RunMode: config.RunModeSimple}
 			upstream := &alphaSearchUpstream{successAccount: tc.successAccount}
@@ -94,9 +115,27 @@ func TestAlphaSearchBadRequestFailover(t *testing.T) {
 			require.Equal(t, tc.wantStatus, rec.Code)
 			require.Equal(t, tc.wantBody, rec.Body.String())
 			require.Empty(t, repo.rateLimitedIDs)
+			if tc.firstStreamOnly {
+				require.Len(t, upstream.requests, 2)
+				first, second := upstream.requests[0], upstream.requests[1]
+				require.Equal(t, "https://pinned-1.example/v1/responses", first.url)
+				require.Equal(t, "text/event-stream", first.accept)
+				require.Equal(t, gjson.True, gjson.GetBytes(first.body, "stream").Type)
+				require.Equal(t, "web_search", gjson.GetBytes(first.body, "tools.0.type").String())
+				require.Contains(t, gjson.GetBytes(first.body, "input.0.content.0.text").String(), `{"q":"news"}`)
+				require.Equal(t, "https://pinned-2.example/v1/alpha/search", second.url)
+				require.Equal(t, "application/json", second.accept)
+				require.False(t, gjson.GetBytes(second.body, "stream").Exists())
+				require.Equal(t, EndpointAlphaSearch, GetUpstreamEndpoint(c, service.PlatformOpenAI))
+			}
 			if tc.wantStatus == http.StatusOK {
 				require.Len(t, usage.created, 1)
-				require.Equal(t, tc.successAccount, (<-usage.created).AccountID)
+				usageLog := <-usage.created
+				require.Equal(t, tc.successAccount, usageLog.AccountID)
+				if tc.firstStreamOnly {
+					require.NotNil(t, usageLog.UpstreamEndpoint)
+					require.Equal(t, EndpointAlphaSearch, *usageLog.UpstreamEndpoint)
+				}
 				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 			} else {
 				require.Empty(t, usage.created)

@@ -30,11 +30,7 @@ func (s *OpenAIGatewayService) handleForcedResponsesStream(ctx context.Context, 
 
 	maxBytes := resolveUpstreamResponseReadLimit(s.cfg)
 	if resp.Body != nil {
-		var interval time.Duration
-		if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-			interval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-		}
-		resp.Body = &forcedResponsesUpstreamBody{body: resp.Body, remaining: maxBytes, interval: interval}
+		resp.Body = s.wrapForcedResponsesUpstreamBody(resp.Body, maxBytes)
 		if mapping, ok := openAIResponsesClientToolMapping(c); !passthrough && ok && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize
 			if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
@@ -250,6 +246,14 @@ type forcedResponsesUpstreamBody struct {
 	interval  time.Duration
 	closeOnce sync.Once
 	closeErr  error
+}
+
+func (s *OpenAIGatewayService) wrapForcedResponsesUpstreamBody(body io.ReadCloser, maxBytes int64) io.ReadCloser {
+	var interval time.Duration
+	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
+		interval = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+	}
+	return &forcedResponsesUpstreamBody{body: body, remaining: maxBytes, interval: interval}
 }
 
 func (r *forcedResponsesUpstreamBody) Read(p []byte) (int, error) {

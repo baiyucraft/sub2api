@@ -13,9 +13,16 @@ import (
 const OpenAIResponsesStreamOnlyExtraKey = "openai_responses_stream_only"
 
 func shouldForceOpenAIResponsesUpstreamStream(c *gin.Context, account *Account) bool {
-	if !account.IsUpstreamBound() || !account.IsOpenAIApiKey() || c == nil || c.Request == nil ||
+	if !account.isOpenAIResponsesStreamOnly() || c == nil || c.Request == nil ||
 		c.Request.URL == nil || c.Request.Method != http.MethodPost || GetOpenAIClientTransport(c) == OpenAIClientTransportWS ||
 		!strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+		return false
+	}
+	return true
+}
+
+func (account *Account) isOpenAIResponsesStreamOnly() bool {
+	if !account.IsUpstreamBound() || !account.IsOpenAIApiKey() {
 		return false
 	}
 	enabled, _ := account.Extra[OpenAIResponsesStreamOnlyExtraKey].(bool)
