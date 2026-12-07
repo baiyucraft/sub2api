@@ -168,6 +168,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 
 	billingCtx := c.Request.Context()
 	quotaPlatform := service.QuotaPlatform(billingCtx, apiKey)
+	if quotaPlatform == "" {
+		quotaPlatform = platform
+	}
 	var billingRate service.BillingRateSnapshot
 	if endpoint.IsVideoLookupRequest() {
 		err = h.billingCacheService.CheckMediaLookupEligibility(billingCtx, apiKey, subscription, quotaPlatform)
@@ -220,6 +223,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	// 范围内：显式豁免，防止 service 层防御性装门按文本 D 误过滤媒体请求，
 	// 也防止已计费的在途视频任务因绑定账号被门排除而查询返回伪 404。
 	requestCtx := service.WithOpenAIProfitControlSuppressed(c.Request.Context())
+	if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+		requestCtx = service.WithResolvedTargetPlatform(service.WithoutCompositeRouteContext(requestCtx), platform)
+	}
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
@@ -459,9 +465,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 						reqLog.Warn("grok_media.pool_mode_same_account_retry",
 							zap.Int64("account_id", account.ID),
 							zap.Int("upstream_status", failoverErr.StatusCode),
-							zap.Int("retry_limit", retryLimit),
+							zap.Int("retry_limit", sameAccountRetryLogLimit(failoverErr, retryLimit)),
 							zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 							zap.Duration("retry_delay", retryDelay),
+							zap.Duration("retry_budget_remaining", sameAccountRetryBudgetRemaining(failoverErr)),
 						)
 						select {
 						case <-requestCtx.Done():

@@ -520,6 +520,8 @@ describe('admin UsersView', () => {
 
     // The list response order is authoritative: usage data loaded for the
     // current page must not reorder rows locally.
+    await vi.advanceTimersByTimeAsync(50)
+    await flushPromises()
     expect(wrapper.get('[data-test="row-order"]').text()).toBe('last-used-first@example.com,usage-first@example.com')
     expect(localStorage.getItem('admin-users-usage-sort')).toContain('"key":"usage"')
     expect(listUsers).toHaveBeenLastCalledWith(
@@ -704,6 +706,33 @@ describe('admin UsersView', () => {
       [42],
       expect.objectContaining({ etag: null, snapshotMode: 'prefer' })
     )
+    wrapper.unmount()
+  })
+
+  it('retains restored platform usage sorting across pages and resets the page on sort changes', async () => {
+    localStorage.setItem('user-column-settings-version', '3')
+    localStorage.setItem('user-hidden-columns', JSON.stringify(['balance_platform_quota', 'usage_anthropic', 'usage_openai', 'usage_gemini', 'usage_antigravity']))
+    localStorage.setItem('admin-users-usage-sort', JSON.stringify({ key: 'usage_openai', metric: 'total', order: 'asc' }))
+    listUsers.mockResolvedValue({ items: [createAdminUser()], total: 45, page: 1, page_size: 20, pages: 3 })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_openai_last_30d_spend', sort_order: 'asc' }), expect.any(Object))
+    await wrapper.get('[data-test="next-page"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(2, 20, expect.objectContaining({ sort_by: 'usage_openai_last_30d_spend', sort_order: 'asc' }), expect.any(Object))
+    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
+    await wrapper.get('[data-test="usage-sort-usage-today-spend"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today_spend', sort_order: 'desc' }), expect.any(Object))
+    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
+    await wrapper.get('[data-test="usage-sort-usage-today-spend"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'usage_today_spend', sort_order: 'asc' }), expect.any(Object))
+    await wrapper.get('[data-test="usage-sort-trigger-usage"]').trigger('click')
+    await wrapper.get('[data-test="usage-sort-usage-today-spend"]').trigger('click')
+    await flushPromises()
+    expect(listUsers).toHaveBeenLastCalledWith(1, 20, expect.objectContaining({ sort_by: 'created_at', sort_order: 'desc' }), expect.any(Object))
+    expect(localStorage.getItem('admin-users-usage-sort')).toBeNull()
     wrapper.unmount()
   })
 

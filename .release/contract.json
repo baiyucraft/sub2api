@@ -36,6 +36,12 @@
       "parent": "291",
       "version": "0.2.27-baiyu",
       "new_migrations": ["315_upstream_key_platform_catalog.sql"]
+    },
+    {
+      "profile": "293",
+      "parent": "292",
+      "version": "0.2.28-baiyu",
+      "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"]
     }
   ]
 }

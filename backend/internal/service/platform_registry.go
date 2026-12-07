@@ -60,6 +60,8 @@ func defaultModelIDsForRegisteredPlatform(platform string) []string {
 		return cloneStrings(DefaultOpenCodeGoModelIDs())
 	case PlatformTypeSafe:
 		return []string{"jev-latest"}
+	case PlatformOllamaCloud:
+		return DefaultOllamaCloudModelIDs()
 	case PlatformCommandCode:
 		return []string{DefaultCommandCodeTestModel}
 	case PlatformCline:
@@ -87,12 +89,13 @@ var registeredPlatformProbeCapabilities = map[string]PlatformDescriptor{
 	PlatformGrok:        {ProbeSupported: true},
 	// These providers expose the OpenAI Chat Completions contract. They use a
 	// dedicated chat probe rather than the Responses probe used by OpenAI.
-	PlatformKimi:       {ProbeSupported: true},
-	PlatformZhipu:      {ProbeSupported: true},
-	PlatformDeepseek:   {ProbeSupported: true},
-	PlatformMiniMax:    {ProbeSupported: true},
-	PlatformOpenCodeGo: {ProbeSupported: true},
-	PlatformTypeSafe:   {ProbeReason: "System One requires a dedicated probe"},
+	PlatformKimi:        {ProbeSupported: true},
+	PlatformZhipu:       {ProbeSupported: true},
+	PlatformDeepseek:    {ProbeSupported: true},
+	PlatformMiniMax:     {ProbeSupported: true},
+	PlatformOpenCodeGo:  {ProbeSupported: true},
+	PlatformOllamaCloud: {ProbeSupported: true},
+	PlatformTypeSafe:    {ProbeReason: "System One requires a dedicated probe"},
 }
 
 func RegisteredPlatformCatalog() []PlatformDescriptor {

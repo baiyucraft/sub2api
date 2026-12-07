@@ -1207,7 +1207,7 @@ const buildProxyQueryFilters = () => ({
   binding_type: 'proxy' as const,
   protocol: filters.protocol || undefined,
   status: (filters.status || undefined) as 'active' | 'inactive' | 'expired' | undefined,
-  search: searchQuery.value || undefined,
+  search: searchQuery.value.trim() || undefined,
   sort_by: sortState.sort_by,
   sort_order: sortState.sort_order
 })
@@ -1841,7 +1841,7 @@ const fetchAllProxiesForBatch = async (): Promise<Proxy[]> => {
         binding_type: 'proxy',
         protocol: filters.protocol || undefined,
         status: filters.status as any,
-        search: searchQuery.value || undefined,
+        search: searchQuery.value.trim() || undefined,
         sort_by: sortState.sort_by,
         sort_order: sortState.sort_order
       }

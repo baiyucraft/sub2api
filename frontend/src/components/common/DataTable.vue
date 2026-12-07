@@ -82,7 +82,7 @@
             </span>
             <div
               :class="[
-                'min-w-0 text-sm text-gray-900 dark:text-gray-100',
+                'min-w-0 [overflow-wrap:anywhere] text-sm text-gray-900 dark:text-gray-100',
                 column.mobileStacked ? 'w-full max-w-none text-left' : 'max-w-full text-right'
               ]"
             >

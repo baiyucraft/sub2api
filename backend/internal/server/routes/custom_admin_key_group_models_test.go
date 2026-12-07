@@ -172,7 +172,7 @@ func TestScopedAdminRegisteredGroupModelsUseUpstreamAllowlistSemantics(t *testin
 	api := service.NewAdminService(
 		nil, nil, repo, nil, nil, nil, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 	settings := service.NewSettingService(nil, nil)
 	settings.SetScopedAdminKeyRepository(&scopedRouteKeys{})

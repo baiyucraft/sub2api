@@ -175,21 +175,23 @@
     "289": {"version": "0.2.26-baiyu", "parent": "288", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "290": {"version": "0.2.26-baiyu", "parent": "289", "gate_schema": 2, "new_migrations": ["314_upstream_operational_costs.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "291": {"version": "0.2.27-baiyu", "parent": "290", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "292": {"version": "0.2.27-baiyu", "parent": "291", "gate_schema": 2, "new_migrations": ["315_upstream_key_platform_catalog.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "292": {"version": "0.2.27-baiyu", "parent": "291", "gate_schema": 2, "new_migrations": ["315_upstream_key_platform_catalog.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "293": {"version": "0.2.28-baiyu", "parent": "292", "gate_schema": 2, "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "292",
+    "id": "293",
     "status": "pending",
-    "version": "0.2.27-baiyu",
-    "parent": "291",
+    "version": "0.2.28-baiyu",
+    "parent": "292",
     "gate_schema": 2,
-    "new_migrations": ["315_upstream_key_platform_catalog.sql"],
+    "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
     }
   },
   "migration_contracts": {
+    "316_ollama_cloud_channel_monitor_provider.sql": "71bbc7247112b678a35bfd10b21cbbe8f1e28bfd5053ebe9d723f268fc312a9e",
     "315_upstream_key_platform_catalog.sql": "43c587a3fb203ca45244722502bdcb3726000ad8c45f40a449e22675d07e71b9",
     "314_upstream_operational_costs.sql": "4e1ef92e2ccc190e506674674aa143bfacaf4683cbcb6284862af5affa701928",
     "313_channel_pricing_ultrafast_multiplier.sql": "01eb249a933e5c3bef3a8e2106098abf56d20a5f2890fcc6490b1f83ec05687f",
@@ -292,6 +294,7 @@
     "312_group_usage_rollup_nonblocking_build.sql": "da504646104cec14aa7bcf5a0af6f06f5cd40883459379ae915db27c1d4cec8b"
   },
   "migration_renames": {
+    "official_243_ollama_cloud_channel_monitor_provider": "316_ollama_cloud_channel_monitor_provider.sql",
     "official_249_add_usage_logs_api_key_cost_index_notx": "309_add_usage_logs_api_key_cost_index_notx.sql",
     "official_250_openai_cache_write_ttl": "310_openai_cache_write_ttl.sql",
     "official_246_enable_gemini_image_generation_groups": "302_enable_gemini_image_generation_groups.sql",
@@ -329,6 +332,11 @@
     "official_251_group_usage_rollup_nonblocking_build": "312_group_usage_rollup_nonblocking_build.sql"
   },
   "migration_assertions": {
+    "backend/migrations/316_ollama_cloud_channel_monitor_provider.sql": [
+      "ADD CONSTRAINT channel_monitors_provider_check",
+      "ADD CONSTRAINT channel_monitor_request_templates_provider_check",
+      "'ollama_cloud'"
+    ],
     "backend/migrations/314_upstream_operational_costs.sql": [
       "attempt_id TEXT PRIMARY KEY",
       "CONSTRAINT upstream_operational_cost_amount_matches_status",
@@ -2569,7 +2577,8 @@
         "backend/migrations/315_upstream_key_platform_catalog.sql",
         "backend/migrations/platform_check_constraints_drop_migration_test.go",
         "backend/internal/repository/migrations_schema_integration_test.go",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py"
       ],
       "symbols": [
         "PROFILES",
@@ -2671,7 +2680,8 @@
         "310_openai_cache_write_ttl.sql",
         "311_group_force_openai_ultrafast.sql",
         "312_group_usage_rollup_nonblocking_build.sql",
-        "315_upstream_key_platform_catalog.sql"
+        "315_upstream_key_platform_catalog.sql",
+        "316_ollama_cloud_channel_monitor_provider.sql"
       ],
       "required_tests": [
         "backend/migrations/profile_275_migrations_test.go",
@@ -2751,7 +2761,9 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile286_release_contract.py",
         "backend/migrations/platform_check_constraints_drop_migration_test.go",
         "backend/internal/repository/migrations_schema_integration_test.go",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py",
+        "backend/migrations/ollama_cloud_platform_migration_test.go"
       ],
       "recommended_tests": [
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_signer_assets.py",
@@ -2790,7 +2802,8 @@
         "官方限定管理员密钥PostgreSQL回归只将迁移读取名改为305，原字节305/306与官方247/248一致，旧SQL不回写。",
         "profile282现为历史profile，保持0.2.19-baiyu、parent281、仅新增307_user_default_group_rate_percent.sql；原始profile/SQL/checksum/恢复审阅不变。profile283为0.2.20-baiyu、parent282，仅新增原字节重编号的308_mcp_oauth.sql；目标官方249_mcp_oauth SQL原字节相同。全部入口接纳283并拒绝未知284，current-only仅283；保留downtime和301停旧写者/coordinated_restore，不新增恢复豁免。",
         "Profile285为0.2.22-baiyu、parent284，仅新增原字节重编号311/312。",
-        "历史 profile 286 为0.2.23-baiyu、parent285，仅新增313渠道 Ultra Fast 倍率；历史 profile 287 为0.2.24-baiyu、parent286，288 为0.2.25-baiyu、parent287，289 为0.2.26-baiyu、parent288，均无新增迁移。profile 290 为0.2.26-baiyu、parent289，仅新增314_upstream_operational_costs.sql；profile 291 为0.2.27-baiyu、parent290，无新增迁移；当前 profile 292 为0.2.27-baiyu、parent291，仅新增315_upstream_key_platform_catalog.sql，原始 SHA-256 与 migration_contracts 一致。后续新增 profile 继续从当前 profile 连续追加并绑定迁移与 checksum。仍继承downtime、停旧写者和301 coordinated_restore。"
+        "历史 profile 286 为0.2.23-baiyu、parent285，仅新增313渠道 Ultra Fast 倍率；历史 profile 287 为0.2.24-baiyu、parent286，288 为0.2.25-baiyu、parent287，289 为0.2.26-baiyu、parent288，均无新增迁移。profile 290 为0.2.26-baiyu、parent289，仅新增314_upstream_operational_costs.sql；profile 291 为0.2.27-baiyu、parent290，无新增迁移；历史 profile 292 为0.2.27-baiyu、parent291，仅新增315_upstream_key_platform_catalog.sql，原始 SHA-256 与 migration_contracts 一致。后续新增 profile 继续从当前 profile 连续追加并绑定迁移与 checksum。仍继承downtime、停旧写者和301 coordinated_restore。",
+        "Profile 293 为 0.2.28-baiyu，父级 292，仅新增 316_ollama_cloud_channel_monitor_provider.sql。官方 aa5d53fe81509314f371d53e3b3aa6495ac88b00 的 243 SQL 仅重编号。316 仅扩大两张渠道监控表的 provider CHECK，保留旧 provider 并接受 ollama_cloud，继续拒绝 typesafe 和未知值。平台成员资格仍由应用目录校验，历史 SQL、profile 和 checksum 保持冻结。"
       ]
     },
     {
@@ -3887,7 +3900,7 @@
         "backend/internal/service/openai_tool_continuation.go",
         "backend/internal/service/openai_ws_forwarder_payload.go"
       ],
-      "symbols": ["IsCodexAgentContextOutput", "IsCodexAgentContextOutputMap", "validateFunctionCallOutputRequest", "normalizeCodexCallOutputBootstrap", "stripOpenAIResponsesInputNamespacesKeeping", "CodexAgentContextText"],
+      "symbols": ["IsCodexAgentContextOutput", "IsCodexAgentContextOutputMap", "validateFunctionCallOutputRequest", "normalizeCodexCallOutputBootstrap", "stripOpenAIResponsesInputNamespacesWithOptions", "keepAgentContext", "CodexAgentContextText"],
       "api_routes": ["/v1/responses", "/v1/responses/compact", "/backend-api/codex/responses"],
       "settings_keys": [],
       "migration_files": [],

@@ -18,9 +18,7 @@ import (
 const accountTestSuppressCompletionContextKey = "account_test_suppress_completion"
 
 // testCNProviderAdaptiveConnection keeps manual CN verification aligned with
-// active probing: optional failures update capability evidence while a proven
-// fallback still makes the account usable. Other by-inbound providers use their
-// profile's supported endpoint without inheriting CN health-probe requirements.
+// active probing. Ollama Cloud verifies its three native endpoints directly.
 func (s *AccountTestService) testCNProviderAdaptiveConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
 	requestedModelID := strings.TrimSpace(modelID)
 	if requestedModelID == "" {
@@ -28,6 +26,9 @@ func (s *AccountTestService) testCNProviderAdaptiveConnection(c *gin.Context, ac
 	}
 	if requestedModelID == "" {
 		requestedModelID = openai.DefaultTestModel
+	}
+	if account.IsOllamaCloud() {
+		return s.testOllamaCloudAdaptiveConnection(c, account, requestedModelID, prompt)
 	}
 	if !account.IsCNProvider() {
 		return s.testCNProviderChatCompletionsConnection(c, account, requestedModelID, prompt)
@@ -54,6 +55,29 @@ func (s *AccountTestService) testCNProviderAdaptiveConnection(c *gin.Context, ac
 	} else {
 		s.sendEvent(c, TestEvent{Type: "status", Text: "已通过自适应协议链路验证"})
 	}
+	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+	return nil
+}
+
+func (s *AccountTestService) testOllamaCloudAdaptiveConnection(c *gin.Context, account *Account, requestedModelID, prompt string) error {
+	authToken := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
+	if authToken == "" {
+		return s.sendErrorAndEnd(c, "No API key available")
+	}
+	testModelID := account.GetMappedModel(requestedModelID)
+
+	c.Set(accountTestSuppressCompletionContextKey, true)
+	defer c.Set(accountTestSuppressCompletionContextKey, false)
+	if err := s.testCNProviderChatCompletionsConnection(c, account, requestedModelID, prompt); err != nil {
+		return err
+	}
+	if err := s.testCNProviderAdaptiveAnthropicConnection(c, account, testModelID, authToken); err != nil {
+		return err
+	}
+	if err := s.testCNProviderAdaptiveResponsesConnection(c, account, testModelID, authToken); err != nil {
+		return err
+	}
+	c.Set(accountTestSuppressCompletionContextKey, false)
 	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 	return nil
 }
@@ -159,18 +183,25 @@ func (s *AccountTestService) processCNProviderAdaptiveAnthropicStream(c *gin.Con
 
 func (s *AccountTestService) testCNProviderAdaptiveResponsesConnection(c *gin.Context, account *Account, testModelID string, authToken string) error {
 	ctx := c.Request.Context()
-	baseURL, err := s.validateUpstreamBaseURL(account.GetCNProtocolBaseURL(APIProtocolResponses))
+	rawBaseURL := account.GetOpenAIBaseURL()
+	if account.IsAdaptiveAPIProtocol() {
+		rawBaseURL = account.GetCNProtocolBaseURL(APIProtocolResponses)
+	}
+	baseURL, err := s.validateUpstreamBaseURL(rawBaseURL)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid adaptive Responses base URL: %s", err.Error()))
 	}
 	apiURL := buildOpenAIResponsesURLForPlatform(account.Platform, baseURL)
 
 	payload := createOpenAITestPayload(testModelID, false)
-	// DeepSeek / Kimi native Responses endpoints are stateless and do not need
-	// the OpenAI probe's synthetic instructions.
+	// DeepSeek / Kimi / Ollama Cloud native Responses endpoints are stateless and
+	// do not need the OpenAI probe's synthetic instructions.
 	delete(payload, "instructions")
 	payloadBytes, _ := json.Marshal(payload)
-	payloadBytes = normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
+	payloadBytes, payloadErr := normalizeDeepSeekResponsesRequestBody(account, payloadBytes)
+	if payloadErr != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Adaptive Responses payload rejected: %s", payloadErr.Error()))
+	}
 
 	s.sendEvent(c, TestEvent{Type: "status", Text: "正在通过原生 /responses 测试自适应 Responses 端点"})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(payloadBytes))
@@ -240,7 +271,7 @@ func (s *AccountTestService) testCNProviderAnthropicConnection(c *gin.Context, a
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid Anthropic base URL: %s", err.Error()))
 	}
-	if hint := cnAnthropicBaseURLMisconfigHint(baseURL, account.routesByModel() || account.IsUpstreamBound()); hint != "" {
+	if hint := cnAnthropicBaseURLMisconfigHint(baseURL, account.routesByModel() || account.IsUpstreamBound() || account.IsOllamaCloud()); hint != "" {
 		return s.sendErrorAndEnd(c, hint)
 	}
 	apiURL := nativeAnthropicMessagesURL(account, baseURL)

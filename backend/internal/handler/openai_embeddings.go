@@ -88,9 +88,14 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	}
 
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+	isPoolRequest := compositePoolAttemptPolicyApplies(c, apiKey)
+	if isPoolRequest {
+		channelMapping = service.ChannelMappingResult{MappedModel: reqModel}
+	}
 	c.Request = c.Request.WithContext(service.WithChannelRoutingModel(c.Request.Context(), apiKey.GroupID, reqModel, channelMapping))
 	c.Request = c.Request.WithContext(service.WithOpenAIEndpointAccountMapping(c.Request.Context(), true))
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
+	mappedBody := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
@@ -223,10 +228,15 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 
-		forwardBody := body
-		if channelMapping.Mapped {
-			forwardBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
+		attemptCtx := c.Request.Context()
+		attemptMapping := channelMapping
+		if isPoolRequest {
+			attemptCtx = compositePoolAttemptContext(attemptCtx, account)
+			attemptMapping = h.gatewayService.CompositePoolAttemptChannelMapping(attemptCtx, apiKey.GroupID, reqModel)
+			attemptCtx = service.WithChannelRoutingModel(attemptCtx, apiKey.GroupID, reqModel, attemptMapping)
 		}
+		attemptModel := openAIChannelForwardModel(attemptMapping, reqModel)
+		forwardBody := mappedBody(attemptMapping.Mapped, attemptMapping.MappedModel)
 		writerSizeBeforeForward := c.Writer.Size()
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
@@ -234,7 +244,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardEmbeddings(c.Request.Context(), c, account, forwardBody, "")
+			return h.gatewayService.ForwardEmbeddings(attemptCtx, c, account, forwardBody, "")
 		}()
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -254,7 +264,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					return
 				}
 				if !failoverErr.PluginAdmissionRejected {
-					h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, forwardModel, false, result), false, nil, err)
+					h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, attemptModel, false, result), false, nil, err)
 				}
 				if failoverClientGone(c) {
 					reqLog.Info("openai_embeddings.failover_aborted_client_disconnected",
@@ -287,15 +297,16 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 				lastFailoverErr = failoverErr
 				switchCount++
 				service.ReportMonitorSwitchCount(c.Request.Context(), switchCount)
-				reqLog.Warn("openai_embeddings.upstream_failover_switching",
+				switchFields := appendUpstreamRetryAfterField([]zap.Field{
 					zap.Int64("account_id", account.ID),
 					zap.Int("upstream_status", failoverErr.StatusCode),
 					zap.Int("switch_count", switchCount),
 					zap.Int("max_switches", maxAccountSwitches),
-				)
+				}, failoverErr)
+				reqLog.Warn("openai_embeddings.upstream_failover_switching", switchFields...)
 				continue
 			}
-			h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, forwardModel, false, result), false, nil, err)
+			h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, attemptModel, false, result), false, nil, err)
 			if c.Writer.Size() == writerSizeBeforeForward {
 				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "Upstream request failed")
 			}
@@ -306,16 +317,16 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			return
 		}
 
-		h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, forwardModel, false, result), true, nil)
+		h.gatewayService.ReportOpenAIAccountScheduleResultForCompletedAttempt(apiKey.GroupID, account, openAIAccountScheduleModel(c, account, attemptModel, false, result), true, nil)
 		userAgent := c.GetHeader("User-Agent")
 		clientIP := ip.GetClientIP(c)
 		inboundEndpoint := GetInboundEndpoint(c)
 		upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
-		quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
+		quotaPlatform := service.QuotaPlatform(attemptCtx, apiKey)
 		sessionID := service.ExtractClientSessionID(c)
 
-		channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
-		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
+		channelUsageFields := clientRequestedUsageFields(c, attemptMapping, reqModel, result.UpstreamModel)
+		h.submitOpenAIUsageRecordTask(attemptCtx, result, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 				Result:             result,
 				APIKey:             apiKey,

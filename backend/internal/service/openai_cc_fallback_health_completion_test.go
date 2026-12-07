@@ -90,9 +90,9 @@ func TestCCFallbackHealthCompletion(t *testing.T) {
 				var result *OpenAIForwardResult
 				var err error
 				if route == "messages" {
-					result, err = forwarder.streamChatCompletionsAsAnthropic(c, resp, "gpt-5.1", "gpt-5.1", "gpt-5.1", nil, nil, time.Now())
+					result, err = forwarder.streamChatCompletionsAsAnthropic(c, resp, nil, "gpt-5.1", "gpt-5.1", "gpt-5.1", nil, nil, time.Now())
 				} else {
-					result, err = forwarder.streamChatCompletionsAsResponses(c, resp, "gpt-5.1", nil, nil, false, nil, "gpt-5.1", "gpt-5.1", nil, nil, time.Now())
+					result, err = forwarder.streamChatCompletionsAsResponses(c, resp, nil, "gpt-5.1", nil, nil, false, nil, "gpt-5.1", "gpt-5.1", nil, nil, time.Now())
 				}
 				if tc.readError || tc.invalidTool {
 					require.Error(t, err)

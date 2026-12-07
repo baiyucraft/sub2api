@@ -181,9 +181,9 @@ func cacheGuardHTTPOutcomeForward(svc *OpenAIGatewayService, ctx context.Context
 	case "cc_native":
 		return svc.streamRawChatCompletions(c, resp, account, "gpt-test", "gpt-test", "gpt-test", nil, nil, start, 0)
 	case "cc_to_responses":
-		return svc.streamChatCompletionsAsResponses(c, resp, "gpt-test", nil, nil, false, nil, "gpt-test", "gpt-test", nil, nil, start)
+		return svc.streamChatCompletionsAsResponses(c, resp, account, "gpt-test", nil, nil, false, nil, "gpt-test", "gpt-test", nil, nil, start)
 	case "cc_to_messages":
-		return svc.streamChatCompletionsAsAnthropic(c, resp, "gpt-test", "gpt-test", "gpt-test", nil, nil, start)
+		return svc.streamChatCompletionsAsAnthropic(c, resp, account, "gpt-test", "gpt-test", "gpt-test", nil, nil, start)
 	default:
 		panic("unexpected test route")
 	}

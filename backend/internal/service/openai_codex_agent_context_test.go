@@ -84,7 +84,8 @@ func TestNormalizeDeepSeekResponsesRequestBodyKeepsCodexGoalContext(t *testing.T
 		{"Kimi", &Account{Platform: PlatformKimi, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_protocol": APIProtocolResponses}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := normalizeDeepSeekResponsesRequestBody(tc.account, body)
+			got, err := normalizeDeepSeekResponsesRequestBody(tc.account, body)
+			require.NoError(t, err)
 			items := gjson.GetBytes(got, "input").Array()
 			require.Len(t, items, 3)
 			require.Equal(t, "message", items[0].Get("type").String())

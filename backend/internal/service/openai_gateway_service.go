@@ -312,6 +312,7 @@ type OpenAIForwardResult struct {
 
 	wsReplayInput                []json.RawMessage
 	wsReplayInputExists          bool
+	wsReplayOutputsComplete      bool
 	wsAccountFailoverReplayInput []json.RawMessage
 }
 
@@ -530,6 +531,7 @@ type OpenAIGatewayService struct {
 	openaiWSRetryMetrics                openAIWSRetryMetrics
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
 	codexSnapshotThrottle               *accountWriteThrottle
+	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	openAIModelsCache                   openAIModelsCache
 	openaiCompatSessionResponses        sessionMemoryCache
 	openaiCompatAnthropicDigestSessions sessionMemoryCache
@@ -709,6 +711,11 @@ func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.C
 }
 
 func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
+	if openAICompositePoolActive(ctx) {
+		return checkCompositePoolChannelPricingRestriction(ctx, func(candidateCtx context.Context) bool {
+			return s.channelService.isRoutingPriceRestricted(candidateCtx, groupID, requestedModel)
+		})
+	}
 	return s.channelService.isRoutingPriceRestricted(ctx, groupID, requestedModel)
 }
 
@@ -725,8 +732,15 @@ func (s *OpenAIGatewayService) isOutboundModelRestrictedByChannel(ctx context.Co
 }
 
 func (s *OpenAIGatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context, groupID int64, account *Account, requestedModel string, requireCompact bool) bool {
-	if s.channelService == nil {
+	if s.channelService == nil || account == nil {
 		return false
+	}
+	poolActive := openAICompositePoolActive(ctx)
+	if poolActive && account.Platform != "" {
+		ctx = WithResolvedTargetPlatform(ctx, account.Platform)
+		if mapping := s.channelService.ResolveChannelMapping(ctx, groupID, requestedModel); mapping.Mapped {
+			requestedModel = mapping.MappedModel
+		}
 	}
 	if upstreamModel, ok := s.openAIMessagesUpstreamModelFromContext(ctx, account); ok {
 		return upstreamModel != "" && s.channelService.IsModelRestricted(ctx, groupID, upstreamModel)
@@ -738,13 +752,20 @@ func (s *OpenAIGatewayService) isUpstreamModelRestrictedByChannel(ctx context.Co
 		return upstreamModel != "" && s.channelService.IsModelRestricted(ctx, groupID, upstreamModel)
 	}
 	if compactForwardModel, ok := openAIForwardModelFromContext(ctx); ok {
-		requestedModel = compactForwardModel.model
+		if !poolActive {
+			requestedModel = compactForwardModel.model
+		}
 		requireCompact = compactForwardModel.useCompactModelMapping
 	}
-	upstreamModel := resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
-	if requireCompact && !shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
-		if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
-			upstreamModel = compactModel
+	var upstreamModel string
+	if account.Platform == PlatformAntigravity {
+		upstreamModel = mapAntigravityModel(account, requestedModel)
+	} else {
+		upstreamModel = resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+		if requireCompact && !shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+			if compactModel := s.resolveOpenAICompactFallbackModel(account, requestedModel); compactModel != "" {
+				upstreamModel = compactModel
+			}
 		}
 	}
 	if upstreamModel == "" {

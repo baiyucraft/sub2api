@@ -191,6 +191,7 @@ server {
     server_name api.example.com;
 
     client_header_timeout 10s;
+    client_body_timeout 150s;
     client_max_body_size 256m;
     large_client_header_buffers 4 16k;
     limit_conn sub2api_conn 40;
@@ -245,6 +246,14 @@ present. If the release fails before Gate consumption, the runner restores the
 previous Nginx files from the release transaction while continuing any required
 application or coordinated data recovery. A failed Nginx rollback remains a
 reconciliation blocker and is not allowed to hide or skip application recovery.
+
+`client_body_timeout` bounds the gap between two successive reads from the
+client body, not the total duration of an upload. Keep it above
+`gateway.request_body_read_timeout_seconds` (120 seconds by default) so the
+application reaches its own read deadline first and returns the structured 408.
+A deployment that deliberately sets a shorter proxy timeout will not reach
+that response: the edge proxy closes the request first and may return an
+opaque error to the client.
 
 If Nginx gzip is enabled in the `http` block, keep `text/event-stream` out of
 `gzip_types` and do not use `gzip_types *` for Sub2API. The

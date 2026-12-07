@@ -110,6 +110,12 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 	}
 
 	PrepareOpenAIUpstreamCacheGuardSend(upstreamReq.Context(), account, upstreamModel, "anthropic")
+	// adaptive/anthropic 协议账号的真实出站端点是供应商原生 /v1/messages（非
+	// Responses）。发送前记录实际端点与最终映射模型，404/500 等失败没有
+	// OpenAIForwardResult 时错误日志仍能报告真实值。
+	SetOpsUpstreamEndpoint(c, "/v1/messages")
+	SetOpsUpstreamModel(c, upstreamModel)
+
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -150,30 +156,34 @@ func (s *OpenAIGatewayService) nativeAnthropicTargetURL(account *Account) (strin
 // 连接测试共用。绑定 Key 的基址保留其路径前缀，只去重完整的 /v1 路径段。
 // 按模型分流的聚合平台（OpenCode、Command Code 等）继续使用版本感知拼接。
 func nativeAnthropicMessagesURL(account *Account, validatedBaseURL string) string {
+	return anthropicProtocolEndpointURL(account, validatedBaseURL, "/v1/messages")
+}
+
+func anthropicProtocolEndpointURL(account *Account, validatedBaseURL, endpoint string) string {
 	if account.IsUpstreamBound() {
 		// Work only from the validated snapshot. EscapedPath prevents an encoded
 		// slash in a tenant prefix from masquerading as an API version segment.
 		parsed, err := url.Parse(validatedBaseURL)
 		if err != nil {
-			return strings.TrimRight(validatedBaseURL, "/") + "/v1/messages"
+			return strings.TrimRight(validatedBaseURL, "/") + endpoint
 		}
 		path := strings.TrimRight(parsed.EscapedPath(), "/")
 		switch {
-		case strings.HasSuffix(path, "/v1/messages"):
+		case strings.HasSuffix(path, endpoint):
 		case strings.HasSuffix(path, "/v1"):
-			path += "/messages"
+			path += strings.TrimPrefix(endpoint, "/v1")
 		default:
-			path += "/v1/messages"
+			path += endpoint
 		}
 		parsed.Path, _ = url.PathUnescape(path)
 		parsed.RawPath = path
 		parsed.Fragment = ""
 		return parsed.String()
 	}
-	if account.routesByModel() {
-		return buildOpenAIEndpointURL(validatedBaseURL, "/v1/messages")
+	if account.routesByModel() || account.IsOllamaCloud() || isOllamaCloudOutboundBaseURL(validatedBaseURL) {
+		return buildOpenAIEndpointURL(validatedBaseURL, endpoint)
 	}
-	return strings.TrimRight(validatedBaseURL, "/") + "/v1/messages"
+	return strings.TrimRight(validatedBaseURL, "/") + endpoint
 }
 
 func resolveMappedUpstreamModel(account *Account, body []byte, defaultMappedModel string) string {
@@ -209,6 +219,13 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	// 的 base 取值同源（GetAnthropicProtocolBaseURL，adaptive 时是 Anthropic 协议
 	// 地址而非 CC/Responses 地址），详见 helper 注释。
 	body = clampOllamaCloudAnthropicMessagesMaxTokens(account, account.GetAnthropicProtocolBaseURL(), body)
+
+	// Ollama Cloud 请求期定价预检（api_protocol=anthropic 的独立构造器，覆盖
+	// messages / responses / chat_completions 三条 anthropic 原生直通入站）：未定价
+	// 模型在任何上游 I/O 之前显式 400，且 400 已由 helper 写出。
+	if err := s.enforceOllamaCloudRequestPricingPreflight(ctx, c, account, body); err != nil {
+		return nil, nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {

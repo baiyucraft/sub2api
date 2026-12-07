@@ -171,7 +171,7 @@ func (s *GatewayService) gatewayCacheGuardPreference(ctx context.Context, groupI
 	guardCtx = withProtectionPolicyEvaluation(guardCtx, runner.protectionPolicyReader())
 	guardCtx = withGatewayProtectionRecheck(guardCtx, resolvedGroupID, model)
 	guardCtx = s.withGatewayProfitControlGate(guardCtx, resolvedGroupID)
-	platform, forced, err := s.resolvePlatform(guardCtx, resolvedGroupID, group, model)
+	guardCtx, platform, forced, err := s.resolvePlatform(guardCtx, resolvedGroupID, group, model)
 	if err != nil {
 		return noPreference, ctx, groupID, nil
 	}

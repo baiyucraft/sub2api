@@ -31,6 +31,10 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamAttempt(request *http.Request, pr
 			return request, response, err
 		}
 	}
+	// Compress only after plugins have had a chance to inspect the body.
+	if err := applyCodexRequestCompression(request, account); err != nil {
+		return request, nil, err
+	}
 	if err := runSchedulingProtectionBeforeSend(request.Context(), account); err != nil {
 		return request, nil, err
 	}

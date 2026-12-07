@@ -5,7 +5,7 @@
       <template #filters>
         <div class="flex flex-wrap items-center gap-3">
           <!-- Left: Search + Active Filters -->
-          <div class="flex flex-1 flex-wrap items-center gap-3">
+          <div class="flex min-w-0 basis-full flex-wrap items-center gap-3 md:basis-auto md:flex-1">
             <!-- Search Box -->
             <div class="relative w-full md:w-64">
               <Icon
@@ -124,7 +124,7 @@
           </div>
 
           <!-- Right: Actions and Settings -->
-          <div class="flex flex-wrap items-center justify-end gap-2">
+          <div class="flex w-full flex-wrap items-center justify-start gap-2 md:w-auto md:justify-end">
             <!-- Mobile: Secondary buttons (icon only) -->
             <div class="flex items-center gap-2 md:contents">
               <!-- Refresh Button -->
@@ -168,7 +168,7 @@
                 <!-- Dropdown menu -->
                 <div
                   v-if="showFilterDropdown"
-                  class="absolute right-0 top-full z-50 mt-1 w-48 rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+                  class="absolute left-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800 lg:left-auto lg:right-0"
                 >
                   <!-- Built-in filters -->
                   <button
@@ -224,7 +224,7 @@
                 <!-- Dropdown menu -->
                 <div
                   v-if="showColumnDropdown"
-                  class="absolute right-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+                  class="absolute left-0 top-full z-50 mt-1 max-h-80 w-48 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800 lg:left-auto lg:right-0"
                 >
                   <button
                     v-for="col in toggleableColumns"
@@ -283,8 +283,8 @@
             </button>
 
             <!-- Create User Button (full width on mobile, auto width on desktop) -->
-            <button @click="showCreateModal = true" class="btn btn-primary flex-1 md:flex-initial">
-              <Icon name="plus" size="md" class="mr-2" />
+            <button @click="showCreateModal = true" class="btn btn-primary flex-1 whitespace-nowrap md:flex-initial">
+              <Icon name="plus" size="md" class="mr-2 shrink-0" />
               {{ t('admin.users.createUser') }}
             </button>
           </div>
@@ -295,7 +295,7 @@
       <template #table>
         <DataTable
           :columns="columns"
-          :data="sortedUsers"
+          :data="users"
           :loading="loading"
           row-key="id"
           selectable
@@ -313,13 +313,13 @@
           <template #cell-email="{ value }">
             <div class="flex items-center gap-2">
               <div
-                class="flex h-8 w-8 items-center justify-center rounded-full bg-primary-100 dark:bg-primary-900/30"
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 dark:bg-primary-900/30"
               >
                 <span class="text-sm font-medium text-primary-700 dark:text-primary-300">
                   {{ value.charAt(0).toUpperCase() }}
                 </span>
               </div>
-              <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere] font-medium text-gray-900 dark:text-white">{{ value }}</span>
             </div>
           </template>
 
@@ -583,7 +583,7 @@
                     </svg>
                   </button>
                   <div class="mt-1 border-t border-gray-100 px-3 py-1 text-[10px] normal-case tracking-normal text-gray-400 dark:border-dark-700 dark:text-dark-500">
-                    {{ t('admin.users.sortAllResults') }}
+                    {{ t('admin.users.sortAllMatchingUsers') }}
                   </div>
                 </div>
               </div>
@@ -1095,7 +1095,7 @@ const isColumnVisible = (key: string) => !hiddenColumns.has(key)
 // usage 主列或任意 usage_<platform> 子列可见时都需要批量拉取用量数据
 // 列 key → 平台名（'usage' 主列汇总所有平台时为 null）
 // 显式数组取代 Object.keys()：保证迭代顺序（决定列头排序按钮渲染顺序）
-// 不会因 JS 引擎差异或 USAGE_COLUMN_PLATFORMS 属性顺序调整而静默变化。
+// 不会因 JS 引擎差异或对象属性顺序调整而静默变化。
 const USAGE_COLUMN_KEYS: readonly string[] = ['usage', 'usage_anthropic', 'usage_openai', 'usage_gemini', 'usage_antigravity']
 const USAGE_COLUMN_PLATFORMS: Record<string, string | null> = {
   usage: null,
@@ -1502,9 +1502,6 @@ const usageSortToServerSortKey = (sort: Exclude<UsageSortState, null>): string =
   return `usage_${sort.window}_${sort.metric}`
 }
 
-// 服务端已按全量筛选结果排序；前端只展示当前页，不能再按异步用量数据重排。
-const sortedUsers = computed(() => users.value)
-
 const {
   selectedIds,
   selectedCount,
@@ -1512,7 +1509,7 @@ const {
   clear: clearSelection,
   removeMany: removeSelectedIds
 } = useTableSelection<AdminUser>({
-  rows: sortedUsers,
+  rows: users,
   getId: (user) => user.id
 })
 
@@ -1867,7 +1864,7 @@ const loadUsers = async (force = false) => {
         include_subscriptions: !hiddenColumns.has('subscriptions'),
         include_concurrency: !hiddenColumns.has('concurrency'),
         sort_by: usageSort.value ? usageSortToServerSortKey(usageSort.value) : sortState.sort_by,
-        sort_order: usageSort.value ? usageSort.value.order : sortState.sort_order
+        sort_order: usageSort.value?.order ?? sortState.sort_order
       },
       { signal }
     )

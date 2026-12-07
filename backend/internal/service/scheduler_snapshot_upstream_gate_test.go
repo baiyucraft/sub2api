@@ -154,7 +154,7 @@ func TestGatewayNewSelectionResultReleasesAcquiredSlotWhenUpstreamGateCloses(t *
 	svc := &GatewayService{schedulerSnapshot: snapshot}
 	releaseCalls := 0
 
-	result, err := svc.newSelectionResult(context.Background(), account, true, func() {
+	result, err := svc.newSelectionResult(context.Background(), nil, account, true, func() {
 		releaseCalls++
 	}, nil)
 
@@ -172,7 +172,7 @@ func TestGatewayNewSelectionResultDoesNotReleaseUnacquiredWaitPlan(t *testing.T)
 	svc := &GatewayService{schedulerSnapshot: snapshot}
 	releaseCalls := 0
 
-	result, err := svc.newSelectionResult(context.Background(), account, false, func() {
+	result, err := svc.newSelectionResult(context.Background(), nil, account, false, func() {
 		releaseCalls++
 	}, &AccountWaitPlan{AccountID: account.ID})
 

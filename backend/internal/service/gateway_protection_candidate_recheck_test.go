@@ -102,13 +102,13 @@ func TestGatewayProtectionRechecksCapacityAndRejectsChangedIdentity(t *testing.T
 	require.NoError(t, err)
 	require.True(t, slot.Acquired)
 	require.Equal(t, 1, capacity.limit, "actual acquisition uses the current capacity")
-	_, err = svc.newSelectionResult(ctx, &original, true, slot.ReleaseFunc, nil)
+	_, err = svc.newSelectionResult(ctx, nil, &original, true, slot.ReleaseFunc, nil)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Equal(t, 1, capacity.releases, "a changed nomination cannot retain its acquired resources")
 	latest = original
 	key := int64(9)
 	latest.UpstreamKeyID = &key
-	_, err = svc.newSelectionResult(ctx, &original, true, func() { capacity.releases++ }, nil)
+	_, err = svc.newSelectionResult(ctx, nil, &original, true, func() { capacity.releases++ }, nil)
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
 	require.Equal(t, 2, capacity.releases)
 	latest = original

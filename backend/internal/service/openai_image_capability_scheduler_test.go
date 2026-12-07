@@ -143,7 +143,7 @@ func TestOpenAIImageSelectionTraceIgnoresOrdinaryCandidateVetoes(t *testing.T) {
 			proxyID := int64(7)
 			a.ProxyID = &proxyID
 			svc.openaiProxyStreamCircuit = newOpenAIProxyStreamCircuit(openAIProxyStreamCircuitSettings{failureThreshold: 1, failureWindow: time.Minute, quarantineTTL: time.Minute, maxEntries: 16})
-			svc.openaiProxyStreamCircuit.recordFailure(proxyID, time.Now())
+			svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(a.ID, proxyID), time.Now())
 			return ctx
 		}},
 	}
