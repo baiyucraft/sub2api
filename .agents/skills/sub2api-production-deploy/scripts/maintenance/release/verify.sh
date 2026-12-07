@@ -36,7 +36,8 @@ large_code=$(curl -sS --resolve "$domain:443:$direct_ip" --max-time 30 -D "$tmp/
 grep -Eiq '^x-request-id:' "$tmp/large.headers"
 _required_1006=$(sha256sum "$tmp/large.body" | awk '{print $1}')
 [[ ${_required_1006} == "$internal_body_sha" ]]
-nginx -T 2>&1 | grep -Eq '^[[:space:]]*underscores_in_headers[[:space:]]+on;'
+nginx_dump=$(nginx -T 2>&1)
+grep -Eq '^[[:space:]]*underscores_in_headers[[:space:]]+on;' <<<"$nginx_dump"
 assert_nginx_ingress_policy
 critical=$(critical_startup_log_count "$candidate_container" 15m)
 [[ $critical == 0 ]]
