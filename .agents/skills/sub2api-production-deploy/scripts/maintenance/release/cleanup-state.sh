@@ -37,6 +37,44 @@ assert_cleanup_application_state() {
   timer_state=$(systemctl is-enabled sub2api-backup.timer) || return 1
   [[ $timer_state == enabled ]]
 }
+assert_coordinated_ingress_cleanup_state() {
+  local txn=$1 recovery_marker=$2 checkpoint_root="$release_dir/recovery-checkpoints"
+  local marker bundle point image fingerprint nginx_state
+  local marker_format='^restored_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+  [[ $active_claim == /opt/sub2api/releases/.active-release && -n ${RECOVERY_ASSETS_DIR:-} &&
+     ${RECOVERY_HELPER_BUNDLE_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || return 1
+  source "$RECOVERY_ASSETS_DIR/recovery-checkpoint.sh" || return 1
+  recovery_checkpoint_assert_directory "$state_dir" || return 1
+  recovery_checkpoint_assert_directory "$checkpoint_root" || return 1
+  for marker in "$txn/identity" "$txn/rollback-complete" "$recovery_marker" \
+                "$checkpoint_root/identity" "$checkpoint_root/nginx.fingerprint"; do
+    recovery_checkpoint_assert_file "$marker" || return 1
+  done
+  [[ $(<"$txn/identity") == "release_id=$release_id" &&
+     $(<"$txn/rollback-complete") =~ $marker_format &&
+     $(<"$recovery_marker") =~ $marker_format ]] || return 1
+  bundle=$(sed -n 's/^recovery_helper_bundle_sha256=//p' "$checkpoint_root/identity") || return 1
+  if [[ $bundle != "$RECOVERY_HELPER_BUNDLE_SHA256" ]]; then
+    # The executable helper and the existing checkpoints have separate identities.
+    local original_gate="$active_claim/gate.json" original_signature="$active_claim/gate.sig"
+    recovery_checkpoint_assert_file "$original_gate" || return 1
+    recovery_checkpoint_assert_file "$original_signature" || return 1
+    openssl pkeyutl -verify -pubin -inkey "$recovery_trust" -rawin \
+      -in "$original_gate" -sigfile "$original_signature" >/dev/null 2>&1 || return 1
+    jq -e --arg release "$release_id" --arg bundle "$bundle" \
+      '.manifest.release_id == $release and .manifest.recovery_helper_bundle_sha256 == $bundle' \
+      "$original_gate" >/dev/null || return 1
+  fi
+  point=$(sed -n 's/^recovery_point_sha256=//p' "$checkpoint_root/identity") || return 1
+  image=$(sed -n 's/^pre_image_id=//p' "$checkpoint_root/identity") || return 1
+  recovery_checkpoint_init "$checkpoint_root" "$release_id" "$point" "$image" "$bundle" || return 1
+  recovery_checkpoint_completed nginx_restored || return 1
+  nginx_state=$(systemctl is-active nginx) || return 1
+  [[ $nginx_state == active ]] || return 1
+  fingerprint=$(nginx -T 2>&1 | sha256sum | awk '{print $1}') || return 1
+  [[ $fingerprint == "$(<"$checkpoint_root/nginx.fingerprint")" ]]
+}
+
 assert_ingress_transaction_cleanup_state() {
   local txn=${1:?transaction directory is required}
   [[ -d $txn && ! -L $txn ]] || return 1
@@ -54,7 +92,9 @@ assert_ingress_transaction_cleanup_state() {
   else
     if [[ -f $txn/rollback-complete ]]; then
       [[ ! -e $txn/applied && ! -L $txn/applied ]] || return 1
-      [[ ! -e $state_dir/nginx-recovery-restored && ! -L $state_dir/nginx-recovery-restored ]] || return 1
+      if [[ -e $state_dir/nginx-recovery-restored || -L $state_dir/nginx-recovery-restored ]]; then
+        assert_coordinated_ingress_cleanup_state "$txn" "$state_dir/nginx-recovery-restored" || return 1
+      fi
     else
       [[ -f $state_dir/nginx-recovery-restored && ! -L $state_dir/nginx-recovery-restored ]] || return 1
       [[ ! -e $txn/rollback-complete && ! -L $txn/rollback-complete ]] || return 1
@@ -92,7 +132,7 @@ assert_cleanup_state() {
   if [[ $active_claim == "$release_dir/.consumed" ]]; then
     [[ $has_txn == true && $has_applied == true && $has_rollback == false && $has_recovery == false ]]
   elif [[ $has_rollback == true ]]; then
-    [[ $has_txn == true && $has_applied == false && $has_recovery == false ]]
+    [[ $has_txn == true && $has_applied == false ]]
   else
     [[ $has_recovery == true && $has_applied == false && $has_rollback == false ]]
   fi

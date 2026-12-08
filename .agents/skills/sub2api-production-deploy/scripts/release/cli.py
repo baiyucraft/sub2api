@@ -31,7 +31,7 @@ from .process import run_hidden
 from .recovery_gate import classify as classify_recovery_gate
 from .recovery_gate import assert_release_allowed, require_full, require_specialized, unproven_report
 from .state import TERMINAL_STATES, RunLock, RunState
-from .vm_lifecycle import vm_guard
+from .vm_lifecycle import recovery_vm_guard, vm_guard
 from .vm_build import VMCandidateBuildError, bind_build_dependencies, ensure_vm_build_dependencies, validate_build_dependency_report
 from .worker_errors import failure_details
 
@@ -407,6 +407,7 @@ def vm_validate(args: argparse.Namespace) -> None:
     profile = get_profile(args.profile)
     if profile.get("gate_schema") != 2:
         raise RuntimeError("new VM Gate generation only accepts Gate v2 profiles")
+    recovery_release_id = getattr(args, "recovery_release_id", None)
 
     identifier = release_id(args.profile, args.commit)
     run_dir = RUN_ROOT / identifier
@@ -421,7 +422,8 @@ def vm_validate(args: argparse.Namespace) -> None:
 
     rack_pre_gate_dir = vm_pre_gate_dir = None
     pre_gate_input = None
-    with RunLock(RUN_ROOT / ".release.lock"), vm_guard():
+    vm_admission = recovery_vm_guard(recovery_release_id) if recovery_release_id is not None else vm_guard()
+    with RunLock(RUN_ROOT / ".release.lock"), vm_admission:
         try:
             state.transition("vm_preflight", "running")
             doctor = ReleaseDoctor(args.profile, args.commit)
@@ -430,7 +432,8 @@ def vm_validate(args: argparse.Namespace) -> None:
             install_vm_validator(runner)
             ensure_backup_capacity(runner, doctor.environment, profile["minimum_backup_free_bytes"], run_dir, identifier)
             doctor.run(("vm", "dmit", "backup"))
-            bootstrap_production(args.profile, runner)
+            if recovery_release_id is None:
+                bootstrap_production(args.profile, runner)
             production_doctor = doctor.run(("racknerd",), require_ingress_policy=False)
             production_snapshot = decode_snapshot(production_doctor["production_snapshot_b64"])
             production_image_id = str(production_doctor.get("production_current_image_id", ""))
@@ -815,6 +818,7 @@ def main() -> None:
     validate_parser.add_argument("--mode", dest="deployment_mode", choices=DEPLOYMENT_MODES, required=True)
     validate_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
     validate_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
+    validate_parser.add_argument("--recovery-release-id", help="validate a recovery helper using the idle VM retained by this release")
     validate_parser.set_defaults(requires_deployment_environment=True, handler=vm_validate)
     vm_only_validate_parser = subparsers.add_parser("vm-only-validate")
     vm_only_validate_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
@@ -938,7 +942,11 @@ def main() -> None:
     reconcile_parser.add_argument("release_id")
     reconcile_parser.add_argument("--mode", choices=("recover", "coordinated-recover"), required=True)
     reconcile_parser.add_argument("--recovery-helper-gate", help="signed current-helper Gate directory for recovery of an older release")
+    reconcile_parser.add_argument("--finish-only", action="store_true", help="complete a verified coordinated restore without replaying restore stages")
     reconcile_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["reconcile"]).reconcile(args))
+    finalize_recovery_vm_parser = subparsers.add_parser("finalize-recovery-vm")
+    finalize_recovery_vm_parser.add_argument("release_id")
+    finalize_recovery_vm_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["finalize_recovery_vm"]).finalize_recovery_vm(args))
     worker_parser = subparsers.add_parser("_deploy-worker", help=argparse.SUPPRESS)
     worker_parser.add_argument("--profile", required=True)
     worker_parser.add_argument("--commit", required=True)

@@ -499,6 +499,58 @@ def test_vm_guard_is_pure_lock_and_releases_it_without_creating_owner(h):
     assert not (h.shared / "owner.json").exists()
 
 
+@pytest.mark.parametrize("drift", [None, "worker", "boot", "claim", "owner"])
+def test_recovery_vm_guard_requires_same_idle_vm_and_production_claim(h, monkeypatch, drift):
+    from release import supervisor
+
+    commit = "a" * 40
+    with h.lease(commit=commit) as lease:
+        lease.ensure_ready()
+    original_owner = h.owner()
+    lease_path = h.run_dir / "vm-lifecycle.json"
+    original_lease = lease_path.read_bytes()
+    runner_path = h.run_dir / "runner.json"
+    runner_path.write_text(json.dumps({
+        "release_id": "release-a", "commit": commit, "pid": original_owner["pid"],
+        "process_token": original_owner["process_token"], "status": "failed", "exit_code": 1,
+    }), encoding="utf-8")
+    monkeypatch.setattr(supervisor, "RUN_ROOT", h.run_dir.parent)
+    monkeypatch.setattr(supervisor, "_run_dir", lambda _identifier: h.run_dir)
+    monkeypatch.setattr(supervisor, "_runner_exit_proven", lambda _runner: drift != "worker")
+    monkeypatch.setattr(supervisor, "_inspect_reconciliation", lambda _identifier: {
+        "decision": "coordinated_restore_required", "runner_exit_proven": True,
+        "active_claim": "other" if drift == "claim" else "matching",
+        "ingress_transaction": "recovery_restored", "candidate_exists": "false",
+        "app_health": "healthy", "nginx_active": "true", "backup_timer_enabled": "true",
+    })
+    if drift == "boot":
+        h.boot_id = OTHER_BOOT_ID
+
+    def validate():
+        with vm.recovery_vm_guard("release-a"):
+            assert drift in (None, "owner")
+            with pytest.raises(RuntimeError, match="another release process"):
+                with vm.vm_guard():
+                    pytest.fail("recovery validation allowed a concurrent VM consumer")
+            if drift == "owner":
+                h.write_owner({**original_owner, "lease_token": "changed"})
+
+    failures = {
+        "worker": "vm_recovery_guard_owner_unproven",
+        "boot": "vm_finalization_preserve_preflight_failed",
+        "claim": "vm_recovery_guard_production_unproven",
+        "owner": "vm_recovery_guard_owner_changed",
+    }
+    if drift is None:
+        validate()
+    else:
+        with pytest.raises(vm.VMLifecycleError, match=failures[drift]):
+            validate()
+    assert lease_path.read_bytes() == original_lease
+    assert h.owner() == (original_owner if drift != "owner" else {**original_owner, "lease_token": "changed"})
+    assert h.shutdown_attempts == 0
+
+
 @pytest.mark.parametrize("kind", ["bad_json", "list", "missing_schema", "wrong_schema", "oversized", "directory"])
 @pytest.mark.parametrize("target", ["owner", "view"])
 def test_malformed_state_is_rejected(h, kind, target):

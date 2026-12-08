@@ -61,6 +61,7 @@ recovery_finish_run_helper() {
   case "$1" in
     restore-backup-units.sh) printf 'restored\n' > "$state_dir/restored.committed";;
     cleanup-state.sh)
+      if [[ ${STOP_BEFORE_CLEANUP:-} == yes ]]; then return 73; fi
       rm -f -- "$state_dir/recovery-point.tar" "$state_dir/restored.committed"
       if [[ ${STOP_DURING_CLEANUP:-} == yes ]]; then exit 72; fi
       printf 'cleaned\n' > "$active_claim/plaintext-cleaned"; chmod 400 "$active_claim/plaintext-cleaned";;
@@ -73,7 +74,7 @@ recovery_finish_run_helper() {
 }
 if [[ -d $release_dir/.recovered ]]; then active_claim="$release_dir/.recovered"; fi
 recovery_checkpoint_run backup_units_restored recovery_finish_verify_backup_units recovery_finish_apply_backup_units
-recovery_checkpoint_run state_cleanup recovery_finish_verify_state_cleanup recovery_finish_apply_state_cleanup
+recovery_finish_resume_state_cleanup
 if [[ ${STOP_AFTER_CLEANUP:-} == yes ]]; then exit 79; fi
 if [[ ! -d $release_dir/.recovered ]]; then active_claim=/opt/sub2api/releases/.active-release; fi
 recovery_checkpoint_run claim_reconciled recovery_finish_verify_claim_reconcile recovery_finish_apply_claim_reconcile
@@ -112,6 +113,27 @@ recovery_checkpoint_run claim_reconciled recovery_finish_verify_claim_reconcile 
         calls = self.calls()
         self.assertNotEqual(self.fixture.run_script().returncode, 0)
         self.assertEqual(self.calls(), calls)
+
+    def test_cleanup_can_resume_before_removing_verified_recovery_point(self) -> None:
+        first = self.fixture.run_script(STOP_BEFORE_CLEANUP="yes")
+        self.assertNotEqual(first.returncode, 0)
+        self.assertTrue((self.fixture.base / "state/recovery-point.tar").is_file())
+        started = self.fixture.checkpoints / "state_cleanup.started"
+        original = started.read_bytes()
+        resumed = self.fixture.run_script()
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(started.read_bytes(), original)
+        self.assertEqual(self.calls(), ["restore-backup-units.sh", "cleanup-state.sh", "cleanup-state.sh", "reconcile.sh"])
+        self.assertEqual(self.fixture.run_script().returncode, 0)
+        self.assertEqual(len(self.calls()), 4)
+
+    def test_cleanup_resume_rejects_changed_encrypted_recovery_point(self) -> None:
+        self.assertNotEqual(self.fixture.run_script(STOP_BEFORE_CLEANUP="yes").returncode, 0)
+        calls = self.calls()
+        (self.fixture.base / "state/recovery-point.age").write_text("modified\n")
+        self.assertNotEqual(self.fixture.run_script().returncode, 0)
+        self.assertEqual(self.calls(), calls)
+        self.assertTrue((self.fixture.base / "state/recovery-point.tar").is_file())
 
     def test_retained_plaintext_and_runtime_drift_refuse_claim_release(self) -> None:
         first = self.fixture.run_script(STOP_AFTER_CLEANUP="yes")

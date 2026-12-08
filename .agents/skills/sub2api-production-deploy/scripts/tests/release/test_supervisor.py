@@ -797,6 +797,64 @@ class SupervisorTest(unittest.TestCase):
         self.assertEqual(production["stage"], "recovered_after_coordinated_restore")
         self.assertEqual(production["history"][-1]["evidence"]["recovery_helper_bundle_sha256"], checksum)
 
+    def test_coordinated_recovery_finish_only_preserves_original_records(self) -> None:
+        identifier, inspection, ssh, document, assets, checksum = self.coordinated_recovery_fixture()
+        run_dir = self.root / identifier
+        gate = run_dir / "gate"
+        restored = "sha256:" + "c" * 64
+        document["manifest"]["release_id"] = identifier
+        document["evidence"].update({
+            "candidate_image_id": "sha256:" + "d" * 64,
+            "candidate_archive_sha256": "a" * 64,
+            "production_current_image_id": restored,
+        })
+        self.write(identifier, "manifest.json", document["manifest"])
+        self.write(identifier, "gate/gate.json", document)
+        self.write(identifier, "helper-gate/gate.json", document)
+        self.write(identifier, "runner.json", {
+            "release_id": identifier, "status": "blocked_reconciliation",
+            "pid": 123, "process_token": "token", "exit_code": 1,
+        })
+        self.write(identifier, "state.json", {
+            "release_id": identifier, "stage": "vm_validate", "status": "verified",
+        })
+        self.write(identifier, "vm-lifecycle.json", {"schema": 1, "release_id": identifier})
+        (gate / "gate.sig").write_bytes(b"s" * 64)
+        originals = supervisor._recovery_finish_originals(run_dir)
+        live = {
+            "recovery_marker_verified": "true",
+            "release_claim_reconciled": "true",
+            "plaintext_state_removed": "true",
+            "active_slot_verified": "true",
+            "application_health": "pass",
+            "nginx_active": "true",
+            "nginx_route_verified": "true",
+            "backup_service_inactive": "true",
+            "backup_timer_enabled": "true",
+            "backup_timer_active": "true",
+            "candidate_absent": "true",
+            "running_image_id": restored,
+        }
+        finish = ssh.run.return_value.values
+        ssh.run.side_effect = [mock.Mock(values=finish), mock.Mock(values=live)]
+        args = argparse.Namespace(
+            release_id=identifier, mode="coordinated-recover", finish_only=True,
+            recovery_helper_gate=str(run_dir / "helper-gate"),
+        )
+        with mock.patch.object(supervisor, "_inspect_reconciliation", return_value=inspection), \
+             mock.patch.object(supervisor, "_runner_exit_proven", return_value=True), \
+             mock.patch.object(supervisor, "verify_gate", return_value=document), \
+             mock.patch.object(supervisor, "stage_recovery_bundle", return_value=(assets, checksum)), \
+             mock.patch.object(supervisor, "SSHRunner", return_value=ssh), mock.patch("builtins.print"):
+            supervisor.reconcile(args)
+
+        self.assertEqual(ssh.run.call_count, 2)
+        self.assertIn("export RECOVERY_FINISH_ONLY=true", ssh.run.call_args_list[0].args[1])
+        self.assertEqual(supervisor._recovery_finish_originals(run_dir), originals)
+        receipt = json.loads((run_dir / supervisor.RECOVERY_FINISH_RESULT).read_text())
+        self.assertEqual(receipt["original_sha256"], originals)
+        self.assertEqual(receipt["evidence"], finish)
+
     def test_coordinated_recovery_already_recovered_still_verifies_and_stages_bundle(self) -> None:
         identifier, inspection, ssh, document, assets, checksum = self.coordinated_recovery_fixture("already_recovered")
         with mock.patch.object(supervisor, "_inspect_reconciliation", return_value=inspection), \

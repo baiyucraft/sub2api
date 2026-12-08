@@ -416,7 +416,7 @@ RECOVERY_RESULT_FIELDS = frozenset({
 })
 
 
-def recovery_command(assets: str, checksum: str, release_dir: str) -> str:
+def recovery_command(assets: str, checksum: str, release_dir: str, *, finish_only: bool = False) -> str:
     if not SHA.fullmatch(checksum) or assets != release_dir + '/recovery-helpers/' + checksum:
         raise RuntimeError('formal recovery entry identity is invalid')
     if not re.fullmatch(r'/opt/sub2api/releases/[0-9]+-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}', release_dir):
@@ -428,6 +428,7 @@ export RECOVERY_ASSETS_DIR={shlex.quote(assets)}
 export RECOVERY_HELPER_BUNDLE_SHA256={shlex.quote(checksum)}
 export RECOVERY_HELPER_GATE={shlex.quote(assets + '.authorization/gate.json')}
 export RECOVERY_HELPER_SIGNATURE={shlex.quote(assets + '.authorization/gate.sig')}
+export RECOVERY_FINISH_ONLY={'true' if finish_only else 'false'}
 export RELEASE_LOCK_HELD=true
 exec 8>/run/lock/sub2api-production-release.lock
 flock -xn 8
@@ -450,7 +451,10 @@ test "$required_value" = 0:0:600:1
 state=/opt/sub2api/backups/release-state/{identifier}
 # After cleanup has consumed the plaintext point, only finish can continue.
 # It validates the surviving checkpoint identity and every final live invariant.
-if test -f "$state/recovery-point.tar" && test ! -L "$state/recovery-point.tar"; then
+if test "$RECOVERY_FINISH_ONLY" = true; then
+  test -f "$RELEASE_DIR/recovery-checkpoints/backup_units_restored.done"
+  test ! -L "$RELEASE_DIR/recovery-checkpoints/backup_units_restored.done"
+elif test -f "$state/recovery-point.tar" && test ! -L "$state/recovery-point.tar"; then
   bash "$RECOVERY_ASSETS_DIR/restore.sh" >>"$SUB2API_RELEASE_RAW_LOG" 2>&1
 else
   test ! -e "$state/recovery-point.tar"

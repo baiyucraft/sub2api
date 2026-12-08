@@ -1021,7 +1021,37 @@ def _recovery_evidence(production: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def recovered_result_view(identifier: str, *, require_coordinated_archive_retirement: bool = False) -> dict[str, Any]:
+RECOVERY_FINISH_RESULT = "recovery-finish-result.json"
+
+
+def _recovery_finish_originals(run_dir: Path) -> dict[str, str]:
+    originals = {}
+    for name in (
+        "manifest.json", "runner.json", "state.json", "release-state.json",
+        "vm-lifecycle.json", "gate/gate.json", "gate/production-result.json",
+    ):
+        _, raw = _json_snapshot(run_dir / name, required=True)
+        originals[name] = hashlib.sha256(raw).hexdigest()
+    originals["gate/gate.sig"] = sha256_file(run_dir / "gate/gate.sig")
+    return originals
+
+
+def _assert_recovery_finish_source(identifier: str, runner: dict, state: dict, production: dict) -> None:
+    if (
+        any(record.get("release_id") != identifier for record in (runner, state, production))
+        or runner.get("status") != "blocked_reconciliation"
+        or type(runner.get("exit_code")) is not int or runner["exit_code"] == 0
+        or not _runner_exit_proven(runner)
+        or state.get("stage") != "production_release" or state.get("status") != "blocked_reconciliation"
+        or production.get("status") != "blocked_reconciliation"
+    ):
+        raise RuntimeError("recovery finish requires the original blocked release and an exited worker")
+
+
+def recovered_result_view(
+    identifier: str, *, require_coordinated_archive_retirement: bool = False,
+    _proposed_finish_result: dict | None = None,
+) -> dict[str, Any]:
     from .production import verify_recovered_archive_script
 
     run_dir = _run_dir(identifier)
@@ -1031,9 +1061,17 @@ def recovered_result_view(identifier: str, *, require_coordinated_archive_retire
     vm = _read_json(run_dir / "state.json", required=True) or {}
     release_state = _read_json(run_dir / "release-state.json", required=True) or {}
     production = _read_json(run_dir / "gate" / "production-result.json", required=True) or {}
-    if _runner_alive(runner) or runner.get("status") != "recovered":
-        raise RuntimeError("release runner is not terminal recovered")
-    require_terminal_receipt(run_dir, runner, runner_raw)
+    finish_result = _read_json(run_dir / RECOVERY_FINISH_RESULT)
+    if _proposed_finish_result is not None:
+        if finish_result is not None:
+            raise RuntimeError("recovery finish result already exists")
+        finish_result = _proposed_finish_result
+    if finish_result is None:
+        if _runner_alive(runner) or runner.get("status") != "recovered":
+            raise RuntimeError("release runner is not terminal recovered")
+        require_terminal_receipt(run_dir, runner, runner_raw)
+    else:
+        _assert_recovery_finish_source(identifier, runner, release_state, production)
     document = verify_gate(
         run_dir / "gate",
         TRUSTED_VM_PUBLIC_KEY,
@@ -1045,30 +1083,45 @@ def recovered_result_view(identifier: str, *, require_coordinated_archive_retire
         raise RuntimeError("manifest and signed Gate identity differ")
     if vm.get("release_id") != identifier or vm.get("stage") != "vm_validate" or vm.get("status") != "verified":
         raise RuntimeError("VM Gate state is not verified")
-    if (
-        release_state.get("release_id") != identifier
-        or release_state.get("stage") != "production_release"
-        or release_state.get("status") != "recovered"
-    ):
-        raise RuntimeError("production orchestration state is not recovered")
-    if production.get("release_id") != identifier or production.get("status") != "recovered" or production.get("stage") not in RECOVERY_STAGES:
-        raise RuntimeError("production result is not recovered")
-    if require_coordinated_archive_retirement and production["stage"] != "recovered_after_coordinated_restore":
+    if finish_result is None:
+        if (
+            release_state.get("release_id") != identifier
+            or release_state.get("stage") != "production_release"
+            or release_state.get("status") != "recovered"
+        ):
+            raise RuntimeError("production orchestration state is not recovered")
+        if production.get("release_id") != identifier or production.get("status") != "recovered" or production.get("stage") not in RECOVERY_STAGES:
+            raise RuntimeError("production result is not recovered")
+        recovery_stage = production["stage"]
+        evidence = _recovery_evidence(production)
+    else:
+        evidence = finish_result.get("evidence")
+        if (
+            set(finish_result) != {"schema", "release_id", "status", "original_sha256", "evidence"}
+            or type(finish_result["schema"]) is not int or finish_result["schema"] != 1
+            or finish_result["release_id"] != identifier or finish_result["status"] != "recovered"
+            or finish_result["original_sha256"] != _recovery_finish_originals(run_dir)
+            or not isinstance(evidence, dict) or set(evidence) != set(RECOVERY_RESULT_FIELDS)
+            or not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("recovery_helper_bundle_sha256", "")))
+            or evidence.get("restored_image_id") != document["evidence"].get("production_current_image_id")
+        ):
+            raise RuntimeError("independent recovery finish evidence is invalid")
+        recovery_stage = "recovered_after_coordinated_restore"
+    if require_coordinated_archive_retirement and recovery_stage != "recovered_after_coordinated_restore":
         raise RuntimeError("terminal coordinated recovery result is required for retired candidate archive")
 
-    evidence = _recovery_evidence(production)
     expected = {
         "release_claim_reconciled": "true",
         "plaintext_state_removed": "true",
     }
-    if production["stage"] == "recovered_after_coordinated_restore":
+    if recovery_stage == "recovered_after_coordinated_restore":
         expected.update({
             "backup_units_restored": "true",
             "application_health": "pass",
         })
     missing = [key for key, value in expected.items() if evidence.get(key) != value]
     if (
-        production["stage"] == "recovered_after_coordinated_restore"
+        recovery_stage == "recovered_after_coordinated_restore"
         and evidence.get("coordinated_restore") not in {"verified", "already_restored"}
     ):
         missing.append("coordinated_restore")
@@ -1078,7 +1131,7 @@ def recovered_result_view(identifier: str, *, require_coordinated_archive_retire
     candidate = document["evidence"]["candidate_image_id"]
     validate_image_id(candidate)
     restored = evidence.get("restored_image_id")
-    if production["stage"] == "recovered_after_coordinated_restore":
+    if recovery_stage == "recovered_after_coordinated_restore":
         try:
             validate_image_id(restored)
         except (TypeError, ValueError) as exc:
@@ -1196,7 +1249,7 @@ printf 'recovery_marker_verified=true\nrelease_claim_reconciled=true\nactive_slo
     return {
         "release_id": identifier,
         "status": "recovered",
-        "recovery_stage": production["stage"],
+        "recovery_stage": recovery_stage,
         "candidate_image_id": candidate,
         "running_image_id": running,
         "claim_final_state": "recovered",
@@ -1205,6 +1258,45 @@ printf 'recovery_marker_verified=true\nrelease_claim_reconciled=true\nactive_slo
 
 def verify_recovery_result(args: argparse.Namespace) -> None:
     print(canonical_json(recovered_result_view(args.release_id)).decode("ascii"))
+
+
+def finalize_recovery_vm(args: argparse.Namespace) -> None:
+    from .vm_lifecycle import RetainedVMFinalization, verify_retained_finalization
+
+    identifier = args.release_id
+    run_dir = _run_dir(identifier)
+    receipt_path = run_dir / RECOVERY_FINISH_RESULT
+    with RunLock(RUN_ROOT / ".release.lock"):
+        _, receipt_bytes = _json_snapshot(receipt_path, required=True)
+        evidence_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+        recovered = recovered_result_view(identifier)
+        runner = _read_json(run_dir / "runner.json", required=True) or {}
+        manifest = _read_json(run_dir / "manifest.json", required=True) or {}
+        commit = validate_commit(manifest.get("commit_sha"))
+
+        def verify_before_owner_release() -> None:
+            if (
+                recovered_result_view(identifier) != recovered
+                or _json_snapshot(receipt_path, required=True)[1] != receipt_bytes
+            ):
+                raise RuntimeError("production recovery changed before VM owner release")
+
+        with RetainedVMFinalization(
+            run_dir, identifier, commit, runner, process_identity=process_identity,
+            expected_runner_status="blocked_reconciliation",
+        ) as lease:
+            lease.complete(
+                evidence_sha256=evidence_sha256,
+                before_owner_commit=verify_before_owner_release,
+            )
+            record = verify_retained_finalization(
+                run_dir, identifier, commit, evidence_sha256=evidence_sha256,
+                expected_runner_status="blocked_reconciliation",
+            )
+    print(canonical_json({
+        "release_id": identifier, "vm_power_status": record["vm_power_status"],
+        "vm_cleanup_status": record["vm_cleanup_status"], "lease_status": "released",
+    }).decode("ascii"))
 
 
 def _pre_state_failure_eligible(identifier: str, manifest: dict, runner: dict, production: dict, document: dict) -> bool:
@@ -1599,8 +1691,31 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
 
 
 def reconcile(args: argparse.Namespace) -> None:
-    inspection = _inspect_reconciliation(args.release_id, include_archive_state=True)
+    if getattr(args, "finish_only", False):
+        with RunLock(RUN_ROOT / ".release.lock"):
+            _reconcile(args)
+    else:
+        _reconcile(args)
+
+
+def _reconcile(args: argparse.Namespace) -> None:
+    finish_only = getattr(args, "finish_only", False)
+    if finish_only and (args.mode != "coordinated-recover" or not getattr(args, "recovery_helper_gate", None)):
+        raise RuntimeError("finish-only requires coordinated recovery and a signed helper Gate")
     identifier = args.release_id
+    if finish_only:
+        finish_dir = _run_dir(identifier)
+        finish_path = finish_dir / RECOVERY_FINISH_RESULT
+        if _read_json(finish_path) is not None:
+            print(canonical_json(recovered_result_view(identifier)).decode("ascii"))
+            return
+        originals = _recovery_finish_originals(finish_dir)
+        _assert_recovery_finish_source(
+            identifier, _read_json(finish_dir / "runner.json", required=True) or {},
+            _read_json(finish_dir / "release-state.json", required=True) or {},
+            _read_json(finish_dir / "gate/production-result.json", required=True) or {},
+        )
+    inspection = _inspect_reconciliation(identifier, include_archive_state=True)
     if args.mode == "recover" and (
         inspection.get("failure_code") == "freeze_failed_before_state"
         or (_run_dir(identifier) / "pre-state-claim-checks.json").exists()
@@ -1641,9 +1756,20 @@ def reconcile(args: argparse.Namespace) -> None:
             _run_dir(identifier) / "recovery-helper-bundles", WORKSPACE, helper_gate,
         )
         values = runner.run(
-            "racknerd", recovery_command(assets, checksum, release_dir),
+            "racknerd", recovery_command(assets, checksum, release_dir, finish_only=finish_only),
             set(RECOVERY_RESULT_FIELDS), timeout=3300,
         ).values
+        if finish_only:
+            if values.get("recovery_helper_bundle_sha256") != checksum:
+                raise RuntimeError("recovery finish used an unexpected helper bundle")
+            result = {
+                "schema": 1, "release_id": identifier, "status": "recovered",
+                "original_sha256": originals, "evidence": values,
+            }
+            verified = recovered_result_view(identifier, _proposed_finish_result=result)
+            _write_json(finish_path, result)
+            print(canonical_json(verified).decode("ascii"))
+            return
         recovery_stage = "recovered_after_coordinated_restore"
     else:
         if inspection["decision"] not in {"claim_only_recover", "cleanup_completed_recover", "already_recovered"}:

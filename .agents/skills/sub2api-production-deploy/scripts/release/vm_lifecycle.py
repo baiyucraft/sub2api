@@ -186,6 +186,69 @@ def vm_guard():
         yield
 
 
+@contextmanager
+def recovery_vm_guard(identifier: str):
+    """Validate a helper on the idle VM retained by an interrupted recovery."""
+    from . import supervisor
+
+    run_dir = supervisor._run_dir(identifier)
+    settings = load_settings()
+    if settings is None:
+        raise VMLifecycleError("vm_recovery_guard_requires_managed_vm")
+    shared = _shared_dir(settings)
+    if shared.is_symlink():
+        raise VMLifecycleError("vm_lifecycle_state_unsafe")
+    with shared_lock(settings, shared):
+        owner_path = shared / "owner.json"
+        lease_path = run_dir / "vm-lifecycle.json"
+        runner_path = run_dir / "runner.json"
+        owner, owner_raw = _state_snapshot(owner_path)
+        lease, lease_raw = _state_snapshot(lease_path)
+        runner, runner_raw = supervisor._json_snapshot(runner_path, required=True)
+        if (
+            not runner or owner != lease
+            or owner.get("release_id") != identifier or runner.get("release_id") != identifier
+            or owner.get("vm_identity") != settings.identity
+            or owner.get("lease_status") != "retained"
+            or owner.get("vm_cleanup_status") != "retained_failure"
+            or owner.get("vm_power_status") != "running"
+            or owner.get("pid") != runner.get("pid")
+            or owner.get("process_token") != runner.get("process_token")
+            or owner.get("source_commit") != runner.get("commit")
+            or not supervisor._runner_exit_proven(runner)
+        ):
+            raise VMLifecycleError("vm_recovery_guard_owner_unproven")
+        boot_id = owner.get("vm_boot_id")
+        if not isinstance(boot_id, str):
+            raise VMLifecycleError("vm_recovery_guard_boot_unproven")
+        probe = VMLease(run_dir, identifier)
+        if probe.settings != settings:
+            raise VMLifecycleError("vm_recovery_guard_config_changed")
+
+        def verify_retained_vm() -> None:
+            _preserve_running_probe(probe, boot_id)
+            if (
+                _state_snapshot(owner_path)[1] != owner_raw
+                or _state_snapshot(lease_path)[1] != lease_raw
+                or supervisor._json_snapshot(runner_path, required=True)[1] != runner_raw
+                or not supervisor._runner_exit_proven(runner)
+            ):
+                raise VMLifecycleError("vm_recovery_guard_owner_changed")
+
+        inspection = supervisor._inspect_reconciliation(identifier)
+        expected = {
+            "decision": "coordinated_restore_required", "runner_exit_proven": True,
+            "active_claim": "matching", "ingress_transaction": "recovery_restored",
+            "candidate_exists": "false", "app_health": "healthy",
+            "nginx_active": "true", "backup_timer_enabled": "true",
+        }
+        if any(inspection.get(key) != value for key, value in expected.items()):
+            raise VMLifecycleError("vm_recovery_guard_production_unproven")
+        verify_retained_vm()
+        yield
+        verify_retained_vm()
+
+
 class VMLease:
     def __init__(self, run_dir: Path, release_id: str, ssh=None, *, process_token: str | None = None, commit: str | None = None):
         self.run_dir = run_dir
@@ -558,7 +621,10 @@ def _finalization_owner(original: dict, record: dict) -> dict:
     }
 
 
-def _validate_finalization_record(run_dir: Path, settings: VMSettings, release_id: str, commit: str) -> tuple[dict, dict]:
+def _validate_finalization_record(
+    run_dir: Path, settings: VMSettings, release_id: str, commit: str, *,
+    expected_runner_status: str = "failed",
+) -> tuple[dict, dict]:
     record = _read_state(run_dir / "vm-finalization.json", finalization=True)
     original = _read_state(run_dir / "vm-finalization-owner.json")
     lifecycle = _read_state(run_dir / "vm-lifecycle.json")
@@ -583,7 +649,7 @@ def _validate_finalization_record(run_dir: Path, settings: VMSettings, release_i
         or original.get("release_id") != release_id or original.get("source_commit") != commit
         or original.get("vm_identity") != settings.identity or record.get("vm_boot_id") != original.get("vm_boot_id")
         or runner.get("release_id") != release_id or runner.get("commit") != commit
-        or runner.get("status") != "failed" or type(runner.get("exit_code")) is not int or runner["exit_code"] == 0
+        or runner.get("status") != expected_runner_status or type(runner.get("exit_code")) is not int or runner["exit_code"] == 0
         or runner.get("pid") != original.get("pid") or runner.get("process_token") != original.get("process_token")
         or record.get("original_owner_sha256") != _file_sha256(run_dir / "vm-finalization-owner.json")
         or record.get("original_lifecycle_sha256") != _file_sha256(run_dir / "vm-lifecycle.json")
@@ -593,12 +659,17 @@ def _validate_finalization_record(run_dir: Path, settings: VMSettings, release_i
     return record, original
 
 
-def verify_retained_finalization(run_dir: Path, release_id: str, commit: str, *, evidence_sha256: str | None = None) -> dict:
+def verify_retained_finalization(
+    run_dir: Path, release_id: str, commit: str, *, evidence_sha256: str | None = None,
+    expected_runner_status: str = "failed",
+) -> dict:
     """Verify independent completion evidence without altering power or ownership."""
     settings = load_settings()
     if settings is None:
         raise VMLifecycleError("vm_finalization_config_required")
-    record, original = _validate_finalization_record(run_dir, settings, release_id, commit)
+    record, original = _validate_finalization_record(
+        run_dir, settings, release_id, commit, expected_runner_status=expected_runner_status,
+    )
     if evidence_sha256 is not None and record["evidence_sha256"] != evidence_sha256:
         raise VMLifecycleError("vm_finalization_evidence_mismatch")
     shared = _shared_dir(settings)
@@ -617,14 +688,18 @@ def verify_retained_finalization(run_dir: Path, release_id: str, commit: str, *,
 
 
 class RetainedVMFinalization(VMLease):
-    """Explicit, bounded post-consumption completion of one dead worker's lease.
+    """Explicit, bounded completion of one exited worker's retained lease.
 
-    The caller must hold the global release lock and revalidate signed Gate,
-    consumed production state, current image, doctor and release task cleanup.
+    The caller must hold the global release lock and verify the terminal
+    production state against signed evidence before completing the lease.
     Original runner/lifecycle documents remain immutable throughout this API.
     """
 
-    def __init__(self, run_dir: Path, release_id: str, commit: str, runner: dict, *, process_identity: Callable[[int], str | None], ssh=None, preserve_running_vm: bool = False):
+    def __init__(
+        self, run_dir: Path, release_id: str, commit: str, runner: dict, *,
+        process_identity: Callable[[int], str | None], ssh=None,
+        preserve_running_vm: bool = False, expected_runner_status: str = "failed",
+    ):
         super().__init__(run_dir, release_id, ssh, commit=commit)
         self.commit = commit
         self.runner = runner
@@ -635,6 +710,11 @@ class RetainedVMFinalization(VMLease):
         self.original_bytes: dict[Path, bytes] = {}
         if type(preserve_running_vm) is not bool:
             raise VMLifecycleError("vm_finalization_mode_unproven")
+        if expected_runner_status != "failed" and (
+            expected_runner_status != "blocked_reconciliation" or preserve_running_vm
+        ):
+            raise VMLifecycleError("vm_finalization_worker_unproven")
+        self.expected_runner_status = expected_runner_status
         self.preserve_running_vm = preserve_running_vm
         self.mode = FINALIZATION_PRESERVE if preserve_running_vm else FINALIZATION_SHUTDOWN
 
@@ -676,7 +756,7 @@ class RetainedVMFinalization(VMLease):
             current_runner = _read_state(self.run_dir / "runner.json")
             if (
                 current_runner != self.runner or current_runner.get("release_id") != self.release_id
-                or current_runner.get("commit") != self.commit or current_runner.get("status") != "failed"
+                or current_runner.get("commit") != self.commit or current_runner.get("status") != self.expected_runner_status
                 or type(current_runner.get("exit_code")) is not int or current_runner["exit_code"] == 0
             ):
                 raise VMLifecycleError("vm_finalization_worker_unproven")
@@ -684,7 +764,7 @@ class RetainedVMFinalization(VMLease):
             if existing and finalization_mode(existing) != self.mode:
                 raise VMLifecycleError("vm_finalization_mode_mismatch")
             if existing.get("status") == "verified":
-                self.record, self.original_owner = _validate_finalization_record(self.run_dir, self.settings, self.release_id, self.commit)
+                self.record, self.original_owner = self._validated_record()
                 owner = _read_state(self.shared / "owner.json")
                 if owner not in (self.original_owner, _finalization_owner(self.original_owner, self.record)):
                     raise VMLifecycleError("vm_finalization_owner_changed")
@@ -766,6 +846,12 @@ printf 'vm_boot_id=%s\\n' "$observed_boot_id"
         self.record.update(changes)
         atomic_write(self.run_dir / "vm-finalization.json", canonical_json(self.record) + b"\n")
 
+    def _validated_record(self) -> tuple[dict, dict]:
+        return _validate_finalization_record(
+            self.run_dir, self.settings, self.release_id, self.commit,
+            expected_runner_status=self.expected_runner_status,
+        )
+
     def complete(self, *, evidence_sha256: str, before_owner_commit: Callable[[], None] | None = None) -> dict:
         if self.lock is None or self.settings is None:
             raise VMLifecycleError("vm_finalization_lock_required")
@@ -779,14 +865,17 @@ printf 'vm_boot_id=%s\\n' "$observed_boot_id"
                 _preserve_running_probe(self, self.record["vm_boot_id"])
             elif self._running():
                 raise VMLifecycleError("vm_finalization_stopped_unproven")
-            _validate_finalization_record(self.run_dir, self.settings, self.release_id, self.commit)
+            self._validated_record()
             owner = _read_state(self.shared / "owner.json")
             if owner not in (self.original_owner, _finalization_owner(self.original_owner, self.record)):
                 raise VMLifecycleError("vm_finalization_owner_changed")
-            if self.preserve_running_vm and before_owner_commit is not None:
+            if before_owner_commit is not None:
                 before_owner_commit()
+                if _read_state(self.shared / "owner.json") != owner:
+                    raise VMLifecycleError("vm_finalization_owner_changed")
+                self._assert_original_worker_dead()
             if self.preserve_running_vm:
-                if _validate_finalization_record(self.run_dir, self.settings, self.release_id, self.commit) != (self.record, self.original_owner):
+                if self._validated_record() != (self.record, self.original_owner):
                     raise VMLifecycleError("vm_finalization_record_unproven")
                 if _read_state(self.shared / "owner.json") != owner:
                     raise VMLifecycleError("vm_finalization_owner_changed")
@@ -810,7 +899,7 @@ printf 'vm_boot_id=%s\\n' "$observed_boot_id"
                 if before_owner_commit is not None:
                     before_owner_commit()
                 self._assert_unchanged()
-                if _validate_finalization_record(self.run_dir, self.settings, self.release_id, self.commit) != (self.record, self.original_owner):
+                if self._validated_record() != (self.record, self.original_owner):
                     raise VMLifecycleError("vm_finalization_record_unproven")
                 atomic_write(self.shared / "owner.json", canonical_json(_finalization_owner(self.original_owner, self.record)) + b"\n")
                 self.completed = True
@@ -885,6 +974,11 @@ printf 'vm_shutdown_scheduled=true\\n'
                 time.sleep(2)
             self._assert_unchanged()
             self._save_record(status="verified", vm_power_status="stopped", vm_cleanup_status="verified", finished_at=int(time.time()))
+            if before_owner_commit is not None:
+                before_owner_commit()
+                self._assert_unchanged()
+                if self._validated_record() != (self.record, self.original_owner):
+                    raise VMLifecycleError("vm_finalization_record_unproven")
             # Ownership is the final commit marker. Earlier failures retain the
             # original marker, and a verified stopped record permits only this
             # last local write to be retried without another shutdown request.

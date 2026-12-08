@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import unittest
@@ -30,8 +31,8 @@ def function(source: str, name: str) -> str:
 class AdditionalCleanerErrexitTest(unittest.TestCase):
     def shell(self, script: str, case: str = "pass") -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
-            [str(BASH), "--noprofile", "--norc", "-c", script, "fixture", case],
-            capture_output=True, text=True, timeout=15,
+            [str(BASH), "--noprofile", "--norc", "-s", "--", case],
+            input=script, capture_output=True, text=True, timeout=15,
             env={key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "ENV", "SHELLOPTS"}},
         )
         self.assertEqual(result.stderr, "", result.stderr)
@@ -249,6 +250,105 @@ docker() {
                 result = self.shell(script, case)
                 self.assertEqual(result.returncode == 0, case == "pass")
                 self.assertEqual(result.stdout, "would_delete_state=true\n" if case == "pass" else "")
+
+    def test_dual_ingress_markers_require_verified_coordinated_recovery(self) -> None:
+        assets = SCRIPTS / "maintenance/release"
+        source = (assets / "cleanup-state.sh").read_text(encoding="utf-8")
+        actual = "\n".join(function(source, name) for name in (
+            "assert_coordinated_ingress_cleanup_state",
+            "assert_ingress_transaction_cleanup_state",
+            "assert_cleanup_state",
+        )).replace("/opt/sub2api/releases/.active-release", "$work/claim")
+        script = "fixture_assets=" + shlex.quote(assets.as_posix()) + "\n" + r'''set -Eeuo pipefail
+case_name=$1
+work=$(realpath -- "$(mktemp -d)")
+trap 'command rm -rf -- "$work"' EXIT
+release_id=293-0123456789ab-1700000000-01234567
+release_dir="$work/$release_id"
+state_dir="$work/state"
+active_claim="$work/claim"
+txn="$state_dir/nginx-ingress-transaction"
+checkpoint="$release_dir/recovery-checkpoints"
+mkdir -p "$txn" "$checkpoint" "$active_claim"
+RECOVERY_ASSETS_DIR=$fixture_assets
+recovery_trust="$work/trusted-key"
+printf -v bundle '%064d' 1
+printf -v old_bundle '%064d' 2
+printf -v point '%064d' 3
+printf -v image '%064d' 4
+RECOVERY_HELPER_BUNDLE_SHA256=$bundle
+case "$case_name" in
+  prior_bundle|bad_signature|wrong_gate_identity) bundle=$old_bundle ;;
+esac
+printf 'release_id=%s\n' "$release_id" > "$txn/identity"
+printf 'restored_at=2026-12-07T18:00:00Z\n' > "$txn/rollback-complete"
+printf 'restored_at=2026-12-07T18:01:00Z\n' > "$state_dir/nginx-recovery-restored"
+printf 'fixture nginx config\n' | sha256sum | awk '{print $1}' > "$checkpoint/nginx.fingerprint"
+printf -v identity 'schema=1\nrelease_id=%s\nrecovery_point_sha256=%s\npre_image_id=sha256:%s\nrecovery_helper_bundle_sha256=%s' "$release_id" "$point" "$image" "$bundle"
+printf '%s\n' "$identity" > "$checkpoint/identity"
+for stage in compose_restored postgres_restored redis_restored app_healthy nginx_restored backup_units_restored; do
+  printf '%s\nphase=%s\n' "$identity" "$stage" > "$checkpoint/$stage.started"
+  printf '%s\nphase=%s\n' "$identity" "$stage" > "$checkpoint/$stage.done"
+done
+touch "$active_claim/gate.json" "$active_claim/gate.sig"
+case "$case_name" in
+  consumed) active_claim="$release_dir/.consumed" ;;
+  unknown_claim) active_claim="$work/unknown" ;;
+  no_recovery_context) unset RECOVERY_ASSETS_DIR ;;
+  other_release) printf 'release_id=other\n' > "$txn/identity" ;;
+  malformed_marker) printf 'restored_at=invalid\n' > "$txn/rollback-complete" ;;
+  applied) touch "$txn/applied" ;;
+  rollback_failure) touch "$txn/rollback-failure" ;;
+  absent_checkpoint) rm "$checkpoint/nginx_restored.done" "$checkpoint/backup_units_restored.started" "$checkpoint/backup_units_restored.done" ;;
+  checkpoint_drift) printf 'drift\n' > "$checkpoint/nginx_restored.done" ;;
+  rollback_only) rm "$state_dir/nginx-recovery-restored" ;;
+esac
+stat() {
+  if [[ $2 == %u:%g:%a && -d $3 ]]; then
+    printf '0:0:700\n'
+  elif [[ $2 == %u:%g:%a:%h && -f $3 ]]; then
+    if [[ $case_name == unsafe_metadata && $3 == "$txn/rollback-complete" ]]; then
+      printf '0:0:400:2\n'
+    else
+      printf '0:0:400:1\n'
+    fi
+  else
+    return 1
+  fi
+}
+systemctl() {
+  [[ $* == 'is-active nginx' && $case_name != inactive ]] || return 1
+  printf 'active\n'
+}
+nginx() {
+  [[ $* == -T ]] || return 1
+  if [[ $case_name == live_drift ]]; then printf 'drift\n'; else printf 'fixture nginx config\n'; fi
+  [[ $case_name != dump_error ]]
+}
+openssl() {
+  [[ $1 == pkeyutl && $case_name != bad_signature ]]
+}
+jq() {
+  [[ $case_name != wrong_gate_identity && $4 == "$release_id" && $7 == "$old_bundle" ]]
+}
+''' + actual + r'''
+assert_cleanup_state "$txn"
+[[ -f $txn/rollback-complete ]]
+if [[ $case_name != rollback_only ]]; then [[ -f $state_dir/nginx-recovery-restored ]]; fi
+printf 'would_clean=true\n'
+'''
+        passing = {"pass", "prior_bundle", "rollback_only"}
+        for case in (
+            "pass", "prior_bundle", "rollback_only", "consumed", "unknown_claim",
+            "no_recovery_context", "other_release", "malformed_marker", "applied",
+            "rollback_failure", "absent_checkpoint", "checkpoint_drift",
+            "unsafe_metadata", "inactive", "live_drift", "dump_error",
+            "bad_signature", "wrong_gate_identity",
+        ):
+            with self.subTest(case=case):
+                result = self.shell(script, case)
+                self.assertEqual(result.returncode == 0, case in passing)
+                self.assertEqual(result.stdout, "would_clean=true\n" if case in passing else "")
 
     def test_required_metadata_and_receipt_commands_reject_output_with_error(self) -> None:
         vm = (SCRIPTS / "release/vm-space-clean.sh").read_text(encoding="utf-8")

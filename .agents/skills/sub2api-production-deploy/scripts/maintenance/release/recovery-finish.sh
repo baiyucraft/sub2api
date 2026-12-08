@@ -33,8 +33,24 @@ recovery_checkpoint_assert_file "$checkpoint_root/identity"
 # point or image identity from current runtime state after deleting the dump.
 point_sha=$(sed -n 's/^recovery_point_sha256=//p' "$checkpoint_root/identity")
 pre_image_id=$(sed -n 's/^pre_image_id=//p' "$checkpoint_root/identity")
-recovery_checkpoint_init "$checkpoint_root" "$release_id" "$point_sha" "$pre_image_id" "$RECOVERY_HELPER_BUNDLE_SHA256"
+checkpoint_bundle=$RECOVERY_HELPER_BUNDLE_SHA256
+if [[ ${RECOVERY_FINISH_ONLY:-false} == true ]]; then
+  [[ -z ${RECOVERY_DRILL_AUTHORIZATION:-} && $active_claim != "$release_dir/.consumed" ]]
+  original_gate="$active_claim/gate.json"
+  original_signature="$active_claim/gate.sig"
+  recovery_checkpoint_assert_file "$original_gate"
+  recovery_checkpoint_assert_file "$original_signature"
+  openssl pkeyutl -verify -pubin -inkey "$recovery_trust" -rawin \
+    -in "$original_gate" -sigfile "$original_signature" >/dev/null 2>&1
+  checkpoint_bundle=$(jq -er --arg release "$release_id" --arg image "$pre_image_id" \
+    'select(.manifest.release_id == $release and .evidence.production_current_image_id == $image)
+     | .manifest.recovery_helper_bundle_sha256' "$original_gate")
+fi
+recovery_checkpoint_init "$checkpoint_root" "$release_id" "$point_sha" "$pre_image_id" "$checkpoint_bundle"
 recovery_checkpoint_completed nginx_restored
+if [[ ${RECOVERY_FINISH_ONLY:-false} == true ]]; then
+  recovery_checkpoint_completed backup_units_restored
+fi
 if [[ -e $state_dir/recovery-point.tar || -L $state_dir/recovery-point.tar ]]; then
   [[ -f $state_dir/recovery-point.tar && ! -L $state_dir/recovery-point.tar ]]
   _required_1=$(sha256sum "$state_dir/recovery-point.tar" | awk '{print $1}')
@@ -160,6 +176,33 @@ recovery_finish_verify_state_cleanup() {
   fi
 }
 
+recovery_finish_resume_state_cleanup() {
+  local started="$checkpoint_root/state_cleanup.started"
+  local done="$checkpoint_root/state_cleanup.done"
+  local receipt="$active_claim/plaintext-cleaned"
+  if [[ (-e $started || -L $started) && ! -e $done && ! -L $done && ! -e $receipt && ! -L $receipt ]]; then
+    # A started cleanup may retry only while the bound plaintext and verified
+    # encrypted recovery point still exist. Other interrupted phases only adopt.
+    recovery_checkpoint_assert_file "$started" || return 1
+    [[ $(<"$started") == "$RECOVERY_CHECKPOINT_IDENTITY"$'\nphase=state_cleanup' ]] || return 1
+    [[ $active_claim != "$release_dir/.consumed" && $active_claim != "$release_dir/.recovered" ]] || return 1
+    recovery_checkpoint_completed backup_units_restored || return 1
+    recovery_finish_verify_backup_units || return 1
+    recovery_checkpoint_assert_directory "$state_dir" || return 1
+    local file metadata encrypted_checksum
+    for file in recovery-point.tar recovery-point.age recovery-point.age.sha256 pre-image-id; do
+      [[ -f $state_dir/$file && ! -L $state_dir/$file ]] || return 1
+      metadata=$(stat -c '%u:%g:%a:%h' "$state_dir/$file") || return 1
+      case "$metadata" in 0:0:400:1|0:0:600:1) ;; *) return 1 ;; esac
+    done
+    [[ $(<"$state_dir/pre-image-id") == "$pre_image_id" ]] || return 1
+    encrypted_checksum=$(cd -- "$state_dir" && sha256sum recovery-point.age) || return 1
+    [[ $encrypted_checksum == "$(<"$state_dir/recovery-point.age.sha256")" ]] || return 1
+    recovery_finish_apply_state_cleanup || return 1
+  fi
+  recovery_checkpoint_run state_cleanup recovery_finish_verify_state_cleanup recovery_finish_apply_state_cleanup
+}
+
 recovery_finish_apply_claim_reconcile() {
   [[ $active_claim == /opt/sub2api/releases/.active-release ]] || return 1
   recovery_finish_run_helper reconcile.sh || return 1
@@ -179,7 +222,7 @@ recovery_finish_verify_claim_reconcile() {
 # caller uses a conditional, and verifiers never modify application data.
 recovery_finish_verify_application
 recovery_checkpoint_run backup_units_restored recovery_finish_verify_backup_units recovery_finish_apply_backup_units
-recovery_checkpoint_run state_cleanup recovery_finish_verify_state_cleanup recovery_finish_apply_state_cleanup
+recovery_finish_resume_state_cleanup
 recovery_checkpoint_run claim_reconciled recovery_finish_verify_claim_reconcile recovery_finish_apply_claim_reconcile
 printf 'backup_units_restored=true\nplaintext_state_removed=true\nrelease_claim_reconciled=true\n'
 printf 'recovery_helper_bundle_sha256=%s\n' "$RECOVERY_HELPER_BUNDLE_SHA256"
