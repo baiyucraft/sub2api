@@ -123,7 +123,9 @@ def recovery_review_scope(args: argparse.Namespace) -> None:
     from .migration_planner import discover_migration_catalog
     from .recovery_evidence import derive_expected_scope
     doctor = ReleaseDoctor(args.profile, args.commit)
-    observed = doctor.run(("racknerd",), require_ingress_policy=False)
+    recovery_release_id = getattr(args, "recovery_release_id", None)
+    recovery = {} if recovery_release_id is None else {"recovery_release_id": recovery_release_id}
+    observed = doctor.run(("racknerd",), require_ingress_policy=False, **recovery)
     snapshot = decode_snapshot(observed["production_snapshot_b64"])
     report = classify_recovery_gate(WORKSPACE, snapshot.get("production_current_commit_sha"), args.commit)
     if plan_migrations(discover_migration_catalog(WORKSPACE, args.commit), snapshot.get("schema_migrations", [])).get("pending"):
@@ -434,7 +436,8 @@ def vm_validate(args: argparse.Namespace) -> None:
             doctor.run(("vm", "dmit", "backup"))
             if recovery_release_id is None:
                 bootstrap_production(args.profile, runner)
-            production_doctor = doctor.run(("racknerd",), require_ingress_policy=False)
+            recovery = {} if recovery_release_id is None else {"recovery_release_id": recovery_release_id}
+            production_doctor = doctor.run(("racknerd",), require_ingress_policy=False, **recovery)
             production_snapshot = decode_snapshot(production_doctor["production_snapshot_b64"])
             production_image_id = str(production_doctor.get("production_current_image_id", ""))
             manifest_path = run_dir / "manifest.json"
@@ -811,6 +814,7 @@ def main() -> None:
     review_scope_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
     review_scope_parser.add_argument("--commit", required=True)
     review_scope_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
+    review_scope_parser.add_argument("--recovery-release-id", help="derive review scope while this verified recovery claim is retained")
     review_scope_parser.set_defaults(requires_deployment_environment=True, handler=recovery_review_scope)
     validate_parser = subparsers.add_parser("vm-validate")
     validate_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)

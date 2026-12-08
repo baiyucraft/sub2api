@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import os
 import shlex
@@ -10,7 +11,8 @@ from pathlib import Path
 import paramiko
 import yaml
 
-from .manifest import _git_output, migration_checksums, sha256_file, validate_commit
+from .atomic import read_replaceable_bytes
+from .manifest import RELEASE_ID, _git_output, migration_checksums, sha256_file, validate_commit, validate_image_id
 from .migration_planner import discover_migration_catalog
 from .environment import DeploymentEnvironment, load_deployment_environment
 from .paths import RELEASE_PACKAGE_ROOT, SSH_CONFIG, TRUSTED_VM_PUBLIC_KEY, WORKSPACE
@@ -193,7 +195,66 @@ printf 'vm_ready=true\nvm_free_bytes=%s\nvm_database_bytes=%s\nvm_release_unit_s
 """
         return self._ssh().run("local_vm", script, {"vm_ready", "vm_free_bytes", "vm_database_bytes", "vm_release_unit_status"}).values
 
-    def check_racknerd(self, require_ingress_policy: bool = True) -> dict[str, str]:
+    def _recovery_claim_checks(self, identifier: str) -> tuple[str, str]:
+        from .supervisor import _inspect_reconciliation, _json_snapshot, _run_dir
+
+        if not RELEASE_ID.fullmatch(identifier):
+            raise ValueError("invalid recovery release ID")
+        gate_dir = _run_dir(identifier) / "gate"
+        document, gate_bytes = _json_snapshot(gate_dir / "gate.json", required=True)
+        signature = read_replaceable_bytes(gate_dir / "gate.sig", max_bytes=64)
+        if document is None or len(signature) != 64 or document["manifest"]["release_id"] != identifier:
+            raise RuntimeError("recovery doctor original Gate is unproven")
+        original_image = document["evidence"]["production_current_image_id"]
+        validate_image_id(original_image)
+
+        inspection = _inspect_reconciliation(identifier)
+        expected = {
+            "release_id": identifier, "decision": "coordinated_restore_required",
+            "active_claim": "matching", "runner_exit_proven": True, "runner_alive": False,
+            "candidate_exists": "false", "ingress_transaction": "recovery_restored",
+            "running_image_id": original_image,
+        }
+        if any(inspection.get(field) != value for field, value in expected.items()):
+            raise RuntimeError("recovery doctor production claim is unproven")
+        if (
+            _json_snapshot(gate_dir / "gate.json", required=True)[1] != gate_bytes
+            or read_replaceable_bytes(gate_dir / "gate.sig", max_bytes=64) != signature
+        ):
+            raise RuntimeError("recovery doctor original Gate changed")
+
+        return f"""
+production_lock=/run/lock/sub2api-production-release.lock
+test -f "$production_lock"
+test ! -L "$production_lock"
+lock_metadata=$(stat -c '%d:%i:%u:%g:%a:%h' "$production_lock")
+case "$lock_metadata" in *:0:0:600:1|*:0:0:644:1) ;; *) exit 1 ;; esac
+exec 8<"$production_lock"
+opened_lock_metadata=$(stat -Lc '%d:%i:%u:%g:%a:%h' /proc/self/fd/8)
+test "$opened_lock_metadata" = "$lock_metadata"
+flock -sn 8
+active_claim=/opt/sub2api/releases/.active-release
+test -d "$active_claim"
+test ! -L "$active_claim"
+test "$(stat -c '%u:%g:%a' "$active_claim")" = 0:0:700
+for asset in release_id gate.json gate.sig CLAIM_SHA256SUMS; do
+  test -f "$active_claim/$asset"
+  test ! -L "$active_claim/$asset"
+  test "$(stat -c '%u:%g:%a:%h' "$active_claim/$asset")" = 0:0:400:1
+done
+printf '%s\\n' {shlex.quote(f'release_id={identifier}')} | cmp -s - "$active_claim/release_id"
+gate_checksum=$(sha256sum <"$active_claim/gate.json")
+signature_checksum=$(sha256sum <"$active_claim/gate.sig")
+test "${{gate_checksum%% *}}" = {hashlib.sha256(gate_bytes).hexdigest()}
+test "${{signature_checksum%% *}}" = {hashlib.sha256(signature).hexdigest()}
+test ! -L /opt/sub2api-release-trust/vm-gate-ed25519.pub
+openssl pkeyutl -verify -pubin -inkey /opt/sub2api-release-trust/vm-gate-ed25519.pub -rawin \\
+  -in "$active_claim/gate.json" -sigfile "$active_claim/gate.sig" >/dev/null 2>&1
+""", original_image
+
+    def check_racknerd(
+        self, require_ingress_policy: bool = True, *, recovery_release_id: str | None = None,
+    ) -> dict[str, str]:
         if self.environment is None:
             raise RuntimeError("local deployment configuration is required")
         upload = self.environment.deployment["backup_upload"]
@@ -201,6 +262,11 @@ printf 'vm_ready=true\nvm_free_bytes=%s\nvm_database_bytes=%s\nvm_release_unit_s
         upload_key = shlex.quote(upload["key_path"])
         profile = self.profile
         trust_sha = sha256_file(TRUSTED_KEY)
+        claim_checks = "test ! -e /opt/sub2api/releases/.active-release\ntest ! -L /opt/sub2api/releases/.active-release"
+        image_check = ""
+        if recovery_release_id is not None:
+            claim_checks, original_image = self._recovery_claim_checks(recovery_release_id)
+            image_check = f'test "$active_image" = {shlex.quote(original_image)}'
         snapshot_query = r'''snapshot_rows=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT COALESCE(json_agg(json_build_object('filename',filename,'checksum',checksum) ORDER BY filename),'[]'::json) FROM schema_migrations" | tr -d '\r\n')
 printf '%s' "$snapshot_rows" | jq -e 'type == "array" and all(.[]; (type == "object" and (.filename|type)=="string" and (.checksum|type)=="string"))' >/dev/null
 snapshot_payload=$(jq -cn --arg image "$active_image" --arg commit "$production_current_commit_sha" --argjson rows "$snapshot_rows" '{current_image_id:$image,production_current_commit_sha:$commit,schema_migrations:$rows}')
@@ -226,8 +292,7 @@ test ! -L /opt/sub2api/backups/release-state
 test -f /opt/sub2api-release-trust/vm-gate-ed25519.pub
 required_value=$(sha256sum /opt/sub2api-release-trust/vm-gate-ed25519.pub | awk '{{print $1}}')
 test "$required_value" = {trust_sha}
-test ! -e /opt/sub2api/releases/.active-release
-test ! -L /opt/sub2api/releases/.active-release
+{claim_checks}
 active_slot=/opt/sub2api/active-app
 test -f "$active_slot"
 test ! -L "$active_slot"
@@ -249,6 +314,7 @@ for container in "$active_container" sub2api-postgres sub2api-redis; do
 done
 required_value=$(docker inspect -f '{{{{.Image}}}}' "$active_container")
 test "$required_value" = "$active_image"
+{image_check}
 active_image_ref=$(docker inspect -f '{{{{.Config.Image}}}}' "$active_container")
 {runtime_commit_script()}
 resolve_production_commit "$active_image" "$active_image_ref"
@@ -460,7 +526,10 @@ printf 'relay_external_health=%s\\nrelay_health_curl_exit=%s\\nrelay_health_http
         if health.get("relay_external_health") != "pass":
             raise DoctorFailure("doctor_backup_health_probe_failed")
         return {**values, "relay_external_health": "pass"}
-    def run(self, nodes: tuple[str, ...] = NODES, *, require_ingress_policy: bool = True) -> dict[str, str]:
+    def run(
+        self, nodes: tuple[str, ...] = NODES, *, require_ingress_policy: bool = True,
+        recovery_release_id: str | None = None,
+    ) -> dict[str, str]:
         evidence: dict[str, str] = {}
         for node in nodes:
             if node not in NODES:
@@ -468,7 +537,8 @@ printf 'relay_external_health=%s\\nrelay_health_curl_exit=%s\\nrelay_health_http
             method = getattr(self, f"check_{node}")
             try:
                 if node == "racknerd":
-                    evidence.update(method(require_ingress_policy=require_ingress_policy))
+                    recovery = {} if recovery_release_id is None else {"recovery_release_id": recovery_release_id}
+                    evidence.update(method(require_ingress_policy=require_ingress_policy, **recovery))
                 else:
                     evidence.update(method())
             except BaseException as error:

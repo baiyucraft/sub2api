@@ -289,6 +289,40 @@ class DeployCommandTest(unittest.TestCase):
         self.assertFalse(doctor.return_value.run.call_args_list[2].kwargs["require_ingress_policy"])
         install_unit.assert_called_once_with(doctor.return_value._ssh.return_value)
 
+    def test_recovery_preparation_routes_only_production_doctor_through_claim_check(self) -> None:
+        identifier = "293-0123456789ab-1700000000-01234567"
+        args = argparse.Namespace(
+            profile="242", commit="a" * 40, deployment_mode="downtime",
+            recovery_gate_mode="auto", recovery_release_id=identifier,
+        )
+        with (
+            mock.patch.object(cli, "get_profile", return_value={"gate_schema": 2, "minimum_backup_free_bytes": 1}),
+            mock.patch.object(cli, "create_manifest", return_value={"release_id": "fixture"}),
+            mock.patch.object(cli, "ReleaseDoctor") as doctor,
+            mock.patch.object(cli, "recovery_vm_guard") as recovery_vm_guard,
+            mock.patch.object(cli, "install_vm_validator"),
+            mock.patch.object(cli, "bootstrap_production") as bootstrap,
+            mock.patch.object(cli, "create_vm_gate") as create_gate,
+            mock.patch("builtins.print"),
+        ):
+            doctor.return_value.run.side_effect = [{}, {}, RuntimeError("claim fixture rejected")]
+            with self.assertRaisesRegex(RuntimeError, "claim fixture rejected"):
+                cli.vm_validate(args)
+            recovery_vm_guard.assert_called_once_with(identifier)
+            bootstrap.assert_not_called()
+            create_gate.assert_not_called()
+            self.assertEqual(doctor.return_value.run.call_args_list, [
+                mock.call(("local",)), mock.call(("vm", "dmit", "backup")),
+                mock.call(("racknerd",), require_ingress_policy=False, recovery_release_id=identifier),
+            ])
+            doctor.return_value.run.reset_mock(side_effect=True)
+            doctor.return_value.run.side_effect = RuntimeError("claim fixture rejected")
+            with self.assertRaisesRegex(RuntimeError, "claim fixture rejected"):
+                cli.recovery_review_scope(args)
+            doctor.return_value.run.assert_called_once_with(
+                ("racknerd",), require_ingress_policy=False, recovery_release_id=identifier,
+            )
+
     def test_gate_v2_vm_validate_collects_production_context_without_releasing(self) -> None:
         args = argparse.Namespace(profile="242", commit="a" * 40, deployment_mode="downtime")
         production_image = "sha256:" + "b" * 64

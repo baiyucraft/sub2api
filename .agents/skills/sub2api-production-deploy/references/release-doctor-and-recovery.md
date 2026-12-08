@@ -67,6 +67,10 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py doctor --prof
 
 `verify-recovery-result` 是恢复专用稳定合同：它必须核对恢复点绑定的旧 image、PostgreSQL/Redis 恢复证据、Compose 渲染、应用和 Nginx 健康、backup units、active claim 已清除、`.recovered`/明文清理 marker、ingress transaction 收口及 post-recovery doctor。不得改用 `verify-result` 或手工修改状态文件冒充验真完成。
 
+协调恢复已完成应用、入口和备份单元，且剩余明文清理时，用 `recovery-review-scope --recovery-release-id <原 release ID>` 推导当前 helper 的恢复验证范围。恢复预检持生产共享锁，核对退出的原 runner、原签名 Gate、同一 active claim 和当前旧镜像。普通发布仍要求 active claim 为空。按实际分类取得所需恢复证明后，用 `vm-validate --recovery-release-id <原 release ID>` 在原 retained VM 上生成当前 helper 的签名 Gate。
+
+使用新 Gate 执行 `reconcile <原 release ID> --mode coordinated-recover --finish-only --recovery-helper-gate <新 Gate 目录>`。它按原签名 Gate 验证旧检查点，再用当前签名 helper 清理及协调 claim，独立落盘 `recovery-finish-result.json`。随后依次运行 `verify-recovery-result <原 release ID>` 和 `finalize-recovery-vm <原 release ID>`。收口验真后最后释放 VM owner，再以新 release ID 部署。
+
 ### 恢复 helper 原子版本与 checkpoint
 
 当前 commit 的恢复 orchestrator、`restore.sh`、`cleanup-state.sh` 和 `reconcile.sh` 必须作为一个不可拆分的 helper bundle 暂存、校验和调用；manifest、runner 状态和最终报告记录同一个 `recovery_helper_bundle_sha256`。事故 release 内的旧 helper 只保留作证据，不得被新版 supervisor 继续调用。

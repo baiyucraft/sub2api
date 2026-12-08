@@ -284,6 +284,89 @@ class DoctorTest(unittest.TestCase):
         doctor.check_racknerd.assert_called_once_with(require_ingress_policy=False)
         doctor.check_backup.assert_called_once_with()
 
+    def test_recovery_doctor_binds_local_and_remote_claim_to_the_same_gate(self) -> None:
+        identifier = "293-0123456789ab-1700000000-01234567"
+        image = "sha256:" + "a" * 64
+        signature = b"s" * 64
+        document = {"manifest": {"release_id": identifier}, "evidence": {"production_current_image_id": image}}
+        gate_bytes = b'{"fixture":"gate"}\n'
+        inspection = {
+            "release_id": identifier, "decision": "coordinated_restore_required",
+            "active_claim": "matching", "runner_exit_proven": True, "runner_alive": False,
+            "candidate_exists": "false", "ingress_transaction": "recovery_restored",
+            "running_image_id": image,
+        }
+        runner = mock.Mock()
+        runner.run.return_value.values = {"racknerd_ready": "true"}
+        doctor = self.doctor("242", runner=runner)
+        with (
+            mock.patch("release.supervisor._run_dir", return_value=Path("fixture")),
+            mock.patch("release.supervisor._json_snapshot", return_value=(document, gate_bytes)),
+            mock.patch("release.supervisor._inspect_reconciliation", return_value=inspection) as inspect,
+            mock.patch("release.doctor.read_replaceable_bytes", return_value=signature),
+        ):
+            doctor.run(("racknerd",), require_ingress_policy=False, recovery_release_id=identifier)
+            inspect.assert_called_once_with(identifier)
+            self.assertEqual(runner.run.call_args.args[0], "app")
+            script = runner.run.call_args.args[1]
+            runner.run.reset_mock()
+            inspect.return_value = {**inspection, "active_claim": "other"}
+            with self.assertRaisesRegex(RuntimeError, "production claim is unproven"):
+                doctor.check_racknerd(recovery_release_id=identifier)
+            runner.run.assert_not_called()
+        self.assertIn(f'test "$active_image" = {image}', script)
+        lines = script.splitlines()
+        start = lines.index("production_lock=/run/lock/sub2api-production-release.lock")
+        end = lines.index("active_slot=/opt/sub2api/active-app")
+        checks = "\n".join(lines[start:end])
+        checks = checks.replace("/run/lock/sub2api-production-release.lock", '"$FIXTURE/lock"')
+        checks = checks.replace("/opt/sub2api/releases/.active-release", '"$FIXTURE/claim"')
+        environment = {key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "ENV"}}
+        for case in ("matching", "other_release", "extra_line", "gate_drift", "signature_drift", "symlink"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                claim = root / "claim"
+                claim.mkdir()
+                (root / "lock").touch()
+                (claim / "release_id").write_bytes(f"release_id={identifier}\n".encode())
+                (claim / "gate.json").write_bytes(gate_bytes)
+                (claim / "gate.sig").write_bytes(signature)
+                (claim / "CLAIM_SHA256SUMS").touch()
+                if case == "other_release":
+                    (claim / "release_id").write_bytes(b"release_id=other\n")
+                elif case == "extra_line":
+                    (claim / "release_id").write_bytes(f"release_id={identifier}\nunknown=true\n".encode())
+                elif case == "gate_drift":
+                    (claim / "gate.json").write_bytes(b"changed")
+                elif case == "signature_drift":
+                    (claim / "gate.sig").write_bytes(b"x" * 64)
+                stubs = r'''set -Eeuo pipefail
+test() {
+  if [[ $1 == '!' && $2 == -L && $3 == "$FIXTURE/claim/release_id" && $CASE_NAME == symlink ]]; then
+    return 1
+  fi
+  command test "$@"
+}
+stat() {
+  case "$2" in
+    %d:%i:%u:%g:%a:%h) printf '12:34:0:0:600:1\n' ;;
+    %u:%g:%a) printf '0:0:700\n' ;;
+    %u:%g:%a:%h) printf '0:0:400:1\n' ;;
+    *) return 1 ;;
+  esac
+}
+flock() { [[ $* == '-sn 8' ]]; }
+openssl() { [[ $1 == pkeyutl && $2 == -verify ]]; }
+'''
+                result = run_hidden(
+                    [self.bash(), "--noprofile", "--norc", "-s"],
+                    input=stubs + checks + "\nprintf 'PROBE_READY\\n'\n",
+                    env={**environment, "FIXTURE": root.as_posix(), "CASE_NAME": case},
+                    text=True, capture_output=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, case == "matching", result.stderr)
+                self.assertEqual(result.stdout, "PROBE_READY\n" if case == "matching" else "")
+
     def test_backup_health_route_uses_configured_observer_and_upload_node(self) -> None:
         runner = mock.Mock()
         runner.run.side_effect = [
