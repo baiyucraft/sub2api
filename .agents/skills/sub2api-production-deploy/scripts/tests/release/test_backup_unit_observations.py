@@ -51,7 +51,7 @@ class BackupUnitObservationsTest(unittest.TestCase):
     def shell(self, script, environment=None):
         env = {key: value for key, value in os.environ.items() if key not in {'BASH_ENV', 'ENV', 'SHELLOPTS'}}
         env.update(environment or {})
-        return subprocess.run([self.bash, '-c', script], env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
+        return subprocess.run([self.bash, '-s'], input=script, env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
 
     def fixture(self, root):
         state = root / ('277-' + 'a' * 12 + '-1-' + 'b' * 8)
