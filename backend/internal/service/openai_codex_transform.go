@@ -1805,13 +1805,13 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 					ensureCopy()
 					newItem["call_id"] = callID
 				}
+			}
 
-				if callID != "" {
-					fixedCallID := fixCallIDPrefix(callID)
-					if fixedCallID != callID {
-						ensureCopy()
-						newItem["call_id"] = fixedCallID
-					}
+			if callID != "" {
+				fixedCallID := fixCallIDPrefix(callID)
+				if fixedCallID != callID {
+					ensureCopy()
+					newItem["call_id"] = fixedCallID
 				}
 			}
 		}
