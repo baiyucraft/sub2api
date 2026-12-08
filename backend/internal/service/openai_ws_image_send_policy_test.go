@@ -190,7 +190,10 @@ func TestWSImageCtxPoolRefreshAfterHooksAndRecovery(t *testing.T) {
 			}
 			capture := &openAIWSCaptureConn{events: [][]byte{[]byte(`{"type":"error","error":{"type":"invalid_request_error","param":"truncation","message":"Unsupported parameter: truncation"}}`)}}
 			if mode == "previous_response_recovery" {
-				capture.events = [][]byte{[]byte(`{"type":"error","error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response not found"}}`)}
+				capture.events = [][]byte{
+					[]byte(`{"type":"response.completed","response":{"id":"resp_test","model":"gpt-6.1-sol","output":[]}}`),
+					[]byte(`{"type":"error","error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response not found"}}`),
+				}
 			} else if mode == "reconnect" {
 				capture.events = nil
 			}
@@ -224,18 +227,35 @@ func TestWSImageCtxPoolRefreshAfterHooksAndRecovery(t *testing.T) {
 			defer client.CloseNow()
 			body := `{"type":"response.create","model":"gpt-6.1-sol","tools":[{"type":"image_generation"}],"tool_choice":"auto","truncation":"auto","input":[]}`
 			if mode == "previous_response_recovery" {
-				body = strings.Replace(body, `"input":[]`, `"input":[],"previous_response_id":"resp_test"`, 1)
+				firstTurn := `{"type":"response.create","model":"gpt-6.1-sol","input":"hello"}`
+				require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(firstTurn)))
+				_, firstResponse, readErr := client.Read(ctx)
+				require.NoError(t, readErr)
+				previousResponseID := gjson.GetBytes(firstResponse, "response.id").String()
+				require.Equal(t, "resp_test", previousResponseID)
+				body = strings.Replace(body, `"input":[]`, `"input":[],"previous_response_id":"`+previousResponseID+`"`, 1)
 			}
 			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(body)))
 			select {
 			case err = <-errCh:
-				var failure *UpstreamFailoverError
-				require.ErrorAs(t, err, &failure)
-				require.Equal(t, GatewayFailureScopeAccountCapability, failure.Scope)
+				if mode == "previous_response_recovery" {
+					var closeErr *OpenAIWSClientCloseError
+					require.ErrorAs(t, err, &closeErr)
+					require.Equal(t, coderws.StatusTryAgainLater, closeErr.StatusCode())
+					require.Contains(t, closeErr.Reason(), "image permission changed")
+				} else {
+					var failure *UpstreamFailoverError
+					require.ErrorAs(t, err, &failure)
+					require.Equal(t, GatewayFailureScopeAccountCapability, failure.Scope)
+				}
 			case <-ctx.Done():
 				t.Fatal("WS guard did not finish")
 			}
-			require.Equal(t, int32(1), turns.Load())
+			wantTurns := int32(1)
+			if mode == "previous_response_recovery" {
+				wantTurns = 2
+			}
+			require.Equal(t, wantTurns, turns.Load())
 			capture.mu.Lock()
 			defer capture.mu.Unlock()
 			if recovery {

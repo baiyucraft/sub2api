@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -63,6 +64,11 @@ func TestForwardAsAnthropicNativeBridgeRecordsActualPathAndModel(t *testing.T) {
 	account := adaptiveProtocolTestAccount(PlatformDeepseek, map[string]any{
 		APIProtocolAnthropic: "http://anthropic.example",
 	})
+	account.Extra = openai_compat.MergeCNProtocolCapability(
+		account.Extra,
+		openai_compat.CNProtocolAnthropic,
+		openai_compat.CNProtocolCapabilitySupported,
+	)
 	body := []byte(`{"model":"deepseek-chat","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":false}`)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)

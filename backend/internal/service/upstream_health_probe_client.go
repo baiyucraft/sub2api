@@ -522,6 +522,33 @@ func (s *AccountTestService) RunUpstreamHealthProbe(ctx context.Context, account
 		return s.runAnthropicUpstreamHealthProbe(ctx, account, result, challenge)
 	case PlatformGemini:
 		return s.runGeminiUpstreamHealthProbe(ctx, account, result, challenge)
+	case PlatformOllamaCloud:
+		if account.GetAPIProtocol() == APIProtocolAdaptive {
+			switch ctx.Value(upstreamConfidenceProtocolContextKey{}) {
+			case upstreamHealthProbeProtocolAnthropic:
+				return s.runAnthropicUpstreamHealthProbe(ctx, account, result, challenge)
+			case upstreamHealthProbeProtocolOpenAIChat:
+				return s.runOpenAIChatCompletionsUpstreamHealthProbe(ctx, account, result, challenge)
+			case upstreamHealthProbeProtocolOpenAI:
+				if account.SupportsNativeCNResponses() {
+					return s.runCNNativeResponsesUpstreamHealthProbe(ctx, account, result, challenge)
+				}
+				return failUpstreamHealthProbe(result, "unsupported_protocol", "probe_protocol_unsupported", errors.New("configured responses protocol is not supported by Ollama Cloud"))
+			default:
+				return s.runCNNativeResponsesUpstreamHealthProbe(ctx, account, result, challenge)
+			}
+		}
+		switch account.GetAPIProtocol() {
+		case APIProtocolAnthropic:
+			return s.runAnthropicUpstreamHealthProbe(ctx, account, result, challenge)
+		case APIProtocolResponses:
+			if account.SupportsNativeCNResponses() {
+				return s.runCNNativeResponsesUpstreamHealthProbe(ctx, account, result, challenge)
+			}
+			return failUpstreamHealthProbe(result, "unsupported_protocol", "probe_protocol_unsupported", errors.New("configured responses protocol is not supported by Ollama Cloud"))
+		default:
+			return s.runOpenAIChatCompletionsUpstreamHealthProbe(ctx, account, result, challenge)
+		}
 	case PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax:
 		// These providers are OpenAI-compatible but their default contract is
 		// Chat Completions, not OpenAI Responses. Keep the probe protocol

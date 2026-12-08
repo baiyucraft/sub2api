@@ -330,6 +330,38 @@ func TestRunUpstreamHealthProbeUsesProviderStreamingProfiles(t *testing.T) {
 			},
 		},
 		{
+			name: "ollama cloud adaptive responses",
+			account: &Account{ID: 11, Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 2, Credentials: map[string]any{
+				"api_key": "ollama-cloud-secret", "api_protocol": APIProtocolAdaptive,
+				"api_base_urls": map[string]any{APIProtocolResponses: "https://ollama.example/v1"},
+				"model_mapping": map[string]any{"ollama-probe": "qwen3.5"},
+			}},
+			model: "ollama-probe", protocol: upstreamHealthProbeProtocolOpenAI,
+			assert: func(t *testing.T, req *http.Request, body []byte) {
+				require.Equal(t, "https://ollama.example/v1/responses", req.URL.String())
+				require.Equal(t, "Bearer ollama-cloud-secret", req.Header.Get("Authorization"))
+				require.Equal(t, "qwen3.5", gjson.GetBytes(body, "model").String())
+				require.True(t, gjson.GetBytes(body, "stream").Bool())
+				require.False(t, gjson.GetBytes(body, "store").Bool())
+				require.True(t, gjson.GetBytes(body, "input").Exists())
+			},
+		},
+		{
+			name: "ollama cloud chat completions",
+			account: &Account{ID: 12, Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey, Concurrency: 2, Credentials: map[string]any{
+				"api_key": "ollama-cloud-chat-secret", "api_protocol": APIProtocolChatCompletions,
+				"base_url": "https://ollama-chat.example/v1", "model_mapping": map[string]any{"ollama-chat-probe": "llama3.3"},
+			}},
+			model: "ollama-chat-probe", protocol: upstreamHealthProbeProtocolOpenAIChat,
+			assert: func(t *testing.T, req *http.Request, body []byte) {
+				require.Equal(t, "https://ollama-chat.example/v1/chat/completions", req.URL.String())
+				require.Equal(t, "Bearer ollama-cloud-chat-secret", req.Header.Get("Authorization"))
+				require.Equal(t, "llama3.3", gjson.GetBytes(body, "model").String())
+				require.True(t, gjson.GetBytes(body, "stream").Bool())
+				require.Equal(t, "user", gjson.GetBytes(body, "messages.0.role").String())
+			},
+		},
+		{
 			name: "opencode go chat completions",
 			account: &Account{ID: 10, Platform: PlatformOpenCodeGo, Type: AccountTypeAPIKey, Concurrency: 2, Credentials: map[string]any{
 				"api_key": "opencode-secret", "base_url": "https://opencode.example/v1",
