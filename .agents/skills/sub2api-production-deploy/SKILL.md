@@ -17,7 +17,9 @@ description: 面向 Sub2API fork 的构建、开发门禁、应用与独立插�
 
 启动 runner 前核对生产容量并预留新资产增长余量，必要时按当前已上线 release 的既有清理计划维护；备份节点和 VM 的自动清理不覆盖生产磁盘。保持发布 checkout 干净直到后验及 `verify-result` 完成，复盘草稿先放 `.tmp`。已上线且 consumed 后的失败只走独立后置收口，原 runner 失败记录保留；具体分支见 [固定入口与环境预检](references/release-runner-lifecycle.md#固定入口与环境预检) 和 [已消费发布的后置完成](references/release-runner-lifecycle.md#已消费发布的后置完成)。
 
-恢复门禁由 `auto` 按最终 diff、实际生产基线和 pending migration 分类，不因上一轮执行 full 就要求以后每次重做 Full DR。历史 profile `283` 的已验证发布和 profile `282` 的同工具双提交 fast 验收仅作复用经验，不能替代本次证据。历史结果、长构建和观察重连见 [已验证复用经验](references/known-pitfalls.md#profile-283-发布与下次复用)；尚未通用化的部分见 [配置复用与当前缺口](references/known-pitfalls.md#配置复用与当前缺口)。
+仅改发布编排、部署工具或运维文档时，先比较上次已验证的 Full DR 范围和本次最终 diff。应用构建输入、生产基线、profile、待执行迁移要求，以及已演练的备份、恢复和签名语义均一致时，沿用上次的灾备验证。本次由 `auto` 按最终 diff 和现场分类，只跑适用的定向回归和门禁。恢复敏感改动经现有精确差异审阅确认兼容，且 `auto` 分类为 `specialized` 时，执行对应的专项恢复验证。需要 VM Gate 时验真本次目标的签名 Gate，缺少有效证据时再生成。
+
+`auto` 要求本次提供 Full DR 证据时，优先让现有验真器检查同一目标已有的签名证据，按目标、helper 闭包、生产基线、分类和有效期核对后复用。仍需本轮 Full DR 时按现有门禁执行。证据准入规则见 [独立完整灾备审阅证据入口](references/release-doctor-and-recovery.md#独立完整灾备审阅证据入口)。历史结果、长构建和观察重连见 [已验证复用经验](references/known-pitfalls.md#profile-283-发布与下次复用)。尚未通用化的部分见 [配置复用与当前缺口](references/known-pitfalls.md#配置复用与当前缺口)。
 
 ## 不可违反的边界
 
