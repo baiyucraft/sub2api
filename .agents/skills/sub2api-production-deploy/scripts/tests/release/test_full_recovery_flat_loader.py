@@ -1,5 +1,6 @@
 """Import actual flat Guest aliases in a new process without checkout paths."""
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -8,6 +9,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from release.process import run_hidden
+from release.paths import WORKSPACE
 
 
 class FullRecoveryFlatLoaderTests(unittest.TestCase):
@@ -40,7 +42,8 @@ else: raise AssertionError('invalid receipt accepted')
 print(json.dumps({'flat_loader':'verified_sources','guest_runtime':'standalone'}))
 ''',encoding='utf-8')
             (bundle/'expected.json').write_bytes(b'{"schema":1}')
-            result=run_hidden([sys.executable,'-I','-B',str(launcher),str(bundle)],cwd=root,capture_output=True,timeout=30)
+            env={**os.environ,'SUB2API_APP_ROOT':str(WORKSPACE)}
+            result=run_hidden([sys.executable,'-I','-B',str(launcher),str(bundle)],cwd=root,env=env,capture_output=True,timeout=30)
             self.assertEqual(result.returncode,0,result.stderr.decode('utf8','replace'))
             self.assertEqual(json.loads(result.stdout),{'flat_loader':'verified_sources','guest_runtime':'standalone'})
 

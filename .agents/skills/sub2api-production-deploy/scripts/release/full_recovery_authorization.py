@@ -217,28 +217,55 @@ def _write_new(path: Path, raw: bytes) -> None:
         os.fsync(stream.fileno())
 
 
-def issue_drill_authorization(*, payload_path: Path, approval_path: Path, output: Path, workspace: Path = WORKSPACE, private_key: Path = Path("/opt/sub2api-release-signer/vm-gate-ed25519.pem"), now: int | None = None) -> dict[str, Any]:
-    """Issue a planned offline-execution authorization, never a Gate result.
+def validate_offline_approval(payload_raw: bytes, approval_raw: bytes, findings_raw: bytes, *, now: int) -> dict[str, Any]:
+    from .full_recovery_drill_authorization import validate
 
-    An independently prepared approval binds the complete request bytes. The
-    signer recomputes helper/code fingerprints from the immutable target.
-    """
-    from .full_recovery_drill_authorization import validate, sign_authorization
+    payload = strict_json(payload_raw)
+    consent = strict_json(approval_raw)
+    findings = strict_json(findings_raw)
+    expected = {"schema", "type", "request_sha256", "findings_sha256", "reviewer", "audit_id", "independent", "approved_at", "user_authorization_sha256"}
+    if set(consent) != expected or type(consent["schema"]) is not int or consent["schema"] != 2 or consent["type"] != "sub2api-isolated-recovery-approval" or consent["independent"] is not True:
+        reject("independent offline approval required")
+    validate(payload, now=now)
+    request_sha = hashlib.sha256(payload_raw).hexdigest()
+    approval_identity = ("reviewer", "audit_id", "user_authorization_sha256")
+    if consent["request_sha256"] != request_sha or any(consent[k] != payload[k] for k in approval_identity):
+        reject("offline request differs from independently approved bytes")
+    if consent["findings_sha256"] != hashlib.sha256(findings_raw).hexdigest():
+        reject("offline findings differ from independently approved bytes")
+    if type(consent["approved_at"]) is not int or not payload["created_at"] <= consent["approved_at"] <= min(now + 300, payload["expires_at"]):
+        reject("offline approval time")
+    findings_identity = (*approval_identity, "drill_id", "release_id", "target_commit", "guest_manifest_sha256")
+    config_sha = findings.get("drill_config_sha256")
+    checks = findings.get("checks")
+    reviewed_at = findings.get("reviewed_at")
+    if (
+        type(findings.get("schema")) is not int or findings["schema"] != 1
+        or findings.get("type") != "independent-offline-drill-findings"
+        or findings.get("independent") is not True
+        or findings.get("request_sha256") != request_sha
+        or any(findings.get(k) != payload[k] for k in findings_identity)
+        or findings.get("base_commit") != payload["drill_context"]["commit_sha"]
+        or findings.get("helper_bundle_sha256") != payload["recovery_helper_bundle_sha256"]
+        or not isinstance(config_sha, str) or not SHA.fullmatch(config_sha)
+        or type(reviewed_at) is not int or not payload["created_at"] <= reviewed_at <= consent["approved_at"]
+        or not isinstance(checks, dict) or not checks or any(result is not True for result in checks.values())
+        or findings.get("full_dr_pass") is not False
+        or findings.get("production_deployment_approved_by_this_record") is not False
+    ):
+        reject("offline findings do not bind the approved request and execution scope")
+    return payload
+
+
+def issue_drill_authorization(*, payload_path: Path, approval_path: Path, findings_path: Path, output: Path, workspace: Path = WORKSPACE, private_key: Path = Path("/opt/sub2api-release-signer/vm-gate-ed25519.pem"), now: int | None = None) -> dict[str, Any]:
+    """Check independently approved inputs and sign the planned offline execution."""
+    from .full_recovery_drill_authorization import sign_authorization
     from .recovery_evidence import git, tree
     from .recovery_bundle import recovery_bundle_document, recovery_bundle_sha256
     from .manifest import is_release_asset_relative_path, release_asset_pathspecs
     from .paths import LAYOUT_SKILL_V1
     current = int(time.time()) if now is None else now
-    payload = _json(payload_path)
-    consent = _json(approval_path)
-    expected = {"schema", "type", "request_sha256", "reviewer", "audit_id", "independent", "approved_at", "user_authorization_sha256"}
-    if set(consent) != expected or type(consent["schema"]) is not int or consent["schema"] != 1 or consent["type"] != "sub2api-isolated-recovery-approval" or consent["independent"] is not True:
-        reject("independent offline approval required")
-    if consent["request_sha256"] != _sha_file(payload_path) or any(consent[k] != payload[k] for k in ("reviewer", "audit_id", "user_authorization_sha256")):
-        reject("offline request differs from independently approved bytes")
-    if type(consent["approved_at"]) is not int or not 0 < consent["approved_at"] <= current + 300 or consent["approved_at"] < payload["created_at"]:
-        reject("offline approval time")
-    validate(payload, now=current)
+    payload = validate_offline_approval(_regular(payload_path), _regular(approval_path), _regular(findings_path), now=current)
     target = payload["target_commit"]
     if git(workspace, "rev-parse", "--verify", target + "^{commit}").decode().strip() != target:
         reject("immutable offline target")
@@ -272,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     authorize = sub.add_parser("authorize-drill")
     authorize.add_argument("--payload", type=Path, required=True)
     authorize.add_argument("--approval", type=Path, required=True)
+    authorize.add_argument("--findings", type=Path, required=True)
     authorize.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "request":
@@ -297,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
         with lock_path.open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if args.command == "authorize-drill":
-                issue_drill_authorization(payload_path=args.payload, approval_path=args.approval, output=args.output)
+                issue_drill_authorization(payload_path=args.payload, approval_path=args.approval, findings_path=args.findings, output=args.output)
             else:
                 sign_request(request=args.request, classification=args.classification, receipt=args.receipt, approval=args.approval, private_key=Path("/opt/sub2api-release-signer/vm-gate-ed25519.pem"), output=args.output)
     return 0

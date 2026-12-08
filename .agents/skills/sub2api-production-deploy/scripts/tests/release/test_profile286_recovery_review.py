@@ -83,16 +83,31 @@ MIGRATION = "backend/migrations/313_channel_pricing_ultrafast_multiplier.sql"
 MIGRATION_NAME = MIGRATION.rsplit("/", 1)[1]
 
 
-def test_live_registry_only_adds_two_reviewed_groups_and_three_sensitive_markers():
+def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
     prior = check_output_hidden(
         ["git", "show", "a92c84a3f0d9d23a305044a67341374fc8b8b253:" + PREFIX + "release/recovery_gate.py"],
         cwd=WORKSPACE,
     ).decode("utf-8")
     live = ast.parse(Path(gate.__file__).read_text(encoding="utf-8"))
-    new_groups = ("_PROFILE286_COMPATIBILITY_REVIEW_PATHS", "_FAILED_RELEASE_CLOSURE_REVIEW_PATHS")
+    retention_group = "_TERMINAL_ARCHIVE_RETENTION_REVIEW_PATHS"
+    new_groups = ("_PROFILE286_COMPATIBILITY_REVIEW_PATHS", "_FAILED_RELEASE_CLOSURE_REVIEW_PATHS", retention_group)
+    retention = (
+        "b8982cda4a18a33c0fa42c6d9353d30b40ab9dba",
+        "db919593eaf3f7861bd7320a3cee7b0e7c237fe5",
+        "reviewed_terminal_archive_retention_changed",
+    )
+    assert getattr(gate, retention_group) == {
+        PREFIX + "release/" + name for name in (
+            "production-capture-clean.py", "production-space-clean.sh", "production.py",
+            "production_cleanup.py", "supervisor.py",
+        )
+    }
     sensitive = {
         "_RELEASE_STATE_MACHINE_FILES": {PREFIX + "release/vm_pre_gate_preserve.py"},
-        "_RECOVERY_RUNTIME_FILES": {"full_recovery_cleanup.py", "full_recovery_session.py"},
+        "_RECOVERY_RUNTIME_FILES": {
+            "full_recovery_cleanup.py", "full_recovery_session.py",
+            "production-capture-clean.py", "production_capture_evidence.py",
+        },
     }
     retained, removed = [], set()
     for node in live.body:
@@ -104,7 +119,7 @@ def test_live_registry_only_adds_two_reviewed_groups_and_three_sensitive_markers
             removed.update(names)
             continue
         if "_REVIEWED_SCOPED_TRANCHES" in names:
-            for review, group in reversed(tuple(zip((TRANCHE, CLOSURE_TRANCHE), new_groups))):
+            for review, group in reversed(tuple(zip((TRANCHE, CLOSURE_TRANCHE, retention), new_groups))):
                 arguments = ", ".join((*map(repr, review[:3]), group))
                 expected = ast.parse(f"({arguments})", mode="eval").body
                 assert ast.dump(node.value.elts.pop()) == ast.dump(expected)

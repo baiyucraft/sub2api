@@ -1,6 +1,7 @@
 """Deterministic signer tests; fixtures are never usable production evidence."""
 from copy import deepcopy
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -137,7 +138,7 @@ class FullRecoveryAuthorizationTests(unittest.TestCase):
     def test_root_issuer_rejects_missing_approval_and_synthetic_domain(self):
         bad = self.write("bad.json", {"schema": 1, "status": "pass"})
         with self.assertRaises(RuntimeError):
-            authorization.issue_drill_authorization(payload_path=bad, approval_path=bad, output=self.root / "offline-auth.json", workspace=self.workspace, private_key=self.private, now=self.now)
+            self.issue_offline_authorization(bad, bad, bad)
         self.assertFalse((self.root / "offline-auth.json").exists())
 
     def offline_payload(self):
@@ -180,17 +181,41 @@ class FullRecoveryAuthorizationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             offline.verify_context(path, payload)
 
+    def offline_review(self, payload, **findings_overrides):
+        request = self.write('offline-request.json', payload)
+        request_sha = hashlib.sha256(request.read_bytes()).hexdigest()
+        identity = {key: payload[key] for key in ('reviewer', 'audit_id', 'user_authorization_sha256')}
+        findings = self.write('offline-findings.json', {
+            'schema': 1, 'type': 'independent-offline-drill-findings', 'independent': True,
+            'request_sha256': request_sha, **identity, 'reviewed_at': self.now,
+            **{key: payload[key] for key in ('drill_id', 'release_id', 'target_commit', 'guest_manifest_sha256')},
+            'base_commit': payload['drill_context']['commit_sha'],
+            'helper_bundle_sha256': payload['recovery_helper_bundle_sha256'],
+            'drill_config_sha256': '5' * 64, 'checks': {'scope_matches': True},
+            'full_dr_pass': False, 'production_deployment_approved_by_this_record': False,
+            **findings_overrides,
+        })
+        consent = self.write('offline-approval.json', {
+            'schema': 2, 'type': 'sub2api-isolated-recovery-approval', 'independent': True,
+            'request_sha256': request_sha, **identity, 'approved_at': self.now,
+            'findings_sha256': hashlib.sha256(findings.read_bytes()).hexdigest(),
+        })
+        return request, consent, findings
+
+    def issue_offline_authorization(self, request, consent, findings):
+        return authorization.issue_drill_authorization(
+            payload_path=request, approval_path=consent, findings_path=findings,
+            output=self.root / 'offline-auth.json', workspace=self.workspace,
+            private_key=self.private, now=self.now,
+        )
+
     def test_separate_execution_domain_issues_only_exact_independent_request(self):
         payload = self.offline_payload()
-        request = self.write('offline-request.json', payload)
-        approval = {'schema': 1, 'type': 'sub2api-isolated-recovery-approval', 'request_sha256': hashlib.sha256(request.read_bytes()).hexdigest(), 'reviewer': payload['reviewer'], 'audit_id': payload['audit_id'], 'independent': True, 'approved_at': self.now, 'user_authorization_sha256': payload['user_authorization_sha256']}
-        consent = self.write('offline-approval.json', approval)
-        envelope = authorization.issue_drill_authorization(payload_path=request, approval_path=consent, output=self.root / 'offline-auth.json', workspace=self.workspace, private_key=self.private, now=self.now)
+        envelope = self.issue_offline_authorization(*self.offline_review(payload))
         self.assertEqual(envelope['payload']['intended_use'], 'offline-full-dr-only')
         self.assertNotIn('manifest', envelope)
         self.assertNotIn('evidence', envelope)
         self.assertNotIn('status', envelope)
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
         import base64
         key = serialization.load_pem_public_key(Fixtures.key_path.read_bytes())
         key.verify(base64.b64decode(envelope['signature']['value']), offline.canonical(payload))
@@ -202,11 +227,36 @@ class FullRecoveryAuthorizationTests(unittest.TestCase):
             bad[field] = value
             if field == 'collector_sha256':
                 bad['collector_id'] = 'linux-root:' + value
-            request = self.write('offline-request.json', bad)
-            consent = self.write('offline-approval.json', {'schema': 1, 'type': 'sub2api-isolated-recovery-approval', 'request_sha256': hashlib.sha256(request.read_bytes()).hexdigest(), 'reviewer': bad['reviewer'], 'audit_id': bad['audit_id'], 'independent': True, 'approved_at': self.now, 'user_authorization_sha256': bad['user_authorization_sha256']})
             with self.assertRaises(RuntimeError):
-                authorization.issue_drill_authorization(payload_path=request, approval_path=consent, output=self.root / 'offline-auth.json', workspace=self.workspace, private_key=self.private, now=self.now)
+                self.issue_offline_authorization(*self.offline_review(bad))
             self.assertFalse((self.root / 'offline-auth.json').exists())
+
+    def test_offline_approval_rejects_findings_replaced_with_equivalent_json(self):
+        request, approval, findings = self.offline_review(self.offline_payload())
+        findings.write_bytes(findings.read_bytes() + b'\n')
+        with self.assertRaisesRegex(RuntimeError, 'findings differ from independently approved bytes'):
+            self.issue_offline_authorization(request, approval, findings)
+        self.assertFalse((self.root / 'offline-auth.json').exists())
+
+    def test_offline_approval_rejects_mixed_findings_even_with_matching_file_digest(self):
+        for override in (
+            {'drill_id': 'full-dr-00000000-0000-4000-8000-000000000001'},
+            {'request_sha256': 'f' * 64}, {'target_commit': 'f' * 40},
+            {'guest_manifest_sha256': 'f' * 64}, {'checks': {'scope_matches': 1}},
+            {'production_deployment_approved_by_this_record': True},
+        ):
+            with self.subTest(override=override), self.assertRaisesRegex(RuntimeError, 'findings do not bind'):
+                self.issue_offline_authorization(*self.offline_review(self.offline_payload(), **override))
+            self.assertFalse((self.root / 'offline-auth.json').exists())
+
+    def test_unbound_legacy_offline_approval_cannot_issue_a_new_authorization(self):
+        request, approval, findings = self.offline_review(self.offline_payload())
+        legacy = json.loads(approval.read_bytes())
+        legacy['schema'] = 1
+        del legacy['findings_sha256']
+        with self.assertRaisesRegex(RuntimeError, 'independent offline approval required'):
+            self.issue_offline_authorization(request, self.write('legacy-approval.json', legacy), findings)
+        self.assertFalse((self.root / 'offline-auth.json').exists())
 
 
 if __name__ == "__main__":

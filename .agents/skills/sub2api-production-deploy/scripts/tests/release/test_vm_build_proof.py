@@ -239,11 +239,20 @@ def test_signed_new_v2_gate_with_bound_proof_round_trips(monkeypatch):
 
 def test_signed_vm_only_gate_with_bound_proof_round_trips(monkeypatch):
     from release import gate
+    from release.paths import WORKSPACE
+    from release.profiles import CURRENT_RELEASE_PROFILE, parse_profile_contract
     from test_vm_only import VMOnlyGateTest
+
+    contract = (WORKSPACE / ".release" / "contract.json").read_bytes()
+    profile = parse_profile_contract(contract)[CURRENT_RELEASE_PROFILE]
+    monkeypatch.setattr("release.manifest.committed_profile_contract", lambda commit: contract)
     case = VMOnlyGateTest()
     case.setUp()
     try:
-        directory = case._bundle()
+        directory = case._bundle(
+            profile, parent_profile=profile["parent"], new_migrations=profile["new_migrations"],
+            profile_contract_sha256=hashlib.sha256(contract).hexdigest(),
+        )
         path = directory / "gate.json"
         document = json.loads(path.read_bytes())
         _, proof = proof_case()
@@ -252,10 +261,7 @@ def test_signed_vm_only_gate_with_bound_proof_round_trips(monkeypatch):
         document["manifest"] = vm_build.bind_build_dependencies(document["manifest"], verified_case(proof))
         path.write_bytes(canonical_json(document) + b"\n")
         run_hidden(["openssl", "pkeyutl", "-sign", "-inkey", str(case.private_key), "-rawin", "-in", str(path), "-out", str(directory / "gate.sig")], check=True, capture_output=True)
-        expected_profile = document["manifest"]["profile"]
-        profile = {"gate_schema": 2, "version": document["manifest"]["version"], "origin": document["manifest"]["origin"]}
-        monkeypatch.setattr(gate, "get_profile", lambda value: profile)
-        assert gate.verify_vm_only_gate(directory, case.public_key, expected_profile) == document
+        assert gate.verify_vm_only_gate(directory, case.public_key, CURRENT_RELEASE_PROFILE) == document
     finally:
         case.tearDown()
 

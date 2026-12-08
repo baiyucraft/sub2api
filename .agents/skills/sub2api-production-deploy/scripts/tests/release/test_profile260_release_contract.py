@@ -196,21 +196,30 @@ class Profile260BashContractTest(unittest.TestCase):
 
     def test_cleanup_shell_guards_accept_well_formed_ids(self) -> None:
         space = source("production-space-clean.sh")
-        guards = re.findall(r"\[\[ \$(?:release_id|candidate_release) =~ .+? \]\]", space)
-        self.assertEqual(len(guards), 2)
+        guards = re.findall(r"\[\[ \$(release_id|candidate_release) =~ (.+?) \]\]", space)
+        self.assertEqual([variable for variable, _ in guards], ["release_id", "candidate_release", "candidate_release", "candidate_release"])
         retention = source("production-recovery-retention-clean.sh")
         pattern = re.search(r"^release_id_pattern='([^']+)'$", retention, re.MULTILINE)[1]
-        guards.append(f"[[ $release_id =~ {pattern} ]]")
-        for guard in guards:
-            variable = "candidate_release" if "$candidate_release" in guard else "release_id"
+        cases = (
+            ("application release", *guards[0], False, False),
+            ("candidate inventory", *guards[1], True, True),
+            ("consumed archive", *guards[2], False, False),
+            ("recovered archive", *guards[3], False, True),
+            ("recovery-point retention", "release_id", pattern, False, False),
+        )
+        for role, variable, expression, leading_zero, unregistered_legacy in cases:
             body = (
                 f"{variable}=$1\n"
-                f"{guard}\n"
+                f"[[ ${variable} =~ {expression} ]]\n"
             )
-            for profile, allowed in (("259", True), ("260", True), ("261", True), ("262", True), ("263", True), ("264", True), ("265", True), ("266", True), ("267", True), ("268", True), ("269", True), ("270", True), ("271", True), ("272", True), ("273", True), ("274", True), ("275", True), ("276", True), ("277", True), ("278", True), ("279", True), ("280", True), ("281", True), ("282", True), ("283", True), ("284", True), ("285", True), ("286", True), ("287", True), ("0260", False)):
-                with self.subTest(guard=guard, profile=profile):
+            profiles = [(str(profile), True) for profile in range(259, 294)]
+            profiles.extend((("0260", leading_zero), ("184", unregistered_legacy)))
+            for profile, allowed in profiles:
+                with self.subTest(role=role, profile=profile):
                     result = self.run_contract(body, identities(profile)["release_id"])
                     self.assertEqual(result.returncode == 0, allowed, result.stderr)
+            malformed = identities("260")["release_id"].replace("-", "/", 1)
+            self.assertNotEqual(self.run_contract(body, malformed).returncode, 0, role)
 
     def test_real_bash_legacy_gate_and_dr_path_syntax(self) -> None:
         for name, variable, expression, assertion in regex_contracts():
