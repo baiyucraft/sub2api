@@ -410,6 +410,9 @@ def vm_validate(args: argparse.Namespace) -> None:
     if profile.get("gate_schema") != 2:
         raise RuntimeError("new VM Gate generation only accepts Gate v2 profiles")
     recovery_release_id = getattr(args, "recovery_release_id", None)
+    boot_stopped_recovery_vm = getattr(args, "boot_stopped_recovery_vm", False)
+    if boot_stopped_recovery_vm and recovery_release_id is None:
+        raise RuntimeError("stopped recovery VM requires the original release ID")
 
     identifier = release_id(args.profile, args.commit)
     run_dir = RUN_ROOT / identifier
@@ -424,7 +427,12 @@ def vm_validate(args: argparse.Namespace) -> None:
 
     rack_pre_gate_dir = vm_pre_gate_dir = None
     pre_gate_input = None
-    vm_admission = recovery_vm_guard(recovery_release_id) if recovery_release_id is not None else vm_guard()
+    if boot_stopped_recovery_vm:
+        vm_admission = recovery_vm_guard(recovery_release_id, stopped_helper_dir=run_dir)
+    elif recovery_release_id is not None:
+        vm_admission = recovery_vm_guard(recovery_release_id)
+    else:
+        vm_admission = vm_guard()
     with RunLock(RUN_ROOT / ".release.lock"), vm_admission:
         try:
             state.transition("vm_preflight", "running")
@@ -436,7 +444,9 @@ def vm_validate(args: argparse.Namespace) -> None:
             doctor.run(("vm", "dmit", "backup"))
             if recovery_release_id is None:
                 bootstrap_production(args.profile, runner)
-            recovery = {} if recovery_release_id is None else {"recovery_release_id": recovery_release_id}
+            recovery = {}
+            if recovery_release_id is not None and not boot_stopped_recovery_vm:
+                recovery["recovery_release_id"] = recovery_release_id
             production_doctor = doctor.run(("racknerd",), require_ingress_policy=False, **recovery)
             production_snapshot = decode_snapshot(production_doctor["production_snapshot_b64"])
             production_image_id = str(production_doctor.get("production_current_image_id", ""))
@@ -823,6 +833,8 @@ def main() -> None:
     validate_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
     validate_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
     validate_parser.add_argument("--recovery-release-id", help="validate a recovery helper using the idle VM retained by this release")
+    validate_parser.add_argument("--boot-stopped-recovery-vm", action="store_true",
+                                 help="temporarily boot a verified stopped VM retained by the recovered release")
     validate_parser.set_defaults(requires_deployment_environment=True, handler=vm_validate)
     vm_only_validate_parser = subparsers.add_parser("vm-only-validate")
     vm_only_validate_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
@@ -950,6 +962,8 @@ def main() -> None:
     reconcile_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["reconcile"]).reconcile(args))
     finalize_recovery_vm_parser = subparsers.add_parser("finalize-recovery-vm")
     finalize_recovery_vm_parser.add_argument("release_id")
+    finalize_recovery_vm_parser.add_argument("--already-stopped", action="store_true",
+                                             help="verify a powered-off and unsuspended retained VM without issuing shutdown")
     finalize_recovery_vm_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["finalize_recovery_vm"]).finalize_recovery_vm(args))
     worker_parser = subparsers.add_parser("_deploy-worker", help=argparse.SUPPRESS)
     worker_parser.add_argument("--profile", required=True)

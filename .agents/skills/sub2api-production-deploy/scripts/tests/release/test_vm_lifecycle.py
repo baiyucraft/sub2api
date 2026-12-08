@@ -817,6 +817,105 @@ def finalizer(h, retained, **kwargs):
                                     process_identity=kwargs.pop("process_identity", lambda _pid: None), ssh=h.ssh, **kwargs)
 
 
+def test_recovery_finalization_verifies_an_already_stopped_vm_without_power_operations(h, retained):
+    retained["status"] = "blocked_reconciliation"
+    runner = h.run_dir / "runner.json"
+    runner.write_text(json.dumps(retained), encoding="utf-8")
+    original_owner = (h.shared / "owner.json").read_bytes()
+    original_runner = runner.read_bytes()
+    h.running = False
+    h.vmx_path.write_bytes(b'# \xff\ncheckpoint.vmState = ""\n')
+    kwargs = {"expected_runner_status": "blocked_reconciliation"}
+    for _ in range(2):
+        verify_production = mock.Mock()
+        with finalizer(h, retained, already_stopped=True, **kwargs) as lease:
+            result = lease.complete(evidence_sha256="b" * 64, before_owner_commit=verify_production)
+        verify_production.assert_called_once()
+        assert result["vm_power_status"] == "stopped"
+        assert vm.finalization_mode(result) == vm.FINALIZATION_ALREADY_STOPPED
+        assert result["shutdown_requested"] is result["boot_verified"] is False
+        assert h.owner()["lease_status"] == "released"
+        assert vm.verify_retained_finalization(h.run_dir, "release-a", "a" * 40, **kwargs) == result
+    assert runner.read_bytes() == original_runner
+    assert (h.run_dir / "vm-finalization-owner.json").read_bytes() == original_owner
+    assert all(call.args[0][3] == "list" for call in h.vmrun.call_args_list)
+    h.ssh.run.assert_not_called()
+
+
+@pytest.mark.parametrize("uncertain", ["running", "missing", "duplicate", "marker", "suspend", "lock"])
+def test_recovery_finalization_rejects_unproven_power_off(h, retained, uncertain):
+    retained["status"] = "blocked_reconciliation"
+    (h.run_dir / "runner.json").write_text(json.dumps(retained), encoding="utf-8")
+    h.running = uncertain == "running"
+    vmx = b'checkpoint.vmState = ""\n'
+    if uncertain == "missing":
+        vmx = b'\n'
+    elif uncertain == "duplicate":
+        vmx += vmx
+    elif uncertain == "marker":
+        vmx = b'checkpoint.vmState = "guest.vmss"\n'
+    elif uncertain == "suspend":
+        h.vmx_path.with_suffix(".vmss").touch()
+    elif uncertain == "lock":
+        h.vmx_path.with_name(h.vmx_path.name + ".lck").mkdir()
+    h.vmx_path.write_bytes(vmx)
+    with pytest.raises(vm.VMLifecycleError, match="stopped_unproven"):
+        with finalizer(h, retained, already_stopped=True, expected_runner_status="blocked_reconciliation"):
+            pytest.fail("power was unproven")
+    assert h.owner()["lease_status"] == "retained"
+    assert not (h.run_dir / "vm-finalization.json").exists()
+    h.ssh.run.assert_not_called()
+
+
+def test_recovery_helper_boot_preserves_the_retained_owner_under_the_shared_lock(h, retained, monkeypatch):
+    from release import supervisor
+
+    retained["status"] = "blocked_reconciliation"
+    runner_path = h.run_dir / "runner.json"
+    runner_path.write_text(json.dumps(retained), encoding="utf-8")
+    h.running = False
+    h.boot_id = OTHER_BOOT_ID
+    h.vmx_path.write_bytes(b'checkpoint.vmState = ""\n')
+    source = "sha256:" + "c" * 64
+    manifest = {"profile": "293", "commit_sha": retained["commit"], "release_id": "release-a"}
+    documents = {
+        "manifest.json": manifest,
+        "gate/production-result.json": {"release_id": "release-a", "status": "blocked_reconciliation"},
+        "release-state.json": {
+            "release_id": "release-a", "stage": "production_release", "status": "blocked_reconciliation",
+        },
+    }
+    for name, record in documents.items():
+        path = h.run_dir / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(record), encoding="utf-8")
+    monkeypatch.setattr(supervisor, "RUN_ROOT", h.run_dir.parent)
+    monkeypatch.setattr(supervisor, "_run_dir", lambda _identifier: h.run_dir)
+    monkeypatch.setattr(supervisor, "_runner_exit_proven", lambda _runner: True)
+    monkeypatch.setattr(supervisor, "verify_gate", lambda *_a, **_kw: {
+        "manifest": manifest, "evidence": {"production_current_image_id": source},
+    })
+    monkeypatch.setattr(supervisor, "_inspect_reconciliation", lambda _identifier: {
+        "decision": "already_recovered", "runner_exit_proven": True, "active_claim": "absent",
+        "candidate_exists": "false", "app_health": "healthy", "nginx_active": "true",
+        "backup_timer_enabled": "true", "running_image_id": source,
+    })
+    monkeypatch.setattr(release_process, "process_identity", lambda _pid: "helper-process")
+    helper_dir = h.run_dir.parent / "helper-attempt"
+    helper_dir.mkdir()
+    old_owner = (h.shared / "owner.json").read_bytes()
+    old_lifecycle = (h.run_dir / "vm-lifecycle.json").read_bytes()
+    with vm.recovery_vm_guard("release-a", stopped_helper_dir=helper_dir):
+        assert h.running
+        assert (h.shared / "owner.json").read_bytes() == old_owner
+    assert not h.running
+    assert h.shutdown_attempts == 1
+    assert (h.shared / "owner.json").read_bytes() == old_owner
+    assert (h.run_dir / "vm-lifecycle.json").read_bytes() == old_lifecycle
+    record = vm._read_state(helper_dir / "recovery-helper-vm.json")
+    assert (record["vm_boot_id"], record["vm_power_status"], record["lease_status"]) == (OTHER_BOOT_ID, "stopped", "retained")
+
+
 def test_retained_finalization_only_shuts_down_dead_owned_vm_and_preserves_accident(h, retained):
     original = (h.shared / "owner.json").read_bytes()
     with finalizer(h, retained) as lease:

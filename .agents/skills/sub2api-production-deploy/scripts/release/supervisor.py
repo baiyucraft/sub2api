@@ -1284,6 +1284,7 @@ def finalize_recovery_vm(args: argparse.Namespace) -> None:
         with RetainedVMFinalization(
             run_dir, identifier, commit, runner, process_identity=process_identity,
             expected_runner_status="blocked_reconciliation",
+            already_stopped=getattr(args, "already_stopped", False),
         ) as lease:
             lease.complete(
                 evidence_sha256=evidence_sha256,
@@ -1750,6 +1751,21 @@ def _reconcile(args: argparse.Namespace) -> None:
         # Never mix uploaded current restore code with old active-claim helpers.
         bundle_from_manifest(helper_manifest)
         assert_release_allowed(helper_manifest.get("recovery_gate"), allow_historical_evidence=helper_gate == original_gate)
+        if finish_only:
+            original_manifest = _read_json(finish_dir / "manifest.json", required=True) or {}
+            original_document = verify_gate(
+                original_gate, TRUSTED_VM_PUBLIC_KEY, str(original_manifest.get("profile")),
+                allow_expired=True, allow_historical_runner=True,
+            )
+            original_image = original_document["evidence"]["production_current_image_id"]
+            if (
+                original_document["manifest"] != original_manifest or original_manifest.get("release_id") != identifier
+                or helper_manifest.get("release_id") == identifier
+                or document["evidence"].get("production_current_image_id") != original_image
+                or inspection.get("running_image_id") != original_image
+                or _recovery_finish_originals(finish_dir) != originals
+            ):
+                raise RuntimeError("recovery helper Gate does not match the restored production baseline")
         runner = SSHRunner()
         assets, checksum = stage_recovery_bundle(
             runner, helper_manifest, release_dir,

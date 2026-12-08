@@ -1782,7 +1782,7 @@
 
       <!-- API Key input (only for direct apikey type, excluding Antigravity which has its own fields) -->
       <div v-if="isAPIKeyCredentialInput" class="space-y-4">
-        <div v-if="!isCNPlatform || apiProtocol !== 'adaptive'">
+        <div v-if="!isMultiProtocolPlatform || apiProtocol !== 'adaptive'">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
             v-model="apiKeyBaseUrl"

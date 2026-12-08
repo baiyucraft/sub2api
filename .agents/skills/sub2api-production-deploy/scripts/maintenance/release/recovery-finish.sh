@@ -45,6 +45,9 @@ if [[ ${RECOVERY_FINISH_ONLY:-false} == true ]]; then
   checkpoint_bundle=$(jq -er --arg release "$release_id" --arg image "$pre_image_id" \
     'select(.manifest.release_id == $release and .evidence.production_current_image_id == $image)
      | .manifest.recovery_helper_bundle_sha256' "$original_gate")
+  jq -e --arg release "$release_id" --arg image "$pre_image_id" \
+    '.manifest.release_id != $release and .evidence.production_current_image_id == $image' \
+    "$RECOVERY_HELPER_GATE" >/dev/null
 fi
 recovery_checkpoint_init "$checkpoint_root" "$release_id" "$point_sha" "$pre_image_id" "$checkpoint_bundle"
 recovery_checkpoint_completed nginx_restored
@@ -125,6 +128,23 @@ recovery_finish_apply_backup_units() {
   restored_fingerprint=$(recovery_finish_backup_fingerprint) || return 1
   recovery_checkpoint_store backup-units.fingerprint "$restored_fingerprint" || return 1
 }
+
+recovery_finish_inactive_backup_fingerprint() {
+  local saved=$1 service timer
+  service=${saved%%$'\n'*}
+  timer=${saved#*$'\n'}
+  [[ $service =~ ^sub2api-backup\.service\|[0-9a-f]{64}\|(enabled|disabled|static|indirect|generated|alias)\|(failed|inactive)$ ]] || return 1
+  [[ $timer =~ ^sub2api-backup\.timer\|[0-9a-f]{64}\|enabled\|active$ ]] || return 1
+  printf '%s|inactive\n%s\n' "${service%|*}" "$timer"
+}
+
+recovery_finish_completed_claim() {
+  [[ ${RECOVERY_FINISH_ONLY:-false} == true && -z ${RECOVERY_DRILL_AUTHORIZATION:-} ]] || return 1
+  [[ $active_claim == "$release_dir/.recovered" ]] || return 1
+  [[ ! -e $release_dir/.consumed && ! -L $release_dir/.consumed ]] || return 1
+  recovery_checkpoint_completed claim_reconciled || return 1
+}
+
 recovery_finish_verify_backup_units() {
   recovery_finish_verify_application || return 1
   _required_8=$(sub2api_required_systemctl is-active sub2api-backup.service 2>/dev/null) || return 1
@@ -144,9 +164,32 @@ recovery_finish_verify_backup_units() {
     recovery_checkpoint_store backup-units.fingerprint "$adopted_fingerprint" || return 1
   fi
   recovery_checkpoint_assert_file "$checkpoint_root/backup-units.fingerprint" || return 1
-  local current_fingerprint
+  local current_fingerprint saved_fingerprint inactive_fingerprint
   current_fingerprint=$(recovery_finish_backup_fingerprint) || return 1
-  [[ $current_fingerprint == "$(<"$checkpoint_root/backup-units.fingerprint")" ]] || return 1
+  saved_fingerprint=$(<"$checkpoint_root/backup-units.fingerprint")
+  if [[ $current_fingerprint != "$saved_fingerprint" ]]; then
+    recovery_finish_completed_claim || return 1
+    inactive_fingerprint=$(recovery_finish_inactive_backup_fingerprint "$saved_fingerprint") || return 1
+    [[ $current_fingerprint == "$inactive_fingerprint" ]] || return 1
+  fi
+}
+
+recovery_finish_clear_backup_failure() {
+  recovery_finish_completed_claim || return 1
+  recovery_finish_verify_claim_reconcile || return 1
+  local current_fingerprint saved_fingerprint inactive_fingerprint
+  saved_fingerprint=$(<"$checkpoint_root/backup-units.fingerprint")
+  inactive_fingerprint=$(recovery_finish_inactive_backup_fingerprint "$saved_fingerprint") || return 1
+  current_fingerprint=$(recovery_finish_backup_fingerprint) || return 1
+  if [[ $current_fingerprint != "$inactive_fingerprint" ]]; then
+    # The original fingerprint is immutable. Clear only the historical failed
+    # state after proving the restored claim and both exact live unit identities.
+    [[ $current_fingerprint == "$saved_fingerprint" ]] || return 1
+    systemctl reset-failed sub2api-backup.service || return 1
+    current_fingerprint=$(recovery_finish_backup_fingerprint) || return 1
+    [[ $current_fingerprint == "$inactive_fingerprint" ]] || return 1
+  fi
+  recovery_finish_verify_claim_reconcile || return 1
 }
 
 recovery_finish_apply_state_cleanup() {
@@ -224,5 +267,8 @@ recovery_finish_verify_application
 recovery_checkpoint_run backup_units_restored recovery_finish_verify_backup_units recovery_finish_apply_backup_units
 recovery_finish_resume_state_cleanup
 recovery_checkpoint_run claim_reconciled recovery_finish_verify_claim_reconcile recovery_finish_apply_claim_reconcile
+if [[ ${RECOVERY_FINISH_ONLY:-false} == true ]]; then
+  recovery_finish_clear_backup_failure
+fi
 printf 'backup_units_restored=true\nplaintext_state_removed=true\nrelease_claim_reconciled=true\n'
 printf 'recovery_helper_bundle_sha256=%s\n' "$RECOVERY_HELPER_BUNDLE_SHA256"

@@ -172,6 +172,47 @@ if recovery_finish_apply_backup_units; then exit 83; fi
         result = self.fixture.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_finish_only_clears_just_the_historical_failed_backup_service(self) -> None:
+        self.fixture.script = self.fixture.script[:self.fixture.script.rindex(
+            "recovery_checkpoint_run backup_units_restored")] + r'''
+for phase in backup_units_restored state_cleanup claim_reconciled; do
+  recovery_checkpoint_run "$phase" fixture_verify fixture_apply
+done
+RECOVERY_FINISH_ONLY=true
+active_claim="$release_dir/.recovered"
+mkdir -p "$active_claim"
+printf -v digest '%064d' 1
+saved="sub2api-backup.service|$digest|static|failed"$'\n'"sub2api-backup.timer|$digest|enabled|active"
+recovery_checkpoint_store backup-units.fingerprint "$saved"
+live=$saved
+recovery_finish_backup_fingerprint() { printf '%s\n' "$live"; }
+recovery_finish_verify_claim_reconcile() { recovery_finish_verify_backup_units; }
+systemctl() {
+  if [[ $1 == reset-failed ]]; then
+    [[ $# == 2 && $2 == sub2api-backup.service ]] || return 71
+    printf 'reset\n' >> "$CP_BASE/reset-calls"
+    live=${live/|failed/|inactive}
+  elif [[ $1 == is-enabled ]]; then printf 'enabled\n'
+  elif [[ $2 == sub2api-backup.service ]]; then
+    local service=${live%%$'\n'*}
+    printf '%s\n' "${service##*|}"
+    return 3
+  else printf 'active\n'; fi
+}
+live=${saved/|static|/|enabled|}
+if recovery_finish_clear_backup_failure; then exit 81; fi
+live=$saved
+RECOVERY_FINISH_ONLY=false
+if recovery_finish_clear_backup_failure; then exit 82; fi
+RECOVERY_FINISH_ONLY=true
+recovery_finish_clear_backup_failure
+recovery_finish_clear_backup_failure
+[[ $(<"$checkpoint_root/backup-units.fingerprint") == "$saved" ]]
+[[ $(<"$CP_BASE/reset-calls") == reset ]]
+'''
+        result = self.fixture.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

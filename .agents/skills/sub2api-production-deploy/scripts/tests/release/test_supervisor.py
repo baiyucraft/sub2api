@@ -810,7 +810,9 @@ class SupervisorTest(unittest.TestCase):
         })
         self.write(identifier, "manifest.json", document["manifest"])
         self.write(identifier, "gate/gate.json", document)
-        self.write(identifier, "helper-gate/gate.json", document)
+        helper_document = {**document, "manifest": {**document["manifest"], "release_id": "new-helper"}}
+        self.write(identifier, "helper-gate/gate.json", helper_document)
+        inspection["running_image_id"] = restored
         self.write(identifier, "runner.json", {
             "release_id": identifier, "status": "blocked_reconciliation",
             "pid": 123, "process_token": "token", "exit_code": 1,
@@ -841,11 +843,20 @@ class SupervisorTest(unittest.TestCase):
             release_id=identifier, mode="coordinated-recover", finish_only=True,
             recovery_helper_gate=str(run_dir / "helper-gate"),
         )
+        def signed_document(path, *_args, **_kwargs):
+            return document if path == gate else helper_document
+
         with mock.patch.object(supervisor, "_inspect_reconciliation", return_value=inspection), \
              mock.patch.object(supervisor, "_runner_exit_proven", return_value=True), \
-             mock.patch.object(supervisor, "verify_gate", return_value=document), \
-             mock.patch.object(supervisor, "stage_recovery_bundle", return_value=(assets, checksum)), \
+             mock.patch.object(supervisor, "verify_gate", side_effect=signed_document), \
+             mock.patch.object(supervisor, "stage_recovery_bundle", return_value=(assets, checksum)) as stage, \
              mock.patch.object(supervisor, "SSHRunner", return_value=ssh), mock.patch("builtins.print"):
+            helper_document["evidence"] = {**document["evidence"], "production_current_image_id": "sha256:" + "e" * 64}
+            with self.assertRaisesRegex(RuntimeError, "restored production baseline"):
+                supervisor.reconcile(args)
+            stage.assert_not_called()
+            ssh.run.assert_not_called()
+            helper_document["evidence"] = document["evidence"]
             supervisor.reconcile(args)
 
         self.assertEqual(ssh.run.call_count, 2)

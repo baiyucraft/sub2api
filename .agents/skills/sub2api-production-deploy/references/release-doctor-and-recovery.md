@@ -71,6 +71,10 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py doctor --prof
 
 使用新 Gate 执行 `reconcile <原 release ID> --mode coordinated-recover --finish-only --recovery-helper-gate <新 Gate 目录>`。它按原签名 Gate 验证旧检查点，再用当前签名 helper 清理及协调 claim，独立落盘 `recovery-finish-result.json`。随后依次运行 `verify-recovery-result <原 release ID>` 和 `finalize-recovery-vm <原 release ID>`。收口验真后最后释放 VM owner，再以新 release ID 部署。
 
+finish-only 的新旧签名 Gate 必须绑定同一恢复后的旧生产镜像。若历史 backup unit fingerprint 记录 service 为 failed，只在已恢复的 claim、完整 checkpoint、旧应用和入口及两份 unit 字节与启用态全部核验后，清除 `sub2api-backup.service` 的 failed 状态。timer 保持 enabled/active，service 必须复验为 inactive。原 fingerprint 与历史文件保持原字节，重试已见对应 inactive 时只复验。
+
+原 worker 启动的 VM 若已停止，签名 helper Gate 使用 `vm-validate --recovery-release-id <原 release ID> --boot-stopped-recovery-vm`。此入口仅在已恢复、无 active claim、旧签名镜像健康且共享 owner 精确匹配时，于原锁域冷启动临时 helper boot，保存独立 power 证据，结束后正常关闭该 boot。旧 owner 与事故证据保留。完成生产恢复验真后，使用 `finalize-recovery-vm <原 release ID> --already-stopped`；它只核对原进程、恢复收据、VMware 电源、空 suspend checkpoint 与同一 owner，并以独立收据提交租约释放。
+
 ### 恢复 helper 原子版本与 checkpoint
 
 当前 commit 的恢复 orchestrator、`restore.sh`、`cleanup-state.sh` 和 `reconcile.sh` 必须作为一个不可拆分的 helper bundle 暂存、校验和调用；manifest、runner 状态和最终报告记录同一个 `recovery_helper_bundle_sha256`。事故 release 内的旧 helper 只保留作证据，不得被新版 supervisor 继续调用。

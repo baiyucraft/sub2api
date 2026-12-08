@@ -16,7 +16,7 @@ describe('admin user default group percentage API', () => {
     const response = { id: 7, default_group_rate_percent: 95, group_rate_percents: { 3: 90 } }
     get.mockResolvedValue({ data: response })
     await expect(getById(7)).resolves.toEqual(response)
-    expect(get).toHaveBeenCalledWith('/admin/users/7')
+    expect(get).toHaveBeenCalledWith('/admin/users/7', { signal: undefined })
   })
 
   it.each([
