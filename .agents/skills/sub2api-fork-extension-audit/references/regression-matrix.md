@@ -499,3 +499,9 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 | 第三方合同计量 | `operational_supplier_pricing_test.go` 和 `upstream_operational_cost_test.go` 验证实际计量单位、供应商金额优先及原币诊断证据。报表只累计有美元依据的第三方金额。 |
 | 管理报表 | 验证预览、切换与回退，零收入毛利率缺失、运营零成本明细、历史待归属和只含额外成本的日统计。全站日级额外成本与小时趋势分别核对，执行前端定向回归及生产构建。 |
 | 发布和覆盖 | Profile 290 继承 289，版本为 `0.2.26-baiyu`，新增 `314_upstream_operational_costs.sql`。先采集后切换，历史只按发生时的证据归类或补算。发布后使用相同 24 小时窗口核对实际尝试、计价金额、额度消耗和零成本诊断明细。 |
+
+## 官方 0.2.29 与 Profile 294
+
+- `test_profile294_release_contract.py` 核对版本、父级、空迁移列表、未知 profile 拒绝和 Go 1.27.5 构建依赖。历史 293 与迁移 316 沿用独立合同回归。
+- 后端执行 `TestGPT63*`、`TestGPT62*` 及 Responses/Chat/Messages、WebSocket 逐轮模型与策略相关测试。覆盖 GPT‑6.3 Persistent 上限与拒绝时机，以及 fork 账号映射、图片并发与缓存用量归属。
+- 账号管理执行自定义端点服务档位、额度重置、`upstream_account_edit_policy_test.go` 与三种账号编辑 Modal 的测试。覆盖官方单窗选择、派生账号继承字段与白名单、运行态剥离和前端类型检查及构建。

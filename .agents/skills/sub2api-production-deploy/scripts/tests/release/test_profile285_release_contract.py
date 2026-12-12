@@ -115,11 +115,12 @@ class Profile285ReleaseContractTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "assertion asset is missing"):
                     validate_manifest_profile_contract({**manifest, "release_asset_sha256": {k: v for k, v in assets.items() if k != missing}}, profile)
 
-    def test_go_toolchain_pin_is_consistent(self):
-        self.assertIn("go 1.27.4", (WORKSPACE / "backend/go.mod").read_text(encoding="utf-8"))
-        self.assertIn("golang:1.27.4-alpine", (WORKSPACE / "Dockerfile").read_text(encoding="utf-8"))
+    def test_release_go_toolchain_pin_at_profile_285(self):
+        revision = "5773793f56cdd71851d1194e6b81e17d36ae009d"
+        self.assertIn("go 1.27.4", git_blob(revision, "backend/go.mod").decode("utf-8"))
+        self.assertIn("golang:1.27.4-alpine", git_blob(revision, "Dockerfile").decode("utf-8"))
         for path in ("release/vm-build-common.sh", "release/vm_build.py"):
-            source = (SCRIPTS / path).read_text(encoding="utf-8")
+            source = git_blob(revision, f".agents/skills/sub2api-production-deploy/scripts/{path}").decode("utf-8")
             self.assertIn("docker.io/library/golang:1.27.4-alpine", source)
             self.assertNotIn("golang:1.27.3-alpine", source)
 
@@ -130,7 +131,7 @@ class Profile285ReleaseContractTest(unittest.TestCase):
         historical = {**manifest, "profile": "284", "parent_profile": "283", "new_migrations": get_profile("284")["new_migrations"]}
         for number in (297, 298, 299, 301):
             source = (SCRIPTS / f"maintenance/release/migration-{number}-assert.sh").read_text(encoding="utf-8")
-            expression = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" '(.*?)' \"\$document\"", source, re.S)[1]
+            expression = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\"[^\n']* '(.*?)' \"\$document\"", source, re.S)[1]
             row = next(r for r in catalog if r["filename"].startswith(f"{number}_"))
             invalid = [{**manifest, key: value} for key, value in (("profile", "286"), ("parent_profile", "282"), ("new_migrations", []), ("new_migrations", MIGRATIONS[::-1]), ("new_migrations", MIGRATIONS + MIGRATIONS), ("schema", 1))]
             if number == 301:
@@ -139,7 +140,11 @@ class Profile285ReleaseContractTest(unittest.TestCase):
             next(r for r in wrong["migration_catalog"] if r["filename"] == row["filename"])["checksum"] = "0" * 64
             invalid += [wrong, {**manifest, "migration_catalog": []}, {**manifest, "migration_catalog": catalog + [row]}]
             for document, allowed in ((manifest, True), ({"manifest": manifest}, True), (historical, True), *((m, False) for m in invalid)):
-                result = subprocess.run([JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", row["checksum"], expression], input=json.dumps(document), text=True, capture_output=True, timeout=10)
+                result = subprocess.run(
+                    [JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", row["checksum"],
+                     "--arg", "profile", "285", "--argjson", "configured", "false", expression],
+                    input=json.dumps(document), text=True, capture_output=True, timeout=10,
+                )
                 self.assertEqual(result.returncode == 0, allowed, (number, result.stderr))
 
 

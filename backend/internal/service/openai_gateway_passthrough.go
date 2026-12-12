@@ -267,6 +267,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if policyModel == "" {
 		policyModel = reqModel
 	}
+	if cappedBody, changed, ceilingErr := enforceOpenAIGPT63PersistentCeilingFromContext(ctx, account, policyModel, body); ceilingErr != nil {
+		if IsReasoningEffortPolicyDenied(ceilingErr) {
+			writeOpenAIReasoningEffortPolicyDeniedResponse(c, ceilingErr)
+		}
+		return nil, ceilingErr
+	} else if changed {
+		body = cappedBody
+		reasoningEffort = extractOpenAIReasoningEffortFromBody(body, policyModel, reqModel)
+	}
 	updatedBody, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
 		var blocked *OpenAIFastBlockedError
@@ -484,7 +493,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 		if reqStream {
 			restoreTTFTResponseContext := bindOpenAITTFTResponseContext(c, resp)
-			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+			result, handleErr := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, actualModel)
 			restoreTTFTResponseContext()
 			if handleErr != nil {
 				if result != nil {
@@ -520,9 +529,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			var result *openaiNonStreamingResult
 			var handleErr error
 			if forceUpstreamStream {
-				result, handleErr = s.handleForcedResponsesStream(ctx, resp, c, account, reqModel, upstreamPassthroughModel, true)
+				result, handleErr = s.handleForcedResponsesStream(ctx, resp, c, account, reqModel, actualModel, true)
 			} else {
-				result, handleErr = s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+				result, handleErr = s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, actualModel)
 			}
 			restoreTTFTResponseContext()
 			if handleErr != nil && (!forceUpstreamStream || result == nil) {

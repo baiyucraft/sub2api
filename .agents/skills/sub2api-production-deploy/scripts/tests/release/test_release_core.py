@@ -621,7 +621,7 @@ class ReleaseCoreTest(unittest.TestCase):
         helper = (DEPLOY_ROOT / "release" / "vm-build-common.sh").read_text(encoding="utf-8")
         validator = (DEPLOY_ROOT / "release" / "vm-validate.sh").read_text(encoding="utf-8")
         vm_only = (DEPLOY_ROOT / "release" / "vm-only-validate.sh").read_text(encoding="utf-8")
-        self.assertEqual(helper.count("docker.io/library/golang:1.27.4-alpine"), 1)
+        self.assertEqual(helper.count("docker.io/library/golang:1.27.5-alpine"), 1)
         self.assertIn('--build-arg "GOLANG_IMAGE=$(jq -r .roles.golang.pinned_ref "$proof")"', helper)
         self.assertIn('vm_build_docker buildx build --builder "$VM_BUILD_BUILDER" --platform "$VM_BUILD_PLATFORM" --load', helper)
         self.assertIn('--network=host --progress=plain "${VM_BUILD_IMAGE_ARGS[@]}" "${candidate_args[@]}"', helper)

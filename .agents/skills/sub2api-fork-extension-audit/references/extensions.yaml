@@ -176,15 +176,16 @@
     "290": {"version": "0.2.26-baiyu", "parent": "289", "gate_schema": 2, "new_migrations": ["314_upstream_operational_costs.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "291": {"version": "0.2.27-baiyu", "parent": "290", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "292": {"version": "0.2.27-baiyu", "parent": "291", "gate_schema": 2, "new_migrations": ["315_upstream_key_platform_catalog.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "293": {"version": "0.2.28-baiyu", "parent": "292", "gate_schema": 2, "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "293": {"version": "0.2.28-baiyu", "parent": "292", "gate_schema": 2, "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "294": {"version": "0.2.29-baiyu", "parent": "293", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "293",
+    "id": "294",
     "status": "pending",
-    "version": "0.2.28-baiyu",
-    "parent": "292",
+    "version": "0.2.29-baiyu",
+    "parent": "293",
     "gate_schema": 2,
-    "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"],
+    "new_migrations": [],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
@@ -2578,7 +2579,8 @@
         "backend/migrations/platform_check_constraints_drop_migration_test.go",
         "backend/internal/repository/migrations_schema_integration_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile294_release_contract.py"
       ],
       "symbols": [
         "PROFILES",
@@ -2763,6 +2765,7 @@
         "backend/internal/repository/migrations_schema_integration_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile294_release_contract.py",
         "backend/migrations/ollama_cloud_platform_migration_test.go"
       ],
       "recommended_tests": [
