@@ -204,6 +204,14 @@ func TestCompositePoolChannelRestriction_NonPoolPlatformAndAccountUpstreamScope(
 
 	allRestrictedCtx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformAnthropic})
 	require.True(t, oaSvc.checkChannelPricingRestriction(allRestrictedCtx, &groupID, "shared-alias"))
+
+	// An unresolved snapshot can contain a mapping from a platform outside the pool.
+	poolMapping := channelSvc.ResolveChannelMapping(poolCtx, groupID, "shared-alias")
+	require.Equal(t, "unlisted-claude", poolMapping.MappedModel)
+	poolCtx = WithChannelRoutingModel(poolCtx, &groupID, "shared-alias", poolMapping)
+	require.False(t, oaSvc.checkChannelPricingRestriction(poolCtx, &groupID, poolMapping.MappedModel))
+	require.False(t, gwSvc.checkChannelPricingRestriction(poolCtx, &groupID, poolMapping.MappedModel))
+	require.True(t, oaSvc.checkChannelPricingRestriction(WithResolvedTargetPlatform(poolCtx, PlatformAnthropic), &groupID, "shared-alias"))
 }
 
 func TestPassthroughModelFilter_EnforcesCompositeClaimTier(t *testing.T) {

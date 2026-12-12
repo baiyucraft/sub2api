@@ -15,15 +15,13 @@ import (
 // whole history. The replacement must probe only the newest row per user so
 // that idx_usage_logs_user_created(user_id, created_at) can serve each lookup
 // as a single backward index scan.
-const latestUsedAtLateralQueryPattern = `(?s)SELECT u\.user_id, latest\.created_at\s+` +
-	`FROM unnest\(\$1::bigint\[\]\) AS u\(user_id\)\s+` +
+const latestUsedAtLateralQueryPattern = `(?s)SELECT selected\.user_id, latest\.created_at\s+` +
+	`FROM unnest\(\$1::bigint\[\]\) AS selected\(user_id\)\s+` +
 	`CROSS JOIN LATERAL \(\s+` +
-	`SELECT created_at\s+` +
-	`FROM usage_logs\s+` +
-	`WHERE user_id = u\.user_id\s+` +
-	`ORDER BY created_at DESC\s+` +
-	`LIMIT 1\s+` +
-	`\) AS latest`
+	`SELECT created_at FROM usage_logs\s+` +
+	`WHERE user_id = selected\.user_id AND created_at IS NOT NULL\s+` +
+	`ORDER BY created_at DESC LIMIT 1\s+` +
+	`\) latest`
 
 func TestUserRepositoryGetLatestUsedAtByUserIDsUsesLateralProbe(t *testing.T) {
 	db, mock := newSQLMock(t)

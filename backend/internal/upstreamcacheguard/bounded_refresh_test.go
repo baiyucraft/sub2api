@@ -12,30 +12,33 @@ import (
 // window reads independent, as they are in the production repository.
 type boundedRefreshStore struct {
 	*incrementalMemoryStore
-	delay          time.Duration
-	blockedAccount int64
-	factOnly       bool
-	directoryReads int
-	failConfirm    bool
-	beforeConfirm  func()
-	invalidAccount int64
+	materializeLimit       int
+	successfulTransactions int
+	blockedAccount         int64
+	factOnly               bool
+	directoryReads         int
+	failConfirm            bool
+	beforeConfirm          func()
+	invalidAccount         int64
 }
 
 func (s *boundedRefreshStore) TransactAccount(ctx context.Context, group, account, key int64, fn func(Tx) error) error {
+	if s.materializeLimit > 0 && s.successfulTransactions >= s.materializeLimit {
+		return context.DeadlineExceeded
+	}
 	if account == s.blockedAccount {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	if s.delay > 0 {
-		timer := time.NewTimer(s.delay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
+	err := s.incrementalMemoryStore.TransactAccount(ctx, group, account, key, fn)
+	if err == nil && s.materializeLimit > 0 {
+		s.successfulTransactions++
 	}
-	return s.incrementalMemoryStore.TransactAccount(ctx, group, account, key, fn)
+	return err
+}
+
+func (s *boundedRefreshStore) resetMaterializationBudget() {
+	s.successfulTransactions = 0
 }
 
 func (s *boundedRefreshStore) IdentityVersions(ctx context.Context) ([]IdentityVersion, error) {
@@ -93,12 +96,14 @@ func legacyRefreshEngine(t *testing.T, count int) (*Engine, *boundedRefreshStore
 
 func TestBoundedRefreshPublishesSuccessfulLegacySubsetAndContinues(t *testing.T) {
 	e, store := legacyRefreshEngine(t, 1000)
-	store.delay = 3 * time.Millisecond
+	store.materializeLimit = 16
 	refresh := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		// A deterministic materialization budget models a bounded refresh window
+		// without making the assertions depend on scheduler timing. The future
+		// deadline selects the bounded page while leaving time for confirmation.
+		store.resetMaterializationBudget()
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
 		defer cancel()
-		// Partial materialization can report degraded health while publishing
-		// the independently confirmed successful identities.
 		_ = e.Refresh(ctx)
 	}
 	refresh()

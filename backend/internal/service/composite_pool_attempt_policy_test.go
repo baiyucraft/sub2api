@@ -179,6 +179,9 @@ func TestCompositePoolAttemptChannelRestricted_UpstreamBillingSourcePerAccount(t
 	}
 	svc := newPoolAttemptOpenAIGateway(newPoolAttemptChannelService(t, ch))
 	groupID := poolAttemptGroupID
+	poolCtx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformOpenAI, PlatformDeepseek})
+	poolCtx = WithChannelRoutingModel(poolCtx, &groupID, "gpt-4", ChannelMappingResult{MappedModel: "gpt-4"})
+	require.False(t, svc.checkChannelPricingRestriction(poolCtx, &groupID, "gpt-4"))
 	openAIAccount := &Account{
 		Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{
@@ -188,8 +191,10 @@ func TestCompositePoolAttemptChannelRestricted_UpstreamBillingSourcePerAccount(t
 	}
 
 	// openai 账号把 gpt-4 映射为 deepseek-chat，但 openai 作用域没有该定价 → 拒绝。
-	require.True(t, svc.CompositePoolAttemptChannelRestricted(
-		poolAttemptCtx(PlatformOpenAI), &groupID, openAIAccount, "gpt-4", false))
+	platformRestricted, accountRestricted := svc.CompositePoolAttemptChannelRestriction(
+		WithResolvedTargetPlatform(poolCtx, PlatformOpenAI), &groupID, openAIAccount, "gpt-4", false)
+	require.False(t, platformRestricted)
+	require.True(t, accountRestricted)
 
 	// deepseek 作用域存在 deepseek-chat 定价 → 放行。
 	deepseekAccount := &Account{
@@ -200,7 +205,7 @@ func TestCompositePoolAttemptChannelRestricted_UpstreamBillingSourcePerAccount(t
 		},
 	}
 	require.False(t, svc.CompositePoolAttemptChannelRestricted(
-		poolAttemptCtx(PlatformDeepseek), &groupID, deepseekAccount, "gpt-4", false))
+		WithResolvedTargetPlatform(poolCtx, PlatformDeepseek), &groupID, deepseekAccount, "gpt-4", false))
 }
 
 func TestCompositePoolAttemptChannelMapping_ScopesToSelectedPlatform(t *testing.T) {
