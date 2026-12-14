@@ -12,6 +12,13 @@ if [[ ${RELEASE_LOCK_HELD:-false} != true ]]; then
   exec 9>/run/lock/sub2api-backup-global.lock
   flock -n 9
 fi
+if [[ $deployment_mode == downtime ]]; then
+  umask 077
+  [[ -f $active_claim/freeze-capturing && ! -L $active_claim/freeze-capturing ]]
+  for file in "$active_claim/freeze-published" "$active_claim/freeze-restored" "$state_dir/SHA256SUMS" "$state_dir/SHA256SUMS.tmp"; do
+    [[ ! -e $file && ! -L $file ]]
+  done
+fi
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
 pre_image_id=$(docker inspect -f '{{.Image}}' "$active_container")
@@ -49,10 +56,13 @@ if [[ $deployment_mode == downtime ]]; then
   docker inspect -f '{{.Id}}' "$active_container" > "$state_dir/old-container-id"
   state_files+=(old-slot old-container-id)
 fi
-(cd "$state_dir" && sha256sum "${state_files[@]}" > SHA256SUMS)
 if [[ $deployment_mode == downtime ]]; then
+  (cd "$state_dir" && sha256sum "${state_files[@]}" > SHA256SUMS.tmp)
+  source "$assets_dir/freeze-recovery.sh"
+  publish_freeze_capture
   assert_downtime_online
 else
+  (cd "$state_dir" && sha256sum "${state_files[@]}" > SHA256SUMS)
   redis_password=$(release_redis_password)
   [[ -n $redis_password ]]
   outbox_highwater=

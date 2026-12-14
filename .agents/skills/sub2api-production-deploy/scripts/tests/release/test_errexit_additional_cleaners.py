@@ -356,7 +356,7 @@ printf 'would_clean=true\n'
         retention = (SCRIPTS / "release/backup-release-retention-clean.sh").read_text(encoding="utf-8")
         fragments = [
             "compat_image_id=$(docker image inspect -f '{{.Id}}' \"$compat_tag\")\n  [[ $compat_image_id == \"$explicit_compat_image_id\" ]]",
-            "cleaned_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\nprintf 'cleaned_at=%s\\n' \"$cleaned_at\" > \"$active_claim/plaintext-cleaned\"",
+            "cleaned_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\ncleaned_tmp=$(mktemp \"$active_claim/.plaintext-cleaned.XXXXXXXX\")\nprintf 'cleaned_at=%s\\n' \"$cleaned_at\" > \"$cleaned_tmp\"",
             "observed=$(stat -c '%Y' \"$bundle\")\n  [[ $observed == \"$bundle_mtime\" ]]",
         ]
         for source, fragment in zip((vm, cleanup, retention), fragments):

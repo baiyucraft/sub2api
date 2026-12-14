@@ -276,12 +276,11 @@ REDIS_SCAN_LUA="""local function snapshot() local n=redis.call('DBSIZE'); local 
 def redis_lazy_observation(env,raw):
     # A single Lua call excludes an active-expiry cycle between before/after.
     # SCAN invokes Redis's own lazy expiration; it never adds or changes keys.
-    config=json.loads(observed(['docker','inspect','sub2api-redis'],env))[0]['Config']
-    args=(config.get('Entrypoint') or [])+(config.get('Cmd') or []); password=''
-    for i,value in enumerate(args):
-        if value=='--requirepass': need(i+1<len(args),'Redis password argument'); password=args[i+1]
-        elif value.startswith('--requirepass='): password=value.split('=',1)[1]
-    need('\n' not in password and '\x00' not in password,'Redis auth input')
+    items=json.loads(observed(['docker','inspect','sub2api-redis'],env))
+    need(isinstance(items,list) and len(items)==1 and isinstance(items[0],dict) and
+         isinstance(items[0].get('Config'),dict),'Redis runtime configuration invalid')
+    config=items[0]['Config']
+    password=mod('recovery_drill').redis_password([config.get('Entrypoint'),config.get('Cmd')])
     lua=REDIS_SCAN_LUA
     shell='IFS= read -r REDISCLI_AUTH || exit $?; export REDISCLI_AUTH; exec redis-cli --no-auth-warning --raw EVAL "$1" 0'
     result=subprocess.run(['docker','exec','-i','sub2api-redis','sh','-c',shell,'redis-lazy',lua],input=(password+'\n').encode(),capture_output=True,env=env,timeout=180,check=False)

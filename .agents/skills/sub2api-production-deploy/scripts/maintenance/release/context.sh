@@ -219,14 +219,30 @@ fi
 [[ $final_instance_id =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1
 
 release_redis_password() {
-  docker inspect sub2api-redis | jq -er '
-    ((.[0].Config.Entrypoint // []) + (.[0].Config.Cmd // [])) as $args
-    | ($args | index("--requirepass")) as $index
-    | if $index != null and ($index + 1) < ($args | length)
-      then $args[$index + 1]
-      else ([ $args[] | select(startswith("--requirepass=")) | ltrimstr("--requirepass=") ] | first)
-      end
-  '
+  release_redis_argument requirepass
+}
+
+release_redis_argument() {
+  local option=$1
+  [[ $option == requirepass || $option == appendonly ]] || return 1
+  docker inspect sub2api-redis | jq -er --arg option "$option" '
+    def argv: if . == null then [] elif type == "array" and all(.[]; type == "string") then . else error("invalid Redis argv") end;
+    select(type == "array" and length == 1) | .[0].Config
+    | ((.Entrypoint | argv) + (.Cmd | argv)) as $args
+    | def argument($name):
+        [range(0; $args|length) as $i | $args[$i] as $arg
+         | if ($arg|ascii_downcase) == $name then $args[$i+1]
+           elif ($arg|ascii_downcase|startswith($name+"=")) then $arg[($name|length)+1:]
+           else empty end
+         | if type == "string" and length > 0 and (startswith("--")|not) and
+              (test("[\r\n\u0000]")|not) then . else error("invalid Redis option") end]
+        | if $name == "--appendonly" then map(ascii_downcase) else . end
+        | unique | if length == 1 then .[0] elif length == 0 and $name == "--appendonly" then "no"
+                   else error("missing or conflicting Redis option") end;
+    argument("--requirepass") as $password | argument("--appendonly") as $aof
+    | select($aof == "yes" or $aof == "no")
+    | if $option == "requirepass" then $password else $aof end
+  ' 2>/dev/null
 }
 
 application_connection_count() {

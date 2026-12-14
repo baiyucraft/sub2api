@@ -455,7 +455,7 @@ redis_source=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}
 [[ $redis_source == /* && $redis_source != / && -d $redis_source && ! -L $redis_source ]] || return 1
 _required_3=$(realpath -e -- "$redis_source") || return 1
 [[ ${_required_3} == "$redis_source" ]] || return 1
-redis_appendonly=$(docker inspect sub2api-redis | jq -r '((.[0].Config.Entrypoint // []) + (.[0].Config.Cmd // [])) as $a | ($a | index("--appendonly")) as $i | if $i != null and ($i + 1) < ($a | length) then $a[$i + 1] else ([ $a[] | select(startswith("--appendonly=")) | ltrimstr("--appendonly=") ] | first // "no") end') || return 1
+redis_appendonly=$(release_redis_argument appendonly) || return 1
 docker stop sub2api-redis >/dev/null || return 1
 assert_recovery_container_stopped sub2api-redis || return 1
 find "$redis_source" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
@@ -499,7 +499,7 @@ recovery_checkpoint_store redis.health-wait-seconds "$((SECONDS - redis_restore_
 }
 redis_recovery_snapshot() {
   local snapshot run_id
-redis_password=$(docker inspect sub2api-redis | jq -r '((.[0].Config.Entrypoint // []) + (.[0].Config.Cmd // [])) as $a | ($a | index("--requirepass")) as $i | if $i != null and ($i + 1) < ($a | length) then $a[$i + 1] else ([ $a[] | select(startswith("--requirepass=")) | ltrimstr("--requirepass=") ] | first // "") end') || return 1
+  redis_password=$(release_redis_password) || return 1
   # One Redis command keeps counts and runtime identity in the same instant,
   # even after application writers have resumed. No key or value is returned.
   snapshot=$(printf '%s\n' "$redis_password" | docker exec -i sub2api-redis sh -c 'IFS= read -r REDISCLI_AUTH || exit 1; export REDISCLI_AUTH; redis-cli --raw --no-auth-warning EVAL "$1" 0' redis-snapshot 'local n=redis.call("DBSIZE"); local info=redis.call("INFO","keyspace"); local keys=0; local expires=0; for k,e in string.gmatch(info,"db%d+:keys=(%d+),expires=(%d+)") do keys=keys+tonumber(k); expires=expires+tonumber(e) end; local id=string.match(redis.call("INFO","server"),"run_id:([0-9a-f]+)"); return {n,expires,keys,id or ""}' | tr -d '\r') || return 1
@@ -654,6 +654,8 @@ verify_nginx_recovery() {
   [[ $(<"$active_slot_file") == "${_required_11}" ]] || return 1
   verify_application_recovery || return 1
 }
+# Reject ambiguous runtime options before any restore checkpoint can apply.
+release_redis_argument appendonly >/dev/null
 docker cp "$recovery/redis/dump.rdb" sub2api-redis:/tmp/sub2api-restore.rdb >/dev/null
 redis_rdb_check=$(docker exec sub2api-redis redis-check-rdb /tmp/sub2api-restore.rdb)
 docker exec sub2api-redis rm -f /tmp/sub2api-restore.rdb

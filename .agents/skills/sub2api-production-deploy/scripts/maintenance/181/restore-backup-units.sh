@@ -35,7 +35,28 @@ _unit_required_3=$(dirname -- "$state_dir") || exit 1
 [[ -d $state_dir && ! -L $state_dir ]]
 _unit_required_4=$(realpath -e -- "$state_dir") || exit 1
 [[ ${_unit_required_4} == "$state_root/$base" ]]
-[[ -f $state_dir/masked.committed && ! -L $state_dir/masked.committed ]]
+interrupted=false
+freeze_units_unchanged=false
+claim=/opt/sub2api/releases/.active-release
+if [[ ${1:-} == --interrupted-freeze ]]; then
+  # Recheck the entire capture under the lock inherited from cleanup-state.
+  [[ $state_root == /opt/sub2api/backups/release-state && ${RELEASE_DIR:-} == "/opt/sub2api/releases/$base" ]]
+  [[ $# == 2 && ${FREEZE_RECOVERY_ONLY:-} == true && $2 =~ ^[0-9a-f]{64}$ ]]
+  flock -n 9
+  source "$claim/assets/context.sh"
+  source "$claim/assets/freeze-recovery.sh"
+  [[ $release_id == "$base" && $state_dir == "$STATE_DIR" && $active_claim == "$claim" ]]
+  verify_interrupted_freeze "$2"
+  interrupted=true
+else
+  [[ $# == 0 && ${FREEZE_RECOVERY_ONLY:-false} != true ]]
+  if [[ $state_root == /opt/sub2api/backups/release-state ]]; then
+    for marker in "$claim/freeze-capturing" "$claim/freeze-restored"; do
+      [[ ! -e $marker && ! -L $marker ]]
+    done
+  fi
+  [[ -f $state_dir/masked.committed && ! -L $state_dir/masked.committed ]]
+fi
 [[ -f $state_dir/backup-units.sha256 && ! -L $state_dir/backup-units.sha256 ]]
 for unit in "${units[@]}"; do
   [[ -f $state_dir/$unit && ! -L $state_dir/$unit ]]
@@ -58,27 +79,31 @@ verify_restored() {
     enabled_state=${_unit_required_8}
     _unit_required_9=$(cat -- "$state_dir/$unit.active") || return 1
     active_state=${_unit_required_9}
-    if [[ $enabled_state == enabled ]]; then
+    if [[ $enabled_state == enabled || ${FREEZE_RECOVERY_ONLY:-false} == true ]]; then
       _unit_required_10=$(observed_unit_state is-enabled "$unit") || return 1
-      [[ ${_unit_required_10} == enabled ]] || return 1
+      [[ ${_unit_required_10} == "$enabled_state" ]] || return 1
     fi
     if [[ $active_state == active ]]; then
       _unit_required_11=$(observed_unit_state is-active "$unit") || return 1
       [[ ${_unit_required_11} == active ]] || return 1
     else
       _unit_required_12=$(observed_unit_state is-active "$unit") || return 1
-      [[ ${_unit_required_12} != active ]] || return 1
+      [[ ${_unit_required_12} != active && ( ${FREEZE_RECOVERY_ONLY:-false} != true || ${_unit_required_12} == "$active_state" ) ]] || return 1
     fi
   done
 }
 
-if [[ -f $state_dir/restored.committed ]]; then
+if [[ -f $state_dir/restored.committed || $freeze_units_unchanged == true ]]; then
   verify_restored
   report_restored
 fi
 
 for unit in "${units[@]}"; do
   unit_path="/etc/systemd/system/$unit"
+  if [[ $interrupted == true && -f $unit_path && ! -L $unit_path ]]; then
+    cmp -s "$unit_path" "$state_dir/$unit"
+    continue
+  fi
   _unit_required_13=$(readlink -f "$unit_path") || exit 1
   [[ -L $unit_path && ${_unit_required_13} == /dev/null ]]
 done
@@ -92,8 +117,7 @@ rollback_restore() {
   for unit in "${units[@]}"; do
     unit_path="/etc/systemd/system/$unit"
     rm -f -- "/etc/systemd/system/.$unit.restore.$$" || failed=1
-    rm -f -- "$unit_path" || failed=1
-    ln -s /dev/null "$unit_path" || failed=1
+    ln -s /dev/null "$unit_path.remask.$$" && mv -Tf -- "$unit_path.remask.$$" "$unit_path" || failed=1
   done
   systemctl daemon-reload || failed=1
   for unit in "${units[@]}"; do
@@ -118,8 +142,7 @@ for unit in "${units[@]}"; do
   unit_path="/etc/systemd/system/$unit"
   temp_path="/etc/systemd/system/.$unit.restore.$$"
   install -m 644 "$state_dir/$unit" "$temp_path"
-  rm -f -- "$unit_path"
-  mv -Tn -- "$temp_path" "$unit_path"
+  mv -Tf -- "$temp_path" "$unit_path"
   [[ -f $unit_path && ! -L $unit_path && ! -e $temp_path ]]
 done
 systemctl daemon-reload

@@ -7,7 +7,13 @@ source /opt/sub2api/releases/.active-release/assets/context.sh
 exec 9>/run/lock/sub2api-backup-global.lock
 flock -n 9
 [[ -d $state_dir && ! -L $state_dir ]]
-(cd "$state_dir" && sha256sum -c SHA256SUMS >/dev/null)
+if [[ $deployment_mode == downtime ]]; then
+  source "$assets_dir/freeze-recovery.sh"
+  verify_published_freeze
+else
+  [[ -f $state_dir/SHA256SUMS && ! -L $state_dir/SHA256SUMS ]]
+  (cd "$state_dir" && sha256sum --strict -c SHA256SUMS >/dev/null)
+fi
 old_port=$(sed -n 's/^port=//p' "$state_dir/pre-active-app")
 old_instance_id=$(sed -n 's/^instance_id=//p' "$state_dir/pre-active-app")
 old_release_id=$(sed -n 's/^release_id=//p' "$state_dir/pre-active-app")

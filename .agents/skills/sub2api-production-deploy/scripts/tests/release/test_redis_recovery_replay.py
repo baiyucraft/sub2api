@@ -50,7 +50,7 @@ outbox_watermark() { printf '%s\n' "$WATERMARK"; }
 redis_backup_dbsize=100; redis_backup_expiring=70
 recovery_checkpoint_assert_file() { [[ -f $1 && ! -L $1 ]]; }
 recovery_checkpoint_completed() { [[ $1 == app_healthy && $APP_DONE == true ]]; }
-jq() { cat >/dev/null; printf '\n'; }
+release_redis_password() { printf 'fixture\n'; }
 docker() {
   if [[ $1 == inspect && ${2:-} == -f ]]; then printf '%s\n' "$HEALTH"; return; fi
   if [[ $1 == inspect ]]; then printf '[]\n'; return; fi

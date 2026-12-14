@@ -243,22 +243,31 @@ def command_values(argv: list[str], env: dict[str, str], raw: Path) -> tuple[int
     return result.returncode, values
 
 
+def redis_password(parts: list) -> str:
+    require(len(parts) == 2 and all(part is None or (isinstance(part, list) and
+            all(isinstance(item, str) for item in part)) for part in parts), "Redis runtime arguments invalid")
+    args = (parts[0] or []) + (parts[1] or [])
+    options = {"--requirepass": set(), "--appendonly": set()}
+    for index, argument in enumerate(args):
+        name, separator, value = argument.partition("=")
+        name = name.lower()
+        if name not in options:
+            continue
+        if not separator:
+            require(index + 1 < len(args), "Redis option value missing")
+            value = args[index + 1]
+        require(value and not value.startswith("--") and not any(ch in value for ch in "\n\r\x00"),
+                "Redis option value invalid")
+        options[name].add(value.lower() if name == "--appendonly" else value)
+    require(len(options["--requirepass"]) == 1 and options["--appendonly"] in (set(), {"yes"}, {"no"}),
+            "Redis options missing or conflicting")
+    return next(iter(options["--requirepass"]))
+
+
 def data_runtime_identity() -> tuple[str, str]:
     postgres = subprocess.run(["docker", "exec", "sub2api-postgres", "psql", "-XAt", "-U", "sub2api", "-d", "postgres", "-c", "SELECT oid FROM pg_database WHERE datname='sub2api'"], capture_output=True, text=True, check=True, timeout=15)
     configured = subprocess.run(["docker", "inspect", "--format", "{{json .Config.Entrypoint}}\n{{json .Config.Cmd}}", "sub2api-redis"], capture_output=True, text=True, check=True, timeout=15)
-    args = []
-    for line in configured.stdout.splitlines():
-        part = json.loads(line)
-        require(part is None or (isinstance(part, list) and all(isinstance(item, str) for item in part)), "Redis runtime arguments invalid")
-        args.extend(part or [])
-    password = ""
-    for index, value in enumerate(args):
-        if value == "--requirepass":
-            require(index + 1 < len(args), "Redis authentication arguments invalid")
-            password = args[index + 1]
-        elif value.startswith("--requirepass="):
-            password = value.partition("=")[2]
-    require("\n" not in password and "\r" not in password, "Redis authentication input invalid")
+    password = redis_password([json.loads(line) for line in configured.stdout.splitlines()])
     # Authentication stays on stdin; only the non-secret INFO server response
     # is captured. No password is placed in argv, reports or raw logs.
     redis = subprocess.run(["docker", "exec", "-i", "sub2api-redis", "sh", "-c", 'IFS= read -r REDISCLI_AUTH; export REDISCLI_AUTH; redis-cli --no-auth-warning INFO server'], input=password + "\n", capture_output=True, text=True, check=True, timeout=15)

@@ -176,11 +176,12 @@ def test_online_receipt_bound_to_stop_and_promotion(change):
         production.promoted_receipt_sha('fixture', values, stop)
 
 
-@pytest.mark.parametrize('case', ['online_failure', 'empty', 'partial', 'unknown', 'exposed', 'start_failed'])
-def test_live_data_recovery_never_stages_database_restore(case):
+@pytest.mark.parametrize('case', ['online_failure', 'empty', 'partial', 'unknown', 'exposed', 'start_failed',
+                                  'early', 'early_bad', 'published', 'missing', 'extra', 'published_bad'])
+def test_live_data_recovery_never_stages_database_restore(case, tmp_path):
     release = production.ProductionRelease.__new__(production.ProductionRelease)
     release.deployment_mode, release.mask_intent, release.units_masked = 'downtime', True, True
-    release.migration_started = case != 'online_failure'
+    release.migration_started = case not in {'online_failure', 'early', 'early_bad', 'published'}
     release.route_switch_attempted = case == 'exposed'
     release.stage, release.result = mock.Mock(), {}
     release.release_dir, release.active_assets, release.state_dir = '/test', '/assets', '/state'
@@ -193,12 +194,58 @@ def test_live_data_recovery_never_stages_database_restore(case):
     release.restore_backup_units = mock.Mock(return_value={'backup_units_restored': 'true'})
     release.run_remote = mock.Mock(side_effect=[RuntimeError('start failed') if case == 'start_failed' else
                                   dict(old_application_resumed='true', running_image_id='old'), {}, {}, {}])
+    if case in {'early', 'early_bad', 'published', 'missing', 'extra', 'published_bad'}:
+        from test_ssh_output import FakeClient
+        from test_freeze_recovery import shell
+
+        release.migration_started = False
+        release.manifest.update(release_id=release.release_id)
+        for name in ('downtime.sh', 'freeze-recovery.sh'):
+            release.manifest['release_asset_sha256']['.agents/skills/sub2api-production-deploy/scripts/maintenance/release/' + name] = 'a' * 64
+        runner = object.__new__(production.SSHRunner)
+        responses = iter([dict(old_application_resumed='true', running_image_id='old'), {}, {}, {}])
+
+        def parse_receipt(host, script, fields, timeout=300):
+            if 'freeze_published' not in fields:
+                return next(responses)
+            if case.startswith('published'):
+                (tmp_path / 'freeze-published').touch()
+            stub = r'''
+assets/cleanup-state.sh() {
+  [[ $FREEZE_RECOVERY_ONLY == true ]]
+  printf '%s\n' backup_units_restored=true running_image_id=old plaintext_state_removed=true state_cleanup=removed
+}
+assets/reconcile.sh() { echo release_claim_reconciled=true; }
+'''
+            result = shell(tmp_path, stub + script[script.index('if test -f freeze-published'):], require_jq=False)
+            assert result.returncode == 0, result.stderr
+            output = result.stdout
+            if case == 'missing': output = output.replace('running_image_id=old\n', '')
+            if case == 'extra': output += 'unexpected=true\n'
+            if case == 'early_bad': output = output.replace('backup_units_restored=true', 'backup_units_restored=false')
+            if case == 'published_bad': output = output.replace('state_cleanup=pending', 'state_cleanup=removed')
+            runner.connect = lambda name: FakeClient(output.encode(), b'', 0)
+            return runner.run(host, script, fields, timeout=timeout).values
+
+        release.run_remote.side_effect = parse_receipt
     with mock.patch.object(production, 'stage_recovery_bundle') as stage, mock.patch.object(production, 'sha256_file'), \
             mock.patch.object(production, 'recovered_claim_probe_script'), mock.patch.object(production, 'validate_recovered_claim_evidence', return_value={}):
-        if case in {'online_failure', 'empty'}:
+        if case in {'early', 'early_bad', 'missing', 'extra', 'published_bad'}:
+            if case == 'early':
+                release.recover()
+                assert release.result['status'] == 'recovered' and release.run_remote.call_count == 2
+            else:
+                with pytest.raises(RuntimeError, match={'missing': 'omitted required', 'extra': 'undeclared field'}.get(case, 'unproven')):
+                    release.recover()
+            script = release.run_remote.call_args_list[0].args[1]
+            assert script.index('sha256sum --strict') < script.index('FREEZE_RECOVERY_ONLY=true') < script.index('assets/reconcile.sh')
+            assert 'resume-old.sh' not in script and '/restore.sh' not in script
+            release.restore_backup_units.assert_not_called()
+            release.remote_units_masked.assert_not_called()
+        elif case in {'online_failure', 'empty', 'published'}:
             release.recover()
             release.restore_backup_units.assert_called_once()
-            assert 'resume-old.sh' in release.run_remote.call_args_list[0].args[1]
+            assert 'resume-old.sh' in release.run_remote.call_args_list[int(case == 'published')].args[1]
             assert release.result['status'] == 'recovered'
         else:
             with pytest.raises(RuntimeError):
@@ -215,7 +262,9 @@ def test_interrupted_downtime_rechecks_exit_before_any_mutation():
 
 
 @pytest.mark.parametrize('case', ['ok', 'wrong_runner', 'wrong_image', 'stderr', 'applied', 'unproven_exit',
-                                  'cleaned', 'archived', 'unproven_before_migration', 'checkpoint', 'recreated', 'partial', 'uncommitted', 'public'])
+                                  'cleaned', 'archived', 'unproven_before_migration', 'checkpoint', 'recreated', 'partial', 'uncommitted', 'public',
+                                  'capturing', 'no_state', 'late', 'unsafe', 'unhealthy', 'missing_preflight', 'repeated_freeze',
+                                  'cleaning', 'cleaning_retained', 'cleaning_partial', 'cleaning_public'])
 def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp_path, monkeypatch, case):
     monkeypatch.setattr(supervisor, 'RUN_ROOT', tmp_path)
     identifier = '294-aaaaaaaaaaaa-1-deadbeef'
@@ -252,6 +301,21 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
         remote.update(ingress_transaction='unsafe')
     if case == 'checkpoint':
         remote.update(downtime_resume_state='coordinated', plaintext_cleaned='true')
+    if case.startswith('cleaning') or case in {'capturing', 'no_state', 'late', 'unsafe', 'unhealthy', 'missing_preflight', 'repeated_freeze'}:
+        manifest.update(schema=2)
+        manifest['release_asset_sha256']['.agents/skills/sub2api-production-deploy/scripts/maintenance/release/freeze-recovery.sh'] = '3' * 64
+        supervisor._write_json(run / 'manifest.json', manifest)
+        supervisor._write_json(gate / 'gate.json', document)
+        remote.update(downtime_resume_state='unsafe' if case == 'unsafe' else 'capturing', nginx_active='true',
+                      app_health='unhealthy' if case == 'unhealthy' else 'healthy', state_present='false' if case == 'no_state' else 'true')
+        stages = ['stage_assets_verified', 'production_preflight_v2_verified', 'pre_switch_public_health_verified', 'freeze']
+        if case == 'late':
+            stages.append('backup')
+        if case == 'repeated_freeze':
+            stages.append('freeze')
+        if case == 'missing_preflight':
+            stages.remove('production_preflight_v2_verified')
+        supervisor._write_json(gate / 'production-result.json', dict(release_id=identifier, history=[{'stage': name} for name in stages]))
     if case in {'recreated', 'partial', 'uncommitted', 'public'}:
         manifest.update(schema=2)
         manifest['release_asset_sha256']['.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh'] = '3' * 64
@@ -271,9 +335,52 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
     responses = [mock.Mock(values=remote), mock.Mock(values=remote)]
     if case != 'archived':
         responses.append(result)
-    ssh.run.side_effect = [*responses, mock.Mock(values=proof)]
+    if case.startswith('cleaning'):
+        from test_freeze_recovery import isolate, shell
+        from test_ssh_output import FakeClient
+
+        def inspect_cleanup(host, script, fields, **kwargs):
+            if fields == {'release_claim_reconciled'}:
+                return result
+            if fields == production.RECOVERED_CLAIM_FIELDS:
+                return mock.Mock(values=proof)
+            assert 'downtime_resume_state' in fields
+            setup = r'''
+work=$PWD
+claim=$work/opt/sub2api/releases/.active-release
+state=$work/opt/sub2api/backups/release-state/$ID
+mkdir -p "$claim" "$work/opt/sub2api/releases/$ID"
+echo container=sub2api > "$work/opt/sub2api/active-app"
+echo "release_id=$ID" > "$claim/release_id"
+touch "$claim/gate.json" "$claim/freeze-published" "$claim/freeze-cleanup" "$claim/downtime-resumed"
+(cd "$claim" && sha256sum gate.json > CLAIM_SHA256SUMS)
+if [[ $CASE != cleaning ]]; then mkdir -p "$state"; fi
+case "$CASE" in
+  cleaning_public) touch "$state/route-switch-intent" ;;
+  cleaning_partial) mkdir -p "$state/nginx-ingress-transaction/stale" ;;
+  cleaning_retained) touch "$state/recovery-point.age" ;;
+esac
+systemctl() { if [[ $1 == is-active ]]; then echo active; else echo enabled; fi; }
+docker() {
+  case "$*" in
+    'ps -a '*) echo sub2api ;;
+    *Health.Status*) echo healthy ;;
+    *'{{.Image}}'*) echo "$OLD" ;;
+    *) return 1 ;;
+  esac
+}
+'''
+            observed = shell(tmp_path, setup + isolate(script), require_jq=False, ID=identifier, OLD=baseline, CASE=case)
+            assert observed.returncode == 0, observed.stderr
+            parser = object.__new__(production.SSHRunner)
+            parser.connect = lambda name: FakeClient(observed.stdout.encode(), observed.stderr.encode(), 0)
+            return parser.run(host, script, fields)
+
+        ssh.run.side_effect = inspect_cleanup
+    else:
+        ssh.run.side_effect = [*responses, mock.Mock(values=proof)]
     args = argparse.Namespace(release_id=identifier, mode='recover')
-    if case in {'partial', 'uncommitted', 'public'}:
+    if case in {'partial', 'uncommitted', 'public', 'late', 'unsafe', 'unhealthy', 'missing_preflight', 'repeated_freeze', 'cleaning_public'}:
         with pytest.raises(RuntimeError, match='not allowed'):
             supervisor.reconcile(args)
         assert ssh.run.call_count == 1
@@ -292,7 +399,13 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
         return
     supervisor.reconcile(args)
     script = ssh.run.call_args_list[2].args[1]
-    if case in {'archived', 'cleaned'}:
+    if case in {'capturing', 'no_state'}:
+        assert script.index('assets/freeze-recovery.sh') < script.index('FREEZE_RECOVERY_ONLY=true') < script.index('assets/reconcile.sh')
+        assert 'assets/resume-old.sh' not in script and 'assets/restore.sh' not in script
+    elif case.startswith('cleaning'):
+        assert 'PUBLISHED_CLEANUP_RETRY=true assets/cleanup-state.sh' in script and 'assets/reconcile.sh' in script
+        assert 'assets/resume-old.sh >/dev/null' not in script
+    elif case in {'archived', 'cleaned'}:
         assert 'assets/resume-old.sh >/dev/null' not in script
         assert ('assets/reconcile.sh' in script) == (case == 'cleaned')
     else:

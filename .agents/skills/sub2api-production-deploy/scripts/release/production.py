@@ -307,6 +307,40 @@ def frozen_backup_contract(manifest: dict) -> bool:
     return manifest.get('deployment_mode') == 'downtime' and asset in manifest.get('release_asset_sha256', {})
 
 
+def freeze_recovery_contract(manifest: dict) -> bool:
+    asset = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/freeze-recovery.sh'
+    return (manifest.get('schema') == 2 and frozen_backup_contract(manifest)
+            and asset in manifest['release_asset_sha256'])
+
+
+def downtime_claim_guard(manifest: dict, gate_sha: str, signature_sha: str) -> str:
+    checksums = [f"{gate_sha}  gate.json", f"{signature_sha}  gate.sig"]
+    assets = []
+    if "profile_contract_sha256" in manifest:
+        checksums.append(f"{manifest['profile_contract_sha256']}  profile-contract.json")
+    for name, digest in manifest["release_asset_sha256"].items():
+        if "/maintenance/release/" in name or name.endswith(("/maintenance/181/restore-backup-units.sh",
+                "/maintenance/181/mask-backup-units.sh", "/release/backfill-activity-reward-costs.sh")):
+            assets.append(Path(name).name)
+            checksums.append(f"{digest}  assets/{assets[-1]}")
+    expected_names = shlex.quote("\n".join(sorted(assets)))
+    expected = shlex.quote("\n".join(checksums))
+    return f'''set -Eeuo pipefail
+export RELEASE_DIR={shlex.quote('/opt/sub2api/releases/' + manifest['release_id'])}
+exec 8>/run/lock/sub2api-production-release.lock
+flock -n 8
+test ! -L /opt/sub2api/releases/.active-release
+cd /opt/sub2api/releases/.active-release
+for marker in .consumed .recovered recovery-checkpoints; do test ! -e "$RELEASE_DIR/$marker"; test ! -L "$RELEASE_DIR/$marker"; done
+test -d assets && test ! -L assets || exit 1
+unsafe=$(find assets -mindepth 1 \\( ! -type f -o -links +1 \\) -print -quit)
+test -z "$unsafe"
+asset_names=$(find assets -mindepth 1 -maxdepth 1 -printf '%f\\n' | LC_ALL=C sort)
+test "$asset_names" = {expected_names}
+printf '%s\\n' {expected} | sha256sum --strict -c - >/dev/null
+'''
+
+
 def quoted_env(values: dict[str, str | int]) -> str:
     return " ".join(f"{key}={shlex.quote(str(value))}" for key, value in values.items())
 
@@ -2060,6 +2094,29 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             self.result['status'] = 'recovered'
             self.stage('recovered', values)
             return
+        if (downtime and self.mask_intent and not self.migration_started and not getattr(self, 'frozen', False)
+                and freeze_recovery_contract(self.manifest)):
+            guard = downtime_claim_guard(self.manifest, sha256_file(self.gate_dir / 'gate.json'),
+                                         sha256_file(self.gate_dir / 'gate.sig'))
+            published = dict(freeze_published='true', running_image_id='unverified', backup_units_restored='false',
+                             plaintext_state_removed='false', state_cleanup='pending', release_claim_reconciled='false')
+            values = self.run_remote('racknerd', guard + '''
+if test -f freeze-published && test ! -L freeze-published; then
+  printf '%s\\n' freeze_published=true running_image_id=unverified backup_units_restored=false \\
+    plaintext_state_removed=false state_cleanup=pending release_claim_reconciled=false
+else
+  FREEZE_RECOVERY_ONLY=true assets/cleanup-state.sh
+  assets/reconcile.sh
+  printf 'freeze_published=false\\n'
+fi
+''', set(published), timeout=600)
+            if values != published:
+                if values != {'freeze_published': 'false', 'running_image_id': self.evidence['production_current_image_id'], 'backup_units_restored': 'true',
+                              'plaintext_state_removed': 'true', 'state_cleanup': 'removed', 'release_claim_reconciled': 'true'}:
+                    raise RuntimeError('incomplete freeze recovery is unproven')
+                self.units_masked = False
+                self._verify_recovery(values, downtime)
+                return
         if recovery_needed or (downtime and self.mask_intent):
             env = quoted_env({"RELEASE_DIR": self.release_dir})
             values = self.run_remote(
@@ -2105,6 +2162,9 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             )
         except UnexpectedRemoteStderr:
             pass
+        self._verify_recovery(values, downtime)
+
+    def _verify_recovery(self, values: dict, downtime: bool) -> None:
         proof = self.run_remote(
             "racknerd",
             recovered_claim_probe_script(

@@ -358,7 +358,7 @@ VM validator 和 signer helper 是同一版本化发布单元。更新时必须�
 | 远端状态 | 允许动作 |
 | --- | --- |
 | 无 committed state，迁移未应用 | 清理本次 preflight 临时资产，reconcile claim，保持旧应用运行 |
-| 仅完成 units mask | 恢复原 units 状态，清理临时资产并 reconcile claim |
+| 仅完成或中断 units mask | 新版停机发布按签名资产识别 `freeze-capturing`。复验原单元摘要、旧应用和 Nginx 运行身份、路由与迁移快照，排除停写、迁移和公开后，只恢复备份单元并清理已知临时文件，再 reconcile claim。单元在同目录原子替换，恢复失败重新屏蔽两单元，清理中断按 `freeze-restored` 重验重试。已封存但改名中断的清单必须逐字节匹配。`freeze-published` 后缺失或损坏的清单不能用于恢复。只有已恢复旧服务且在删除前写入 `freeze-cleanup`，并重新验证现场、目录身份、剩余文件及保留的密文后，才可续清理。旧签名资产仍走原路径。 |
 | 已记录 pre-image/SHA，迁移未应用 | 恢复旧应用和原 units 状态，清理临时资产并 reconcile claim |
 | 空迁移已提交且未公开 | 复验签名空计划、标记、完整清单及旧镜像和配置，必要时重建旧应用，保留现库 |
 | 迁移部分完成、非空或兼容未知 | `preserve_live_data`，保留现场，优先修复或安全续跑，禁止自动覆盖数据 |

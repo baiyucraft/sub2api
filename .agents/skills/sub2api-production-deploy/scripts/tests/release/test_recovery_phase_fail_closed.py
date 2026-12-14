@@ -13,7 +13,7 @@ class RecoveryPhaseFailClosedTest(unittest.TestCase):
         source = (file_contract.ROOT / "maintenance/release/restore.sh").read_text(encoding="utf-8")
         nginx = source[source.index("restore_nginx_recovery() {"):source.index("fail_closed() {")]
         phases = source[source.index("apply_compose_recovery() {"):
-                        source.index('docker cp "$recovery/redis/dump.rdb"')]
+                        source.index('\nrelease_redis_argument appendonly >/dev/null')]
         self.fixture.functions.write_text(self.fixture.functions.read_text() + nginx + phases, encoding="utf-8")
 
     def rejects(self, setup: str, command: str) -> None:
@@ -127,7 +127,7 @@ docker() {
     *) return 29;;
   esac
 }
-jq() { printf 'no\n'; }
+release_redis_argument() { [[ $1 == appendonly ]] && printf 'no\n'; }
 find() { printf 'called\n' > "$RF_BASE/redis-delete-called"; }
 ''' + "\nFAULT=" + fault
                 self.rejects(setup, "apply_redis_recovery")

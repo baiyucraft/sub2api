@@ -1750,8 +1750,8 @@ class ReleaseClaimScriptTest(unittest.TestCase):
     def test_coordinated_restore_reads_redis_password_from_startup_arguments(self) -> None:
         restore = self.script("restore.sh")
         self.assertIn('assert_safe_file_target "$target" "$kind"', restore)
-        self.assertIn('index("--requirepass")', restore)
-        self.assertIn('startswith("--requirepass=")', restore)
+        self.assertIn('redis_password=$(release_redis_password) || return 1', restore)
+        self.assertIn('argument("--requirepass")', self.script('context.sh'))
         self.assertIn("IFS= read -r REDISCLI_AUTH", restore)
         self.assertNotIn('export REDISCLI_AUTH="${REDIS_PASSWORD:-}"', restore)
         self.assertIn("redis_backup_expiring", restore)
@@ -1774,8 +1774,8 @@ class ReleaseClaimScriptTest(unittest.TestCase):
         aof_seed = 'install -o "$redis_data_uid" -g "$redis_data_gid" -m 600 "$redis_source/dump.rdb" "$redis_source/appendonlydir/appendonly.aof.1.base.rdb"'
         redis_start = "docker start sub2api-redis"
 
-        self.assertIn('index("--appendonly")', restore)
-        self.assertIn('startswith("--appendonly=")', restore)
+        self.assertIn('redis_appendonly=$(release_redis_argument appendonly) || return 1', restore)
+        self.assertLess(restore.index('release_redis_argument appendonly >/dev/null'), restore.index('recovery_checkpoint_run compose_restored'))
         self.assertIn("appendonly.aof.manifest", restore)
         self.assertIn("startoffset 0", restore)
         self.assertIn('redis_data_uid=$(stat -c %u "$redis_source/dump.rdb")', restore)
@@ -1801,7 +1801,7 @@ class ReleaseClaimScriptTest(unittest.TestCase):
         )
         self.assertLess(
             restore.index(health_loop),
-            restore.index("redis_password=$(docker inspect sub2api-redis"),
+            restore.index("redis_password=$(release_redis_password)"),
         )
 
     def test_migration_195_preflight_precedes_switch_and_commit_is_reconciled(self) -> None:
@@ -2553,7 +2553,7 @@ class ReleaseClaimScriptTest(unittest.TestCase):
 
     def test_backup_reads_redis_requirepass_without_cli_secret(self) -> None:
         backup = self.script("backup.sh")
-        self.assertIn('index("--requirepass")', self.script('context.sh'))
+        self.assertIn('argument("--requirepass")', self.script('context.sh'))
         self.assertIn('redis_password=$(release_redis_password)', backup)
         self.assertIn('printf \'%s\\n\' "$redis_password" | docker exec -i', backup)
         self.assertNotIn("redis-cli -a", backup)

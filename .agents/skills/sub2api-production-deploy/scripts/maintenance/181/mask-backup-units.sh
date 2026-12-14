@@ -51,8 +51,8 @@ restore_original_state() {
     systemctl stop "${units[@]}" || failed=1
     for unit in "${units[@]}"; do
       unit_path="/etc/systemd/system/$unit"
-      rm -f -- "$unit_path" || failed=1
-      install -m 644 "$state_dir/$unit" "$unit_path" || failed=1
+      install -m 644 "$state_dir/$unit" "$unit_path.restore.$$" &&
+        mv -Tf -- "$unit_path.restore.$$" "$unit_path" || failed=1
     done
     systemctl daemon-reload || failed=1
     for unit in "${units[@]}"; do
@@ -186,8 +186,7 @@ force_mask_state() {
     systemctl stop "${units[@]}" || failed=1
     for unit in "${units[@]}"; do
       unit_path="/etc/systemd/system/$unit"
-      rm -f -- "$unit_path" || failed=1
-      ln -s /dev/null "$unit_path" || failed=1
+      ln -s /dev/null "$unit_path.remask.$$" && mv -Tf -- "$unit_path.remask.$$" "$unit_path" || failed=1
     done
     systemctl daemon-reload || failed=1
     for unit in "${units[@]}"; do
@@ -207,8 +206,8 @@ trap rollback_mask ERR EXIT
 systemctl stop "${units[@]}"
 for unit in "${units[@]}"; do
   unit_path="/etc/systemd/system/$unit"
-  rm -f -- "$unit_path"
-  ln -s /dev/null "$unit_path"
+  ln -s /dev/null "$unit_path.mask.$$"
+  mv -Tf -- "$unit_path.mask.$$" "$unit_path"
 done
 systemctl daemon-reload
 verify_masked

@@ -145,7 +145,34 @@ assert_cleanup_state() {
   fi
 }
 state_cleanup=removed
-if [[ -d $state_dir && ! -L $state_dir ]]; then
+published_cleanup=false
+if [[ ${deployment_mode:-} == downtime && -z ${RECOVERY_ASSETS_DIR:-} &&
+      $active_claim == /opt/sub2api/releases/.active-release && ${FREEZE_RECOVERY_ONLY:-false} != true ]]; then
+  for path in "$active_claim/freeze-capturing" "$active_claim/freeze-restored"; do
+    [[ ! -e $path && ! -L $path ]]
+  done
+  if [[ -e $state_dir || -L $state_dir || -e $active_claim/freeze-published || -L $active_claim/freeze-published ||
+        -e $active_claim/freeze-cleanup || -L $active_claim/freeze-cleanup ]]; then
+    exec 9>/run/lock/sub2api-backup-global.lock
+    flock -n 9
+    source "$assets_dir/freeze-recovery.sh"
+    if [[ ${PUBLISHED_CLEANUP_RETRY:-false} == true ]]; then
+      freeze_private_file "$active_claim/freeze-cleanup" 400
+    fi
+    published_cleanup=true
+  fi
+fi
+[[ ${PUBLISHED_CLEANUP_RETRY:-false} != true || $published_cleanup == true ]]
+if [[ ${FREEZE_RECOVERY_ONLY:-false} == true ]]; then
+  [[ $active_claim == /opt/sub2api/releases/.active-release && -z ${RECOVERY_ASSETS_DIR:-} && $deployment_mode == downtime ]]
+  umask 077
+  exec 9>/run/lock/sub2api-backup-global.lock
+  flock -n 9
+  source "$assets_dir/freeze-recovery.sh"
+  recover_incomplete_freeze
+elif [[ $published_cleanup == true ]]; then
+  cleanup_published_freeze
+elif [[ -d $state_dir && ! -L $state_dir ]]; then
   ingress_txn="$state_dir/nginx-ingress-transaction"
   assert_cleanup_state "$ingress_txn"
   if [[ -e $state_dir/recovery-point.age || -L $state_dir/recovery-point.age ||
@@ -179,7 +206,9 @@ else
   [[ ${_required_1001} != active ]]
 fi
 cleaned_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-printf 'cleaned_at=%s\n' "$cleaned_at" > "$active_claim/plaintext-cleaned"
-chmod 400 "$active_claim/plaintext-cleaned"
+cleaned_tmp=$(mktemp "$active_claim/.plaintext-cleaned.XXXXXXXX")
+printf 'cleaned_at=%s\n' "$cleaned_at" > "$cleaned_tmp"
+chmod 400 "$cleaned_tmp"
+mv -T -- "$cleaned_tmp" "$active_claim/plaintext-cleaned"
 printf 'plaintext_state_removed=true\n'
 printf 'state_cleanup=%s\n' "$state_cleanup"

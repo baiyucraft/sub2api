@@ -1322,8 +1322,7 @@ def finalize_recovery_vm(args: argparse.Namespace) -> None:
     }).decode("ascii"))
 
 
-def _pre_state_failure_eligible(identifier: str, manifest: dict, runner: dict, production: dict, document: dict) -> bool:
-    """A freeze intent is not a completed state capture, but requires proof."""
+def _freeze_intent_only(production: dict) -> bool:
     history = production.get("history")
     if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
         return False
@@ -1335,11 +1334,15 @@ def _pre_state_failure_eligible(identifier: str, manifest: dict, runner: dict, p
             or stages.count("production_preflight_v2_verified") != 1):
         return False
     freeze = stages.index("freeze")
-    if (not stages.index("stage_assets_verified") < stages.index("production_preflight_v2_verified") < freeze
-            or any(stage not in {"recovery_started", "blocked_reconciliation"} for stage in stages[freeze + 1:])):
-        return False
+    return (stages.index("stage_assets_verified") < stages.index("production_preflight_v2_verified") < freeze
+            and all(stage in {"recovery_started", "blocked_reconciliation"} for stage in stages[freeze + 1:]))
+
+
+def _pre_state_failure_eligible(identifier: str, manifest: dict, runner: dict, production: dict, document: dict) -> bool:
+    """A freeze intent is not a completed state capture, but requires proof."""
     return (
-        manifest == document.get("manifest") and manifest.get("schema") == 2 and manifest.get("release_id") == identifier
+        _freeze_intent_only(production)
+        and manifest == document.get("manifest") and manifest.get("schema") == 2 and manifest.get("release_id") == identifier
         and runner.get("release_id") == identifier and runner.get("commit") == manifest.get("commit_sha")
         and runner.get("profile") == manifest.get("profile") and runner.get("status") in {"failed", "blocked_reconciliation"}
         and type(runner.get("exit_code")) is int and runner["exit_code"] != 0
@@ -1403,7 +1406,7 @@ printf 'public_health=pass\\n'
 
 
 def _inspect_reconciliation(identifier: str, *, include_archive_state: bool = False) -> dict[str, Any]:
-    from .production import frozen_backup_contract, observation_shell_helpers, online_backup_contract
+    from .production import freeze_recovery_contract, frozen_backup_contract, observation_shell_helpers, online_backup_contract
 
     run_dir = _run_dir(identifier)
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
@@ -1435,6 +1438,11 @@ fi
 ingress_transaction=absent
 ingress_txn={state_dir}/nginx-ingress-transaction
 if test "$state_present" = unsafe || test -L "$ingress_txn"; then ingress_transaction=unsafe
+elif test -d "$ingress_txn" && {{ test ! -d "$ingress_txn/files" || test ! -d "$ingress_txn/stale" ||
+    test ! -f "$ingress_txn/SHA256SUMS.files"; }}; then
+  # A sealed cleanup can leave a subset of the ingress transaction. Never
+  # interpret it as rollback proof or run find/awk on missing entries.
+  ingress_transaction=unsafe
 elif test -d "$ingress_txn" && test ! -L "$ingress_txn"; then
   transaction_entries=$(find "$ingress_txn" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
   marker_entries=$(find "$ingress_txn" -mindepth 1 -maxdepth 1 \( -name applied -o -name rollback-complete -o -name rollback-failure \) -printf '%f\n' | LC_ALL=C sort)
@@ -1514,6 +1522,7 @@ printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_tr
 """
     fields = {"active_claim", "consumed", "recovered", "state_present", "ingress_transaction", "plaintext_cleaned", "route_started", "migration_started", "candidate_exists", "candidate_health", "app_health", "nginx_active", "backup_timer_enabled", "running_image_id", "recovered_archive"}
     frozen_contract = frozen_backup_contract(document.get("manifest", {}))
+    capture_contract = freeze_recovery_contract(document.get("manifest", {}))
     online = online_backup_contract(document.get('manifest', {}))
     empty_plan = online and manifest.get('schema') == 2 and document['evidence'].get('migration_evidence', {}).get('pending') == []
     if frozen_contract:
@@ -1535,7 +1544,37 @@ elif test -f "$resume_root/downtime-resumed" && test ! -L "$resume_root/downtime
 elif test -f {state_dir}/migration-committed && test ! -L {state_dir}/migration-committed; then
   resume_state=committed
 fi
-printf 'downtime_resume_state=%s\n' "$resume_state"
+'''
+        if capture_contract:
+            script += r'''
+if test -e "$resume_root/freeze-cleanup" || test -L "$resume_root/freeze-cleanup"; then
+  if test ! -f "$resume_root/freeze-cleanup" || test -L "$resume_root/freeze-cleanup" ||
+     test ! -f "$resume_root/freeze-published" || test -L "$resume_root/freeze-published" ||
+     test ! -f "$resume_root/downtime-resumed" || test -L "$resume_root/downtime-resumed" ||
+     test -e "$resume_root/freeze-capturing" || test -L "$resume_root/freeze-capturing" ||
+     test -e "$resume_root/freeze-restored" || test -L "$resume_root/freeze-restored"; then
+    resume_state=unsafe
+  elif test "$resume_state" = absent || test "$resume_state" = committed; then
+    resume_state=cleaning
+  fi
+elif test -e "$resume_root/freeze-capturing" || test -L "$resume_root/freeze-capturing" ||
+   test -e "$resume_root/freeze-restored" || test -L "$resume_root/freeze-restored"; then
+  if test -L "$resume_root/freeze-capturing" || test -L "$resume_root/freeze-restored" ||
+     test -e "$resume_root/freeze-published" || test -L "$resume_root/freeze-published" ||
+     { test -e "$resume_root/freeze-capturing" && test -e "$resume_root/freeze-restored"; }; then
+    resume_state=unsafe
+  elif test "$resume_state" = absent; then
+    resume_state=capturing
+  elif test "$resume_state" != cleaned || test "$state_present" != false || test ! -f "$resume_root/freeze-restored"; then
+    resume_state=unsafe
+  fi
+elif test -L "$resume_root/freeze-published" ||
+     { test "$state_present" = true && test "$resume_state" != coordinated && test ! -f "$resume_root/freeze-published"; } ||
+     { test "$state_present" = false && test "$resume_state" != cleaned && test -e "$resume_root/freeze-published"; }; then
+  resume_state=unsafe
+fi
+'''
+        script += r'''printf 'downtime_resume_state=%s\n' "$resume_state"
 '''
     remote = SSHRunner().run("racknerd", script, fields).values
     history = production.get("history") if isinstance(production.get("history"), list) else []
@@ -1555,6 +1594,27 @@ printf 'downtime_resume_state=%s\n' "$resume_state"
         decision, failure_code = "blocked", "runner_exit_unproven"
     elif remote["consumed"] == "true":
         decision, failure_code = "already_consumed", "none"
+    elif capture_contract and remote.get('downtime_resume_state') == 'cleaning':
+        failure_code = 'cleanup_unproven'
+        if (remote['active_claim'] == 'matching' and remote['recovered'] == 'false'
+                and remote['state_present'] in {'true', 'false'} and remote.get('plaintext_cleaned') == 'false'
+                and remote.get('ingress_transaction') in {'absent', 'rolled_back', 'unsafe', 'pending'}
+                and remote.get('route_started') == 'false' and remote.get('candidate_exists') == 'false'
+                and (remote.get('migration_started') == 'false' or empty_plan)
+                and remote['running_image_id'] == baseline != candidate and remote['app_health'] == 'healthy'
+                and remote['nginx_active'] == 'true' and remote['backup_timer_enabled'] == 'true'
+                and 'freeze' in stages and 'public_route_verification' not in stages):
+            decision, failure_code = 'downtime_finish_old', 'cleanup_interrupted'
+    elif capture_contract and remote.get('downtime_resume_state') in {'capturing', 'unsafe'}:
+        failure_code = 'incomplete_freeze_unproven'
+        if (remote['downtime_resume_state'] == 'capturing' and remote['active_claim'] == 'matching'
+                and remote['recovered'] == 'false' and remote['state_present'] in {'true', 'false'}
+                and remote.get('ingress_transaction') == 'absent' and remote.get('plaintext_cleaned') == 'false'
+                and remote.get('route_started') == 'false' and remote.get('migration_started') == 'false'
+                and remote.get('candidate_exists') == 'false' and remote['running_image_id'] == baseline != candidate
+                and remote['app_health'] == 'healthy' and remote['nginx_active'] == 'true'
+                and _freeze_intent_only(production)):
+            decision, failure_code = 'downtime_resume_old', 'incomplete_freeze'
     elif (
         frozen_contract and remote.get("downtime_resume_state") == "cleaned"
         and (remote["active_claim"], remote["recovered"]) in {("matching", "false"), ("absent", "true")}
@@ -1782,7 +1842,8 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
 
 
 def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
-    from .production import RECOVERED_CLAIM_FIELDS, frozen_backup_contract, recovered_claim_probe_script, validate_recovered_claim_evidence
+    from .production import (RECOVERED_CLAIM_FIELDS, downtime_claim_guard, freeze_recovery_contract,
+                             frozen_backup_contract, recovered_claim_probe_script, validate_recovered_claim_evidence)
 
     run_dir = _run_dir(identifier)
     gate_dir = run_dir / "gate"
@@ -1793,7 +1854,7 @@ def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
     runner = _read_json(run_dir / "runner.json", required=True) or {}
     vm = _read_json(run_dir / "state.json", required=True) or {}
     production = _read_json(gate_dir / "production-result.json", required=True) or {}
-    document = verify_gate(gate_dir, TRUSTED_VM_PUBLIC_KEY, manifest["profile"], allow_expired=True)
+    document = verify_gate(gate_dir, TRUSTED_VM_PUBLIC_KEY, manifest["profile"], allow_expired=True, allow_historical_runner=True)
     if (not frozen_backup_contract(manifest) or document["manifest"] != manifest or manifest["release_id"] != identifier
             or any(record.get("release_id") != identifier for record in (runner, vm, production))
             or runner.get("commit") != manifest["commit_sha"] or runner.get("profile") != manifest["profile"]
@@ -1806,13 +1867,6 @@ def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
     signature_sha = sha256_file(gate_dir / "gate.sig")
     candidate = document["evidence"]["candidate_image_id"]
     validate_image_id(candidate)
-    checksums = [f"{gate_sha}  gate.json", f"{signature_sha}  gate.sig"]
-    if "profile_contract_sha256" in manifest:
-        checksums.append(f"{manifest['profile_contract_sha256']}  profile-contract.json")
-    for name, digest in manifest["release_asset_sha256"].items():
-        if "/maintenance/release/" in name or name.endswith("/maintenance/181/restore-backup-units.sh"):
-            checksums.append(f"{digest}  assets/{Path(name).name}")
-    expected = shlex.quote("\n".join(checksums))
     baseline = validate_image_id(document["evidence"]["production_current_image_id"])
     ssh = SSHRunner()
     probe = recovered_claim_probe_script(identifier, candidate, gate_sha, signature_sha)
@@ -1834,18 +1888,20 @@ def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
 assets/resume-old.sh >/dev/null
 STATE_ROOT=/opt/sub2api/backups/release-state STATE_DIR=/opt/sub2api/backups/release-state/{identifier} assets/restore-backup-units.sh >/dev/null
 assets/cleanup-state.sh >/dev/null'''
-    if inspection["decision"] == "downtime_finish_old":
+    if inspection['failure_code'] == 'incomplete_freeze':
+        if (not freeze_recovery_contract(manifest) or inspection['ingress_transaction'] != 'absent'
+                or not _freeze_intent_only(production)):
+            raise RuntimeError('interrupted freeze contract differs')
+        resume = 'FREEZE_RECOVERY_ONLY=true assets/cleanup-state.sh >/dev/null'
+    elif inspection['failure_code'] == 'cleanup_interrupted':
+        if not freeze_recovery_contract(manifest):
+            raise RuntimeError('published cleanup contract differs')
+        resume = 'PUBLISHED_CLEANUP_RETRY=true assets/cleanup-state.sh >/dev/null'
+    elif inspection["decision"] == "downtime_finish_old":
         resume = f'''test -f downtime-resumed && test ! -L downtime-resumed || exit 1
 grep -Fxq '{identifier} {baseline}' downtime-resumed
 test -f plaintext-cleaned && test ! -L plaintext-cleaned || exit 1'''
-    script = f'''set -Eeuo pipefail
-export RELEASE_DIR={shlex.quote('/opt/sub2api/releases/' + identifier)}
-exec 8>/run/lock/sub2api-production-release.lock
-flock -n 8
-test ! -L /opt/sub2api/releases/.active-release
-cd /opt/sub2api/releases/.active-release
-for marker in .consumed .recovered recovery-checkpoints; do test ! -e "$RELEASE_DIR/$marker"; test ! -L "$RELEASE_DIR/$marker"; done
-printf '%s\\n' {expected} | sha256sum --strict -c - >/dev/null
+    script = downtime_claim_guard(manifest, gate_sha, signature_sha) + f'''
 {resume}
 assets/reconcile.sh
 '''

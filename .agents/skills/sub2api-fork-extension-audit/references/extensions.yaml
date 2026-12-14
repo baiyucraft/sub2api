@@ -2825,6 +2825,7 @@
         "backend/cmd/server/dashboard_cache_maintenance.go",
         ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/activity-reward-cost-postflight.sh",
         ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/full-recovery-capture.sh",
+        ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/freeze-recovery.sh",
         ".agents/skills/sub2api-production-deploy/scripts/release/backup_keys.py",
         ".agents/skills/sub2api-production-deploy/scripts/release/full_recovery_source.py",
         ".agents/skills/sub2api-production-deploy/scripts/release/full_recovery_guest.py",
@@ -2955,7 +2956,8 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_baseline_candidate_load.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_postrelease_baseline.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/recovery-compose-integration.sh",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_pre_state_claim_reconcile.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_pre_state_claim_reconcile.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_freeze_recovery.py"
       ],
       "invariants": [
         "本地部署信息保护使用仓库内固定位置的pre-push检查器和Linux/Windows CI回归；公开连接配置示例仅含脱敏占位值，真实连接信息保持本地，不以旧工作区脚本或扩大路径豁免绕过检查。",
