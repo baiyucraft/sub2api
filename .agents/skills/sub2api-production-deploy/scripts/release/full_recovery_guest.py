@@ -209,6 +209,8 @@ def verify_inputs(manifest,root=Path('/')):
 def command(argv,raw,env=None):
     result=subprocess.run(argv,capture_output=True,env=env,timeout=600,check=False)
     with raw.open('ab') as stream: stream.write(result.stdout+result.stderr)
+    if result.returncode and b'no space left on device' in (result.stdout+result.stderr).lower():
+        raise GuestPreparationBlocked('storage_exhausted')
     require(result.returncode==0,"owned Guest preparation command failed")
     return result.stdout
 
@@ -386,7 +388,7 @@ def restore_image_references(image_lines, expected, raw, env):
         require(actual == parts[2], 'original Compose image reference unavailable offline')
 
 
-def prepare_system(manifest,approval,helpers,env,raw):
+def prepare_system(manifest,approval,helpers,env,raw,*,stage=None):
     verify_inputs(manifest)
     verify_nginx_runtime()
     plugin=Path('/usr/libexec/docker/cli-plugins/docker-compose'); regular(plugin)
@@ -406,6 +408,8 @@ def prepare_system(manifest,approval,helpers,env,raw):
         observed=command(["docker","image","inspect","--format","{{.Id}}",item["image_id"]],raw,env)
         require(observed.decode().strip()==item["image_id"], "loaded image identity differs")
     require(manifest["images"][[item["role"] for item in manifest["images"]].index("app")]["image_id"] == manifest["pre_image_id"], "old app image binding")
+    if stage is not None:
+        stage('guest_backup_mask')
     for item in manifest["backup_units"]:
         source=Path(item["path"]); regular(source,mode=0o400)
         require(source.stat().st_size==item["bytes"] and digest(source)==item["sha256"],"backup unit source differs")
@@ -420,9 +424,13 @@ def prepare_system(manifest,approval,helpers,env,raw):
     # original state; no backup success or historical timer event is invented.
     command(['systemctl','stop','sub2api-backup.service'],raw,env)
     command(['systemctl','reset-failed','sub2api-backup.service'],raw,env)
-    require(command(['systemctl','is-active','sub2api-backup.timer'],raw,env).decode().strip()=='active','actual Guest backup timer inactive')
-    service=subprocess.run(['systemctl','is-active','sub2api-backup.service'],capture_output=True,env=env,check=False)
-    require(service.stdout.decode().strip()=='inactive','actual Guest backup service not inactive')
+    command(['bash','-c',r'''set -Eeuo pipefail
+source "$1/compose-contract.sh"
+enabled=$(sub2api_required_systemctl is-enabled sub2api-backup.timer)
+timer=$(sub2api_required_systemctl is-active sub2api-backup.timer)
+service=$(sub2api_required_systemctl is-active sub2api-backup.service)
+[[ $enabled == enabled && $timer == active && $service == inactive ]]
+''','backup-state',str(helpers)],raw,env)
     state=Path('/opt/sub2api/backups/release-state')/manifest['release_id']
     state.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
     require(not state.exists() and not state.is_symlink(),"preexisting recovery state")
@@ -438,7 +446,7 @@ def write_private(path,data,mode=0o400):
     path.chmod(mode)
 
 
-def prepare_source(manifest,approval,inventory,source,helpers,env,raw):
+def prepare_source(manifest,approval,inventory,source,helpers,env,raw,*,stage):
     deploy=Path('/opt/sub2api')
     archive=inventory/'config/app'
     for item in archive.iterdir():
@@ -499,15 +507,61 @@ def prepare_source(manifest,approval,inventory,source,helpers,env,raw):
     # their exact captured image IDs before starting anything; never pull.
     verify_containerd_runtime(raw, env)
     restore_image_references(image_lines, expected, raw, env)
-    shell='set -Eeuo pipefail; source "$1/recovery-compose.sh"; recovery_compose_verify_live "$2/config/app" /opt/sub2api "$3"; cd /opt/sub2api; load_release_compose_files /opt/sub2api; docker compose "${release_compose_args[@]}" up -d --pull never postgres redis; for x in sub2api-postgres sub2api-redis; do for n in {1..90}; do health=$(docker inspect -f "{{.State.Health.Status}}" "$x") || exit $?; [[ $health == healthy ]] && break; sleep 2; done; health=$(docker inspect -f "{{.State.Health.Status}}" "$x") || exit $?; [[ $health == healthy ]]; done'
+    shell='set -Eeuo pipefail; source "$1/recovery-compose.sh"; recovery_compose_verify_live "$2/config/app" /opt/sub2api "$3"; cd /opt/sub2api; load_release_compose_files /opt/sub2api; docker compose "${release_compose_args[@]}" up -d --no-deps --pull never postgres redis; for x in sub2api-postgres sub2api-redis; do for n in {1..90}; do health=$(docker inspect -f "{{.State.Health.Status}}" "$x") || exit $?; [[ $health == healthy ]] && break; sleep 2; done; health=$(docker inspect -f "{{.State.Health.Status}}" "$x") || exit $?; [[ $health == healthy ]]; done'
     command(['bash','-c',shell,'prepare',str(helpers),str(inventory),manifest['pre_image_id']],raw,env)
-    command(['nginx','-t'],raw,env); command(['systemctl','start','nginx'],raw,env)
     # This file records the actual encrypted source measurement, not a Gate.
     result=json.dumps(source,sort_keys=True,separators=(',',':')).encode()
     write_private(state/'backup-result',result,0o600)
     write_private(state/'backup-result.sha256',(digest(state/'backup-result')+'  backup-result\n').encode(),0o600)
-    command(['bash',str(helpers/'apply-nginx-ingress.sh')],raw,env)
+    prepare_downtime_ingress(helpers,env,raw,stage)
     return {'schema':1,'status':'prepared','drill_id':manifest['drill_id']}
+
+
+def prepare_downtime_ingress(helpers, env, raw, stage):
+    # The Guest starts with no public listener. Only restore.sh may start
+    # Nginx, after app_healthy and verification of the original snapshot.
+    stage('guest_nginx_config')
+    command(['nginx','-t'],raw,env)
+    stage('guest_downtime_context')
+    command(['bash','-c',r'''set -Eeuo pipefail
+source "$1/context.sh"
+[[ ${recovery_drill_context_verified:-} == 1 && $deployment_mode == downtime && $assets_dir == "$1" ]]
+[[ -f $state_dir/masked.committed && ! -L $state_dir/masked.committed ]]
+(cd "$state_dir" && sha256sum --strict -c backup-units.sha256 >/dev/null)
+[[ $(<"$state_dir/sub2api-backup.timer.enabled") == enabled ]]
+[[ $(<"$state_dir/sub2api-backup.timer.active") == active ]]
+[[ $(<"$state_dir/sub2api-backup.service.active") == inactive ]]
+[[ ! -e $state_dir/nginx-ingress-transaction && ! -L $state_dir/nginx-ingress-transaction ]]
+''','drill-context',str(helpers)],raw,env)
+    guard=r'''set -Eeuo pipefail
+source "$1/compose-contract.sh"
+source "$1/downtime.sh"
+nginx_state=$(sub2api_required_systemctl is-active nginx)
+[[ $nginx_state == inactive ]]
+for unit in sub2api-backup.service sub2api-backup.timer; do
+  active=$(sub2api_required_systemctl is-active "$unit")
+  enabled=$(sub2api_required_systemctl is-enabled "$unit")
+  [[ $active == inactive && $enabled == masked ]]
+done
+assert_no_application_writers
+'''
+    stage('guest_downtime_preflight')
+    command(['bash','-c',guard,'downtime',str(helpers)],raw,env)
+    stage('guest_ingress_apply')
+    receipt=command(['bash',str(helpers/'apply-nginx-ingress.sh')],raw,env)
+    stage('guest_ingress_verify')
+    require(receipt.splitlines()==[b'nginx_ingress_applied=true', b'nginx_request_buffering=on',
+                                  b'nginx_response_buffering=off', b'nginx_upstream_logging=ready'],
+            'Guest ingress receipt differs')
+    command(['bash','-c',guard+r'''
+source "$1/context.sh"
+source "$assets_dir/nginx-ingress-contract.sh"
+txn="$state_dir/nginx-ingress-transaction"
+assert_ingress_transaction_layout "$txn"
+assert_ingress_transaction_files "$txn"
+[[ $(<"$txn/identity") == "release_id=$release_id" && -f $txn/applied && ! -e $txn/rollback-failure ]]
+(cd "$txn" && sha256sum --strict -c SHA256SUMS >/dev/null && sha256sum --strict -c SHA256SUMS.files >/dev/null)
+''','verify-ingress',str(helpers)],raw,env)
 
 
 def main() -> None:

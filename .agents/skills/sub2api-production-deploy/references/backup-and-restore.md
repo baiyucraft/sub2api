@@ -510,4 +510,8 @@ Guest Docker unit 使用 system containerd 的 `/run/containerd/containerd.sock`
 
 Guest provisioning 还须从已批准 rootfs 的 Nginx 运行数据提供 `/etc/nginx/mime.types`，保持 root `0644`、普通单链接文件，并绑定 3957 bytes 与 SHA-256 `632f37cafbdce8ebfba27f7d8264da1ea462880c4961c32354455c8ab722f7c3`；该摘要证明与批准来源同字节，不声称未取得的 dpkg 软件包来源。`stage` 与 Guest 系统准备都在服务写入前核验这一运行依赖。清空旧 Nginx 配置时不能连同运行数据一起遗漏，也不能修改捕获的生产主配置来隐藏缺失。正式 `nginx -t` 和恢复验真仍须执行；前置依赖通过不等于恢复通过。
 
+隔离 Guest 按 `context.sh` 的 `downtime` 分支准备。先实测备份 timer 为 `enabled/active`、service 为 `inactive`，再由正式 helper 保存原状态并屏蔽两者。还原来源配置后只以 `--no-deps --pull never` 启动 PostgreSQL 和 Redis。`nginx -t` 只检查配置。调用 `apply-nginx-ingress.sh` 前验签并检查原单元快照及事务不存在，调用前后均核实 Nginx 停止、两个备份单元已屏蔽且停止、没有应用写入容器。仅接受本次新建的完整回执和与 release 匹配、校验通过的 `applied` 事务。意外运行、查询失败或状态漂移均阻断。`restore.sh` 在应用健康、来源配置验真后才启动 Nginx，随后 `recovery-finish.sh` 恢复备份单元、清理明文和核销 claim。
+
+排查 `failure.json` 时按 `stage` 区分备份屏蔽、解密、解包、来源准备、Nginx 配置、离线上下文、停机检查、入口应用与回读。`reason_code` 保留磁盘耗尽、超时等已知类别，其他准备错误按阶段分类。禁止据此直接清理、重跑或签发通过。
+
 发布后 candidate 必须来自同一 release 的 fresh postrelease capture，且在同一 Guest 产生实际 `docker load/inspect` receipt；`postrelease_baseline` 还要绑定独立 findings、candidate bundle checksum、engine/rootfs identity 与时间窗口。旧 Redis TTL 等式或任一恢复断言失败时，保留旧 `verified`，不得把健康发布报告成灾备基线完成。

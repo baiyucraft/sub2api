@@ -264,6 +264,28 @@ class FullRecoveryDrillTests(unittest.TestCase):
             drill.validate_guest_receipt({"schema":1,"status":"pass"},self.config)
         destroy.assert_not_called()
 
+    def test_guest_preparation_failures_keep_their_own_stage_and_reason(self):
+        from release.full_recovery_guest import GuestPreparationBlocked
+        cases={
+            'guest_prepare_system':'guest_system_preparation_failed',
+            'guest_backup_mask':'guest_backup_mask_failed',
+            'guest_extract_source':'source_archive',
+            'guest_prepare_source':'guest_source_preparation_failed',
+            'guest_nginx_config':'nginx_config_failed',
+            'guest_downtime_context':'downtime_context_failed',
+            'guest_downtime_preflight':'downtime_preflight_failed',
+            'guest_ingress_apply':'ingress_apply_failed',
+            'guest_ingress_verify':'ingress_verification_failed',
+        }
+        for stage,expected in cases.items():
+            for error,code in ((GuestPreparationBlocked('owned Guest preparation command failed'),expected),
+                               (GuestPreparationBlocked('storage_exhausted'),'storage_exhausted'),
+                               (subprocess.TimeoutExpired(['private'],30),'command_timeout')):
+                with self.subTest(stage=stage,code=code),mock.patch.object(drill,'private_write') as write:
+                    drill._write_failure_marker(Path('/private'),stage,error)
+                    self.assertEqual(json.loads(write.call_args.args[1]),{
+                        'schema':1,'stage':stage,'status':'blocked','error_type':type(error).__name__,'reason_code':code})
+
     def test_json_rejects_duplicate_fields_and_noninteger_numbers(self):
         with tempfile.TemporaryDirectory() as temp,mock.patch.object(drill,"sf"):
             path=Path(temp)/"config.json"

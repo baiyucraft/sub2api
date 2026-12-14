@@ -188,12 +188,25 @@ def _failure_reason_code(error: BaseException) -> str:
 
 def _write_failure_marker(out: Path, stage_name: str, error: BaseException) -> None:
     """Persist only a stable category; never copy exception text to evidence."""
+    reason = _failure_reason_code(error)
+    if reason == 'unclassified':
+        reason = {
+            'guest_prepare_system': 'guest_system_preparation_failed',
+            'guest_backup_mask': 'guest_backup_mask_failed',
+            'guest_extract_source': 'source_archive',
+            'guest_prepare_source': 'guest_source_preparation_failed',
+            'guest_nginx_config': 'nginx_config_failed',
+            'guest_downtime_context': 'downtime_context_failed',
+            'guest_downtime_preflight': 'downtime_preflight_failed',
+            'guest_ingress_apply': 'ingress_apply_failed',
+            'guest_ingress_verify': 'ingress_verification_failed',
+        }.get(stage_name, reason)
     marker = {
         "schema": 1,
         "status": "blocked",
         "stage": stage_name,
         "error_type": type(error).__name__,
-        "reason_code": _failure_reason_code(error),
+        "reason_code": reason,
     }
     try:
         private_write(out / "failure.json", canon(marker), 0o400)
@@ -486,7 +499,8 @@ def guest_run():
     guest_api=mod('full_recovery_guest')
     manifest=guest_api.approved_manifest(Path(d['guest_manifest_path']),approval)
     stage("guest_prepare_system")
-    guest_api.prepare_system(manifest,approval,h,env,raw)
+    guest_api.prepare_system(manifest,approval,h,env,raw,stage=stage)
+    stage("guest_decrypt_source")
     source_api=mod("full_recovery_source"); artifact=Path(d["artifact_path"]); staged_identity=Path(d["identity_path"])
     for file in (artifact,staged_identity): sf(file,True)
     private_root=Path("/run/sub2api-full-recovery/private")
@@ -494,7 +508,6 @@ def guest_run():
     private_root.mkdir(parents=True,mode=0o700); os.chmod(private_root.parent,0o700)
     identity=private_root/"identity.age"; private_write(identity,staged_identity.read_bytes(),0o600); staged_identity.unlink()
     started=int(time.time())
-    stage("guest_decrypt_source")
     try:
         state=Path("/opt/sub2api/backups/release-state")/d["release_id"]; sd(state); point=state/"recovery-point.tar"
         expected={k:approval[k] for k in ("artifact_sha256","artifact_bytes","approved_identity_sha256","approved_recipient_sha256","recipient_type","release_id","pre_image_id")}
@@ -502,6 +515,7 @@ def guest_run():
     except Exception as error:
         _write_failure_marker(out, "guest_decrypt_source", error)
         raise
+    stage("guest_extract_source")
     private_write(state/"recovery-point.tar.sha256",(sha(point)+"  recovery-point.tar\n").encode(),0o600)
     with artifact.open("rb") as inp,(state/"recovery-point.age").open("xb") as dst:
         shutil.copyfileobj(inp,dst)
@@ -509,7 +523,8 @@ def guest_run():
     private_write(state/"recovery-point.age.sha256",(sha(artifact)+"  recovery-point.age\n").encode(),0o600)
     inventory=out/"source-inventory"
     source_api.extract_archive(point,inventory,release_id=d["release_id"],pre_image_id=d["pre_image_id"])
-    guest_api.prepare_source(manifest,approval,inventory,source,h,env,raw)
+    stage("guest_prepare_source")
+    guest_api.prepare_source(manifest,approval,inventory,source,h,env,raw,stage=stage)
     stage("guest_restore_phases")
     render_before=(inventory/"config/app/.recovery-compose-render.sha256").read_text().strip()
     need(SHA.fullmatch(render_before),"archive Compose render missing")
