@@ -373,7 +373,7 @@ grep() { command grep "$@"; [[ $FAIL != grep ]] || return 17; }
 '''
             def execute(host, script, allowed):
                 script = script.replace('/opt/sub2api/active-app', (root / 'slot').as_posix()).replace('/etc/nginx/conf.d/sub2api-release-upstream.conf', (root / 'upstream').as_posix())
-                result = self.shell(stubs + script, {'FAIL': case, 'CHECKSUM': 'c' * 64})
+                result = self.shell(stubs + script, {'FAIL': case, 'CHECKSUM': '' if case == 'absent' else 'c' * 64})
                 if result.returncode:
                     raise RuntimeError('inert observation command failed')
                 return dict(line.split('=', 1) for line in result.stdout.splitlines())
@@ -382,8 +382,10 @@ grep() { command grep "$@"; [[ $FAIL != grep ]] || return 17; }
                 with self.subTest(observer='migration-v2', case=case):
                     self.assertIs(release.remote_migration_committed(), True if case == 'pass' else None)
             marker.unlink()
-            for case in ('pass', 'ps'):
-                self.assertIs(release.remote_migration_committed(), False if case == 'pass' else None)
+            for case in ('pass', 'ps', 'absent'):
+                self.assertIs(release.remote_migration_committed(), False if case == 'absent' else None)
+            (state / 'switch-stage').write_text('migration_started\n')
+            self.assertIsNone(release.remote_migration_committed())
 
     def test_systemctl_observer_accepts_known_nonzero_states_but_rejects_errors(self):
         from release.production import observation_shell_helpers

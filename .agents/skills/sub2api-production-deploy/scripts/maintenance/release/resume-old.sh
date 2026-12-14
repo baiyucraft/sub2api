@@ -14,6 +14,50 @@ old_release_id=$(sed -n 's/^release_id=//p' "$state_dir/pre-active-app")
 [[ $old_port == 18080 || $old_port == 18081 ]]
 [[ -z $old_instance_id || $old_instance_id =~ ^[A-Za-z0-9_.-]{1,128}$ ]]
 [[ -z $old_release_id || $old_release_id =~ ^[A-Za-z0-9_.-]{1,128}$ ]]
+if [[ $deployment_mode == downtime ]]; then
+  source "$assets_dir/downtime.sh"
+  cd "$deploy_dir"
+  assert_downtime_unmigrated
+  old_image=$(<"$state_dir/pre-image-id")
+  old_mode=$(assert_sub2api_compose_closure "$deploy_dir" "$old_port" "$old_image" "$old_instance_id")
+  nginx -t >/dev/null 2>&1
+  nginx_state=$(sub2api_required_systemctl is-active nginx)
+  if [[ -e $state_dir/downtime-resume-intent || -L $state_dir/downtime-resume-intent ]]; then
+    [[ -f $state_dir/downtime-resume-intent && ! -L $state_dir/downtime-resume-intent ]]
+    [[ $(<"$state_dir/downtime-resume-intent") == "$release_id" ]]
+    [[ $nginx_state == active || $nginx_state == inactive ]]
+  elif [[ -e $state_dir/downtime-drain-intent || -L $state_dir/downtime-drain-intent ]]; then
+    # An active master after QUIT may still be draining. It cannot attest
+    # that a listener is available, and it must not be forcibly stopped.
+    [[ $nginx_state == inactive ]]
+  fi
+  old_state=$(docker inspect -f '{{.State.Status}}' "$active_container")
+  if [[ $old_state == exited ]]; then
+    [[ $nginx_state == inactive ]]
+    assert_no_application_writers
+    docker start "$active_container" >/dev/null
+  else
+    [[ $old_state == running ]]
+  fi
+  for _ in {1..90}; do
+    health=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
+    [[ $health == healthy ]] && break
+    sleep 2
+  done
+  [[ $health == healthy ]]
+  assert_sub2api_runtime_contract "$active_container" "$old_image" "$old_mode" "$old_port" active_compat
+  assert_downtime_unmigrated
+  printf '%s\n' "$release_id" > "$state_dir/downtime-resume-intent.tmp"
+  mv -T -- "$state_dir/downtime-resume-intent.tmp" "$state_dir/downtime-resume-intent"
+  systemctl start nginx
+  nginx_state=$(systemctl is-active nginx)
+  [[ $nginx_state == active ]]
+  printf '%s %s\n' "$release_id" "$old_image" > "$active_claim/downtime-resumed.tmp"
+  chmod 400 "$active_claim/downtime-resumed.tmp"
+  mv -T -- "$active_claim/downtime-resumed.tmp" "$active_claim/downtime-resumed"
+  printf 'old_application_resumed=true\nrunning_image_id=%s\n' "$old_image"
+  exit 0
+fi
 load_release_compose_files "$state_dir"
 systemctl stop nginx >/dev/null 2>&1 || true
 cd "$deploy_dir"

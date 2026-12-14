@@ -13,6 +13,7 @@ def main():
     remote = runner.create_temp_dir('local_vm', '/opt/sub2api-deploy/release-input', 'reward-postflight-test')
     raw_root = '/opt/sub2api/releases/' + Path(remote).name
     try:
+        runner.upload_file('local_vm', ROOT / 'maintenance/release/downtime.sh', remote + '/downtime.sh', 0o700)
         runner.upload_file('local_vm', ROOT / 'maintenance/release/activity-reward-cost-postflight.sh', remote + '/postflight.sh', 0o700)
         runner.upload_file('local_vm', ROOT / 'release/backfill-activity-reward-costs.sh', remote + '/backfill-activity-reward-costs.sh', 0o700)
         script = 'set -Eeuo pipefail\nremote=' + shlex.quote(remote) + '\nraw_root=' + shlex.quote(raw_root) + '\n' + r'''
@@ -69,6 +70,7 @@ docker() {
     *) return 75 ;;
   esac
 }
+source "$assets_dir/downtime.sh"
 source "$assets_dir/postflight.sh"
 sub2api_activity_reward_cost_postflight
 CASE

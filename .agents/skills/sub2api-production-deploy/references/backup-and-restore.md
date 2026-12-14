@@ -95,11 +95,11 @@ ${deployment.backup_upload.node}
 不兼容 migration 的数据一致性比在线时间优先：
 
 1. 只读检查 backup unit/entrypoint 的 allowlist 字段，确认是否会自动重启应用。
-2. 停止 Sub2API，确认 `writes_frozen=true`，并确认没有业务写事务。
+2. downtime 在冻结备份任务后保存原槽位、容器、镜像、配置及迁移清单，向 Nginx 发送 QUIT，等待工作进程和应用连接排空。核对 outbox 后停止旧应用，检查正常退出、无其他应用写者、无 PostgreSQL 客户端或预备事务、无额外 Redis 客户端，再记录 `writes_frozen=true`。排空超时或观测不明禁止继续备份和迁移。
 3. 使用能证明“完成后应用仍停止”的 maintenance mode 入口。
 4. 如果普通 service 会 restart，使用受控等价流程生成、加密、上传和校验 artifact，排除 restart step。
 5. 验证本地和远端文件名、checksum、空间和 artifact 可读性。
-6. 再次确认 Sub2API 仍停止、没有业务写入恢复。
+6. 在备份前后及迁移前复核同一旧容器的启动与退出时间、旧镜像、配置和停写状态。迁移前核对本地 tar、age、备份回执、release 与镜像身份。蓝绿旧合同保留 `traffic_preserved=true`。
 7. 无法证明 no-restart 路径时停止发布，不得用普通 service 碰运气。
 
 回滚必须同时恢复 PostgreSQL、Redis、配置和 `pre_switch_image_id`，禁止只回退 Compose。

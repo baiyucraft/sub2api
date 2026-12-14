@@ -253,6 +253,12 @@ BACKUP_FIELDS = {
 }
 
 
+def frozen_backup_contract(manifest: dict) -> bool:
+    # Historical signed closures predate the downtime receipt format.
+    asset = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/downtime.sh'
+    return manifest.get('deployment_mode') == 'downtime' and asset in manifest.get('release_asset_sha256', {})
+
+
 def quoted_env(values: dict[str, str | int]) -> str:
     return " ".join(f"{key}={shlex.quote(str(value))}" for key, value in values.items())
 
@@ -939,23 +945,6 @@ exit "$code"
 
     def preflight_v2(self) -> None:
         self.stage("production_preflight_v2")
-        values = self.run_remote("racknerd", snapshot_script(), {"snapshot_b64"})
-        snapshot = decode_snapshot(values["snapshot_b64"])
-        signed_image = self.evidence.get("production_current_image_id")
-        if signed_image and snapshot.get("current_image_id") != signed_image:
-            raise RuntimeError("production current image differs from signed Gate")
-        if snapshot_sha256(snapshot) != self.evidence.get("production_snapshot_sha256"):
-            raise RuntimeError("production snapshot differs from signed Gate")
-        plan = plan_migrations(self.manifest["migration_catalog"], snapshot["schema_migrations"])
-        if plan["conflicts"]:
-            raise RuntimeError("production migration checksum conflict")
-        if not plan["existing_checksums_verified"]:
-            raise RuntimeError("production existing migration checksums are not verified")
-        signed = self.evidence.get("migration_evidence", {}).get("pending", [])
-        actual = [{"filename": item["filename"], "checksum": item["checksum"]} for item in plan["pending"]]
-        expected = [{"filename": item.get("filename"), "checksum": item.get("checksum")} for item in signed]
-        if actual != expected:
-            raise RuntimeError("production pending migration plan differs from signed Gate")
         remote_env = quoted_env(
             {
                 "RELEASE_DIR": self.release_dir,
@@ -966,6 +955,7 @@ exit "$code"
             "racknerd",
             f"{remote_env} {self.active_assets}/preflight.sh",
             {
+                "snapshot_b64",
                 "preflight",
                 "active_container",
                 "active_port",
@@ -982,6 +972,21 @@ exit "$code"
         )
         if remote_values.get("preflight") != "pass":
             raise RuntimeError("production v2 preflight failed")
+        snapshot = decode_snapshot(remote_values["snapshot_b64"])
+        if snapshot.get("current_image_id") != self.evidence["production_current_image_id"]:
+            raise RuntimeError("production current image differs from signed Gate")
+        if snapshot_sha256(snapshot) != self.evidence.get("production_snapshot_sha256"):
+            raise RuntimeError("production snapshot differs from signed Gate")
+        plan = plan_migrations(self.manifest["migration_catalog"], snapshot["schema_migrations"])
+        if plan["conflicts"]:
+            raise RuntimeError("production migration checksum conflict")
+        if not plan["existing_checksums_verified"]:
+            raise RuntimeError("production existing migration checksums are not verified")
+        signed = self.evidence["migration_evidence"]["pending"]
+        actual = [{"filename": item["filename"], "checksum": item["checksum"]} for item in plan["pending"]]
+        expected = [{"filename": item.get("filename"), "checksum": item.get("checksum")} for item in signed]
+        if actual != expected:
+            raise RuntimeError("production pending migration plan differs from signed Gate")
         if remote_values.get("pre_switch_image_id") != snapshot.get("current_image_id"):
             raise RuntimeError("production current image changed during preflight")
         if remote_values.get("migration_pending_count") != str(len(actual)):
@@ -1081,11 +1086,13 @@ exit "$code"
         self.stage("freeze", timeout=2400)
         self.mask_intent = True
         freeze_env = quoted_env({"RELEASE_DIR": self.release_dir})
+        downtime = getattr(self, "deployment_mode", None) == "downtime"
+        traffic_field = "writes_frozen" if downtime else "traffic_preserved"
         values = self.run_remote(
             "racknerd",
             f"{freeze_env} {self.active_assets}/freeze-backup.sh",
             {
-                "backup_units_masked", "traffic_preserved", "release_state_captured", "outbox_checkpoint",
+                "backup_units_masked", traffic_field, "release_state_captured", "outbox_checkpoint",
                 "state_dir", "pre_switch_image_id", "compose_sha256",
             },
             timeout=2400,
@@ -1094,8 +1101,10 @@ exit "$code"
         self.units_masked = True
         if values["state_dir"] != self.state_dir:
             raise RuntimeError("freeze state directory differs from release state")
-        if values.get("traffic_preserved") != "true":
-            raise RuntimeError("freeze did not preserve production traffic")
+        if any(values.get(field) != "true" for field in (traffic_field, "backup_units_masked", "release_state_captured", "outbox_checkpoint")):
+            raise RuntimeError("release freeze evidence is incomplete")
+        if downtime and values.get("pre_switch_image_id") != self.evidence["production_current_image_id"]:
+            raise RuntimeError("frozen application differs from signed baseline")
         self.stage("release_state_captured", values)
 
     def _generate_backup(self, attempt: int) -> dict[str, str]:
@@ -1111,11 +1120,14 @@ exit "$code"
         if self.manifest.get("recovery_gate", {}).get("schema") == 2:
             backup_values["AGE_RECIPIENT_FILE"] = f"{self.release_dir}/backup-recipient.txt"
         backup_env = quoted_env(backup_values)
+        fields = BACKUP_FIELDS
+        if getattr(self, "deployment_mode", None) == "downtime":
+            fields = (fields - {"traffic_preserved"}) | {"writes_frozen"}
         try:
             return self.run_remote(
                 "racknerd",
                 f"RELEASE_LOCK_HELD=false {backup_env} {self.active_assets}/backup.sh",
-                BACKUP_FIELDS,
+                fields,
                 timeout=2400,
             )
         except BaseException as backup_error:
@@ -1134,7 +1146,7 @@ exit "$code"
                         "(cd \"$state\" && sha256sum -c backup-result.sha256 >/dev/null) && "
                         "{ required_observed=$(grep -c '^[a-z_][a-z0-9_]*=' \"$state/backup-result\") || exit 125; } && test \"$required_observed\" = 8 && "
                         "cat \"$state/backup-result\"",
-                        BACKUP_FIELDS,
+                        fields,
                     )
                     self.stage("backup_result_reconciled", {"backup_result_reconciled": "true"})
                     reconciled = True
@@ -1189,6 +1201,12 @@ exit "$code"
         self.backup_values = values
         if values.get("local_restore_point_ready") != "true":
             raise RuntimeError("local coordinated restore point is not ready")
+        if getattr(self, "deployment_mode", None) == "downtime" and (
+            values.get("writes_frozen") != "true" or values.get("redis_backup_mode") != "rdb"
+            or values.get("no_restart_path_proven") != "true"
+            or not re.fullmatch(r"[0-9a-f]{64}", values.get("artifact_sha256", ""))
+        ):
+            raise RuntimeError("downtime backup lacks frozen recovery point evidence")
         artifact_size = values.get("artifact_size", "")
         if not isinstance(artifact_size, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", artifact_size):
             raise RuntimeError("backup artifact size is invalid")
@@ -1963,7 +1981,8 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             migration_committed = self.remote_migration_committed()
             if migration_committed is None:
                 raise RuntimeError("migration committed state is unknown")
-        if recovery_needed and migration_committed:
+        downtime = getattr(self, "deployment_mode", None) == "downtime"
+        if (recovery_needed or downtime) and migration_committed:
             assets, bundle_sha = stage_recovery_bundle(
                 self.runner, self.manifest, self.release_dir,
                 self.gate_dir.parent / 'recovery-helper-bundles', WORKSPACE, self.gate_dir,
@@ -1978,7 +1997,7 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             self.result["status"] = "recovered"
             self.stage("recovered", values)
             return
-        elif recovery_needed:
+        elif recovery_needed or (downtime and self.mask_intent):
             env = quoted_env({"RELEASE_DIR": self.release_dir})
             values = self.run_remote(
                 "racknerd",
@@ -1986,6 +2005,9 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
                 {"old_application_resumed", "running_image_id"},
                 timeout=600,
             )
+            if downtime and (values.get("old_application_resumed") != "true" or
+                             values.get("running_image_id") != self.evidence["production_current_image_id"]):
+                raise RuntimeError("resumed application differs from signed baseline")
         else:
             values = {}
         if self.mask_intent:
@@ -2030,7 +2052,8 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             ),
             RECOVERED_CLAIM_FIELDS,
         )
-        values.update(validate_recovered_claim_evidence(proof, self.image_id))
+        baseline = self.evidence["production_current_image_id"] if downtime and self.mask_intent else None
+        values.update(validate_recovered_claim_evidence(proof, self.image_id, baseline))
         self.result["status"] = "recovered"
         self.stage("recovered", values)
 
@@ -2049,8 +2072,22 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             script = f'''set -Eeuo pipefail
 {observation_shell_helpers()}
 marker={shlex.quote(self.state_dir + "/migration-committed")}
+stage_file={shlex.quote(self.state_dir + "/switch-stage")}
+unstarted=false
+if test ! -e "$stage_file" && test ! -L "$stage_file"; then
+  unstarted=true
+elif test -f "$stage_file" && test ! -L "$stage_file"; then
+  stage=$(cat "$stage_file")
+  case "$stage" in initialized|downtime_stopped) unstarted=true ;; esac
+fi
 all_verified=true
-for item in {checks}; do filename=${{item%%|*}}; checksum=${{item#*|}}; row=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT checksum FROM schema_migrations WHERE filename='$filename'"); test "$row" = "$checksum" || all_verified=false; done
+pending_recorded=false
+for item in {checks}; do
+  filename=${{item%%|*}}; checksum=${{item#*|}}
+  row=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT checksum FROM schema_migrations WHERE filename='$filename'")
+  test -z "$row" || pending_recorded=true
+  test "$row" = "$checksum" || all_verified=false
+done
 marker_verified=false
 if test -e "$marker" || test -L "$marker"; then
   test -f "$marker"
@@ -2065,7 +2102,7 @@ if test -e "$marker" || test -L "$marker"; then
   fi
 fi
   migration_containers=$(docker ps -aq -f name=^sub2api-migrate-{self.release_id}$)
-  if test "$all_verified" = true && test "$marker_verified" = true; then printf 'migration_committed=true\\n'; elif test ! -e "$marker" && test ! -L "$marker" && test -z "$migration_containers"; then printf 'migration_committed=false\\n'; else printf 'migration_committed=unknown\\n'; fi'''
+  if test "$all_verified" = true && test "$marker_verified" = true; then printf 'migration_committed=true\\n'; elif test "$unstarted" = true && test "$pending_recorded" = false && test ! -e "$marker" && test ! -L "$marker" && test -z "$migration_containers"; then printf 'migration_committed=false\\n'; else printf 'migration_committed=unknown\\n'; fi'''
             try:
                 value = self.run_remote("racknerd", script, {"migration_committed"})["migration_committed"]
             except BaseException:
@@ -2266,6 +2303,14 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
         return values
 
     def emergency_close(self) -> None:
+        if self.deployment_mode == "downtime":
+            values = self.run_remote(
+                "racknerd", f"{quoted_env({'RELEASE_DIR': self.release_dir})} {self.active_assets}/emergency-close.sh",
+                {"ingress_closed"}, timeout=300,
+            )
+            if values.get("ingress_closed") != "true":
+                raise RuntimeError("downtime ingress closure is unproven")
+            return
         # Backward-compatible method name: blue/green recovery restores the
         # old route and keeps Nginx serving instead of closing public traffic.
         self.rollback_route()
@@ -2385,6 +2430,18 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                 self.result["status"] = "verified"
                 self.stage("production_verified_after_reconciliation", {"gate_consumed": "true", **cleanup})
                 return
+            if getattr(self, "deployment_mode", None) == "downtime" and (
+                getattr(self, "route_switch_attempted", False) or self.public_exposed
+            ):
+                # The reply to expose may have been lost after accepting writes.
+                self.result["status"] = "blocked_reconciliation"
+                try:
+                    self.emergency_close()
+                except BaseException:
+                    self.stage("downtime_exposure_requires_reconciliation", {"ingress_closed": "unknown"})
+                else:
+                    self.stage("downtime_exposure_requires_reconciliation", {"ingress_closed": "true"})
+                raise
             ingress_rollback_failed = False
             if getattr(self, "nginx_ingress_attempted", False):
                 try:

@@ -22,6 +22,10 @@ _STAGE_TEXT = {
     "vm_validate": "正在执行 VM 验证和候选构建",
     "production_release": "正在执行生产发布",
     "production_preflight": "正在执行生产预检",
+    "production_preflight_v2": "正在核对生产快照和候选迁移计划",
+    "freeze": "正在冻结备份任务并核对发布前状态",
+    "release_state_captured": "发布前状态已保存，流量策略已核验",
+    "downtime_exposure_requires_reconciliation": "公开入口可能已接收写入，需核对现场后再恢复",
     "backup": "正在创建生产备份",
     "backup_verified": "生产备份已通过",
     "migration_preflight": "正在执行迁移预检",
@@ -206,7 +210,13 @@ def follow(args: argparse.Namespace) -> int:
                     return 1
                 if status in {"failed", "blocked_reconciliation"}:
                     print(f"[{_now()}] 发布已停止，失败码：{_failure_hint(args.release_id)}；禁止重复启动 release", flush=True)
+                    if value.get("claim_final_state") == "consumed":
+                        print(f"核对后置检查后使用 finalize-consumed {args.release_id}", flush=True)
+                    elif value.get("production_status") not in {None, "not_started"}:
+                        print(f"先执行 reconcile-inspect {args.release_id} 核对远端状态", flush=True)
                     return 1
+                print(f"[{_now()}] 无法确认原任务仍在运行，请核对 status {args.release_id}", flush=True)
+                return 1
             time.sleep(2)
     except KeyboardInterrupt:
         print(f"[{_now()}] 已停止观察，后台 runner 未被终止；可重新执行 follow {args.release_id}", flush=True)

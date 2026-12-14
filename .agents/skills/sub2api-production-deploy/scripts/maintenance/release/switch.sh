@@ -30,10 +30,17 @@ if [[ $profile == 238 || $profile == 239 || $profile == 240 || $profile == 241 ]
 fi
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
-_required_1=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
-[[ ${_required_1} == healthy ]]
-_required_2=$(systemctl is-active nginx)
-[[ ${_required_2} == active ]]
+if [[ $deployment_mode == downtime ]]; then
+  source "$assets_dir/downtime.sh"
+  exec 9>/run/lock/sub2api-backup-global.lock
+  flock -n 9
+  assert_downtime_frozen
+else
+  _required_1=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
+  [[ ${_required_1} == healthy ]]
+  _required_2=$(systemctl is-active nginx)
+  [[ ${_required_2} == active ]]
+fi
 _required_3=$(docker image inspect -f '{{.Id}}' "$candidate_image_id")
 [[ ${_required_3} == "$candidate_image_id" ]]
 [[ -d $state_dir && ! -L $state_dir ]]
@@ -180,15 +187,12 @@ migration_container="sub2api-migrate-$release_id"
 _required_6=$(docker ps -aq -f "name=^${migration_container}$")
 [[ -z ${_required_6} ]]
 if [[ $deployment_mode == downtime ]]; then
-  docker stop -t 60 "$active_container" >/dev/null
-  systemctl stop nginx
-  _required_7=$(docker inspect -f '{{.State.Status}}' "$active_container")
-  [[ ${_required_7} != running ]]
-  _required_8=$(sub2api_required_systemctl is-active nginx 2>/dev/null)
-  [[ ${_required_8} != active ]]
   mark_switch_stage downtime_stopped
 fi
-mark_switch_stage migration_started
+begin_migration() {
+  if [[ $deployment_mode == downtime ]]; then assert_downtime_point; fi
+  mark_switch_stage migration_started
+}
 if [[ $manifest_schema == 2 ]]; then
   execution_plan="$state_dir/migration-plan.json"
   migration_plan_stderr="$state_dir/migration-plan.stderr"
@@ -238,8 +242,11 @@ if [[ $manifest_schema == 2 ]]; then
     # read/planner inconsistency from real production drift after preflight.
     snapshot_rows=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT COALESCE(json_agg(json_build_object('filename',filename,'checksum',checksum) ORDER BY filename),'[]'::json) FROM schema_migrations" | tr -d '\r\n')
     current_image=$(docker inspect -f '{{.Image}}' "$active_container")
-    snapshot_document=$(jq -cSn --arg image "$current_image" --argjson rows "$snapshot_rows" '{current_image_id:$image,schema_migrations:$rows}')
-  current_snapshot=$(printf '%s' "$snapshot_document" | sha256sum | awk '{print $1}')
+    image_ref=$(docker inspect -f '{{.Config.Image}}' "$active_container")
+    source "$assets_dir/runtime-identity.sh"
+    resolve_production_commit "$current_image" "$image_ref"
+    snapshot_document=$(jq -cSn --arg image "$current_image" --arg commit "$production_current_commit_sha" --argjson rows "$snapshot_rows" '{current_image_id:$image,production_current_commit_sha:$commit,schema_migrations:$rows}')
+    current_snapshot=$(printf '%s' "$snapshot_document" | sha256sum | awk '{print $1}')
     [[ $current_snapshot == "$expected_snapshot" ]]
 
     mismatch_tmp="$state_dir/migration-plan-mismatch.tmp.$$"
@@ -261,8 +268,10 @@ if [[ $manifest_schema == 2 ]]; then
     [[ $plan_attempt -eq 3 ]] || sleep 2
   done
   [[ $plan_verified == true ]]
+  begin_migration
   run_release_logged_command docker compose "${candidate_compose_args[@]}" run -v "$execution_plan:/input/migration-plan.json:ro" --name "$migration_container" --no-deps sub2api /app/sub2api --migration-apply-plan-json /input/migration-plan.json
 else
+  begin_migration
   run_release_logged_command docker compose "${candidate_compose_args[@]}" run --name "$migration_container" --no-deps sub2api /app/sub2api --migrate-only
 fi
 mark_switch_stage migration_completed

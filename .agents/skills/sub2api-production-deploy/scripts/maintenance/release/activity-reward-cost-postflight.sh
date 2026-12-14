@@ -4,15 +4,7 @@ sub2api_activity_reward_cost_postflight() {
   [[ ( ${release_profile_contract_verified:-} == 1 || $release_profile == 264 || $release_profile == 265 || $release_profile == 266 || $release_profile == 267 || $release_profile == 268 || $release_profile == 269 || $release_profile == 270 || $release_profile == 271 || $release_profile == 272 || $release_profile == 273 || $release_profile == 274 || $release_profile == 275 || $release_profile == 276 || $release_profile == 277 || $release_profile == 278 || $release_profile == 279 || $release_profile == 280 || $release_profile == 281 || $release_profile == 282 || $release_profile == 283 || $release_profile == 284 || $release_profile == 285 || $release_profile == 286 ) && $deployment_mode == downtime ]] || return 1
   _required_1=$(docker inspect -f '{{.State.Running}}' "$active_container") || return 1
   [[ ${_required_1} == false ]] || return 1
-  local container containers inspection is_application
-  containers=$(docker ps -q) || return 1
-  while IFS= read -r container; do
-    [[ -n $container ]] || continue
-    # Detect both Compose and raw-run applications; never return inspect data.
-    inspection=$(docker inspect "$container") || return 1
-    is_application=$(jq -er 'if type!="array" or length!=1 or (.[0].Config|type)!="object" then error("invalid container state") else any(.[]; (.Config.Labels["com.docker.compose.service"] == "sub2api") or any([.Path, .Config.Entrypoint[]?, .Config.Cmd[]?][]; type=="string" and (.=="sub2api" or test("(^|[^A-Za-z0-9_./-])/app/sub2api([^A-Za-z0-9_./-]|$)")))) | tostring end' <<<"$inspection") || return 1
-    [[ $is_application == false ]] || return 1
-  done <<<"$containers"
+  assert_no_application_writers || return 1
   local audit_before="$state_dir/activity-reward-cost-before.json"
   local audit_apply="$state_dir/activity-reward-cost-apply.json"
   local audit_after="$state_dir/activity-reward-cost-after.json"

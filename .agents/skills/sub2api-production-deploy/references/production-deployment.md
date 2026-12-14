@@ -288,7 +288,7 @@ checksum、实际文件集合漂移或校验失败统一归类为 `unsafe`。
 
 恢复流量后的业务断言失败时，先立即重新停写并统计恢复流量后产生的新写入，再判断是当前发布回归、既有数据异常还是验收查询错误。此时禁止直接恢复迁移前数据库；必须明确选择前向修复，或制定包含新增写入核对、保留或补偿的数据恢复方案。无法证明来源时保持停写并报告 `blocked_reconciliation`。全部业务断言通过后再次运行同 profile、同完整 commit 的 `doctor`，要求 migration 状态、备份协议、VM/生产节点/中继节点 和外部路径仍通过。
 
-公开后进入 `blocked_reconciliation` 时禁止重新执行完整 `deploy`。只允许在同一 release ID、signed candidate 和 active claim 下继续剩余验收，或执行协调恢复；必须恢复 backup timer/自动同步并原子 consume/reconcile claim。当前仓库提供 `reconcile-inspect` 和受限的 `reconcile --mode recover`：后者只接受切换前 claim-only 条件，迁移、停写或公开流量已开始时保持 blocked，不用一次性脚本或手工编辑状态文件冒充正式收口。
+公开后进入 `blocked_reconciliation` 时禁止重新执行完整 `deploy`。停机模式在启动 Nginx 前写入公开意图。尝试公开后验收失败且确认未 consumed 时，执行器尝试关闭入口及停止候选，保留现场。先执行 `reconcile-inspect` 核对新增写入风险。`rollback --mode recover` 仅在原有 claim 条件或可证明未迁移的 `downtime_resume_old` 分支恢复旧服务。迁移提交后沿用签名协调恢复与 checkpoint，可能已有新增写入时先完成数据核对和处置决策。必须恢复 backup timer/自动同步并原子 consume/reconcile claim。
 
 ## 回滚
 

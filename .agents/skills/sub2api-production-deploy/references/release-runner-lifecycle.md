@@ -104,7 +104,9 @@ vm_lifecycle:
 日常人工发布使用：
 
 ```text
-deploy-follow --profile <profile> --commit <完整SHA> --mode downtime --lang zh-CN
+deploy-downtime
+status <release_id>
+resume <release_id>
 ```
 
 该入口只创建一个隐藏 runner，并在当前控制台读取同一个 release 的结构化状态。阶段变化和长阶段心跳使用中文输出；机器 JSON、Gate 字段和稳定 failure code 保持英文。观察器关闭、超时或 Ctrl+C 后，使用 `follow <release_id>` 重新 attach，不能再次执行 `deploy` 或创建第二个 runner。
@@ -121,40 +123,46 @@ Windows 下 runner、Python、OpenSSL、Git Bash 和 Go 子进程统一走 `scri
       ├ running             -> 继续 wait
       └ exited unverified   -> reconcile-inspect
                                ├ claim_only_recover -> 用户确认后 reconcile --mode recover
+                               ├ downtime_resume_old -> rollback --mode recover
+                               ├ downtime_finish_old -> rollback --mode recover（仅完成归档和复验）
+                               ├ coordinated_restore_required -> 核对新增写入与恢复点后按协调恢复流程处理
+                               ├ already_consumed -> finalize-consumed
                                └ 其他 -> blocked，人工完成证据审计
 ```
 
 ## 本地部署参数
 
-日常发布复用同一套已验证脚本；待发布代码提交后，在仓库根生成本机参数。下例解析当前提交的完整 SHA，并以无 BOM UTF-8 保存；此文件已被 Git 忽略：
+`deploy-downtime` 可直接读取当前提交和已登记合同，无需本机参数文件。需要复用参数时，可在仓库根首次生成下列 Git 忽略文件。已有配置时先检查原有内容。
 
 ```powershell
 $commit = (git rev-parse --verify 'HEAD^{commit}').Trim()
-$config = @{ schema = 1; commit = $commit; profile = '284'; mode = 'downtime' }
+$contract = Get-Content -Raw '.release/contract.json' | ConvertFrom-Json
+$config = @{ schema = 1; commit = $commit; profile = $contract.profiles[-1].profile; mode = 'downtime' }
 New-Item -ItemType Directory -Force '.release' | Out-Null
 [IO.File]::WriteAllText((Join-Path $PWD '.release/deploy.local.json'), ($config | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 ```
 
-配置只接受这四个字段：`schema` 为整数 `1`，`commit` 为完整 40 位小写 SHA，`profile` 为已登记字符串，`mode` 为 `blue-green` 或 `downtime`。当前合同为 `284`（`0.2.21-baiyu`、parent `283`、新增迁移 `309/310`），要求停机；目标是否已部署以该 release 的独立验真为准。配置不能改写 profile 的版本、父链、迁移或发布限制，也不能包含凭据、连接、命令或机器路径。重复键、未知字段和非法值在连接 SSH 前拒绝。
+配置只接受四个字段。`schema` 为整数 `1`，`commit` 为完整 40 位小写 SHA，`profile` 为已登记字符串，`mode` 为 `blue-green` 或 `downtime`。当前合同要求停机，版本、父链与迁移取自目标提交的 `.release/contract.json`。配置不能改写发布限制，也不能包含凭据、连接、命令或机器路径。重复键、未知字段和非法值在连接 SSH 前拒绝。
 
-已有有效配置且版本、迁移和部署限制未变时，下次只替换 `commit` 为 `git rev-parse --verify 'HEAD^{commit}'` 的完整输出，保留其他三个字段；无需改任何脚本、profile 或历史审阅登记。先确认工作区干净、适用业务回归绑定最终 SHA，且该 SHA 已推送到 `origin/main`，再执行下面两个入口。原有配置无效时停止处理，不能用整文件重建掩盖坏字段。
+已有有效配置且版本、迁移和部署限制未变时，下次只替换 `commit` 为 `git rev-parse --verify 'HEAD^{commit}'` 的完整输出，保留其他三个字段。先确认工作区干净、适用业务回归绑定最终 SHA，且该 SHA 已推送到 `origin/main`。原有配置无效时停止处理，不能用整文件重建掩盖坏字段。
 
 使用已准备好的发布 Python 解释器运行：
 
 ```text
-python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py doctor --node local
-python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py deploy-follow --recovery-gate-mode auto --lang zh-CN --heartbeat 60
+python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py deploy-downtime
 ```
 
 默认配置取入口所在仓库的 `.release/deploy.local.json`；也可显式传入 `--config <文件路径>`。显式完整的 `--commit/--profile/--mode` 优先于配置，文件不存在时仍可沿用完整 CLI 参数；显式指定的文件缺失或损坏则停止。配置必须整体有效，不能靠 CLI 覆盖掩盖坏字段；重复 CLI 参数及参数缩写也拒绝。
 
-`doctor`、`recovery-review-scope`、`vm-only-validate` 读取 commit/profile；`vm-validate`、`deploy`、`deploy-start`、`deploy-follow` 再读取 mode，仍由原命令完成其各自门禁。配置加载器只补齐参数；当前 deploy 后续仍可能校验或安装 VM validator/signer 和缺失的 `jq`，尚未实现独立工具安装。Gate、candidate、生产快照、备份、迁移、恢复和生产验真继续按本 release 的完整身份生成与核验，脚本发生变化时仍执行原审阅和验证。
+`doctor`、`recovery-review-scope`、`vm-only-validate` 读取 commit/profile。`vm-validate`、`deploy`、`deploy-start`、`deploy-follow`、`deploy-downtime` 再读取 mode，仍由原命令完成其各自门禁。配置加载器只补齐参数。当前 deploy 后续仍可能校验或安装 VM validator/signer 和缺失的 `jq`。Gate、candidate、生产快照、备份、迁移、恢复和生产验真继续按本 release 的完整身份生成与核验，脚本发生变化时仍执行原审阅和验证。
 
 发布启动一次后使用 `follow <release_id>` 重连，最后执行 `verify-result <release_id>` 和原后置 doctor。`status/follow/wait/verify-result/verify-recovery-result` 与内部 worker 不读取默认配置；这些入口不接受 `--config`，因此修改本地下一次发布参数不改变既有 release 的身份，也不授权重跑失败 release。
 
 ### 固定入口与环境预检
 
-普通应用发布依次准备干净且已推送的完整 SHA、更新四字段配置、运行本地 doctor、只读核对生产容量、启动一次 `deploy-follow`。生产预检使用同一入口的 `doctor --node racknerd`；VM 尚未启动不影响这个独立生产检查。当前目标使用 `284/downtime`，版本和迁移不变的后续应用提交继续沿用；不能从历史成功案例复制 `283`。恢复层级由 `auto` 按最终 diff、生产基线与 pending migration 判断。`fast` 的恢复验证预算不包含候选编译、归档传输、每次生产备份和切换耗时，普通应用不重复整套工具资格或 Full DR。
+普通停机发布准备干净且已推送的完整 SHA 后，执行一次 `python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py deploy-downtime`。无配置时默认使用当前 HEAD、`.release/contract.json` 的当前 profile 和 downtime。存在四字段配置时先补齐缺省选项，目标不等于 HEAD、历史 profile、非停机模式都会被拒绝。worker 复用启动 VM 前同一锁内的本地 doctor。签名 Gate 前生产检查、领取后快照核对、备份容量检查、生产后验 doctor 和 VM 释放条件各自保留。`auto` 按最终 diff、生产基线与 pending migration 判断恢复层级，涉及恢复工具改动时仍需独立审阅的 Full DR 证据。
+
+断线后 `status <release_id>` 读取原任务，`resume <release_id>` 只重新连接观察器。原 worker 已退出时先执行 `reconcile-inspect <release_id>`。`downtime_resume_old` 表示允许尝试 `rollback <release_id> --mode recover`，执行前复验原签名、进程退出、锁、未迁移和旧容器身份。`rollback` 是 `reconcile` 的同义入口。已迁移且未公开的协调恢复仍使用 `--mode coordinated-recover`。若已尝试公开流量，先核对新增写入及补偿方案。已 consumed 只允许按原合同 `finalize-consumed`，随后 `verify-result`。恢复后用 `verify-recovery-result` 独立验真，VM 另按原租约流程收口。
 
 ### 下次发布只调整输入
 
@@ -230,7 +238,7 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recove
 
 蓝绿生产阶段会依次记录 `candidate_started`、`candidate_healthy`、`nginx_reloaded`、`old_slot_draining` 和 `old_slot_drained`。`old_slot_draining` 默认 deadline 为 3900 秒（含命令余量），实际连接排空上限为 3600 秒。该阶段长时间无控制台输出属于预期，必须用 `status`/`wait` 观察，不得启动第二个 runner。
 
-路由已经切换但旧 slot 未排空时，失败恢复优先执行 `rollback-route.sh`：恢复 pre-release upstream、`nginx -t`、graceful reload、写回 active slot并删除未使用 candidate。只有进入协调数据恢复时才允许停止 Nginx、PostgreSQL/Redis 或稳定应用容器。
+蓝绿发布路由已经切换但旧 slot 未排空时，失败恢复优先执行 `rollback-route.sh`，恢复 pre-release upstream、`nginx -t`、graceful reload、写回 active slot 并删除未使用 candidate。停机发布在 `freeze` 内优雅排空入口、停止旧应用，完成写者检查后才允许备份。仅协调数据恢复会重建数据库或恢复 Redis。
 
 ## 故障边界
 

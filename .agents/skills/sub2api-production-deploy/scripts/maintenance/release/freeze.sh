@@ -43,8 +43,18 @@ managed_upstream=/etc/nginx/conf.d/sub2api-release-upstream.conf
 [[ -f $managed_upstream && ! -L $managed_upstream ]]
 install -m 600 "$managed_upstream" "$state_dir/nginx-upstream.conf"
 state_files+=(nginx-upstream.conf)
+if [[ $deployment_mode == downtime ]]; then
+  source "$assets_dir/downtime.sh"
+  install -m 600 "$active_slot_file" "$state_dir/old-slot"
+  docker inspect -f '{{.Id}}' "$active_container" > "$state_dir/old-container-id"
+  state_files+=(old-slot old-container-id)
+fi
 (cd "$state_dir" && sha256sum "${state_files[@]}" > SHA256SUMS)
-redis_password=$(docker inspect sub2api-redis | jq -er '((.[0].Config.Entrypoint // []) + (.[0].Config.Cmd // [])) as $a | ($a | index("--requirepass")) as $i | if $i != null and ($i + 1) < ($a | length) then $a[$i + 1] else ([ $a[] | select(startswith("--requirepass=")) | ltrimstr("--requirepass=") ] | first) end')
+redis_password=$(release_redis_password)
+[[ -n $redis_password ]]
+if [[ $deployment_mode == downtime ]]; then
+  drain_downtime_ingress
+fi
 outbox_highwater=
 outbox_watermark=
 drain_deadline=$((SECONDS + 30))
@@ -57,9 +67,22 @@ done
 [[ $outbox_highwater =~ ^[0-9]+$ && $outbox_watermark =~ ^[0-9]+$ && $outbox_watermark -ge $outbox_highwater ]]
 _required_3=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
 [[ ${_required_3} == healthy ]]
-_required_4=$(systemctl is-active nginx)
-[[ ${_required_4} == active ]]
-printf 'traffic_preserved=true\n'
+if [[ $deployment_mode == downtime ]]; then
+  nginx_state=$(sub2api_required_systemctl is-active nginx)
+  [[ $nginx_state == inactive ]]
+  docker stop -t 60 "$active_container" >/dev/null
+  downtime_stop_identity > "$state_dir/downtime-stopped.tmp"
+  chmod 400 "$state_dir/downtime-stopped.tmp"
+  mv -T -- "$state_dir/downtime-stopped.tmp" "$state_dir/downtime-stopped"
+  assert_downtime_frozen
+  final_highwater=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c 'SELECT COALESCE(MAX(id),0) FROM scheduler_outbox')
+  [[ $final_highwater =~ ^[0-9]+$ && $outbox_watermark -ge $final_highwater ]]
+  printf 'writes_frozen=true\n'
+else
+  _required_4=$(systemctl is-active nginx)
+  [[ ${_required_4} == active ]]
+  printf 'traffic_preserved=true\n'
+fi
 printf 'release_state_captured=true\n'
 printf 'outbox_checkpoint=true\n'
 printf 'state_dir=%s\n' "$state_dir"

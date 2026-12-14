@@ -15,7 +15,7 @@ if [[ $deployment_mode == blue-green ]]; then
   [[ ${_required_3} == active ]]
 else
   _required_4=$(sub2api_required_systemctl is-active nginx 2>/dev/null)
-  [[ ${_required_4} != active ]]
+  [[ ${_required_4} == inactive ]]
 fi
 health_headers=$(mktemp /tmp/sub2api-candidate-expose.XXXXXX)
 previous_upstream=$(mktemp /tmp/sub2api-expose-previous.XXXXXX)
@@ -61,6 +61,9 @@ if [[ $deployment_mode == downtime ]]; then
   _required_10=$(sed -n 's/^instance_id=//p' "$active_slot_file")
   [[ ${_required_10} == "$candidate_instance_id" ]]
   grep -Fq "server 127.0.0.1:$candidate_port;" "$managed_upstream"
+  printf 'phase=downtime\nroute_port=%s\nprevious_port=%s\n' "$candidate_port" "$active_port" > "$state_dir/route-switch-intent.tmp"
+  chmod 600 "$state_dir/route-switch-intent.tmp"
+  mv -T -- "$state_dir/route-switch-intent.tmp" "$state_dir/route-switch-intent"
   switched=true
   systemctl start nginx >/dev/null 2>&1
   _required_11=$(systemctl is-active nginx)

@@ -80,12 +80,13 @@ if [[ $manifest_schema == 2 ]]; then
   _required_12=$(jq -er '.evidence.production_current_image_id' "$active_claim/gate.json")
   [[ "$active_image" == "${_required_12}" ]]
   snapshot_rows=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT COALESCE(json_agg(json_build_object('filename',filename,'checksum',checksum) ORDER BY filename),'[]'::json) FROM schema_migrations" | tr -d '\r\n')
-  printf '%s' "$snapshot_rows" | jq -e 'type == "array"' >/dev/null
+  printf '%s' "$snapshot_rows" | jq -e 'type == "array" and all(.[]; type == "object" and (.filename|type)=="string" and (.checksum|type)=="string")' >/dev/null
   image_ref=$(docker inspect -f '{{.Config.Image}}' "$active_container")
   source "$active_claim/assets/runtime-identity.sh"
   resolve_production_commit "$active_image" "$image_ref"
   snapshot_document=$(jq -cSn --arg image "$active_image" --arg commit "$production_current_commit_sha" --argjson rows "$snapshot_rows" '{current_image_id:$image,production_current_commit_sha:$commit,schema_migrations:$rows}')
   current_snapshot_sha=$(printf '%s' "$snapshot_document" | sha256sum | awk '{print $1}')
+  snapshot_b64=$(printf '%s' "$snapshot_document" | base64 | tr -d '\r\n')
   _required_13=$(jq -er '.evidence.production_snapshot_sha256' "$active_claim/gate.json")
   [[ "$current_snapshot_sha" == "${_required_13}" ]]
   _required_15=$(jq -er '.evidence.catalog_sha256' "$active_claim/gate.json")
@@ -136,6 +137,7 @@ if [[ $manifest_schema == 2 ]]; then
   printf 'candidate_plan_pending_count=%s\n' "$candidate_plan_pending_count"
   pending_count=$(jq -er '.evidence.migration_evidence.pending | length' "$active_claim/gate.json")
   preflight_phase=completed
+  printf 'snapshot_b64=%s\n' "$snapshot_b64"
   printf 'preflight=pass\n'
   printf 'active_container=%s\n' "$active_container"
   printf 'active_port=%s\n' "$active_port"

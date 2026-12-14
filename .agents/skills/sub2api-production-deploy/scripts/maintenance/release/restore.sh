@@ -33,6 +33,15 @@ old_release_id=$(sed -n 's/^release_id=//p' "$state_dir/pre-active-app")
 [[ -f $state_dir/recovery-point.tar.sha256 && ! -L $state_dir/recovery-point.tar.sha256 ]]
 (cd "$state_dir" && sha256sum -c recovery-point.tar.sha256 >/dev/null)
 pre_image_id=$(<"$state_dir/pre-image-id")
+frozen_restore=false
+if [[ $deployment_mode == downtime && -z ${RECOVERY_DRILL_AUTHORIZATION:-} ]]; then
+  frozen_restore=$(jq -er '.manifest.release_asset_sha256 | has(".agents/skills/sub2api-production-deploy/scripts/maintenance/release/downtime.sh") | tostring' "$active_claim/gate.json")
+  if [[ $frozen_restore == true ]]; then
+    source "$assets_dir/downtime.sh"
+    jq -e --arg image "$pre_image_id" '.evidence.production_current_image_id == $image' "$active_claim/gate.json" >/dev/null
+    assert_frozen_backup_receipt
+  fi
+fi
 recovery_point_sha256=$(sha256sum "$state_dir/recovery-point.tar" | awk '{print $1}')
 recovery_checkpoint_init "$release_dir/recovery-checkpoints" "$release_id" "$recovery_point_sha256" "$pre_image_id" "${RECOVERY_HELPER_BUNDLE_SHA256:?verified helper bundle SHA is required}"
 recovery="$state_dir/recovery"
@@ -369,6 +378,7 @@ apply_postgres_recovery() {
   local nginx_status metadata_sha
   nginx_status=$(sub2api_required_systemctl is-active nginx) || return 1
   case "$nginx_status" in inactive|failed) ;; *) return 1 ;; esac
+  if [[ $frozen_restore == true ]]; then assert_no_application_writers || return 1; fi
   [[ -d $deploy_dir/data && ! -L $deploy_dir/data ]] || return 1
   find "$deploy_dir/data" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
   cp -a "$recovery/config/app/data/." "$deploy_dir/data/" || return 1

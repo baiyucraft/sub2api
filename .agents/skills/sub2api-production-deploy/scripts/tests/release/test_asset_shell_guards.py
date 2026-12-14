@@ -172,11 +172,27 @@ class SimpleResult:
         self.values = values
 
 
-@pytest.mark.parametrize('producer', ['systemctl', 'stat', 'find', 'date'])
+@pytest.mark.parametrize('mode,output,code,passes', [
+    ('blue-green', 'active', 0, True), ('blue-green', 'active', 71, False),
+    ('downtime', 'inactive', 3, True), ('downtime', 'inactive', 0, False),
+    ('downtime', 'active', 0, False), ('blue-green', 'inactive', 3, False),
+])
+def test_ingress_requires_matching_nginx_state(bash, mode, output, code, passes):
+    assets = Path(__file__).resolve().parents[2] / 'maintenance/release'
+    source = (assets / 'apply-nginx-ingress.sh').read_text(encoding='utf-8')
+    contract = (assets / 'compose-contract.sh').read_text(encoding='utf-8')
+    start = contract.index('sub2api_required_systemctl()')
+    script = 'set -Eeuo pipefail\n' + contract[start:contract.index('\n}', start)+2] + '\n'
+    script += f'deployment_mode={mode}\nsystemctl() {{ printf "%s\\n" {output}; return {code}; }}\n'
+    script += source[source.index('nginx_state=$(sub2api_required_systemctl'):source.index('backup_service_code=0')]
+    result = subprocess.run([bash, '-c', script], capture_output=True, text=True, timeout=15)
+    assert (result.returncode == 0) == passes, result.stderr
+
+
+@pytest.mark.parametrize('producer', ['stat', 'find', 'date'])
 def test_ingress_required_producers_stop_before_success(bash, producer):
     source = (Path(__file__).resolve().parents[2] / 'maintenance/release/apply-nginx-ingress.sh').read_text(encoding='utf-8')
     fragments = {
-        'systemctl': ('nginx_state=$(systemctl is-active nginx)\n[[ $nginx_state == active ]]', 'active'),
         'stat': ('backup_directory_metadata=$(stat -c \'%U:%G:%a\' "$NGINX_SITE_BACKUP_DIR")\n  [[ $backup_directory_metadata == root:root:700 ]]', 'root:root:700'),
         'find': ('find /etc/nginx/sites-enabled -maxdepth 1 -type f -name \'*.sub2api-release-backup\' -print0 > "$txn/stale-inventory.tmp"', ''),
         'date': ('applied_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\nprintf \'applied_at=%s\\n\' "$applied_at" > "$txn/applied.tmp"', '2026-10-17T00:00:00Z'),
@@ -222,8 +238,9 @@ def test_snapshot_checks_image_identity_after_runtime_resolution(bash, image, pa
     assert ('snapshot_b64=' in result.stdout) == passes
 
 
+@pytest.mark.parametrize('mode', ['blue-green', 'downtime'])
 @pytest.mark.parametrize('status,output,passes', [(0, 'ok', True), (0, 'conflicting server name', False), (1, 'bad configuration', False)])
-def test_ingress_check_error_triggers_rollback_before_reload(bash, tmp_path, status, output, passes):
+def test_ingress_check_error_triggers_rollback_before_reload(bash, tmp_path, status, output, passes, mode):
     source = (Path(__file__).resolve().parents[2] / 'maintenance/release/apply-nginx-ingress.sh').read_text(encoding='utf-8')
     # Execute the production transaction's exact check and rollback handler.
     rollback = source[source.index('mutation_started=true'):source.index('rewrite="$site')]
@@ -234,8 +251,9 @@ def test_ingress_check_error_triggers_rollback_before_reload(bash, tmp_path, sta
     helper.chmod(0o700)
     script = 'set -Eeuo pipefail\nrelease_dir=fixture; assets_dir=' + shlex.quote(tmp_path.as_posix()) + '\n'
     script += 'nginx() { printf "%s\\n" ' + shlex.quote(output) + '; return ' + str(status) + '; }\n'
+    script += f'deployment_mode={mode}\n'
     script += 'systemctl() { printf "reload_called\\n"; }\n' + rollback + check
     result = subprocess.run([bash, '-c', script], capture_output=True, text=True, timeout=15)
     assert (result.returncode == 0) == passes, result.stderr
-    assert ('reload_called' in result.stdout) == passes
+    assert ('reload_called' in result.stdout) == (passes and mode == 'blue-green')
     assert ('rollback_called' in result.stderr) != passes

@@ -134,7 +134,8 @@ candidate_archive_sha=$(jq -er '.evidence.candidate_archive_sha256' "$active_cla
 commit=$(jq -er '.manifest.commit_sha' "$active_claim/gate.json") || return 1
 profile=$(jq -er '.manifest.profile' "$active_claim/gate.json") || return 1
 version=$(jq -er '.manifest.version' "$active_claim/gate.json") || return 1
-deployment_mode=${DEPLOYMENT_MODE:-$(jq -er '.manifest.deployment_mode' "$active_claim/gate.json")} || return 1
+deployment_mode=$(jq -er '.manifest.deployment_mode' "$active_claim/gate.json") || return 1
+[[ -z ${DEPLOYMENT_MODE:-} || $DEPLOYMENT_MODE == "$deployment_mode" ]] || return 1
 [[ $deployment_mode == blue-green || $deployment_mode == downtime ]] || return 1
 manifest_schema=$(jq -er '.manifest.schema' "$active_claim/gate.json") || return 1
 if (( context_profile > 286 )); then
@@ -217,9 +218,28 @@ fi
 [[ $candidate_instance_id =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1
 [[ $final_instance_id =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1
 
+release_redis_password() {
+  docker inspect sub2api-redis | jq -er '
+    ((.[0].Config.Entrypoint // []) + (.[0].Config.Cmd // [])) as $args
+    | ($args | index("--requirepass")) as $index
+    | if $index != null and ($index + 1) < ($args | length)
+      then $args[$index + 1]
+      else ([ $args[] | select(startswith("--requirepass=")) | ltrimstr("--requirepass=") ] | first)
+      end
+  '
+}
+
 application_connection_count() {
   local container=${1:?container is required}
-  docker exec "$container" sh -lc 'awk "NR>1 && \$2 ~ /:1F90\$/ && \$4 == \"01\" {count++} END {print count+0}" /proc/net/tcp /proc/net/tcp6' 2>/dev/null || printf 'unknown'
+  local mode port=8080 hex
+  mode=$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$container") || return 1
+  [[ -n $mode ]] || return 1
+  if [[ $mode == host ]]; then
+    if [[ $container == "$active_container" ]]; then port=$active_port; else port=$candidate_port; fi
+    [[ $port == 18080 || $port == 18081 ]] || return 1
+  fi
+  printf -v hex '%04X' "$port" || return 1
+  docker exec "$container" awk -v port=":$hex" 'FNR==1 {if ($2!="local_address") exit 1; headers++; next} $2 ~ (port "$") && $4=="01" {count++} END {if (headers!=2) exit 1; print count+0}' /proc/net/tcp /proc/net/tcp6
 }
 
 critical_startup_log_count() {

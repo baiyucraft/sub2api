@@ -21,7 +21,7 @@ from .atomic import atomic_write, canonical_json, read_replaceable_text
 from .doctor import NODES, ReleaseDoctor
 from .environment import pin_deployment_environment
 from .gate import verify_gate
-from .manifest import bind_production_snapshot, create_manifest, sha256_file, write_manifest_once
+from .manifest import _git_output, bind_production_snapshot, create_manifest, sha256_file, validate_commit, write_manifest_once
 from .paths import RUN_ROOT, SCRIPTS_ROOT, SSH_CONFIG, TRUSTED_VM_PUBLIC_KEY, WORKSPACE
 from .profiles import CURRENT_RELEASE_PROFILE, get_profile, get_release_profile
 from .production_bootstrap import bootstrap_production
@@ -539,7 +539,18 @@ def release(args: argparse.Namespace, acquire_lock: bool = True) -> None:
             lock.__exit__(None, None, None)
 
 
-def deploy(args: argparse.Namespace, acquire_lock: bool = True) -> None:
+def deploy_downtime(args: argparse.Namespace) -> int:
+    from .observer import deploy_follow
+
+    get_release_profile(args.profile)
+    head = validate_commit(_git_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=WORKSPACE, text=True).strip())
+    if args.commit is not None and validate_commit(args.commit) != head:
+        raise RuntimeError("downtime target must be the checked-out HEAD")
+    args.commit = head
+    return deploy_follow(args)
+
+
+def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor: ReleaseDoctor | None = None) -> None:
     if acquire_lock:
         with RunLock(RUN_ROOT / ".release.lock"), vm_guard():
             return deploy(args, acquire_lock=False)
@@ -553,8 +564,13 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True) -> None:
         emit_progress(f"release_profile={args.profile} release_commit={args.commit} stage=doctor status=running")
         if logger:
             logger.emit(stage="doctor", script="release.cli", event="stage_started", message="Release doctor started")
-        doctor = ReleaseDoctor(args.profile, args.commit)
-        doctor.run(("local",))
+        # The worker checked this checkout under the same lock before VM startup.
+        doctor = local_doctor
+        if doctor is None:
+            doctor = ReleaseDoctor(args.profile, args.commit)
+            doctor.run(("local",))
+        elif doctor.commit != args.commit or doctor.profile["name"] != args.profile:
+            raise RuntimeError("local doctor does not match the worker target")
         runner = doctor._ssh()
         install_vm_validator(runner)
         if logger:
@@ -873,16 +889,20 @@ def main() -> None:
     start_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
     start_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
     start_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["start"]).start(args))
-    follow_start_parser = subparsers.add_parser("deploy-follow")
-    follow_start_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
-    follow_start_parser.add_argument("--commit", required=True)
-    follow_start_parser.add_argument("--mode", dest="deployment_mode", choices=DEPLOYMENT_MODES)
-    follow_start_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
-    follow_start_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
-    follow_start_parser.add_argument("--lang", choices=("zh-CN",), default="zh-CN")
-    follow_start_parser.add_argument("--heartbeat", type=int, default=60)
-    follow_start_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.observer", fromlist=["deploy_follow"]).deploy_follow(args))
-    follow_parser = subparsers.add_parser("follow")
+    from .observer import deploy_follow
+    for command in ("deploy-follow", "deploy-downtime"):
+        downtime = command == "deploy-downtime"
+        follow_start_parser = subparsers.add_parser(command, allow_abbrev=False)
+        follow_start_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
+        follow_start_parser.add_argument("--commit", required=not downtime, help="full commit SHA (defaults to HEAD for downtime)")
+        follow_start_parser.add_argument("--mode", dest="deployment_mode", choices=("downtime",) if downtime else DEPLOYMENT_MODES,
+                                         default="downtime" if downtime else None)
+        follow_start_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
+        follow_start_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
+        follow_start_parser.add_argument("--lang", choices=("zh-CN",), default="zh-CN")
+        follow_start_parser.add_argument("--heartbeat", type=int, default=60)
+        follow_start_parser.set_defaults(requires_deployment_environment=True, handler=deploy_downtime if downtime else deploy_follow)
+    follow_parser = subparsers.add_parser("follow", aliases=["resume"], help="reattach to one release without starting a worker")
     follow_parser.add_argument("release_id")
     follow_parser.add_argument("--lang", choices=("zh-CN",), default="zh-CN")
     follow_parser.add_argument("--heartbeat", type=int, default=60)
@@ -954,7 +974,7 @@ def main() -> None:
     restore_probe_verify_parser = subparsers.add_parser("verify-vm-restore-probe-preserve")
     restore_probe_verify_parser.add_argument("release_id")
     restore_probe_verify_parser.set_defaults(requires_deployment_environment=True, verify_only=True, handler=lambda args: __import__("release.vm_restore_probe_preserve", fromlist=["reconcile"]).reconcile(args))
-    reconcile_parser = subparsers.add_parser("reconcile")
+    reconcile_parser = subparsers.add_parser("reconcile", aliases=["rollback"], help="reconcile an exited release after inspection")
     reconcile_parser.add_argument("release_id")
     reconcile_parser.add_argument("--mode", choices=("recover", "coordinated-recover"), required=True)
     reconcile_parser.add_argument("--recovery-helper-gate", help="signed current-helper Gate directory for recovery of an older release")

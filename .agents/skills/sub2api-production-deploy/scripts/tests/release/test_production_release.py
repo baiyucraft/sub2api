@@ -324,11 +324,14 @@ class ProductionRecoveryTest(unittest.TestCase):
         self.assertFalse(release.frozen)
         self.assertFalse(release.units_masked)
 
-    def test_freeze_checkpoints_scheduler_outbox_without_stopping_traffic(self) -> None:
+    def test_freeze_drains_before_outbox_and_preserves_blue_green_traffic(self) -> None:
         freeze = (DEPLOY_ROOT / "maintenance" / "release" / "freeze.sh").read_text(encoding="utf-8")
         production = (DEPLOY_ROOT / "release" / "production.py").read_text(encoding="utf-8")
 
         self.assertIn("sched:v2:outbox:watermark", freeze)
+        self.assertLess(freeze.index('drain_downtime_ingress'), freeze.index('sched:v2:outbox:watermark'))
+        self.assertLess(freeze.index('sched:v2:outbox:watermark'), freeze.index('docker stop -t 60'))
+        self.assertLess(freeze.index('docker stop -t 60'), freeze.index('writes_frozen=true'))
         self.assertNotIn("systemctl stop nginx", freeze)
         self.assertNotIn("docker compose stop -t 30 sub2api", freeze)
         self.assertIn("traffic_preserved=true", freeze)
@@ -550,7 +553,8 @@ class ProductionRecoveryTest(unittest.TestCase):
         self.assertIn('"$release_asset_prefix"/backfill-activity-reward-costs.sh) name=backfill-activity-reward-costs.sh', prepare)
         switch = (DEPLOY_ROOT / "maintenance/release/switch.sh").read_text(encoding="utf-8")
         call = switch.index('source "$assets_dir/activity-reward-cost-postflight.sh"')
-        self.assertLess(switch.index('docker stop -t 60 "$active_container"'), call)
+        self.assertNotIn('docker stop -t 60 "$active_container"', switch)
+        self.assertLess(switch.index('assert_downtime_point'), call)
         self.assertLess(call, switch.index('mark_switch_stage schema_verified'))
 
     def test_backup_recovers_committed_result_after_lost_remote_reply(self) -> None:
@@ -910,7 +914,7 @@ class ProductionRecoveryTest(unittest.TestCase):
         release.rollback_route.assert_not_called()
         release.rollback_nginx_ingress.assert_called_once()
 
-    def test_downtime_nginx_or_public_verification_failure_runs_coordinated_recovery(self) -> None:
+    def test_downtime_public_verification_failure_closes_and_preserves_new_writes(self) -> None:
         release = self.release()
         release.deployment_mode = "downtime"
         release.claimed = True
@@ -929,15 +933,18 @@ class ProductionRecoveryTest(unittest.TestCase):
         release.bind_migration_plan = mock.Mock()
         release.switch = mock.Mock()
         release.verify_and_finalize = mock.Mock(side_effect=RuntimeError("nginx start failed"))
+        release.emergency_close = mock.Mock()
         release.recover = mock.Mock()
         release.rollback_route = mock.Mock()
 
         with self.assertRaisesRegex(RuntimeError, "nginx start failed"):
             release.execute()
 
-        release.recover.assert_called_once()
+        release.emergency_close.assert_called_once()
+        self.assertEqual(release.result['status'], 'blocked_reconciliation')
+        release.recover.assert_not_called()
         release.rollback_route.assert_not_called()
-        release.rollback_nginx_ingress.assert_called_once()
+        release.rollback_nginx_ingress.assert_not_called()
 
     def test_ingress_rollback_failure_does_not_skip_downtime_recovery(self) -> None:
         release = self.release()
@@ -2430,7 +2437,10 @@ class ReleaseClaimScriptTest(unittest.TestCase):
         self.assertIn('current_sub2api_image != "$pre_image_id"', rollback)
         _assert_required_capture(rollback, '$(docker inspect -f \'{{.Image}}\' "$old_container")', '[[ ${CAPTURE} == "$pre_image_id" ]]', '')
         self.assertIn('exec "$assets_dir/rollback-route.sh"', emergency)
-        self.assertNotIn("systemctl stop nginx", emergency)
+        downtime, blue_green = emergency.split('\nfi\n', 1)
+        self.assertIn('$deployment_mode == downtime', downtime)
+        self.assertLess(downtime.index('$release_dir/.consumed'), downtime.index('systemctl stop nginx'))
+        self.assertNotIn("systemctl stop nginx", blue_green)
 
     def test_bootstrap_keeps_ingress_upgrade_out_of_pre_gate_path(self) -> None:
         bootstrap = (DEPLOY_ROOT / "release" / "production_bootstrap.py").read_text(encoding="utf-8")
@@ -2488,7 +2498,8 @@ class ReleaseClaimScriptTest(unittest.TestCase):
         execute = production[production.index("def execute(self)"):]
         self.assertLess(execute.index("self.backup()"), execute.index("self.apply_nginx_ingress()"))
         self.assertLess(execute.index("self.apply_nginx_ingress()"), execute.index("self.bind_migration_plan()"))
-        self.assertLess(execute.index("self.rollback_nginx_ingress()"), execute.index('if getattr(self, "deployment_mode"'))
+        self.assertLess(execute.index("self.emergency_close()"), execute.index("self.rollback_nginx_ingress()"))
+        self.assertLess(execute.index("self.rollback_nginx_ingress()"), execute.index("self.recover()"))
 
     def test_candidate_preserves_sync_setting_but_waits_for_activation(self) -> None:
         switch = self.script("switch.sh")
@@ -2536,7 +2547,8 @@ class ReleaseClaimScriptTest(unittest.TestCase):
 
     def test_backup_reads_redis_requirepass_without_cli_secret(self) -> None:
         backup = self.script("backup.sh")
-        self.assertIn('index("--requirepass")', backup)
+        self.assertIn('index("--requirepass")', self.script('context.sh'))
+        self.assertIn('redis_password=$(release_redis_password)', backup)
         self.assertIn('printf \'%s\\n\' "$redis_password" | docker exec -i', backup)
         self.assertNotIn("redis-cli -a", backup)
         self.assertIn("redis_command --rdb /tmp/sub2api-release.rdb", backup)

@@ -143,7 +143,10 @@ def _retained_recovery_script(manifest: dict[str, Any], backup: dict[str, Any]) 
     if not re.fullmatch(r"[1-9][0-9]*", size) or not re.fullmatch(r"[0-9a-f]{64}", digest) or backup.get("release_sha256") != digest:
         raise RuntimeError("retained recovery backup checksum identity is unproven")
     expected.update(artifact_size=size, artifact_sha256=digest)
-    for field, value in (("traffic_preserved", "true"), ("redis_backup_mode", "rdb"), ("no_restart_path_proven", "true"), ("local_restore_point_ready", "true")):
+    from .production import frozen_backup_contract
+
+    traffic_field = "writes_frozen" if frozen_backup_contract(manifest) else "traffic_preserved"
+    for field, value in ((traffic_field, "true"), ("redis_backup_mode", "rdb"), ("no_restart_path_proven", "true"), ("local_restore_point_ready", "true")):
         if backup.get(field) != value:
             raise RuntimeError("retained recovery backup evidence is incomplete")
         expected[field] = value

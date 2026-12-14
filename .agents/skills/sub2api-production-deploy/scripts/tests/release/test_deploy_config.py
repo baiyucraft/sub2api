@@ -133,8 +133,9 @@ class DeployConfigTest(unittest.TestCase):
         for command, module, name in cases:
             with self.subTest(command=command), mock.patch.object(module, name) as handler:
                 handler.return_value = None
-                with mock.patch.object(sys, "argv", [str(SCRIPTS / "release.py"), *prepare_arguments([command], self.workspace)]):
+                with mock.patch.object(sys, "argv", [str(SCRIPTS / "release.py"), *prepare_arguments([command], self.workspace)]), mock.patch.object(cli, 'pin_deployment_environment') as pin:
                     cli.main()
+                pin.assert_called_once_with(cli.SSH_CONFIG)
                 namespace = handler.call_args.args[0]
                 self.assertEqual((namespace.profile, namespace.commit), ("276", "a" * 40))
                 if command != "doctor":

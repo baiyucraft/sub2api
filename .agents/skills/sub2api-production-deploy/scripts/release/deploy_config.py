@@ -17,6 +17,7 @@ _COMMAND_FIELDS = {
     "deploy": ("profile", "commit", "mode"),
     "deploy-start": ("profile", "commit", "mode"),
     "deploy-follow": ("profile", "commit", "mode"),
+    "deploy-downtime": ("profile", "commit", "mode"),
 }
 _FIELDS = {"schema", "commit", "profile", "mode"}
 _OPTIONS = {"--commit": "commit", "--profile": "profile", "--mode": "mode"}

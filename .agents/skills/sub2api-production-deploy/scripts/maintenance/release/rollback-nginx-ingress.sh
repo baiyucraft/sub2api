@@ -100,7 +100,17 @@ while IFS=$'\t' read -r stale archive name; do
     rollback_code=1
   fi
 done < "$txn/stale.tsv"
-if ! nginx -t >/dev/null 2>&1 || ! systemctl reload nginx >/dev/null 2>&1; then
+verify_rollback_ingress() {
+  local nginx_state
+  nginx -t >/dev/null 2>&1 || return 1
+  if [[ $deployment_mode == downtime ]]; then
+    nginx_state=$(sub2api_required_systemctl is-active nginx) || return 1
+    [[ $nginx_state == inactive ]]
+  else
+    systemctl reload nginx >/dev/null 2>&1
+  fi
+}
+if ! verify_rollback_ingress; then
   rollback_failed=true
   rollback_code=1
 fi

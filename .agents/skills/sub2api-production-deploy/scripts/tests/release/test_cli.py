@@ -148,9 +148,10 @@ class DeployCommandTest(unittest.TestCase):
 
         with mock.patch.object(sys, "argv", ["release.py", "verify-recovery-result", "release-123"]), mock.patch.object(
             supervisor, "verify_recovery_result"
-        ) as verify:
+        ) as verify, mock.patch.object(cli, 'pin_deployment_environment') as pin:
             cli.main()
 
+        pin.assert_called_once_with(cli.SSH_CONFIG)
         verify.assert_called_once()
         self.assertEqual(verify.call_args.args[0].release_id, "release-123")
 
@@ -159,8 +160,9 @@ class DeployCommandTest(unittest.TestCase):
         from release import finalization
 
         for flags, preserve in (([], False), (["--preserve-running-vm"], True)):
-            with self.subTest(flags=flags), mock.patch.object(sys, "argv", ["release.py", "finalize-consumed", "release-123", *flags]), mock.patch.object(finalization, "finalize_consumed") as finalize:
+            with self.subTest(flags=flags), mock.patch.object(sys, "argv", ["release.py", "finalize-consumed", "release-123", *flags]), mock.patch.object(finalization, "finalize_consumed") as finalize, mock.patch.object(cli, 'pin_deployment_environment') as pin:
                 cli.main()
+            pin.assert_called_once_with(cli.SSH_CONFIG)
             finalize.assert_called_once()
             self.assertEqual(finalize.call_args.args[0].release_id, "release-123")
             self.assertIs(finalize.call_args.args[0].preserve_running_vm, preserve)

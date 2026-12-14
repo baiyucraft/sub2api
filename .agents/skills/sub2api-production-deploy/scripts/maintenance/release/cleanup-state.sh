@@ -133,6 +133,13 @@ assert_cleanup_state() {
     [[ $has_txn == true && $has_applied == true && $has_rollback == false && $has_recovery == false ]]
   elif [[ $has_rollback == true ]]; then
     [[ $has_txn == true && $has_applied == false ]]
+  elif [[ ${deployment_mode:-} == downtime && $has_txn == false && $has_recovery == false &&
+          $active_claim == /opt/sub2api/releases/.active-release && -z ${RECOVERY_ASSETS_DIR:-} ]]; then
+    [[ -f $state_dir/restored.committed && ! -L $state_dir/restored.committed ]] || return 1
+    source "$assets_dir/downtime.sh" || return 1
+    local deploy_dir=/opt/sub2api
+    assert_downtime_unmigrated || return 1
+    assert_cleanup_application_state || return 1
   else
     [[ $has_recovery == true && $has_applied == false && $has_rollback == false ]]
   fi

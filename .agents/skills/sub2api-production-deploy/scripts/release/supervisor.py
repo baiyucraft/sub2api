@@ -47,6 +47,7 @@ STATUS_FIELDS = (
     "finalization_status", "runner_terminal_receipt",
 )
 DANGEROUS_STAGES = {
+    "release_state_captured", "downtime_exposure_requires_reconciliation",
     "production_preflight", "pre_switch_streaming_verified", "freeze", "freeze_verified",
     "migration_preflight", "backup", "backup_verified", "nginx_ingress_apply", "nginx_ingress_applied",
     "migration_and_switch",
@@ -301,7 +302,8 @@ def worker(args: argparse.Namespace) -> None:
                 if lease.enabled:
                     from .doctor import ReleaseDoctor
 
-                    ReleaseDoctor(args.profile, args.commit).run(("local",))
+                    local_doctor = ReleaseDoctor(args.profile, args.commit)
+                    local_doctor.run(("local",))
                     lease.ensure_ready()
                 deploy(
                     argparse.Namespace(
@@ -310,7 +312,7 @@ def worker(args: argparse.Namespace) -> None:
                         recovery_gate_mode=getattr(args, "recovery_gate_mode", "auto"),
                         full_recovery_evidence=getattr(args, "full_recovery_evidence", None),
                     ),
-                    acquire_lock=False,
+                    acquire_lock=False, local_doctor=local_doctor if lease.enabled else None,
                 )
                 if lease.enabled:
                     # Share evidence checks, not the public terminal-runner precondition.
@@ -972,6 +974,18 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
     if production.get("status") != "verified" or production.get("stage") not in {"production_verified", "production_verified_after_reconciliation"}:
         raise RuntimeError("production result is not verified")
     evidence = _final_evidence(production)
+    from .production import frozen_backup_contract
+
+    if frozen_backup_contract(manifest):
+        history = production["history"]
+        stages = [event.get("stage") for event in history if isinstance(event, dict)]
+        required = ("freeze", "release_state_captured", "backup", "backup_verified", "migration_and_switch", "public_route_verification")
+        if [stage for stage in stages if stage in required] != list(required):
+            raise RuntimeError("downtime recovery point ordering is unproven")
+        for event in history:
+            if isinstance(event, dict) and event.get("stage") in {"release_state_captured", "backup_verified"}:
+                if event.get("evidence", {}).get("writes_frozen") != "true":
+                    raise RuntimeError("downtime write freeze evidence is missing")
     expected = {
         "direct_health": "pass", "direct_route_health": "pass", "direct_streaming": "not_checked",
         "dmit_route_health": "pass", "dmit_streaming": "not_checked",
@@ -1052,7 +1066,7 @@ def recovered_result_view(
     identifier: str, *, require_coordinated_archive_retirement: bool = False,
     _proposed_finish_result: dict | None = None,
 ) -> dict[str, Any]:
-    from .production import verify_recovered_archive_script
+    from .production import frozen_backup_contract, verify_recovered_archive_script
 
     run_dir = _run_dir(identifier)
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
@@ -1240,7 +1254,7 @@ printf 'recovery_marker_verified=true\nrelease_claim_reconciled=true\nactive_slo
         validate_image_id(running)
     except (TypeError, ValueError):
         remote_missing.append("running_image_id")
-    if running == candidate:
+    if running == candidate or (frozen_backup_contract(manifest) and running != document["evidence"].get("production_current_image_id")):
         remote_missing.append("running_image_id")
     if isinstance(restored, str) and restored != running:
         remote_missing.append("restored_image_id")
@@ -1381,7 +1395,7 @@ printf 'public_health=pass\\n'
 
 
 def _inspect_reconciliation(identifier: str, *, include_archive_state: bool = False) -> dict[str, Any]:
-    from .production import observation_shell_helpers
+    from .production import frozen_backup_contract, observation_shell_helpers
 
     run_dir = _run_dir(identifier)
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
@@ -1453,12 +1467,17 @@ elif test -d "$ingress_txn" && test ! -L "$ingress_txn"; then
 elif test -e "$ingress_txn"; then ingress_transaction=unsafe
 fi
 plaintext_cleaned=false; test -f /opt/sub2api/releases/.active-release/plaintext-cleaned && test ! -L /opt/sub2api/releases/.active-release/plaintext-cleaned && plaintext_cleaned=true
-route_started=false; if test -e {state_dir}/route-switch-intent || test -e {state_dir}/route-switched; then route_started=true; fi
+route_started=false; if test -e {state_dir}/route-switch-intent || test -L {state_dir}/route-switch-intent || test -e {state_dir}/route-switched || test -L {state_dir}/route-switched; then route_started=true; fi
 migration_roots=({release_dir})
 if test "$state_present" = true; then migration_roots+=({state_dir}); fi
 migration_markers=$(find "${{migration_roots[@]}}" -maxdepth 2 -type f -name '*migration*committed*' -print -quit 2>/dev/null) || exit $?
 migration_started=false
-if test -e {state_dir}/migration-committed || test -n "$migration_markers"; then migration_started=true; fi
+if test -e {state_dir}/migration-committed || test -L {state_dir}/migration-committed || test -n "$migration_markers"; then migration_started=true; fi
+if test -e {state_dir}/switch-stage || test -L {state_dir}/switch-stage; then
+  test -f {state_dir}/switch-stage && test ! -L {state_dir}/switch-stage || exit 1
+  switch_stage=$(cat {state_dir}/switch-stage)
+  case "$switch_stage" in initialized|downtime_stopped) ;; *) migration_started=true ;; esac
+fi
 candidate_container=sub2api-candidate-{identifier}
 container_names=$(docker ps -a --format '{{{{.Names}}}}') || exit $?
 candidate_exists=false
@@ -1485,7 +1504,28 @@ backup_timer_state=$(observed_systemctl is-enabled sub2api-backup.timer) || exit
 backup_timer_enabled=false; if test "$backup_timer_state" = enabled; then backup_timer_enabled=true; fi
 printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_transaction=%s\nplaintext_cleaned=%s\nroute_started=%s\nmigration_started=%s\ncandidate_exists=%s\ncandidate_health=%s\napp_health=%s\nnginx_active=%s\nbackup_timer_enabled=%s\nrunning_image_id=%s\nrecovered_archive=%s\n' "$claim" "$consumed" "$recovered" "$state_present" "$ingress_transaction" "$plaintext_cleaned" "$route_started" "$migration_started" "$candidate_exists" "$candidate_health" "$app_health" "$nginx_active" "$backup_timer_enabled" "$running_image_id" "$recovered_archive"
 """
-    remote = SSHRunner().run("racknerd", script, {"active_claim", "consumed", "recovered", "state_present", "ingress_transaction", "plaintext_cleaned", "route_started", "migration_started", "candidate_exists", "candidate_health", "app_health", "nginx_active", "backup_timer_enabled", "running_image_id", "recovered_archive"}).values
+    fields = {"active_claim", "consumed", "recovered", "state_present", "ingress_transaction", "plaintext_cleaned", "route_started", "migration_started", "candidate_exists", "candidate_health", "app_health", "nginx_active", "backup_timer_enabled", "running_image_id", "recovered_archive"}
+    frozen_contract = frozen_backup_contract(document.get("manifest", {}))
+    if frozen_contract:
+        if document["manifest"] != manifest or manifest.get("release_id") != identifier:
+            raise RuntimeError("downtime reconciliation Gate identity differs")
+        baseline = validate_image_id(document["evidence"]["production_current_image_id"])
+        fields.add("downtime_resume_state")
+        script += rf'''
+resume_root=$active
+if test "$recovered" = true; then resume_root={release_dir}/.recovered; fi
+resume_state=absent
+if test -e {release_dir}/recovery-checkpoints || test -L {release_dir}/recovery-checkpoints; then
+  resume_state=coordinated
+elif test -f "$resume_root/downtime-resumed" && test ! -L "$resume_root/downtime-resumed" &&
+     test -f "$resume_root/plaintext-cleaned" && test ! -L "$resume_root/plaintext-cleaned"; then
+  resumed=$(cat "$resume_root/downtime-resumed")
+  test "$resumed" = '{identifier} {baseline}'
+  resume_state=cleaned
+fi
+printf 'downtime_resume_state=%s\n' "$resume_state"
+'''
+    remote = SSHRunner().run("racknerd", script, fields).values
     history = production.get("history") if isinstance(production.get("history"), list) else []
     stages = {item.get("stage") for item in history if isinstance(item, dict)}
     runner_alive = _runner_alive(runner)
@@ -1503,6 +1543,15 @@ printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_tr
         decision, failure_code = "blocked", "runner_exit_unproven"
     elif remote["consumed"] == "true":
         decision, failure_code = "already_consumed", "none"
+    elif (
+        frozen_contract and remote.get("downtime_resume_state") == "cleaned"
+        and (remote["active_claim"], remote["recovered"]) in {("matching", "false"), ("absent", "true")}
+        and remote["running_image_id"] == baseline and baseline != candidate and remote.get("candidate_exists") == "false"
+        and remote["app_health"] == "healthy" and remote["nginx_active"] == "true" and remote["backup_timer_enabled"] == "true"
+        and remote.get("route_started") == "false" and remote.get("migration_started") == "false"
+        and "freeze" in stages and "public_route_verification" not in stages and runner.get("status") != "recovered"
+    ):
+        decision, failure_code = "downtime_finish_old", "recovery_reply_lost"
     elif remote["recovered"] == "true":
         decision, failure_code = "already_recovered", "none"
     elif (
@@ -1524,6 +1573,23 @@ printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_tr
         and remote.get("candidate_exists") == "true"
     ):
         decision, failure_code = "cleanup_completed_recover", "cleanup_reply_rejected"
+    elif (
+        frozen_contract and remote.get("downtime_resume_state") == "absent"
+        and remote["active_claim"] == "matching" and remote["state_present"] == "true"
+        and remote.get("ingress_transaction") in {"absent", "rolled_back", "applied"}
+        and remote.get("plaintext_cleaned") == "false" and remote.get("route_started") == "false"
+        and remote.get("migration_started") == "false" and remote.get("candidate_exists") == "false"
+        and running_image_valid and remote["running_image_id"] == document["evidence"].get("production_current_image_id")
+        and remote["running_image_id"] != candidate and "freeze" in stages and "public_route_verification" not in stages
+    ):
+        decision, failure_code = "downtime_resume_old", "before_migration"
+    elif frozen_contract and remote["active_claim"] == "matching" and remote.get("downtime_resume_state") == "coordinated":
+        decision, failure_code = "coordinated_restore_required", "recovery_checkpoint_exists"
+    elif frozen_contract and remote["state_present"] == "true" and (
+        remote["active_claim"] != "matching" or remote.get("migration_started") != "true"
+        or remote.get("plaintext_cleaned") != "false" or remote.get("ingress_transaction") == "unsafe"
+    ):
+        decision, failure_code = "blocked", "downtime_recovery_state_unproven"
     elif remote["state_present"] == "true":
         decision, failure_code = "coordinated_restore_required", "release_state_exists"
     if not runner_metadata_present and decision not in {"already_consumed", "already_recovered", "coordinated_restore_required"}:
@@ -1691,6 +1757,83 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
         return result
 
 
+def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
+    from .production import RECOVERED_CLAIM_FIELDS, frozen_backup_contract, recovered_claim_probe_script, validate_recovered_claim_evidence
+
+    run_dir = _run_dir(identifier)
+    gate_dir = run_dir / "gate"
+    inspection = _inspect_reconciliation(identifier)
+    if inspection["decision"] not in {"downtime_resume_old", "downtime_finish_old"} or not inspection["runner_exit_proven"]:
+        raise RuntimeError("interrupted downtime is no longer eligible for pre-migration recovery")
+    manifest = _read_json(run_dir / "manifest.json", required=True) or {}
+    runner = _read_json(run_dir / "runner.json", required=True) or {}
+    vm = _read_json(run_dir / "state.json", required=True) or {}
+    production = _read_json(gate_dir / "production-result.json", required=True) or {}
+    document = verify_gate(gate_dir, TRUSTED_VM_PUBLIC_KEY, manifest["profile"], allow_expired=True)
+    if (not frozen_backup_contract(manifest) or document["manifest"] != manifest or manifest["release_id"] != identifier
+            or any(record.get("release_id") != identifier for record in (runner, vm, production))
+            or runner.get("commit") != manifest["commit_sha"] or runner.get("profile") != manifest["profile"]
+            or runner.get("runner_sha256") != manifest["runner_sha256"] or runner.get("deployment_mode") != "downtime"
+            or runner.get("status") not in {"running", "blocked_reconciliation", "failed"} or not _runner_exit_proven(runner)
+            or vm.get("stage") != "vm_validate" or vm.get("status") != "verified"):
+        raise RuntimeError("interrupted downtime Gate or runner identity differs")
+    assert_release_allowed(manifest.get("recovery_gate"), allow_historical_evidence=True)
+    gate_sha = sha256_file(gate_dir / "gate.json")
+    signature_sha = sha256_file(gate_dir / "gate.sig")
+    candidate = document["evidence"]["candidate_image_id"]
+    validate_image_id(candidate)
+    checksums = [f"{gate_sha}  gate.json", f"{signature_sha}  gate.sig"]
+    if "profile_contract_sha256" in manifest:
+        checksums.append(f"{manifest['profile_contract_sha256']}  profile-contract.json")
+    for name, digest in manifest["release_asset_sha256"].items():
+        if "/maintenance/release/" in name or name.endswith("/maintenance/181/restore-backup-units.sh"):
+            checksums.append(f"{digest}  assets/{Path(name).name}")
+    expected = shlex.quote("\n".join(checksums))
+    baseline = validate_image_id(document["evidence"]["production_current_image_id"])
+    ssh = SSHRunner()
+    probe = recovered_claim_probe_script(identifier, candidate, gate_sha, signature_sha)
+    if inspection["decision"] == "downtime_finish_old" and inspection["active_claim"] == "absent":
+        proof = ssh.run("racknerd", probe, RECOVERED_CLAIM_FIELDS, timeout=300).values
+        return validate_recovered_claim_evidence(proof, candidate, baseline)
+    rollback_ingress = ""
+    if inspection["ingress_transaction"] == "applied":
+        rollback_ingress = '''(
+  deploy_dir=/opt/sub2api
+  source assets/context.sh
+  source assets/downtime.sh
+  assert_before_downtime_migration
+  assert_downtime_frozen
+  RELEASE_LOCK_HELD=true assets/rollback-nginx-ingress.sh >/dev/null
+)'''
+    resume = f'''{rollback_ingress}
+assets/resume-old.sh >/dev/null
+STATE_ROOT=/opt/sub2api/backups/release-state STATE_DIR=/opt/sub2api/backups/release-state/{identifier} assets/restore-backup-units.sh >/dev/null
+assets/cleanup-state.sh >/dev/null'''
+    if inspection["decision"] == "downtime_finish_old":
+        resume = f'''test -f downtime-resumed && test ! -L downtime-resumed || exit 1
+grep -Fxq '{identifier} {baseline}' downtime-resumed
+test -f plaintext-cleaned && test ! -L plaintext-cleaned || exit 1'''
+    script = f'''set -Eeuo pipefail
+export RELEASE_DIR={shlex.quote('/opt/sub2api/releases/' + identifier)}
+exec 8>/run/lock/sub2api-production-release.lock
+flock -n 8
+test ! -L /opt/sub2api/releases/.active-release
+cd /opt/sub2api/releases/.active-release
+for marker in .consumed .recovered recovery-checkpoints; do test ! -e "$RELEASE_DIR/$marker"; test ! -L "$RELEASE_DIR/$marker"; done
+printf '%s\\n' {expected} | sha256sum --strict -c - >/dev/null
+{resume}
+assets/reconcile.sh
+'''
+    try:
+        result = ssh.run("racknerd", script, {"release_claim_reconciled"}, timeout=600).values
+    except UnexpectedRemoteStderr as error:
+        result = error.values
+    if result.get("release_claim_reconciled") != "true":
+        raise RuntimeError("interrupted downtime claim reconciliation is unproven")
+    proof = ssh.run("racknerd", probe, RECOVERED_CLAIM_FIELDS, timeout=300).values
+    return validate_recovered_claim_evidence(proof, candidate, baseline)
+
+
 def reconcile(args: argparse.Namespace) -> None:
     if getattr(args, "finish_only", False):
         with RunLock(RUN_ROOT / ".release.lock"):
@@ -1725,6 +1868,11 @@ def _reconcile(args: argparse.Namespace) -> None:
         print(canonical_json(_reconcile_pre_state_claim(identifier)).decode("ascii"))
         return
     release_dir = f"/opt/sub2api/releases/{identifier}"
+    if args.mode == "recover" and inspection["decision"] in {"downtime_resume_old", "downtime_finish_old"}:
+        with RunLock(RUN_ROOT / ".release.lock"):
+            values = _resume_interrupted_downtime(identifier)
+            _record_reconciliation(identifier, "recovered_after_interruption", values)
+        return
     if args.mode == "coordinated-recover":
         if (
             inspection["decision"] not in {"coordinated_restore_required", "already_recovered"}
@@ -1848,7 +1996,19 @@ printf 'release_claim_reconciled=true\nplaintext_state_removed=true\n'
         ).values
         values = validate_recovered_claim_evidence(values, candidate)
         recovery_stage = "recovered_after_interruption"
+    _record_reconciliation(identifier, recovery_stage, values)
+
+
+def _record_reconciliation(identifier: str, recovery_stage: str, values: dict[str, str]) -> None:
     run_dir = _run_dir(identifier)
+    runner = _read_json(run_dir / "runner.json")
+    terminal = {"status": "recovered"}
+    if runner and runner.get("terminal_receipt_schema") == 1 and runner.get("exit_code") is None:
+        if runner.get("status") != "running" or not _runner_exit_proven(runner):
+            raise RuntimeError("cannot reconcile an unproven runner exit")
+        # A killed worker never published an exit code. Keep its original
+        # record and identify this non-success code as a reconciliation result.
+        terminal.update(exit_code=1, exit_code_source="interrupted_reconciliation", interrupted_runner=runner)
     production_path = run_dir / "gate" / "production-result.json"
     production = _read_json(production_path, required=True) or {}
     production["status"] = "recovered"
@@ -1861,9 +2021,8 @@ printf 'release_claim_reconciled=true\nplaintext_state_removed=true\n'
     state_path = run_dir / "release-state.json"
     state = RunState.load(state_path) if state_path.exists() else RunState.create(state_path, identifier)
     state.transition("production_release", "recovered", values)
-    runner = _read_json(run_dir / "runner.json")
     if runner is not None and runner.get("status") != "verified":
-        runner = _update_runner(run_dir, status="recovered")
+        runner = _update_runner(run_dir, **terminal)
         # The final print can fail (for example a closed output pipe), so the
         # witness is published only after all remaining fallible output.
         print(canonical_json({"release_id": identifier, "status": "recovered", "claim_final_state": "recovered"}).decode("ascii"), flush=True)

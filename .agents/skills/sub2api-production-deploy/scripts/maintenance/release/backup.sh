@@ -43,14 +43,7 @@ backup_stage=initializing
 result_file="$state_dir/backup-result"
 result_checksum="$state_dir/backup-result.sha256"
 failure_file="$state_dir/backup-failure"
-redis_password=$(docker inspect sub2api-redis | jq -er '
-  ((.[0].Config.Entrypoint // []) + (.[0].Config.Cmd // [])) as $args
-  | ($args | index("--requirepass")) as $index
-  | if $index != null and ($index + 1) < ($args | length)
-    then $args[$index + 1]
-    else ([ $args[] | select(startswith("--requirepass=")) | ltrimstr("--requirepass=") ] | first)
-    end
-')
+redis_password=$(release_redis_password)
 [[ -n $redis_password ]]
 
 cleanup() {
@@ -71,10 +64,16 @@ backup_stage=preflight
 (cd "$state_dir" && sha256sum -c SHA256SUMS >/dev/null)
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
-_required_3=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
-[[ ${_required_3} == healthy ]]
-_required_4=$(systemctl is-active nginx)
-[[ ${_required_4} == active ]]
+traffic_field=traffic_preserved
+if [[ $deployment_mode == downtime ]]; then
+  source "$assets_dir/downtime.sh"
+  traffic_field=writes_frozen
+else
+  _required_3=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
+  [[ ${_required_3} == healthy ]]
+  _required_4=$(systemctl is-active nginx)
+  [[ ${_required_4} == active ]]
+fi
 _required_5=$(sub2api_required_systemctl is-active sub2api-backup.service 2>/dev/null)
 [[ ${_required_5} != active ]]
 _required_6=$(sub2api_required_systemctl is-active sub2api-backup.timer 2>/dev/null)
@@ -97,6 +96,7 @@ if [[ ${RELEASE_LOCK_HELD:-false} != true ]]; then
 fi
 install -d -m 700 "$work/database" "$work/redis" "$work/config/app" "$work/config/nginx" "$work/config/certbot" "$work/metadata"
 backup_stage=database
+if [[ $deployment_mode == downtime ]]; then assert_downtime_frozen; fi
 docker exec sub2api-postgres pg_dump -U sub2api -d sub2api -Fc -Z 6 > "$work/database/sub2api.dump"
 docker exec sub2api-postgres pg_dumpall -U sub2api --globals-only > "$work/database/globals.sql"
 [[ -s $work/database/sub2api.dump ]]
@@ -215,7 +215,10 @@ backup_stage=metadata
 docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT 'accounts='||count(*) FROM accounts UNION ALL SELECT 'users='||count(*) FROM users UNION ALL SELECT 'api_keys='||count(*) FROM api_keys UNION ALL SELECT 'upstream_configs='||count(*) FROM upstream_configs UNION ALL SELECT 'upstream_keys='||count(*) FROM upstream_keys" > "$work/metadata/core-counts.txt"
 docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT 'accounts='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM accounts t UNION ALL SELECT 'users='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM users t UNION ALL SELECT 'api_keys='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM api_keys t UNION ALL SELECT 'upstream_configs='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM upstream_configs t UNION ALL SELECT 'upstream_keys='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM upstream_keys t" > "$work/metadata/core-content-digests.txt"
 (cd "$work/redis" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$work/metadata/redis-files.sha256")
-printf 'release_id=%s\ncandidate_image_id=%s\npre_switch_image_id=%s\ntraffic_preserved=true\nredis_backup_mode=rdb\n' "$release_id" "$candidate_image_id" "$(<"$state_dir/pre-image-id")" > "$work/metadata/manifest.txt"
+printf 'release_id=%s\ncandidate_image_id=%s\npre_switch_image_id=%s\n%s=true\nredis_backup_mode=rdb\n' "$release_id" "$candidate_image_id" "$(<"$state_dir/pre-image-id")" "$traffic_field" > "$work/metadata/manifest.txt"
+if [[ $deployment_mode == downtime ]]; then
+  assert_downtime_frozen
+fi
 (cd "$work" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 backup_stage=archive
 tar -C "$work" -cf "$plain" .
@@ -225,8 +228,12 @@ artifact_sha=$(sha256sum "$encrypted" | awk '{print $1}')
 backup_stage=upload
 remote_result=$(backup_upload_send "$transport" "$artifact_sha" < "$encrypted")
 grep -Fq "OK $transport $artifact_sha" <<<"$remote_result"
-_required_23=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
-[[ ${_required_23} == healthy ]]
+if [[ $deployment_mode == downtime ]]; then
+  assert_downtime_frozen
+else
+  _required_23=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
+  [[ ${_required_23} == healthy ]]
+fi
 backup_stage=local_restore_point
 cp -a "$encrypted" "$state_dir/recovery-point.age"
 printf '%s  recovery-point.age\n' "$artifact_sha" > "$state_dir/recovery-point.age.sha256"
@@ -239,8 +246,8 @@ backup_stage=commit_result
 result_tmp="$result_file.tmp"
 _required_arg_4=$(basename "$encrypted")
 _required_arg_3=$(stat -c %s "$encrypted")
-printf 'artifact=%s\ntransport_artifact=%s\nartifact_size=%s\nartifact_sha256=%s\ntraffic_preserved=true\nredis_backup_mode=rdb\nno_restart_path_proven=true\nlocal_restore_point_ready=true\n' \
-  "${_required_arg_4}" "$transport" "${_required_arg_3}" "$artifact_sha" > "$result_tmp"
+printf 'artifact=%s\ntransport_artifact=%s\nartifact_size=%s\nartifact_sha256=%s\n%s=true\nredis_backup_mode=rdb\nno_restart_path_proven=true\nlocal_restore_point_ready=true\n' \
+  "${_required_arg_4}" "$transport" "${_required_arg_3}" "$artifact_sha" "$traffic_field" > "$result_tmp"
 chmod 400 "$result_tmp"
 mv -f "$result_tmp" "$result_file"
 (cd "$state_dir" && sha256sum backup-result > backup-result.sha256.tmp)

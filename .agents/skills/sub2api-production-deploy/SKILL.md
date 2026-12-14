@@ -9,7 +9,7 @@ description: 面向 Sub2API fork 的构建、开发门禁、应用与独立插�
 
 ## 日常部署参数
 
-普通应用发布使用固定入口：完成最终 SHA 的适用业务回归并推送，只更新本地 `.release/deploy.local.json` 的完整 `commit`，沿用适用的 `schema/profile/mode`，再运行 `release.py doctor --node local` 和一次 `release.py deploy-follow --recovery-gate-mode auto --lang zh-CN --heartbeat 60`。显式完整参数优先；配置不能改变迁移、发布限制或恢复门禁。使用目标提交已登记的 profile；该目标的 VM Gate 和生产状态以独立验收证据为准。具体命令和验收见 [下次发布只调整输入](references/release-runner-lifecycle.md#下次发布只调整输入)。
+普通停机发布完成最终 SHA 的适用业务回归并推送后，运行一次 `release.py deploy-downtime`。默认使用 HEAD 完整 SHA、当前登记的 profile 和 downtime。存在本地 `.release/deploy.local.json` 时复用 `schema/profile/mode` 并核对 `commit`，更新失效的本地目标或显式提供完整参数。后台 worker 在同一把锁下运行本地 doctor。原 `release.py deploy-follow --recovery-gate-mode auto --lang zh-CN --heartbeat 60` 也可用。配置不能改变迁移、发布限制或恢复门禁。具体命令和验收见 [下次发布只调整输入](references/release-runner-lifecycle.md#下次发布只调整输入)。
 
 连接及机器路径保留在 `.ssh.local`；`vm_lifecycle.shared_dir` 指向已有的规范物理共享目录，复用其中原 `lease.lock` 和 `owner.json`，不得因 checkout 不同新建发布所有权域。配置生成、支持命令与观察重连见 [本地部署参数](references/release-runner-lifecycle.md#本地部署参数)。
 
@@ -60,7 +60,7 @@ description: 面向 Sub2API fork 的构建、开发门禁、应用与独立插�
 - 任何备份、checksum、image ID、迁移、磁盘、健康、认证或空间断言失败，立即停止并报告。
 - 修复 Shell 失败漏阻断时须检查完整同族及正式调用上下文：必需断言不能依赖独立 `!`、非末项 `&&`、条件函数或替换子进程的 `errexit`；采集先核验退出码再验内容，查询失败不当空集。用无害故障注入证明失败后无删除/关机/成功标记，统一补丁与独审固定后再重建 DR/Gate，禁止逐处修补后反复重跑。
 - 生产 deploy 的生命周期必须长于调用工具生命周期；调用端只负责启动和观察，不能拥有或终止 release runner。标准机器入口为 `deploy-start`、`status`、`wait`、`verify-result`，不得把裸前台 `deploy` 作为日常入口。
-- 人工发布默认使用单控制台中文入口 `deploy-follow`；它只启动一次隐藏 runner，并在同一控制台持续观察阶段变化。需要重新连接时使用 `follow <release_id>`，禁止反复新开 PowerShell 执行 `status` 或重新执行 `deploy`。
+- 停机发布用 `deploy-downtime`，其他模式可用 `deploy-follow`。两者都只启动一次隐藏 runner。断线用 `resume <release_id>` 或 `follow <release_id>` 重新观察，禁止重复启动发布。
 - Windows runner 和其 Python、OpenSSL、Git Bash、Go 子进程必须通过 `scripts/release/process.py` 启动；禁止在发布运行代码中直接裸调用 `subprocess.run/Popen/check_output`，避免短生命周期控制台闪现。
 - 机器协议、JSON 字段和稳定错误码继续使用英文；面向用户的进度、阶段和收口信息由 `deploy-follow/follow --lang zh-CN` 输出中文。观察器关闭、超时或 Ctrl+C 不得终止后台 runner。
 - 可选 VM 电源合同由 `.ssh.local` 顶层 `vm_lifecycle` 提供；未配置保持旧行为，配置错误 fail-closed。后台发布 worker 在本地检查和全局锁后、首次 VM 连接前检查电源并按需无界面启动；必须使用跨 checkout 的 VM 身份锁和持久所有权，原本运行的 VM 始终保留。详细配置、成功收口与崩溃边界见 [release-runner-lifecycle.md](references/release-runner-lifecycle.md)。

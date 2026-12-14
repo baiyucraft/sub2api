@@ -10,8 +10,12 @@ if [[ ${RELEASE_LOCK_HELD:-false} != true ]]; then
 fi
 [[ -d $state_dir && ! -L $state_dir ]]
 (cd "$state_dir" && sha256sum -c SHA256SUMS >/dev/null)
-nginx_state=$(systemctl is-active nginx)
-[[ $nginx_state == active ]]
+nginx_state=$(sub2api_required_systemctl is-active nginx)
+if [[ $deployment_mode == downtime ]]; then
+  [[ $nginx_state == inactive ]]
+else
+  [[ $nginx_state == active ]]
+fi
 backup_service_code=0
 backup_service_state=$(systemctl is-active sub2api-backup.service 2>/dev/null) || backup_service_code=$?
 case "$backup_service_state:$backup_service_code" in
@@ -156,7 +160,7 @@ if grep -Eqi 'conflicting server name' <<<"$nginx_check"; then
 else
   test "$?" = 1
 fi
-systemctl reload nginx
+if [[ $deployment_mode == blue-green ]]; then systemctl reload nginx; fi
 assert_nginx_ingress_policy
 applied_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 printf 'applied_at=%s\n' "$applied_at" > "$txn/applied.tmp"
