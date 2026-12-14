@@ -253,6 +253,54 @@ BACKUP_FIELDS = {
 }
 
 
+ONLINE_METADATA = {
+    'backup_capture': 'online', 'cross_store_writes_frozen': 'false',
+    'postgres_consistency': 'single_export_snapshot', 'postgres_globals_consistency': 'independent_catalog_read',
+    'redis_consistency': 'single_rdb_snapshot', 'files_consistency': 'online_copy',
+}
+ONLINE_TIMES = ('redis_started_at', 'postgres_snapshot_at', 'files_copied_at', 'backup_completed_at')
+ONLINE_FIELDS = (*ONLINE_METADATA, *ONLINE_TIMES, 'backup_attempt_id')
+
+
+def online_backup_contract(manifest: dict) -> bool:
+    asset = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh'
+    return manifest.get('deployment_mode') == 'downtime' and asset in manifest.get('release_asset_sha256', {})
+
+
+def online_receipt(identifier: str, values: dict, stopped: dict | None = None) -> dict[str, str]:
+    required = {'traffic_preserved': 'true', 'redis_backup_mode': 'rdb', 'no_restart_path_proven': 'true',
+                'local_restore_point_ready': 'true', **ONLINE_METADATA}
+    if (any(values.get(k) != v for k, v in required.items())
+            or values.get('backup_attempt_id') not in {f'{identifier}-{i}' for i in (1, 2, 3)}
+            or not re.fullmatch(r'[0-9a-f]{64}', values.get('artifact_sha256', ''))
+            or not re.fullmatch(r'[1-9][0-9]{0,18}', values.get('artifact_size', ''))
+            or any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,200}\.tar\.age', values.get(k, ''))
+                   for k in ('artifact', 'transport_artifact'))):
+        raise RuntimeError('downtime online recovery point evidence is incomplete')
+    times = [values.get(k, '') for k in ONLINE_TIMES]
+    if stopped is not None:
+        times += [stopped.get('drain_started_at', ''), stopped.get('stopped_at', '')]
+    try:
+        if any(time.strftime('%Y%m%dT%H%M%SZ', time.strptime(t, '%Y%m%dT%H%M%SZ')) != t for t in times) or times != sorted(times):
+            raise ValueError
+    except (TypeError, ValueError) as error:
+        raise RuntimeError('downtime snapshot timing is invalid') from error
+    return {key: values[key] for key in ('artifact', 'transport_artifact', 'artifact_size', 'artifact_sha256',
+            'traffic_preserved', 'redis_backup_mode', 'no_restart_path_proven', 'local_restore_point_ready', *ONLINE_FIELDS)}
+
+
+def promoted_receipt_sha(identifier: str, values: dict, stopped: dict | None = None) -> str:
+    receipt = online_receipt(identifier, values, stopped)
+    if (values.get('backup_promotion') != 'verified' or values.get('release_artifact') != identifier
+            or values.get('release_sha256') != receipt['artifact_sha256'] or 'writes_frozen' in values):
+        raise RuntimeError('online backup promotion is unproven')
+    digest = hashlib.sha256(''.join(f'{k}={v}\n' for k, v in receipt.items()).encode()).hexdigest()
+    if stopped is not None and (stopped.get('writes_frozen') != 'true' or stopped.get('outbox_checkpoint') != 'true'
+                                or stopped.get('promoted_receipt_sha256') != digest):
+        raise RuntimeError('downtime stop evidence is incomplete')
+    return digest
+
+
 def frozen_backup_contract(manifest: dict) -> bool:
     # Historical signed closures predate the downtime receipt format.
     asset = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/downtime.sh'
@@ -1087,21 +1135,20 @@ exit "$code"
         self.mask_intent = True
         freeze_env = quoted_env({"RELEASE_DIR": self.release_dir})
         downtime = getattr(self, "deployment_mode", None) == "downtime"
-        traffic_field = "writes_frozen" if downtime else "traffic_preserved"
+        checks = {'backup_units_masked', 'traffic_preserved', 'release_state_captured'}
+        if not downtime:
+            checks.add("outbox_checkpoint")
         values = self.run_remote(
             "racknerd",
             f"{freeze_env} {self.active_assets}/freeze-backup.sh",
-            {
-                "backup_units_masked", traffic_field, "release_state_captured", "outbox_checkpoint",
-                "state_dir", "pre_switch_image_id", "compose_sha256",
-            },
+            checks | {"state_dir", "pre_switch_image_id", "compose_sha256"},
             timeout=2400,
         )
         self.frozen = True
         self.units_masked = True
         if values["state_dir"] != self.state_dir:
             raise RuntimeError("freeze state directory differs from release state")
-        if any(values.get(field) != "true" for field in (traffic_field, "backup_units_masked", "release_state_captured", "outbox_checkpoint")):
+        if any(values.get(field) != "true" for field in checks):
             raise RuntimeError("release freeze evidence is incomplete")
         if downtime and values.get("pre_switch_image_id") != self.evidence["production_current_image_id"]:
             raise RuntimeError("frozen application differs from signed baseline")
@@ -1122,7 +1169,7 @@ exit "$code"
         backup_env = quoted_env(backup_values)
         fields = BACKUP_FIELDS
         if getattr(self, "deployment_mode", None) == "downtime":
-            fields = (fields - {"traffic_preserved"}) | {"writes_frozen"}
+            fields = fields.union(ONLINE_FIELDS)
         try:
             return self.run_remote(
                 "racknerd",
@@ -1144,7 +1191,8 @@ exit "$code"
                         "{ required_observed=$(stat -c '%U:%G:%a' \"$state/backup-result\") || exit 125; } && test \"$required_observed\" = root:root:400 && "
                         "{ required_observed=$(stat -c '%U:%G:%a' \"$state/backup-result.sha256\") || exit 125; } && test \"$required_observed\" = root:root:400 && "
                         "(cd \"$state\" && sha256sum -c backup-result.sha256 >/dev/null) && "
-                        "{ required_observed=$(grep -c '^[a-z_][a-z0-9_]*=' \"$state/backup-result\") || exit 125; } && test \"$required_observed\" = 8 && "
+                        "{ required_observed=$(grep -c '^[a-z_][a-z0-9_]*=' \"$state/backup-result\") || exit 125; } && "
+                        f"test \"$required_observed\" = {len(fields)} && "
                         "cat \"$state/backup-result\"",
                         fields,
                     )
@@ -1201,12 +1249,9 @@ exit "$code"
         self.backup_values = values
         if values.get("local_restore_point_ready") != "true":
             raise RuntimeError("local coordinated restore point is not ready")
-        if getattr(self, "deployment_mode", None) == "downtime" and (
-            values.get("writes_frozen") != "true" or values.get("redis_backup_mode") != "rdb"
-            or values.get("no_restart_path_proven") != "true"
-            or not re.fullmatch(r"[0-9a-f]{64}", values.get("artifact_sha256", ""))
-        ):
-            raise RuntimeError("downtime backup lacks frozen recovery point evidence")
+        if getattr(self, 'deployment_mode', None) == 'downtime':
+            if online_receipt(self.release_id, values)['backup_attempt_id'] != f'{self.release_id}-{attempt}':
+                raise RuntimeError('downtime backup attempt differs')
         artifact_size = values.get("artifact_size", "")
         if not isinstance(artifact_size, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", artifact_size):
             raise RuntimeError("backup artifact size is invalid")
@@ -1269,7 +1314,20 @@ exit "$code"
         if (not isinstance(free_bytes, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", free_bytes)
                 or int(free_bytes) < self.profile["minimum_backup_free_bytes"]):
             raise RuntimeError("promoted recovery point has insufficient backup capacity")
-        self.stage("backup_verified", {**values, **promoted})
+        self.backup_values = {**values, **promoted}
+        if getattr(self, 'deployment_mode', None) == 'downtime':
+            promoted_receipt_sha(self.release_id, self.backup_values)
+        self.stage("backup_verified", self.backup_values)
+
+    def stop_downtime(self) -> None:
+        digest = promoted_receipt_sha(self.release_id, self.backup_values)
+        self.stage('downtime_draining', timeout=1200)
+        env = quoted_env({'RELEASE_DIR': self.release_dir, 'PROMOTED_RECEIPT_SHA256': digest})
+        values = self.run_remote('racknerd', f'{env} {self.active_assets}/stop-downtime.sh', {
+            'writes_frozen', 'outbox_checkpoint', 'drain_started_at', 'stopped_at', 'promoted_receipt_sha256',
+        }, timeout=1200)
+        promoted_receipt_sha(self.release_id, self.backup_values, values)
+        self.stage('downtime_stopped', values)
 
     def apply_nginx_ingress(self) -> None:
         self.stage("nginx_ingress_apply")
@@ -1970,7 +2028,12 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
 
     def recover(self) -> None:
         self.stage("recovery_started")
-        recovery_needed = self.remote_pre_switch_recovery_needed()
+        downtime = getattr(self, 'deployment_mode', None) == 'downtime'
+        if downtime and (getattr(self, 'route_switch_attempted', False) or getattr(self, 'public_exposed', False)):
+            raise RuntimeError('public writes must be preserved')
+        # A failed Compose recreation can leave the slot temporarily absent.
+        # The signed resume helper checks the actual slot under the backup lock.
+        recovery_needed = True if downtime and self.mask_intent else self.remote_pre_switch_recovery_needed()
         if recovery_needed is None:
             raise RuntimeError("old application slot state is unknown")
         migration_committed = self.migration_started
@@ -1981,23 +2044,23 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             migration_committed = self.remote_migration_committed()
             if migration_committed is None:
                 raise RuntimeError("migration committed state is unknown")
-        downtime = getattr(self, "deployment_mode", None) == "downtime"
-        if (recovery_needed or downtime) and migration_committed:
+        if migration_committed and downtime:
+            if not (online_backup_contract(self.manifest) and self.manifest.get('schema') == 2
+                    and self.evidence.get('migration_evidence', {}).get('pending') == []):
+                raise RuntimeError('live database compatibility is unproven; preserve data for repair')
+        if recovery_needed and migration_committed and not downtime:
             assets, bundle_sha = stage_recovery_bundle(
                 self.runner, self.manifest, self.release_dir,
                 self.gate_dir.parent / 'recovery-helper-bundles', WORKSPACE, self.gate_dir,
             )
             values = self.run_remote(
-                "racknerd",
-                recovery_command(assets, bundle_sha, self.release_dir),
-                set(RECOVERY_RESULT_FIELDS),
-                timeout=3300,
+                'racknerd', recovery_command(assets, bundle_sha, self.release_dir), set(RECOVERY_RESULT_FIELDS), timeout=3300,
             )
             self.units_masked = False
-            self.result["status"] = "recovered"
-            self.stage("recovered", values)
+            self.result['status'] = 'recovered'
+            self.stage('recovered', values)
             return
-        elif recovery_needed or (downtime and self.mask_intent):
+        if recovery_needed or (downtime and self.mask_intent):
             env = quoted_env({"RELEASE_DIR": self.release_dir})
             values = self.run_remote(
                 "racknerd",
@@ -2379,8 +2442,13 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
             self.preflight()
             self.verify_public_health_routes("pre_switch")
             self.freeze()
-            self.migration_preflight()
-            self.backup()
+            if getattr(self, 'deployment_mode', None) == 'downtime':
+                self.backup()
+                self.stop_downtime()
+                self.migration_preflight()
+            else:
+                self.migration_preflight()
+                self.backup()
             self.apply_nginx_ingress()
             self.bind_migration_plan()
             self.switch()

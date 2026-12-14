@@ -41,7 +41,7 @@
 
 首次修复 Nginx ingress 的发布不要先运行独立 strict `doctor`：pre-Gate doctor 允许返回
 `nginx_ingress_policy=needs_update`，由 `deploy-start`/`deploy-follow` 内部的宽松检查继续完成
-签名 Gate、停写、migration preflight 和正式 recovery point，随后才由 release runner 应用
+签名 Gate、在线 recovery point 晋升、停写和 migration preflight，随后才由 release runner 应用
 ingress。发布完成后再运行同 profile、同完整 SHA 的 strict `doctor` 和 `verify-result`。只有
 不存在待修复 ingress policy 的普通发布，才适合把 strict `doctor` 放在发布前。
 
@@ -155,22 +155,21 @@ VM migration 通过不代表生产数据满足迁移合同。对不兼容 migrat
 执行顺序固定为：
 
 ```text
-停写 -> 生产 preflight -> migration plan checksum -> recovery point
-     -> 再次确认无写入 -> migration -> postflight 语义校验 -> 启动 candidate
+在线备份 -> 加密和校验本地恢复点 -> 异地上传与晋升核验 -> 排空停写
+     -> 生产数据 preflight -> migration plan checksum -> 复核身份、恢复点和停写
+     -> migration -> postflight 语义校验 -> 启动 candidate
 ```
 
-preflight 或 postflight 任一不通过，禁止部分迁移和继续启动；必须恢复到迁移前 recovery point。
+preflight 或 postflight 任一不通过，禁止继续启动。保留实时数据，按下文判断能否恢复旧应用。
 
 ### Incompatible migration
 
 不兼容 migration 必须：
 
-- 停止生产应用并确认 `writes_frozen=true`。
+- 先完成[在线恢复点](backup-and-restore.md#不兼容迁移恢复点)，再排空并停止生产应用，确认 `writes_frozen=true`。
 - 在执行 migration 前完成上一节定义的生产数据 preflight，并保存 plan checksum。
-- 先建立协调的 PostgreSQL + Redis recovery point。
-- 只使用能证明“完成后应用仍保持停止”的维护备份入口。
 - 如果普通备份 service 会自动重启应用，使用受控等价流程完成创建、加密、上传和校验，排除 restart step。
-- 完成后再次确认应用仍停止、没有业务写入恢复。
+- 迁移前再次确认应用仍停止、没有业务写入恢复。
 - migration 完成后执行 postflight，核对实际受影响行、关联完整性、边界约束和事件/outbox 数量。
 - 无法证明 no-restart 路径时停止发布。
 
@@ -210,7 +209,7 @@ proxy_buffering off
 
 请求缓冲与响应缓冲是两个独立合同。请求缓冲开启后，Nginx 先完整接收客户端上传，再把请求交给应用，避免应用提前返回或关闭连接时由 Nginx 生成 HTML 502；响应缓冲保持关闭以保留 SSE 流式语义。专用日志只记录 URI path、状态、长度和 upstream 耗时，不记录 query、请求体或认证信息。
 
-该配置只能在生产领取并验签 Gate、停写、migration preflight 和正式恢复点完成后由
+该配置只能在生产领取并验签 Gate、在线恢复点晋升、停写和 migration preflight 完成后由
 release runner 应用。pre-Gate doctor 允许只报告 `nginx_ingress_policy=needs_update`；
 `verify.sh` 与 post-deploy doctor 必须严格验证受管 include、文件 owner/mode、logrotate 和
 `nginx -T` 的实际加载来源。专用 access log 也由 release runner 安装和校验，bootstrap 只
@@ -226,7 +225,7 @@ checksum、实际文件集合漂移或校验失败统一归类为 `unsafe`。
 
 | 状态 | 允许的自动动作 |
 | --- | --- |
-| `applied` | 不允许 claim-only 清理；进入协调恢复或保持 `blocked_reconciliation` |
+| `applied` | 禁止 claim-only 清理。旧应用回退前先复验并回滚 ingress 事务，失败保持 `blocked_reconciliation` |
 | `rolled_back` | 在其他 committed-state 条件全部满足时允许继续切换前清理 |
 | `rollback_failed` | 保留 blocker 和失败证据，禁止清理或伪造回滚完成 |
 | `recovery_restored` | 仅在恢复 marker、checksum、Nginx reload 和健康检查均通过后继续收口 |
@@ -284,13 +283,15 @@ checksum、实际文件集合漂移或校验失败统一归类为 `unsafe`。
 
 断言必须输出字段白名单中的布尔值、计数、状态或 checksum，不输出账号名、Key、凭据、原始行或完整响应。只有发布计划已包含写操作并获得确认时，才允许为验收主动触发同步或写入；否则报告 `not_checked`，不能暗中制造测试数据。
 
-不兼容 migration 的 schema、数据重算、绑定、倍率、scheduler 和 outbox 不变量必须在保持停写、公开流量尚未恢复时验证；失败可直接进入既定协调恢复。恢复流量后的断言只覆盖 direct/中继节点 `/health`、后台任务和最新同步等运行态行为；模型与 upstream 能力保持 `not_checked`。
+不兼容 migration 的 schema、数据重算、绑定、倍率、scheduler 和 outbox 不变量必须在保持停写、公开流量尚未恢复时验证。失败优先原地修复。恢复流量后的断言只覆盖 direct/中继节点 `/health`、后台任务和最新同步等运行态行为，模型与 upstream 能力保持 `not_checked`。
 
 恢复流量后的业务断言失败时，先立即重新停写并统计恢复流量后产生的新写入，再判断是当前发布回归、既有数据异常还是验收查询错误。此时禁止直接恢复迁移前数据库；必须明确选择前向修复，或制定包含新增写入核对、保留或补偿的数据恢复方案。无法证明来源时保持停写并报告 `blocked_reconciliation`。全部业务断言通过后再次运行同 profile、同完整 commit 的 `doctor`，要求 migration 状态、备份协议、VM/生产节点/中继节点 和外部路径仍通过。
 
-公开后进入 `blocked_reconciliation` 时禁止重新执行完整 `deploy`。停机模式在启动 Nginx 前写入公开意图。尝试公开后验收失败且确认未 consumed 时，执行器尝试关闭入口及停止候选，保留现场。先执行 `reconcile-inspect` 核对新增写入风险。`rollback --mode recover` 仅在原有 claim 条件或可证明未迁移的 `downtime_resume_old` 分支恢复旧服务。迁移提交后沿用签名协调恢复与 checkpoint，可能已有新增写入时先完成数据核对和处置决策。必须恢复 backup timer/自动同步并原子 consume/reconcile claim。
+公开后进入 `blocked_reconciliation` 时禁止重新执行完整 `deploy`。停机模式在启动 Nginx 前写入公开意图。尝试公开后验收失败且确认未 consumed 时，执行器尝试关闭入口及停止候选，保留现场。先执行 `reconcile-inspect` 核对新增写入风险，禁止直接从快照覆盖。完成处置后必须恢复 backup timer/自动同步并原子 consume/reconcile claim。
 
 ## 回滚
+
+当前 `293` 升 `294` 的登记增量为 `new_migrations=[]`。实际能否回退取决于本次签名 Gate 的 `migration_evidence.pending` 和现场状态。未开始迁移时复核原容器与清单。已写 `migration-committed` 时，仅签名空计划、标记匹配、完整迁移清单与停写前一致、旧镜像和配置可复验且未尝试公开，才允许在现库上恢复旧应用。若同名 `sub2api` 已替换，核对 candidate 身份并恢复原 `.env`、Compose override、实例激活和槽位，只重建应用。保留 PostgreSQL、Redis 及在线阶段的写入。非空 pending 目前没有可供自动回退使用的兼容证明。
 
 ### Compose 恢复前置检查
 
@@ -319,6 +320,8 @@ SSH 中断或脚本报错时，先从远端重新读取 committed marker、`.env
 只有 [dev-validation.md](dev-validation.md) 已证明旧 image 兼容迁移后 schema，才允许 image-only rollback。回滚后仍须完成全部生产验收。
 
 ### Incompatible migration
+
+迁移部分完成或兼容性未知时，保留现场和恢复证据，优先原地修复或安全续跑。启动失败、超时和不兼容都不能证明现库不可恢复。仅在确认现库不可修复、未尝试重新开放并获独立灾备授权时，按[恢复决策](release-doctor-and-recovery.md#committed-state-恢复决策)执行以下步骤，接受各快照至排空停写间的写入损失。
 
 1. 继续保持写入冻结。
 2. 恢复批准的 PostgreSQL recovery point。

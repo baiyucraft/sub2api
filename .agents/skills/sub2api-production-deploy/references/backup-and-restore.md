@@ -66,7 +66,7 @@ ${deployment.backup_upload.node}
 
 ### 发布恢复点
 
-后端、数据库、migration、配置或 fork 发布前生成。它必须包含可协调恢复的 PostgreSQL、Redis、配置和镜像身份。不兼容且不能 expand/contract 的 migration 必须在应用停机和写入冻结状态下生成。正常蓝绿发布使用在线 PostgreSQL `pg_dump` 与 Redis `redis-cli --rdb`，不得为备份重启 Redis、Nginx 或 active 应用。
+后端、数据库、migration、配置或 fork 发布前生成。它必须包含 PostgreSQL、Redis、配置和镜像身份。当前停机发布先在线完成恢复点，再停写并复核迁移条件。正常蓝绿发布保留原在线备份合同。不得为备份重启 Redis、Nginx 或 active 应用。
 
 ### 版本基线
 
@@ -92,19 +92,17 @@ ${deployment.backup_upload.node}
 
 ## 不兼容迁移恢复点
 
-不兼容 migration 的数据一致性比在线时间优先：
+签名资产包含 `stop-downtime.sh` 时，按以下顺序执行。历史签名只有 `downtime.sh` 时仍按先停写再备份的旧证据验真。
 
-1. 只读检查 backup unit/entrypoint 的 allowlist 字段，确认是否会自动重启应用。
-2. downtime 在冻结备份任务后保存原槽位、容器、镜像、配置及迁移清单，向 Nginx 发送 QUIT，等待工作进程和应用连接排空。核对 outbox 后停止旧应用，检查正常退出、无其他应用写者、无 PostgreSQL 客户端或预备事务、无额外 Redis 客户端，再记录 `writes_frozen=true`。排空超时或观测不明禁止继续备份和迁移。
-3. 使用能证明“完成后应用仍停止”的 maintenance mode 入口。
-4. 如果普通 service 会 restart，使用受控等价流程生成、加密、上传和校验 artifact，排除 restart step。
-5. 验证本地和远端文件名、checksum、空间和 artifact 可读性。
-6. 在备份前后及迁移前复核同一旧容器的启动与退出时间、旧镜像、配置和停写状态。迁移前核对本地 tar、age、备份回执、release 与镜像身份。蓝绿旧合同保留 `traffic_preserved=true`。
-7. 无法证明 no-restart 路径时停止发布，不得用普通 service 碰运气。
+1. `freeze` 仅冻结备份任务并保存旧槽位、容器、镜像、配置及迁移清单。业务保持在线。只用已验证不会重启服务的备份入口。
+2. 采集前取得调度器的 `scheduler_outbox_cleanup` 清理锁，允许业务写入和消费，防止待重放事件被提前删除。先取 Redis RDB，记录 `redis_started_at` 和采集前后调度水位。再由 PostgreSQL 只读事务导出快照，立即释放清理锁，记录 `postgres_snapshot_at`。`pg_dump --snapshot`、核心表计数和内容摘要、迁移与数据库元数据共用该快照。集群 globals 独立读取，序列只作水位上界。配置与 data 在线复制并记录 `files_copied_at`。跨存储没有原子快照，回执应为 `backup_capture=online`、`cross_store_writes_frozen=false`、`traffic_preserved=true`。
+3. 加密并在 root-only release state 校验 tar、age 的 checksum 和 tar 可读性，再上传密文并记录 `backup_completed_at`。仅上传失败可按现有次数重新采集，回包丢失核对本次 attempt 的完整回执。异地晋升必须验证 release、checksum 与剩余空间。失败保持旧服务在线、恢复备份任务并收口，证据不明保留 claim。
+4. `backup_verified` 后核对回执与本地恢复点，记录 `drain_started_at`。Nginx QUIT 后等工作进程、应用连接及 outbox 排空。停止旧应用，确认正常退出，无其他应用写者、PostgreSQL 客户端或预备事务及额外 Redis 客户端，复核调度水位，记录 `stopped_at` 与 `writes_frozen=true`。超时或观测不明停止发布。
+5. 迁移前在锁内重验同一容器、退出证据、槽位、配置、镜像、迁移清单、停写状态和晋升回执对应的本地 tar、age。生产数据计划基于停写时的实时数据。正常升级与应用回退均保留 PostgreSQL、Redis 和 data。
 
-回滚必须同时恢复 PostgreSQL、Redis、配置和 `pre_switch_image_id`，禁止只回退 Compose。
+仅在确认现库无法修复且获独立灾备授权后，才协调恢复 PostgreSQL、Redis、配置、data 和 `pre_switch_image_id`。各自快照至排空停写间的写入可能损失。恢复后核对 PostgreSQL 计数与摘要，Redis 初始水位须位于采样区间内且不领先数据库序列，旧应用启动后须追平快照及当前 outbox，方可恢复入口。尝试公开后禁止直接套用本恢复点。
 
-生产机只保存加密 recipient，不保存解密私钥。为保证迁移后的即时协调恢复，停写备份阶段必须同时在 root-only release state 中保留一份临时明文恢复 tar，并完成 checksum 与 tar 可读性校验；runner 只有收到 `local_restore_point_ready=true` 才能迁移。该临时 tar 不上传异地、不进入 Git 或日志，发布成功清理明文状态时必须销毁；长期保留的恢复资产仍为加密包。禁止让生产 `restore.sh` 依赖不存在的解密私钥。
+生产机只保存加密 recipient，不保存解密私钥。`local_restore_point_ready=true` 对应的临时明文 tar 不上传异地、不进入 Git 或日志，发布成功清理明文状态时必须销毁。长期保留的恢复资产仍为加密包。禁止让生产 `restore.sh` 依赖不存在的解密私钥。
 
 ### Compose 恢复合同
 
@@ -456,7 +454,7 @@ backup-host-space-clean.sh dry-run
 
 用户明确授权发布、停机部署或恢复演练后，执行器自行处理本次所需的备份加密密钥，不再询问“是否生成”、要求用户提供私钥或选择密钥路径。优先复用已登记、权限合格且 recipient 指纹匹配的专用 identity；没有可用 identity 时，使用 `age-keygen` 自动生成唯一版本的 age X25519 identity。执行器选择并建立符合下述权限要求的持久存储，不把常规密钥准备交回用户处理。
 
-普通停机部署的即时协调回退使用停写阶段生成并校验的 root-only 临时明文恢复 tar，因此不依赖用户提供解密私钥。真实加密备份灾备演练和版本基线晋升另须证明新加密资产可被对应 identity 解密并完整恢复。备份解密 identity 与 VM Gate/DR 的 Ed25519 签名信任根是不同用途：自动生成只适用于新备份加密，不创建、替换或轮换既有签名信任根，也不生成虚假演练签名。
+停机发布的独立灾备恢复可使用在线阶段校验的 root-only 临时明文恢复 tar，因此不依赖用户提供解密私钥。真实加密备份灾备演练和版本基线晋升另须证明新加密资产可被对应 identity 解密并完整恢复。备份解密 identity 与 VM Gate/DR 的 Ed25519 签名信任根是不同用途。自动生成只适用于新备份加密，不创建、替换或轮换既有签名信任根，也不生成虚假演练签名。
 
 ### 生成、保管与新资产绑定
 

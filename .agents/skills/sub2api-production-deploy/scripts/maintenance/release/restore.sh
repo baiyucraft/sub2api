@@ -11,7 +11,7 @@ assets_dir=$bundle_assets_dir
 source "$assets_dir/compose-contract.sh"
 source "$assets_dir/recovery-compose.sh"
 source "$assets_dir/recovery-checkpoint.sh"
-if [[ -n ${RECOVERY_INTERRUPT_AFTER_PHASE:-} ]]; then
+if [[ -n ${RECOVERY_INTERRUPT_AFTER_PHASE:-} || ${RECOVERY_DRILL_MODE:-} == 1 ]]; then
   source "$assets_dir/recovery-isolation.sh"
 fi
 source "$assets_dir/nginx-ingress-contract.sh"
@@ -19,6 +19,15 @@ unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_ENV_FILES COMPOSE_PATH_SEPARATOR DOC
 exec 9>/run/lock/sub2api-backup-global.lock
 flock -n 9
 [[ -d $state_dir && ! -L $state_dir ]]
+if [[ ${RECOVERY_DRILL_MODE:-} == 1 ]]; then
+  recovery_drill_assert_isolated "$RECOVERY_HELPER_BUNDLE_SHA256"
+elif [[ $deployment_mode == downtime ]]; then
+  [[ ${UNRECOVERABLE_RELEASE:-} == "$release_id" && $active_claim == /opt/sub2api/releases/.active-release ]]
+  for marker in route-switch-intent route-switched downtime-resume-intent; do
+    [[ ! -e $state_dir/$marker && ! -L $state_dir/$marker ]]
+  done
+  [[ ! -e $release_dir/.consumed && ! -L $release_dir/.consumed ]]
+fi
 (cd "$state_dir" && sha256sum -c SHA256SUMS >/dev/null)
 old_container=$(sed -n 's/^container=//p' "$state_dir/pre-active-app")
 old_port=$(sed -n 's/^port=//p' "$state_dir/pre-active-app")
@@ -34,12 +43,25 @@ old_release_id=$(sed -n 's/^release_id=//p' "$state_dir/pre-active-app")
 (cd "$state_dir" && sha256sum -c recovery-point.tar.sha256 >/dev/null)
 pre_image_id=$(<"$state_dir/pre-image-id")
 frozen_restore=false
-if [[ $deployment_mode == downtime && -z ${RECOVERY_DRILL_AUTHORIZATION:-} ]]; then
+online_restore=false
+if [[ $deployment_mode == downtime && ${RECOVERY_DRILL_MODE:-} != 1 ]]; then
   frozen_restore=$(jq -er '.manifest.release_asset_sha256 | has(".agents/skills/sub2api-production-deploy/scripts/maintenance/release/downtime.sh") | tostring' "$active_claim/gate.json")
   if [[ $frozen_restore == true ]]; then
     source "$assets_dir/downtime.sh"
     jq -e --arg image "$pre_image_id" '.evidence.production_current_image_id == $image' "$active_claim/gate.json" >/dev/null
-    assert_frozen_backup_receipt
+    online_restore=$(jq -er '.manifest.release_asset_sha256 | has(".agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh") | tostring' "$active_claim/gate.json")
+    if [[ $online_restore == true ]]; then
+      [[ -f $state_dir/downtime-stopped && ! -L $state_dir/downtime-stopped ]]
+      [[ -f $state_dir/downtime-drain-intent && ! -L $state_dir/downtime-drain-intent &&
+         $(<"$state_dir/downtime-drain-intent") == "$release_id" ]]
+      if [[ ! -f $release_dir/recovery-checkpoints/app_healthy.done ]]; then
+        nginx_state=$(sub2api_required_systemctl is-active nginx)
+        [[ $nginx_state == inactive ]]
+      fi
+      assert_promoted_point
+    else
+      assert_frozen_backup_receipt
+    fi
   fi
 fi
 recovery_point_sha256=$(sha256sum "$state_dir/recovery-point.tar" | awk '{print $1}')
@@ -295,6 +317,12 @@ trap cleanup_recovery EXIT
 # overwriting data, or issuing a database mutation.
 tar -C "$recovery" -xf "$state_dir/recovery-point.tar"
 (cd "$recovery" && sha256sum -c SHA256SUMS >/dev/null)
+if [[ $online_restore == true ]]; then
+  outbox=$(<"$recovery/metadata/outbox.txt")
+  [[ $outbox =~ ^([0-9]+)\|([0-9]+)\|([0-9]+)$ ]]
+  watermark_before=${BASH_REMATCH[1]} watermark_after=${BASH_REMATCH[2]} replay_target=${BASH_REMATCH[3]}
+  [[ $watermark_before -le $watermark_after ]]
+fi
 install -d -o root -g root -m 700 "$recovery/compose-restored"
 recovery_compose_restore_verify "$recovery/config/app" "$recovery/compose-restored" "$pre_image_id"
 
@@ -390,6 +418,17 @@ apply_postgres_recovery() {
   docker exec -i sub2api-postgres pg_restore --exit-on-error --no-owner -U sub2api -d sub2api < "$recovery/database/sub2api.dump" || return 1
   postgres_metadata > "$recovery/metadata/postgres-restored.txt" || return 1
   diff -u "$recovery/metadata/postgres.txt" "$recovery/metadata/postgres-restored.txt" >/dev/null || return 1
+  if [[ $online_restore == true ]]; then
+    local query bounds
+    for query in core-counts core-content-digests; do
+      local sql=$core_counts_sql
+      if [[ $query == core-content-digests ]]; then sql=$core_digests_sql; fi
+      docker exec sub2api-postgres psql -X -q -A -t -v ON_ERROR_STOP=1 -U sub2api -d sub2api -c "$sql" > "$recovery/metadata/$query-restored.txt" || return 1
+      cmp -s "$recovery/metadata/$query.txt" "$recovery/metadata/$query-restored.txt" || return 1
+    done
+    bounds=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "$outbox_bounds_sql") || return 1
+    [[ $bounds =~ ^([0-9]+)\|([0-9]+)$ && ${BASH_REMATCH[1]} == "$replay_target" && ${BASH_REMATCH[2]} -ge $watermark_after ]] || return 1
+  fi
   metadata_sha=$(sha256sum "$recovery/metadata/postgres-restored.txt" | awk '{print $1}') || return 1
   recovery_checkpoint_store postgres.metadata "$metadata_sha" || return 1
   local restored_fingerprint
@@ -494,6 +533,11 @@ redis_restored_persistent_floor=$((redis_dbsize - redis_restored_expiring)) || r
 # process and immutable source/checkpoint instead of rolling back new writes.
 if ! recovery_checkpoint_completed app_healthy; then
   [[ $redis_restored_persistent_floor -ge $redis_backup_persistent ]] || return 1
+  if [[ $online_restore == true ]]; then
+    local watermark
+    watermark=$(outbox_watermark) || return 1
+    [[ $watermark -ge $watermark_before && $watermark -le $watermark_after ]] || return 1
+  fi
 fi
   [[ $(<"$RECOVERY_CHECKPOINT_ROOT/redis.persistent") == "$redis_backup_persistent" ]] || return 1
   recovery_checkpoint_assert_file "$RECOVERY_CHECKPOINT_ROOT/redis.health-wait-seconds" || return 1
@@ -519,6 +563,7 @@ apply_application_recovery() {
 }
 verify_application_recovery() {
   assert_sub2api_runtime_contract sub2api "$pre_image_id" "$restore_network_mode" "$old_port" || return 1
+  if [[ $online_restore == true ]]; then wait_for_outbox_checkpoint "$replay_target" || return 1; fi
   _required_6=$(docker inspect -f '{{.State.Health.Status}}' sub2api) || return 1
   [[ ${_required_6} == healthy ]] || return 1
 }

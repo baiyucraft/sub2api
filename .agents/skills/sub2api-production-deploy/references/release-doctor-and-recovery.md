@@ -31,7 +31,7 @@ runner 崩溃或 SSH 回包不确定时，必须先读取并校验 ingress trans
 
 | `ingress_transaction` | 含义 | reconciliation 处理 |
 | --- | --- | --- |
-| `applied` | 新 ingress 已应用，尚无已验证的回滚完成证据 | 禁止 claim-only 自动恢复；进入协调恢复或保持 `blocked_reconciliation` |
+| `applied` | 新 ingress 已应用，尚无已验证的回滚完成证据 | 禁止 claim-only 自动恢复。复核并回滚 ingress 事务后才可恢复旧应用 |
 | `rolled_back` | 目标文件集合、checksum 和 `rollback-complete` 均通过校验 | 可作为切换前回滚状态，仍须满足其余 claim-only 条件 |
 | `rollback_failed` | 回滚动作失败，存在 root-only `rollback-failure` | 始终为 blocker，禁止清理 transaction 或伪造恢复完成 |
 | `recovery_restored` | 协调恢复已验证并写入恢复 marker | 可作为已恢复状态继续收口，仍须完成健康、claim 和 backup 验收 |
@@ -54,11 +54,13 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-result
 python .agents/skills/sub2api-production-deploy/scripts/release.py doctor --profile <profile> --commit <40位完整SHA>
 ```
 
-`verify-result` 只接受候选成功上线的 `verified` 终态，不得放宽为接受恢复旧版本的 `recovered`。协调恢复使用独立验真入口：
+`verify-result` 只接受候选成功上线的 `verified` 终态。断线先用 `resume <release_id>` 观察原进程。进程已退出时先 `reconcile-inspect`，符合 `downtime_resume_old` 或 `downtime_finish_old` 时使用 `rollback <release_id>` 恢复旧应用或完成收口。普通 rollback 和 resume 不恢复备份。
+
+仅当确认现库无法修复、未尝试重新开放、已接受快照到排空停写间的写入损失并获独立授权，才可执行下面的停机灾备命令。`--unrecoverable-release` 必须复述同一个 release ID。原签名 Gate、helper 授权、checkpoint、VM 租约及独立验真照旧。
 
 ```text
 python .agents/skills/sub2api-production-deploy/scripts/release.py reconcile-inspect <release_id>
-python .agents/skills/sub2api-production-deploy/scripts/release.py reconcile <release_id> --mode coordinated-recover
+python .agents/skills/sub2api-production-deploy/scripts/release.py reconcile <release_id> --mode coordinated-recover --unrecoverable-release <release_id>
 python .agents/skills/sub2api-production-deploy/scripts/release.py status <release_id>
 python .agents/skills/sub2api-production-deploy/scripts/release.py wait <release_id> --timeout 900
 python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recovery-result <release_id>
@@ -116,7 +118,7 @@ Compose 快照使用真实 Docker Compose JSON 解析 `env_file/configs/secrets`
 
 - 首次修复发布不要先运行独立的 strict `doctor`。当 pre-Gate doctor 只报告
   `nginx_ingress_policy=needs_update` 时，由 `deploy-start`/`deploy-follow` 内部的宽松
-  pre-Gate 检查继续进入签名 Gate、停写、恢复点和 ingress apply；严格 `doctor` 放在
+  pre-Gate 检查继续进入签名 Gate、在线恢复点晋升、停写和 ingress apply。严格 `doctor` 放在
   `verify-result` 之后，作为发布后的独立复核。普通发布若没有待修复的 ingress policy，仍可
   在发布前单独运行 strict `doctor`。
 - `doctor` 只读检查本地、VM、生产节点、中继节点 和异地节点，输出字段白名单；不自动开关 VM。VM 已停止时 Guest 检查会失败；需要 VM 的检查由已授权发布 worker 在启动后重新执行，其失败禁止进入生产。
@@ -243,7 +245,7 @@ profile 232 使用版本 `0.1.173-baiyu`，在 profile 215 后追加 216–232�
 和 image ID。doctor、VM cleaner、旧镜像 smoke、生产 runner 与恢复判断都必须读取这三个字段，禁止
 通过 first-parent 推导。生产停写后执行 migration 232 数据 preflight，数据计划必须绑定同 release 的
 协调恢复点；postflight 必须重新计算绑定 checksum，验证备份表、保护集、媒体鉴权缓存触发器和零残留。
-迁移开始后只能协调恢复 PostgreSQL、Redis、完整 Compose/config 和兼容镜像，禁止单独回退应用镜像。
+此类非空迁移开始后保留现库并优先修复。禁止单独回退应用镜像，也不能据此自动覆盖数据。
 
 `migration_started`、迁移容器存在、SSH 超时或调用端断言失败，都不能证明迁移已经提交。只有 committed marker、数据库迁移记录和目标 checksum 三者吻合，才可将迁移判定为已提交。
 
@@ -258,7 +260,7 @@ profile 232 使用版本 `0.1.173-baiyu`，在 profile 215 后追加 216–232�
 3. 从以下 JSON 仅投影白名单字段，不原样输出文件：
    - `state.json`：VM Gate 状态；`stage=vm_validate,status=verified` 只证明 VM Gate 完成。
    - `release-state.json`：本地编排状态；`stage=production_release,status=running` 表示已进入生产 runner，不表示已切换成功。
-   - `gate/production-result.json`：生产阶段事实；按 `history[].stage` 判断 `stage_assets`、`production_preflight`、`freeze`、`backup`、`migration_and_switch` 和最终验收。`history[]` 只表示阶段推进，最终结论读取顶层 `stage/status`。
+   - `gate/production-result.json` 按 `history[].stage` 区分 `freeze` 保存基线、`backup_verified` 在线晋升、`downtime_draining` 排空、`downtime_stopped` 停写和 `migration_and_switch`。最终结论读取顶层 `stage/status`。
 4. 子进程为 `release.vm_validate` 时，只能报告 VM Gate 进行中；子进程为 `release.production` 时，只能报告生产 runner 进行中。具体是否停写、迁移或公开流量必须由 `production-result.json` 的阶段证据确认。
 5. 状态文件持续推进时继续等待原进程。完整 VM build 可以持续十余分钟，远程命令执行期间状态文件可能只在阶段边界更新；只要父子进程仍存活且没有明确错误，就不能根据状态文件时间判定卡死。
 6. 诊断轮询保持低频，只投影阶段、状态、错误码、候选镜像 ID 和状态文件时间等固定字段。禁止输出完整命令行、原始 JSON 或远端日志，也禁止在原进程存活时并发运行第二个 `deploy` 或 `doctor`。
@@ -306,7 +308,7 @@ signed image/迁移/业务不变量
 1. 关闭公开入口，确认 active claim 精确匹配 release ID。
 2. 核验当前 image、应用/PG/Redis、迁移、Nginx、备份 units、恢复点和流量恢复后的新增写入。
 3. 候选内部健康、持久状态一致且失败仅为可重复链路验收时，允许在同一 signed candidate 和 active claim 下继续剩余验收；禁止重跑完整 `deploy`、重新迁移或创建第二个 claim。runner 已退出后的续验属于新的远程写操作，必须确认。
-4. 候选或持久状态失败时，使用 `local_restore_point_ready=true` 对应的 root-only 临时 tar 协调恢复 PostgreSQL、Redis、完整 Compose/config/data 和旧 image。
+4. 候选或持久状态失败时保留现库。保护全部新增写入并另行制定修复或数据保留与补偿方案，禁止直接恢复旧快照。
 5. 状态查询失败必须 fail-closed；`systemctl`、`docker info`、`docker inspect`、`docker ps` 查询失败不能解释为服务已停止或容器不存在。
 6. 无论继续候选还是恢复旧版，都要恢复 backup units；成功候选还要恢复自动同步。
 7. 最终必须由当前 commit 中已实现、经过测试并有明确命令/参数的 runner/reconciliation 入口原子 consume/reconcile active claim 并更新结构化状态。禁止手工改 JSON、删除 marker 或伪造 `verified`。不满足 claim-only 条件时保持 `blocked_reconciliation`，先完成现场审计，不用一次性脚本代替。
@@ -358,8 +360,9 @@ VM validator 和 signer helper 是同一版本化发布单元。更新时必须�
 | 无 committed state，迁移未应用 | 清理本次 preflight 临时资产，reconcile claim，保持旧应用运行 |
 | 仅完成 units mask | 恢复原 units 状态，清理临时资产并 reconcile claim |
 | 已记录 pre-image/SHA，迁移未应用 | 恢复旧应用和原 units 状态，清理临时资产并 reconcile claim |
-| 已有协调恢复点，迁移已应用 | 继续 candidate，或在持续停写下协调恢复 PostgreSQL、Redis、配置和旧镜像；禁止 image-only rollback |
-| candidate 已公开且健康 | 完成分节点验收；任一路径失败立即关闭公开入口并进入协调恢复 |
+| 空迁移已提交且未公开 | 复验签名空计划、标记、完整清单及旧镜像和配置，必要时重建旧应用，保留现库 |
+| 迁移部分完成、非空或兼容未知 | `preserve_live_data`，保留现场，优先修复或安全续跑，禁止自动覆盖数据 |
+| candidate 已公开且健康 | 完成分节点验收。失败关闭入口，保护新增写入 |
 
 不得删除 `.active-release`、`.consumed`、`.recovered` 或 committed marker 来制造“干净状态”。恢复完成后应原子记录结果，并恢复自动同步和备份 units 的既定状态。
 
@@ -373,8 +376,11 @@ switch failure
   +-- migration 未记录且持久 schema/data 未变化
   |     -> resume-old
   |
-  +-- migration 已记录或持久 data 已变化
-  |     -> 协调恢复 PostgreSQL + Redis + 配置 + 旧 image
+  +-- 签名空计划已提交、现场清单一致、旧镜像可验证且未公开
+  |     -> resume-old，仅恢复应用和入口
+  |
+  +-- 非空迁移已记录或持久 data 已变化
+  |     -> 保留现库并修复，确认不可恢复后才考虑独立灾备
   |
   +-- 状态无法证明
         -> fail-closed，manual reconciliation

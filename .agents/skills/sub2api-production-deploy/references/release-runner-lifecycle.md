@@ -125,7 +125,8 @@ Windows 下 runner、Python、OpenSSL、Git Bash 和 Go 子进程统一走 `scri
                                ├ claim_only_recover -> 用户确认后 reconcile --mode recover
                                ├ downtime_resume_old -> rollback --mode recover
                                ├ downtime_finish_old -> rollback --mode recover（仅完成归档和复验）
-                               ├ coordinated_restore_required -> 核对新增写入与恢复点后按协调恢复流程处理
+                               ├ preserve_live_data -> 保留数据及现场，优先修复或安全续跑
+                               ├ coordinated_restore_required -> 核对已授权灾备的 checkpoint 和新增写入
                                ├ already_consumed -> finalize-consumed
                                └ 其他 -> blocked，人工完成证据审计
 ```
@@ -162,7 +163,7 @@ python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py depl
 
 普通停机发布准备干净且已推送的完整 SHA 后，执行一次 `python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py deploy-downtime`。无配置时默认使用当前 HEAD、`.release/contract.json` 的当前 profile 和 downtime。存在四字段配置时先补齐缺省选项，目标不等于 HEAD、历史 profile、非停机模式都会被拒绝。worker 复用启动 VM 前同一锁内的本地 doctor。签名 Gate 前生产检查、领取后快照核对、备份容量检查、生产后验 doctor 和 VM 释放条件各自保留。`auto` 按最终 diff、生产基线与 pending migration 判断恢复层级，涉及恢复工具改动时仍需独立审阅的 Full DR 证据。
 
-断线后 `status <release_id>` 读取原任务，`resume <release_id>` 只重新连接观察器。原 worker 已退出时先执行 `reconcile-inspect <release_id>`。`downtime_resume_old` 表示允许尝试 `rollback <release_id> --mode recover`，执行前复验原签名、进程退出、锁、未迁移和旧容器身份。`rollback` 是 `reconcile` 的同义入口。已迁移且未公开的协调恢复仍使用 `--mode coordinated-recover`。若已尝试公开流量，先核对新增写入及补偿方案。已 consumed 只允许按原合同 `finalize-consumed`，随后 `verify-result`。恢复后用 `verify-recovery-result` 独立验真，VM 另按原租约流程收口。
+断线后 `status <release_id>` 读取原任务，`resume <release_id>` 只重新连接观察器。原 worker 已退出时先执行 `reconcile-inspect <release_id>`。`downtime_resume_old` 允许尝试 `rollback <release_id>`，等价于 `reconcile <release_id> --mode recover`。执行前复验原签名、进程退出、锁、旧镜像及未迁移证据，或验证已提交的签名空计划和现场完整迁移清单。普通 rollback 不提供数据恢复。仅确认现库不可修复后按[独立灾备流程](release-doctor-and-recovery.md#committed-state-恢复决策)处理。若已尝试公开流量，先核对新增写入及补偿方案。已 consumed 只允许按原合同 `finalize-consumed`，随后 `verify-result`。恢复后用 `verify-recovery-result` 独立验真，VM 另按原租约流程收口。
 
 ### 下次发布只调整输入
 
@@ -238,7 +239,7 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recove
 
 蓝绿生产阶段会依次记录 `candidate_started`、`candidate_healthy`、`nginx_reloaded`、`old_slot_draining` 和 `old_slot_drained`。`old_slot_draining` 默认 deadline 为 3900 秒（含命令余量），实际连接排空上限为 3600 秒。该阶段长时间无控制台输出属于预期，必须用 `status`/`wait` 观察，不得启动第二个 runner。
 
-蓝绿发布路由已经切换但旧 slot 未排空时，失败恢复优先执行 `rollback-route.sh`，恢复 pre-release upstream、`nginx -t`、graceful reload、写回 active slot 并删除未使用 candidate。停机发布在 `freeze` 内优雅排空入口、停止旧应用，完成写者检查后才允许备份。仅协调数据恢复会重建数据库或恢复 Redis。
+蓝绿发布路由已经切换但旧 slot 未排空时，失败恢复优先执行 `rollback-route.sh`，恢复 pre-release upstream、`nginx -t`、graceful reload、写回 active slot 并删除未使用 candidate。停机发布在 `freeze` 保存基线，在线备份晋升验证后才进入 `downtime_draining`，写者检查完成后记录 `downtime_stopped`。仅独立灾备恢复会重建数据库或恢复 Redis。
 
 ## 故障边界
 

@@ -769,11 +769,15 @@ class SupervisorTest(unittest.TestCase):
 
     def test_coordinated_recovery_uses_signed_whole_bundle_and_one_formal_command(self) -> None:
         identifier, inspection, ssh, document, assets, checksum = self.coordinated_recovery_fixture()
+        inspection['deployment_mode'] = 'downtime'
         with mock.patch.object(supervisor, "_inspect_reconciliation", return_value=inspection), \
              mock.patch.object(supervisor, "verify_gate", return_value=document) as verify, \
              mock.patch.object(supervisor, "stage_recovery_bundle", return_value=(assets, checksum)) as stage, \
              mock.patch.object(supervisor, "SSHRunner", return_value=ssh), mock.patch("builtins.print"):
-            supervisor.reconcile(argparse.Namespace(release_id=identifier, mode="coordinated-recover"))
+            with self.assertRaisesRegex(RuntimeError, 'unrecoverable release'):
+                supervisor.reconcile(argparse.Namespace(release_id=identifier, mode='coordinated-recover'))
+            stage.assert_not_called()
+            supervisor.reconcile(argparse.Namespace(release_id=identifier, mode='coordinated-recover', unrecoverable_release=identifier))
         gate = self.root / identifier / "gate"
         verify.assert_called_once_with(gate, supervisor.TRUSTED_VM_PUBLIC_KEY, "198", allow_expired=True, allow_historical_runner=True)
         stage.assert_called_once_with(ssh, document["manifest"], f"/opt/sub2api/releases/{identifier}",
@@ -781,6 +785,7 @@ class SupervisorTest(unittest.TestCase):
         ssh.run.assert_called_once()
         command = ssh.run.call_args.args[1]
         self.assertIn(f"RELEASE_DIR=/opt/sub2api/releases/{identifier}", command)
+        self.assertIn(f'UNRECOVERABLE_RELEASE={identifier}', command)
         self.assertIn(f"RECOVERY_ASSETS_DIR={assets}", command)
         self.assertIn(f"RECOVERY_HELPER_BUNDLE_SHA256={checksum}", command)
         self.assertIn(f"RECOVERY_HELPER_GATE={assets}.authorization/gate.json", command)

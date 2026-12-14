@@ -500,13 +500,17 @@ if [[ $deployment_mode == downtime ]]; then
   active_override_tmp="$deploy_dir/docker-compose.release-active.yml.tmp.$$"
   write_release_active_override "$active_override_tmp" "$candidate_image_id" "$candidate_instance_id" "$candidate_port" "$candidate_network_mode" true
   chmod 600 "$active_override_tmp"
-  mv -T -- "$active_override_tmp" "$deploy_dir/docker-compose.release-active.yml"
   env_tmp="$deploy_dir/.env.active.$$"
   awk '!/^(COMPOSE_FILE|SUB2API_RELEASE_IMAGE|BIND_HOST|SERVER_PORT)=/' "$deploy_dir/.env" > "$env_tmp"
   _required_arg_6=$(release_compose_value_with_active_override)
   printf 'COMPOSE_FILE=%s\n' "${_required_arg_6}" >> "$env_tmp"
   printf 'SUB2API_RELEASE_IMAGE=%s\nBIND_HOST=127.0.0.1\nSERVER_PORT=%s\n' "$candidate_image_id" "$candidate_port" >> "$env_tmp"
   chmod --reference="$deploy_dir/.env" "$env_tmp"
+  # A failed recreation can leave either file at the old or new revision.
+  # Record both intended values before replacing either one.
+  sha256sum "$active_override_tmp" | awk '{print $1}' > "$state_dir/candidate-override.sha256"
+  sha256sum "$env_tmp" | awk '{print $1}' > "$state_dir/candidate-env.sha256"
+  mv -T -- "$active_override_tmp" "$deploy_dir/docker-compose.release-active.yml"
   mv -T -- "$env_tmp" "$deploy_dir/.env"
   load_release_compose_files "$deploy_dir"
   candidate_compose_args=("${release_compose_args[@]}")

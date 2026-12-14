@@ -143,13 +143,16 @@ def _retained_recovery_script(manifest: dict[str, Any], backup: dict[str, Any]) 
     if not re.fullmatch(r"[1-9][0-9]*", size) or not re.fullmatch(r"[0-9a-f]{64}", digest) or backup.get("release_sha256") != digest:
         raise RuntimeError("retained recovery backup checksum identity is unproven")
     expected.update(artifact_size=size, artifact_sha256=digest)
-    from .production import frozen_backup_contract
+    from .production import frozen_backup_contract, online_backup_contract, online_receipt
 
-    traffic_field = "writes_frozen" if frozen_backup_contract(manifest) else "traffic_preserved"
+    online = online_backup_contract(manifest)
+    traffic_field = "writes_frozen" if frozen_backup_contract(manifest) and not online else "traffic_preserved"
     for field, value in ((traffic_field, "true"), ("redis_backup_mode", "rdb"), ("no_restart_path_proven", "true"), ("local_restore_point_ready", "true")):
         if backup.get(field) != value:
             raise RuntimeError("retained recovery backup evidence is incomplete")
         expected[field] = value
+    if online:
+        expected = online_receipt(identifier, backup)
     result_text = "\n".join(f"{key}={value}" for key, value in expected.items())
     result_sha = hashlib.sha256((result_text + "\n").encode()).hexdigest()
     entries = "\n".join(sorted(("recovery-point.age", "recovery-point.age.sha256", "pre-image-id", "backup-result", "backup-result.sha256")))

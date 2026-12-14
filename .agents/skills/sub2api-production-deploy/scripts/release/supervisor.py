@@ -47,7 +47,7 @@ STATUS_FIELDS = (
     "finalization_status", "runner_terminal_receipt",
 )
 DANGEROUS_STAGES = {
-    "release_state_captured", "downtime_exposure_requires_reconciliation",
+    "release_state_captured", "downtime_exposure_requires_reconciliation", "downtime_draining", "downtime_stopped",
     "production_preflight", "pre_switch_streaming_verified", "freeze", "freeze_verified",
     "migration_preflight", "backup", "backup_verified", "nginx_ingress_apply", "nginx_ingress_applied",
     "migration_and_switch",
@@ -974,18 +974,26 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
     if production.get("status") != "verified" or production.get("stage") not in {"production_verified", "production_verified_after_reconciliation"}:
         raise RuntimeError("production result is not verified")
     evidence = _final_evidence(production)
-    from .production import frozen_backup_contract
+    from .production import frozen_backup_contract, online_backup_contract, promoted_receipt_sha
 
     if frozen_backup_contract(manifest):
         history = production["history"]
         stages = [event.get("stage") for event in history if isinstance(event, dict)]
         required = ("freeze", "release_state_captured", "backup", "backup_verified", "migration_and_switch", "public_route_verification")
+        online = online_backup_contract(manifest)
+        if online:
+            required = (*required[:4], 'downtime_draining', 'downtime_stopped', *required[4:])
         if [stage for stage in stages if stage in required] != list(required):
             raise RuntimeError("downtime recovery point ordering is unproven")
-        for event in history:
-            if isinstance(event, dict) and event.get("stage") in {"release_state_captured", "backup_verified"}:
-                if event.get("evidence", {}).get("writes_frozen") != "true":
-                    raise RuntimeError("downtime write freeze evidence is missing")
+        receipts = {event['stage']: event.get('evidence', {}) for event in history if isinstance(event, dict) and event.get('stage') in required}
+        if online:
+            captured = receipts['release_state_captured']
+            if ('writes_frozen' in captured or captured.get('pre_switch_image_id') != document['evidence']['production_current_image_id']
+                    or any(captured.get(k) != 'true' for k in ('backup_units_masked', 'release_state_captured', 'traffic_preserved'))):
+                raise RuntimeError('online release baseline evidence is missing')
+            promoted_receipt_sha(identifier, receipts['backup_verified'], receipts['downtime_stopped'])
+        elif any(receipts[stage].get('writes_frozen') != 'true' for stage in ('release_state_captured', 'backup_verified')):
+            raise RuntimeError("downtime write freeze evidence is missing")
     expected = {
         "direct_health": "pass", "direct_route_health": "pass", "direct_streaming": "not_checked",
         "dmit_route_health": "pass", "dmit_streaming": "not_checked",
@@ -1395,7 +1403,7 @@ printf 'public_health=pass\\n'
 
 
 def _inspect_reconciliation(identifier: str, *, include_archive_state: bool = False) -> dict[str, Any]:
-    from .production import frozen_backup_contract, observation_shell_helpers
+    from .production import frozen_backup_contract, observation_shell_helpers, online_backup_contract
 
     run_dir = _run_dir(identifier)
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
@@ -1506,6 +1514,8 @@ printf 'active_claim=%s\nconsumed=%s\nrecovered=%s\nstate_present=%s\ningress_tr
 """
     fields = {"active_claim", "consumed", "recovered", "state_present", "ingress_transaction", "plaintext_cleaned", "route_started", "migration_started", "candidate_exists", "candidate_health", "app_health", "nginx_active", "backup_timer_enabled", "running_image_id", "recovered_archive"}
     frozen_contract = frozen_backup_contract(document.get("manifest", {}))
+    online = online_backup_contract(document.get('manifest', {}))
+    empty_plan = online and manifest.get('schema') == 2 and document['evidence'].get('migration_evidence', {}).get('pending') == []
     if frozen_contract:
         if document["manifest"] != manifest or manifest.get("release_id") != identifier:
             raise RuntimeError("downtime reconciliation Gate identity differs")
@@ -1522,6 +1532,8 @@ elif test -f "$resume_root/downtime-resumed" && test ! -L "$resume_root/downtime
   resumed=$(cat "$resume_root/downtime-resumed")
   test "$resumed" = '{identifier} {baseline}'
   resume_state=cleaned
+elif test -f {state_dir}/migration-committed && test ! -L {state_dir}/migration-committed; then
+  resume_state=committed
 fi
 printf 'downtime_resume_state=%s\n' "$resume_state"
 '''
@@ -1583,6 +1595,15 @@ printf 'downtime_resume_state=%s\n' "$resume_state"
         and remote["running_image_id"] != candidate and "freeze" in stages and "public_route_verification" not in stages
     ):
         decision, failure_code = "downtime_resume_old", "before_migration"
+    elif (empty_plan and remote.get('downtime_resume_state') == 'committed' and remote['active_claim'] == 'matching'
+          and remote['state_present'] == 'true' and remote.get('ingress_transaction') in {'rolled_back', 'applied'}
+          and remote.get('plaintext_cleaned') == 'false' and remote.get('route_started') == 'false'
+          and remote.get('migration_started') == 'true' and remote.get('candidate_exists') == 'false'
+          and remote['running_image_id'] in {baseline, candidate, 'unknown'} and baseline != candidate
+          and 'migration_and_switch' in stages and 'public_route_verification' not in stages):
+        decision, failure_code = 'downtime_resume_old', 'verify_empty_plan'
+    elif online and (remote.get('route_started') == 'true' or 'public_route_verification' in stages):
+        decision, failure_code = 'blocked', 'preserve_public_writes'
     elif frozen_contract and remote["active_claim"] == "matching" and remote.get("downtime_resume_state") == "coordinated":
         decision, failure_code = "coordinated_restore_required", "recovery_checkpoint_exists"
     elif frozen_contract and remote["state_present"] == "true" and (
@@ -1590,6 +1611,8 @@ printf 'downtime_resume_state=%s\n' "$resume_state"
         or remote.get("plaintext_cleaned") != "false" or remote.get("ingress_transaction") == "unsafe"
     ):
         decision, failure_code = "blocked", "downtime_recovery_state_unproven"
+    elif online and remote['state_present'] == 'true':
+        decision, failure_code = 'preserve_live_data', 'repair_or_resume_required'
     elif remote["state_present"] == "true":
         decision, failure_code = "coordinated_restore_required", "release_state_exists"
     if not runner_metadata_present and decision not in {"already_consumed", "already_recovered", "coordinated_restore_required"}:
@@ -1607,6 +1630,7 @@ printf 'downtime_resume_state=%s\n' "$resume_state"
             decision, failure_code = "claim_only_recover", "freeze_failed_before_state"
     inspection = {
         "release_id": identifier, "decision": decision, "failure_code": failure_code,
+        'deployment_mode': document.get('manifest', {}).get('deployment_mode'),
         "runner_alive": runner_alive, "runner_exit_proven": runner_exit_proven,
         "active_claim": remote["active_claim"],
         "state_present": remote["state_present"], "ingress_transaction": remote.get("ingress_transaction", "unsafe"),
@@ -1764,7 +1788,7 @@ def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
     gate_dir = run_dir / "gate"
     inspection = _inspect_reconciliation(identifier)
     if inspection["decision"] not in {"downtime_resume_old", "downtime_finish_old"} or not inspection["runner_exit_proven"]:
-        raise RuntimeError("interrupted downtime is no longer eligible for pre-migration recovery")
+        raise RuntimeError("interrupted downtime is no longer eligible for application recovery")
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
     runner = _read_json(run_dir / "runner.json", required=True) or {}
     vm = _read_json(run_dir / "state.json", required=True) or {}
@@ -1797,12 +1821,13 @@ def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
         return validate_recovered_claim_evidence(proof, candidate, baseline)
     rollback_ingress = ""
     if inspection["ingress_transaction"] == "applied":
-        rollback_ingress = '''(
+        guard = ('assert_empty_plan_rollback' if inspection['failure_code'] == 'verify_empty_plan'
+                 else 'assert_before_downtime_migration\n  assert_downtime_frozen')
+        rollback_ingress = f'''(
   deploy_dir=/opt/sub2api
   source assets/context.sh
   source assets/downtime.sh
-  assert_before_downtime_migration
-  assert_downtime_frozen
+  {guard}
   RELEASE_LOCK_HELD=true assets/rollback-nginx-ingress.sh >/dev/null
 )'''
     resume = f'''{rollback_ingress}
@@ -1874,12 +1899,17 @@ def _reconcile(args: argparse.Namespace) -> None:
             _record_reconciliation(identifier, "recovered_after_interruption", values)
         return
     if args.mode == "coordinated-recover":
+        unrecoverable = getattr(args, 'unrecoverable_release', None)
         if (
-            inspection["decision"] not in {"coordinated_restore_required", "already_recovered"}
+            inspection["decision"] not in {"coordinated_restore_required", "already_recovered", "preserve_live_data", "downtime_resume_old"}
+            or (inspection['decision'] == 'downtime_resume_old' and inspection.get('failure_code') != 'verify_empty_plan')
             or inspection["runner_alive"]
             or inspection.get("runner_exit_proven") is not True
         ):
             raise RuntimeError(f"coordinated recovery is not allowed: {inspection['decision']}")
+        if (inspection.get('deployment_mode') == 'downtime' and not finish_only
+                and inspection['decision'] != 'already_recovered' and unrecoverable != identifier):
+            raise RuntimeError('disaster recovery requires confirmation of an unrecoverable release')
         if inspection["decision"] == "already_recovered" and inspection.get("recovered_archive") == "unavailable":
             recovered_result_view(identifier, require_coordinated_archive_retirement=True)
             print(canonical_json({"release_id": identifier, "status": "recovered", "claim_final_state": "recovered"}).decode("ascii"))
@@ -1920,7 +1950,7 @@ def _reconcile(args: argparse.Namespace) -> None:
             _run_dir(identifier) / "recovery-helper-bundles", WORKSPACE, helper_gate,
         )
         values = runner.run(
-            "racknerd", recovery_command(assets, checksum, release_dir, finish_only=finish_only),
+            "racknerd", recovery_command(assets, checksum, release_dir, finish_only=finish_only, unrecoverable_release=unrecoverable),
             set(RECOVERY_RESULT_FIELDS), timeout=3300,
         ).values
         if finish_only:

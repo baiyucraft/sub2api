@@ -31,17 +31,22 @@ class RedisRecoveryReplayTest(unittest.TestCase):
         (self.base / 'redis.health-wait-seconds').write_text('71\n')
         (self.base / 'redis.run-id.sha256').write_text(hashlib.sha256(b'a' * 40).hexdigest() + '\n')
 
-    def verify(self, *, after_app=False, snapshot=None, health='healthy', docker_exit=0):
+    def verify(self, *, after_app=False, snapshot=None, health='healthy', docker_exit=0, watermark=None):
         environment = os.environ.copy()
         environment.pop('BASH_ENV', None)
         environment.pop('ENV', None)
         environment.update(CP_ROOT=str(self.base), APP_DONE='true' if after_app else 'false',
+                           WATERMARK='' if watermark is None else str(watermark),
                            SNAPSHOT=snapshot or '80\n50\n80\n' + 'a' * 40,
                            HEALTH=health, DOCKER_EXIT=str(docker_exit))
         script = r'''
 set -Eeuo pipefail
 if [[ ${OS:-} == Windows_NT ]]; then CP_ROOT=$(cygpath -u "$CP_ROOT"); fi
 RECOVERY_CHECKPOINT_ROOT=$CP_ROOT
+online_restore=false
+if [[ -n $WATERMARK ]]; then online_restore=true; fi
+watermark_before=3 watermark_after=5
+outbox_watermark() { printf '%s\n' "$WATERMARK"; }
 redis_backup_dbsize=100; redis_backup_expiring=70
 recovery_checkpoint_assert_file() { [[ -f $1 && ! -L $1 ]]; }
 recovery_checkpoint_completed() { [[ $1 == app_healthy && $APP_DONE == true ]]; }
@@ -62,6 +67,13 @@ docker() {
     def test_initial_restore_requires_original_persistent_floor(self):
         self.assertEqual(self.verify().returncode, 0)
         self.assertNotEqual(self.verify(snapshot='79\n50\n79\n' + 'a' * 40).returncode, 0)
+
+    def test_online_rdb_watermark_is_bounded_until_application_checkpoint(self):
+        for watermark in (2, 3, 4, 5, 6):
+            with self.subTest(watermark=watermark):
+                result = self.verify(watermark=watermark)
+                self.assertEqual(result.returncode == 0, 3 <= watermark <= 5, result.stderr)
+        self.assertEqual(self.verify(watermark=6, after_app=True).returncode, 0)
 
     def test_application_cache_deletion_is_accepted_for_the_same_runtime(self):
         result = self.verify(after_app=True, snapshot='60\n50\n60\n' + 'a' * 40)

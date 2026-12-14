@@ -17,8 +17,14 @@ old_release_id=$(sed -n 's/^release_id=//p' "$state_dir/pre-active-app")
 if [[ $deployment_mode == downtime ]]; then
   source "$assets_dir/downtime.sh"
   cd "$deploy_dir"
-  assert_downtime_unmigrated
   old_image=$(<"$state_dir/pre-image-id")
+  empty_plan=false
+  if [[ -e $state_dir/migration-committed || -L $state_dir/migration-committed ]]; then
+    empty_plan=true
+    resume_empty_plan_application
+  else
+    assert_downtime_unmigrated
+  fi
   old_mode=$(assert_sub2api_compose_closure "$deploy_dir" "$old_port" "$old_image" "$old_instance_id")
   nginx -t >/dev/null 2>&1
   nginx_state=$(sub2api_required_systemctl is-active nginx)
@@ -30,6 +36,8 @@ if [[ $deployment_mode == downtime ]]; then
     # An active master after QUIT may still be draining. It cannot attest
     # that a listener is available, and it must not be forcibly stopped.
     [[ $nginx_state == inactive ]]
+  else
+    assert_downtime_online
   fi
   old_state=$(docker inspect -f '{{.State.Status}}' "$active_container")
   if [[ $old_state == exited ]]; then
@@ -46,10 +54,32 @@ if [[ $deployment_mode == downtime ]]; then
   done
   [[ $health == healthy ]]
   assert_sub2api_runtime_contract "$active_container" "$old_image" "$old_mode" "$old_port" active_compat
-  assert_downtime_unmigrated
+  if [[ $empty_plan == true ]]; then
+    assert_empty_plan_rollback
+    cmp -s "$state_dir/old-slot" "$active_slot_file"
+    if [[ -n $old_instance_id ]]; then
+      write_release_activation_marker sub2api "$old_instance_id"
+      headers=$(mktemp "$state_dir/.old-health.XXXXXXXX")
+      ready=false
+      for _ in {1..60}; do
+        if curl -fsS --max-time 3 -D "$headers" -o /dev/null "http://127.0.0.1:$old_port/health" &&
+           assert_http_header_equals "$headers" X-Sub2API-Instance "$old_instance_id" &&
+           assert_http_header_equals "$headers" X-Sub2API-Background-Ready true; then
+          ready=true
+          break
+        fi
+        sleep 1
+      done
+      rm -f -- "$headers"
+      [[ $ready == true ]]
+    fi
+    wait_for_outbox_checkpoint
+  else
+    assert_downtime_unmigrated
+  fi
   printf '%s\n' "$release_id" > "$state_dir/downtime-resume-intent.tmp"
   mv -T -- "$state_dir/downtime-resume-intent.tmp" "$state_dir/downtime-resume-intent"
-  systemctl start nginx
+  if [[ $nginx_state == inactive ]]; then systemctl start nginx; fi
   nginx_state=$(systemctl is-active nginx)
   [[ $nginx_state == active ]]
   printf '%s %s\n' "$release_id" "$old_image" > "$active_claim/downtime-resumed.tmp"

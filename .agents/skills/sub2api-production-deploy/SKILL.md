@@ -61,6 +61,7 @@ description: 面向 Sub2API fork 的构建、开发门禁、应用与独立插�
 - 修复 Shell 失败漏阻断时须检查完整同族及正式调用上下文：必需断言不能依赖独立 `!`、非末项 `&&`、条件函数或替换子进程的 `errexit`；采集先核验退出码再验内容，查询失败不当空集。用无害故障注入证明失败后无删除/关机/成功标记，统一补丁与独审固定后再重建 DR/Gate，禁止逐处修补后反复重跑。
 - 生产 deploy 的生命周期必须长于调用工具生命周期；调用端只负责启动和观察，不能拥有或终止 release runner。标准机器入口为 `deploy-start`、`status`、`wait`、`verify-result`，不得把裸前台 `deploy` 作为日常入口。
 - 停机发布用 `deploy-downtime`，其他模式可用 `deploy-follow`。两者都只启动一次隐藏 runner。断线用 `resume <release_id>` 或 `follow <release_id>` 重新观察，禁止重复启动发布。
+- 停机模式先在线完成恢复点、加密、上传和晋升验证，再排空停写、复核身份、迁移及验收。正常升级保留实时写入。失败优先保留现库，迁移前或签名空计划经现场复核后可用 `rollback <release_id>` 恢复旧应用。部分迁移、兼容性未知或已尝试公开时保留现场。只有确认现库无法修复并获独立授权后才可按[恢复决策](references/release-doctor-and-recovery.md#committed-state-恢复决策)考虑灾备，快照至停写间的写入可能丢失。
 - Windows runner 和其 Python、OpenSSL、Git Bash、Go 子进程必须通过 `scripts/release/process.py` 启动；禁止在发布运行代码中直接裸调用 `subprocess.run/Popen/check_output`，避免短生命周期控制台闪现。
 - 机器协议、JSON 字段和稳定错误码继续使用英文；面向用户的进度、阶段和收口信息由 `deploy-follow/follow --lang zh-CN` 输出中文。观察器关闭、超时或 Ctrl+C 不得终止后台 runner。
 - 可选 VM 电源合同由 `.ssh.local` 顶层 `vm_lifecycle` 提供；未配置保持旧行为，配置错误 fail-closed。后台发布 worker 在本地检查和全局锁后、首次 VM 连接前检查电源并按需无界面启动；必须使用跨 checkout 的 VM 身份锁和持久所有权，原本运行的 VM 始终保留。详细配置、成功收口与崩溃边界见 [release-runner-lifecycle.md](references/release-runner-lifecycle.md)。

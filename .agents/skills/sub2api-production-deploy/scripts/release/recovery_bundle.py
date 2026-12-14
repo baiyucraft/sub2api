@@ -416,13 +416,17 @@ RECOVERY_RESULT_FIELDS = frozenset({
 })
 
 
-def recovery_command(assets: str, checksum: str, release_dir: str, *, finish_only: bool = False) -> str:
+def recovery_command(assets: str, checksum: str, release_dir: str, *, finish_only: bool = False,
+                     unrecoverable_release: str | None = None) -> str:
     if not SHA.fullmatch(checksum) or assets != release_dir + '/recovery-helpers/' + checksum:
         raise RuntimeError('formal recovery entry identity is invalid')
     if not re.fullmatch(r'/opt/sub2api/releases/[0-9]+-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}', release_dir):
         raise RuntimeError('formal recovery release identity is invalid')
     identifier = release_dir.rsplit('/', 1)[1]
+    if unrecoverable_release not in (None, identifier):
+        raise RuntimeError('disaster recovery release identity differs')
     return f'''set -Eeuo pipefail
+export UNRECOVERABLE_RELEASE={shlex.quote(unrecoverable_release or '')}
 export RELEASE_DIR={shlex.quote(release_dir)}
 export RECOVERY_ASSETS_DIR={shlex.quote(assets)}
 export RECOVERY_HELPER_BUNDLE_SHA256={shlex.quote(checksum)}
@@ -455,6 +459,13 @@ if test "$RECOVERY_FINISH_ONLY" = true; then
   test -f "$RELEASE_DIR/recovery-checkpoints/backup_units_restored.done"
   test ! -L "$RELEASE_DIR/recovery-checkpoints/backup_units_restored.done"
 elif test -f "$state/recovery-point.tar" && test ! -L "$state/recovery-point.tar"; then
+  mode=$(jq -er '.manifest.deployment_mode' /opt/sub2api/releases/.active-release/gate.json)
+  if test "$mode" != blue-green; then
+    test "$mode" = downtime && test "$UNRECOVERABLE_RELEASE" = '{identifier}' || exit 1
+    for marker in route-switch-intent route-switched downtime-resume-intent; do
+      test ! -e "$state/$marker" && test ! -L "$state/$marker" || exit 1
+    done
+  fi
   bash "$RECOVERY_ASSETS_DIR/restore.sh" >>"$SUB2API_RELEASE_RAW_LOG" 2>&1
 else
   test ! -e "$state/recovery-point.tar"

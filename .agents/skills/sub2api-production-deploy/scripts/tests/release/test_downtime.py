@@ -53,6 +53,10 @@ def test_resume_and_rollback_never_start_worker(monkeypatch):
         sys.argv[1:] = ['rollback', 'fixture', '--mode', 'recover']
         cli.main()
         assert reconcile.call_args.args[0].mode == 'recover'
+        sys.argv[1:] = ['rollback', 'fixture', '--mode', 'coordinated-recover']
+        with pytest.raises(SystemExit):
+            cli.main()
+        reconcile.assert_called_once()
         start.assert_not_called()
 
 
@@ -112,6 +116,97 @@ def test_frozen_receipt_and_historical_format_are_distinct():
     assert 'writes_frozen=true' in finalization._retained_recovery_script(manifest, backup)
 
 
+def online_values(identifier='fixture'):
+    return dict(artifact='a.tar.age', transport_artifact='b.tar.age', artifact_size='1', artifact_sha256='e' * 64,
+                traffic_preserved='true', redis_backup_mode='rdb', no_restart_path_proven='true', local_restore_point_ready='true',
+                **production.ONLINE_METADATA, redis_started_at='20261214T080000Z', postgres_snapshot_at='20261214T080001Z',
+                files_copied_at='20261214T080002Z', backup_completed_at='20261214T080003Z', backup_attempt_id=identifier + '-1')
+
+
+@pytest.mark.parametrize('case', ['lost_reply', 'retry', 'stale', 'promotion_error'])
+def test_online_receipt_retry_before_stop(case):
+    release = production.ProductionRelease.__new__(production.ProductionRelease)
+    release.release_id, release.deployment_mode, release.manifest = 'fixture', 'downtime', {}
+    release.release_dir, release.active_assets, release.state_dir = '/test', '/assets', '/state'
+    release.gate_dir, release.stage, release.runner = Path('fixture'), mock.Mock(), mock.Mock()
+    release.profile = {'minimum_backup_free_bytes': 1}
+    release.environment = mock.Mock(servers={'backup': {'host': 'fixture'}}, deployment={
+        'backup_upload': dict(node='backup', user='fixture', port=22, key_path='/fixture')})
+    values = online_values()
+    responses = [RuntimeError('lost reply')]
+    if case in {'retry', 'stale'}:
+        responses += [RuntimeError('no receipt'), dict(backup_failure_stage='upload', backup_failure_exit_code='1')]
+        if case == 'retry':
+            values['backup_attempt_id'] = 'fixture-2'
+    promotion = dict(backup_promotion='verified', release_artifact='fixture', release_sha256='e' * 64, release_free_bytes='2')
+    if case == 'promotion_error':
+        promotion['release_sha256'] = 'd' * 64
+    release.run_remote = mock.Mock(side_effect=[*responses, values, promotion, {'cleanup': 'true'}])
+    with mock.patch.object(production, 'ensure_backup_capacity'), mock.patch.object(production.time, 'sleep'):
+        if case in {'stale', 'promotion_error'}:
+            with pytest.raises(RuntimeError, match='attempt differs|checksum differs'):
+                release.backup()
+            assert 'backup_verified' not in [call.args[0] for call in release.stage.call_args_list]
+            return
+        release.backup()
+    assert 'test "$required_observed" = 19' in release.run_remote.call_args_list[1].args[1]
+    assert release.stage.call_args.args == ('backup_verified', {**values, **promotion})
+
+
+@pytest.mark.parametrize('change', ['none', 'stale_attempt', 'wrong_release', 'lost_promotion', 'inverted', 'claim_frozen', 'wrong_sha'])
+def test_online_receipt_bound_to_stop_and_promotion(change):
+    values = dict(online_values(), release_artifact='fixture', backup_promotion='verified', release_sha256='e' * 64)
+    digest = production.promoted_receipt_sha('fixture', values)
+    stop = dict(writes_frozen='true', outbox_checkpoint='true', promoted_receipt_sha256=digest,
+                drain_started_at='20261214T080004Z', stopped_at='20261214T080005Z')
+    if change == 'none':
+        assert production.promoted_receipt_sha('fixture', values, stop) == digest
+        manifest = dict(release_id='fixture', deployment_mode='downtime', release_asset_sha256={
+            '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh': 'a' * 64})
+        values.update(stop, pre_switch_image_id='sha256:' + 'a' * 64)
+        assert digest in finalization._retained_recovery_script(manifest, values)
+        return
+    if change == 'stale_attempt': values['backup_attempt_id'] = 'fixture-2'
+    if change == 'wrong_release': values['release_artifact'] = 'other'
+    if change == 'lost_promotion': values.pop('backup_promotion')
+    if change == 'inverted': stop['drain_started_at'] = '20261214T080000Z'
+    if change == 'claim_frozen': values['writes_frozen'] = 'true'
+    if change == 'wrong_sha': stop['promoted_receipt_sha256'] = 'f' * 64
+    with pytest.raises(RuntimeError):
+        production.promoted_receipt_sha('fixture', values, stop)
+
+
+@pytest.mark.parametrize('case', ['online_failure', 'empty', 'partial', 'unknown', 'exposed', 'start_failed'])
+def test_live_data_recovery_never_stages_database_restore(case):
+    release = production.ProductionRelease.__new__(production.ProductionRelease)
+    release.deployment_mode, release.mask_intent, release.units_masked = 'downtime', True, True
+    release.migration_started = case != 'online_failure'
+    release.route_switch_attempted = case == 'exposed'
+    release.stage, release.result = mock.Mock(), {}
+    release.release_dir, release.active_assets, release.state_dir = '/test', '/assets', '/state'
+    release.release_id, release.image_id, release.gate_dir = 'fixture', 'candidate', Path('fixture')
+    release.manifest = dict(schema=2, deployment_mode='downtime', release_asset_sha256={
+        '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh': 'a' * 64})
+    release.evidence = dict(production_current_image_id='old', migration_evidence={'pending': ['sql'] if case == 'partial' else []})
+    release.remote_migration_committed = mock.Mock(return_value=None if case == 'unknown' else True)
+    release.remote_units_masked = mock.Mock(return_value=True)
+    release.restore_backup_units = mock.Mock(return_value={'backup_units_restored': 'true'})
+    release.run_remote = mock.Mock(side_effect=[RuntimeError('start failed') if case == 'start_failed' else
+                                  dict(old_application_resumed='true', running_image_id='old'), {}, {}, {}])
+    with mock.patch.object(production, 'stage_recovery_bundle') as stage, mock.patch.object(production, 'sha256_file'), \
+            mock.patch.object(production, 'recovered_claim_probe_script'), mock.patch.object(production, 'validate_recovered_claim_evidence', return_value={}):
+        if case in {'online_failure', 'empty'}:
+            release.recover()
+            release.restore_backup_units.assert_called_once()
+            assert 'resume-old.sh' in release.run_remote.call_args_list[0].args[1]
+            assert release.result['status'] == 'recovered'
+        else:
+            with pytest.raises(RuntimeError):
+                release.recover()
+            assert release.run_remote.call_count == int(case == 'start_failed')
+        stage.assert_not_called()
+
+
 def test_interrupted_downtime_rechecks_exit_before_any_mutation():
     with mock.patch.object(supervisor, '_inspect_reconciliation', return_value={'decision': 'runner_active'}), \
             mock.patch.object(supervisor, 'SSHRunner') as ssh, pytest.raises(RuntimeError, match='no longer eligible'):
@@ -120,7 +215,7 @@ def test_interrupted_downtime_rechecks_exit_before_any_mutation():
 
 
 @pytest.mark.parametrize('case', ['ok', 'wrong_runner', 'wrong_image', 'stderr', 'applied', 'unproven_exit',
-                                  'cleaned', 'archived', 'unproven_before_migration', 'checkpoint'])
+                                  'cleaned', 'archived', 'unproven_before_migration', 'checkpoint', 'recreated', 'partial', 'uncommitted', 'public'])
 def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp_path, monkeypatch, case):
     monkeypatch.setattr(supervisor, 'RUN_ROOT', tmp_path)
     identifier = '294-aaaaaaaaaaaa-1-deadbeef'
@@ -157,6 +252,16 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
         remote.update(ingress_transaction='unsafe')
     if case == 'checkpoint':
         remote.update(downtime_resume_state='coordinated', plaintext_cleaned='true')
+    if case in {'recreated', 'partial', 'uncommitted', 'public'}:
+        manifest.update(schema=2)
+        manifest['release_asset_sha256']['.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh'] = '3' * 64
+        document['evidence']['migration_evidence'] = dict(pending=[] if case != 'partial' else [{'filename': 'pending.sql'}])
+        supervisor._write_json(run / 'manifest.json', manifest)
+        supervisor._write_json(gate / 'gate.json', document)
+        supervisor._write_json(gate / 'production-result.json', dict(release_id=identifier, history=[{'stage': 'migration_and_switch'}]))
+        remote.update(migration_started='true', running_image_id=candidate, ingress_transaction='applied',
+                      downtime_resume_state='absent' if case == 'uncommitted' else 'committed',
+                      route_started='true' if case == 'public' else 'false')
     proof = dict.fromkeys(production.RECOVERED_CLAIM_FIELDS, 'true')
     proof.update(application_health='pass', running_image_id='sha256:' + 'f' * 64 if case == 'wrong_image' else baseline)
     ssh = mock.Mock()
@@ -168,6 +273,11 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
         responses.append(result)
     ssh.run.side_effect = [*responses, mock.Mock(values=proof)]
     args = argparse.Namespace(release_id=identifier, mode='recover')
+    if case in {'partial', 'uncommitted', 'public'}:
+        with pytest.raises(RuntimeError, match='not allowed'):
+            supervisor.reconcile(args)
+        assert ssh.run.call_count == 1
+        return
     if case in {'unproven_before_migration', 'checkpoint'}:
         inspection = supervisor._inspect_reconciliation(identifier)
         assert inspection['decision'] == ('blocked' if case == 'unproven_before_migration' else 'coordinated_restore_required')
@@ -188,7 +298,9 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
     else:
         assert script.index('flock -n 8') < script.index('sha256sum --strict') < script.index('assets/resume-old.sh')
         assert script.index('assets/restore-backup-units.sh >/dev/null') < script.index('assets/cleanup-state.sh') < script.index('assets/reconcile.sh')
-        assert ('assets/rollback-nginx-ingress.sh' in script) == (case == 'applied')
+        assert ('assets/rollback-nginx-ingress.sh' in script) == (case in {'applied', 'recreated'})
+        if case == 'recreated':
+            assert 'assert_empty_plan_rollback' in script and '/restore.sh ' not in script
         assert 'profile-contract.json' in script and 'assets/downtime.sh' in script
     assert ssh.run.call_count == (3 if case == 'archived' else 4)
     saved, raw = supervisor._json_snapshot(run / 'runner.json', required=True)
@@ -235,20 +347,45 @@ def test_terminal_evidence_requires_freeze_then_backup_then_migration(tmp_path, 
     history[3]['evidence'] = {'traffic_preserved': 'true'}
     with pytest.raises(RuntimeError, match='freeze evidence'):
         verify()
+    manifest['release_asset_sha256']['.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh'] = 'b' * 64
+    supervisor._write_json(run / 'manifest.json', manifest)
+    gate['evidence']['production_current_image_id'] = 'sha256:' + 'c' * 64
+    history[1]['evidence'] = dict(traffic_preserved='true', release_state_captured='true', backup_units_masked='true',
+                                  pre_switch_image_id=gate['evidence']['production_current_image_id'])
+    values = dict(online_values(identifier), release_artifact=identifier, backup_promotion='verified', release_sha256='e' * 64)
+    history[3]['evidence'] = values
+    with pytest.raises(RuntimeError, match='ordering'):
+        verify()
+    stop = dict(writes_frozen='true', outbox_checkpoint='true', promoted_receipt_sha256=production.promoted_receipt_sha(identifier, values),
+                drain_started_at='20261214T080004Z', stopped_at='20261214T080005Z')
+    history[4:4] = [dict(stage='downtime_draining'), dict(stage='downtime_stopped', evidence=stop)]
+    assert verify()['status'] == 'verified'
+    stop['writes_frozen'] = 'false'
+    with pytest.raises(RuntimeError, match='stop evidence'):
+        verify()
 
 
-def test_freeze_before_dump_and_verified_point_before_migration():
+def test_online_dump_and_verified_point_before_stop_and_migration():
     backup = (ASSETS / 'backup.sh').read_text()
     switch = (ASSETS / 'switch.sh').read_text()
     expose = (ASSETS / 'expose.sh').read_text()
-    assert backup.index('assert_downtime_frozen') < backup.index('pg_dump -U') < backup.index('redis_command --rdb')
-    assert backup.index('redis_command --rdb') < backup.rindex('assert_downtime_frozen') < backup.index('backup_stage=commit_result')
+    assert 'assert_downtime_frozen' not in backup
+    assert backup.index('pg_advisory_lock(') < backup.index('redis_command --rdb')
+    assert backup.index('pg_export_snapshot') < backup.index('pg_advisory_unlock(') < backup.index('--snapshot=')
+    assert backup.index('redis_command --rdb') < backup.index('pg_export_snapshot') < backup.index('--snapshot=')
+    assert backup.index('backup_stage=encrypt') < backup.index('backup_stage=local_restore_point') < backup.rindex('then upload_backup;')
+    stop = (ASSETS / 'stop-downtime.sh').read_text()
+    assert stop.index('assert_online_backup_receipt') < stop.index('drain_downtime_ingress') < stop.index('docker stop')
+    assert 'assert_downtime_point' not in stop
     assert switch.index('assert_downtime_point') < switch.index('mark_switch_stage migration_started')
     assert switch.index('  begin_migration\n') < switch.index('--migration-apply-plan-json')
     assert expose.index('"$state_dir/route-switch-intent"') < expose.index('systemctl start nginx')
     restore = (ASSETS / 'restore.sh').read_text()
     assert restore.index('assert_frozen_backup_receipt') < restore.index('recovery_checkpoint_init')
     assert restore.index('assert_no_application_writers') < restore.index('dropdb --if-exists')
+    assert restore.index('UNRECOVERABLE_RELEASE') < restore.index('recovery_checkpoint_init')
+    assert restore.index('assert_promoted_point') < restore.index('recovery_checkpoint_init')
+    assert 'wait_for_outbox_checkpoint "$replay_target"' in restore
 
 
 def run_shell(tmp_path, script, *args):
@@ -260,6 +397,116 @@ def run_shell(tmp_path, script, *args):
     return subprocess.run([bash, '--noprofile', '--norc', '-s', '--', *args], input='set -Eeuo pipefail\n' + source + '\n' + script,
                           cwd=tmp_path, capture_output=True, text=True, timeout=15,
                           env={k: v for k, v in os.environ.items() if k not in {'ENV', 'BASH_ENV', 'SHELLOPTS'}})
+
+
+@pytest.mark.parametrize('case', ['candidate', 'absent', 'reenter', 'ledger', 'image', 'config', 'public', 'marker', 'start_failed'])
+def test_empty_plan_recreates_only_application(tmp_path, case):
+    if not shutil.which('jq'):
+        pytest.skip('jq required')
+    result = run_shell(tmp_path, r'''
+fixture=$1 state_dir=state deploy_dir=deploy active_claim=claim release_dir=release release_id=fixture
+deployment_mode=downtime manifest_schema=2 active_container=sub2api old_port=18080 active_port=18080
+old_instance_id=old candidate_instance_id=fixture-active active_slot_file=slot
+mkdir state deploy claim release
+old_image=sha256:$(printf '%064d' 1) candidate_image_id=sha256:$(printf '%064d' 2)
+catalog=$(printf '%064d' 3) snapshot=$(printf '%064d' 4)
+printf '{"manifest":{"schema":2,"release_id":"fixture","deployment_mode":"downtime","catalog_sha256":"%s"},"evidence":{"production_snapshot_sha256":"%s","production_current_image_id":"%s","candidate_image_id":"%s","migration_evidence":{"pending":[]}}}\n' "$catalog" "$snapshot" "$old_image" "$candidate_image_id" > claim/gate.json
+printf '%s\n' "$old_image" > state/pre-image-id
+printf 'pre\n' > state/pre-migrations.tsv
+printf 'fixture\n' > state/downtime-drain-intent
+touch state/downtime-stopped state/nginx-upstream.conf
+printf 'plan_sha256=%s\ncatalog_sha256=%s\nproduction_snapshot_sha256=%s\n' "$(printf '[]' | sha256sum | awk '{print $1}')" "$catalog" "$snapshot" > state/migration-committed
+printf 'old\n' > state/old-slot
+printf 'container=sub2api\nport=18080\nimage_id=%s\nrelease_id=fixture\ninstance_id=fixture-active\n' "$candidate_image_id" > slot
+for file in .env docker-compose.release-active.yml; do printf 'old\n' > state/$file; printf 'new\n' > deploy/$file; done
+for file in env override; do sha256sum deploy/.env | awk '{print $1}' > state/candidate-$file.sha256; done
+(cd state && sha256sum .env docker-compose.release-active.yml old-slot pre-image-id pre-migrations.tsv > SHA256SUMS)
+if [[ $fixture == public ]]; then touch state/route-switch-intent; fi
+if [[ $fixture == marker ]]; then printf 'drift\n' >> state/migration-committed; fi
+if [[ $fixture == config ]]; then printf 'drift\n' >> deploy/.env; fi
+stat() { printf 'root:root:600:1\n'; }
+cmp() { if [[ $3 == /etc/nginx/* ]]; then return 0; fi; command cmp "$@"; }
+sub2api_required_systemctl() { printf inactive; }
+load_release_compose_files() { release_compose_files=(docker-compose.release-active.yml); release_compose_args=(); }
+assert_sub2api_compose_closure() { cmp -s state/.env deploy/.env && cmp -s state/docker-compose.release-active.yml deploy/docker-compose.release-active.yml; }
+assert_no_application_writers() { [[ -f stopped || $fixture == absent ]]; }
+write_release_activation_marker() { [[ $* == 'sub2api old' ]]; }
+docker() {
+  case "$1:$2" in
+    ps:-aq) return 0 ;;
+    ps:-a) if [[ $fixture != absent || -f rebuilt ]]; then printf 'sub2api\n'; fi ;;
+    exec:sub2api-postgres) if [[ $fixture == ledger ]]; then printf drift; else printf pre; fi ;;
+    image:inspect) if [[ $fixture == image ]]; then printf wrong; else printf '%s' "$old_image"; fi ;;
+    inspect:-f)
+      if [[ $3 == *Config.Env* ]]; then
+        if [[ -f rebuilt ]]; then printf 'SUB2API_INSTANCE_ID=old\n'; else printf 'SUB2API_INSTANCE_ID=fixture-active\n'; fi
+      elif [[ -f rebuilt ]]; then printf '%s' "$old_image"; else printf '%s' "$candidate_image_id"; fi ;;
+    stop:-t) [[ $* == 'stop -t 60 sub2api' ]] && touch stopped ;;
+    compose:up) [[ $* == 'compose up -d --no-deps --pull never --force-recreate sub2api' && $fixture != start_failed ]] && touch rebuilt ;;
+    *) return 88 ;;
+  esac
+}
+resume_empty_plan_application
+cmp -s slot state/old-slot
+if [[ $fixture == reenter ]]; then printf 'fixture\n' > state/downtime-resume-intent; resume_empty_plan_application; fi
+''', case)
+    success = case in {'candidate', 'absent', 'reenter'}
+    assert (result.returncode == 0) == success, result.stderr
+    assert (tmp_path / 'rebuilt').exists() == success
+    assert (tmp_path / 'stopped').exists() == (case in {'candidate', 'reenter', 'start_failed'})
+
+
+@pytest.mark.parametrize('watermark,bounds,ok', [('5', '4|5', True), ('6', '4|5', False), ('3', '4|5', False),
+                                                ('5', '0|5', True), ('5', '0|4', False), ('?', '0|5', False)])
+def test_scheduler_replay_and_pruned_rows(tmp_path, watermark, bounds, ok):
+    result = run_shell(tmp_path, r'''
+value=$1 bounds_value=$2
+release_redis_password() { printf fixture; }
+timeout() { if [[ $4 == -i ]]; then read -r _; printf '%s\n' "$value"; else printf '%s\n' "$bounds_value"; fi; }
+assert_outbox_checkpoint 4
+''', watermark, bounds)
+    assert (result.returncode == 0) == ok, result.stderr
+
+
+@pytest.mark.parametrize('case', ['valid', 'lock_failed', 'unlock_failed', 'bad_export', 'ahead', 'failed_read'])
+def test_actual_snapshot_readers_use_one_export(tmp_path, case):
+    backup = (ASSETS / 'backup.sh').read_text()
+    block = backup[backup.index('  coproc PG_SNAPSHOT'):backup.index('  watermark_before=')]
+    block += backup[backup.index('  watermark_after='):backup.index('\nfi\nbackup_stage=config')]
+    result = run_shell(tmp_path, r'''
+work=. watermark_before=3 fixture=$1
+mkdir database metadata
+outbox_watermark() { printf 4; }
+timeout() { shift; "$@"; }
+docker() {
+  if [[ $2 == -i ]]; then
+    read -r lock
+    [[ $lock == *pg_advisory_lock* && $lock == *scheduler_outbox_cleanup* ]] || return 2
+    if [[ $fixture == lock_failed ]]; then printf 'busy\n'; return; fi
+    printf 'locked\n'
+    read -r begin
+    [[ $begin == *pg_export_snapshot*pg_advisory_unlock* ]] || return 2
+    if [[ $fixture == bad_export ]]; then printf 'bad\n'; return; fi
+    printf '00000001-00000002-1\n'
+    if [[ $fixture == unlock_failed ]]; then printf 'f\n'; return; fi
+    printf 't\n'
+    read -r close
+    [[ $close == 'ROLLBACK;' ]] || return 3
+    return
+  fi
+  printf '%s\n' "$*" >> calls
+  if [[ $* == *scheduler_outbox* ]]; then
+    if [[ $fixture == ahead ]]; then printf '2|3\n'; else printf '5|5\n'; fi
+  elif [[ $fixture == failed_read && $* == *row_to_json* ]]; then return 71
+  else printf 'fixture\n'; fi
+}
+''' + block, case)
+    assert (result.returncode == 0) == (case == 'valid'), result.stderr
+    if case == 'valid':
+        calls = (tmp_path / 'calls').read_text()
+        assert '--snapshot=00000001-00000002-1' in calls
+        assert calls.count("SET TRANSACTION SNAPSHOT '00000001-00000002-1'") == 4
+        assert (tmp_path / 'metadata/outbox.txt').read_text().strip() == '3|4|5'
 
 
 @pytest.mark.parametrize('mode,count', [('host', '1'), ('bridge', '2'), ('broken', '')])
@@ -317,11 +564,15 @@ downtime_stop_identity > downtime-stopped
 if [[ $failure == restart ]]; then printf 'other' > downtime-stopped; fi
 printf 'old\n' > pre-image-id
 mkdir metadata
-printf 'release_id=fixture\ncandidate_image_id=candidate\npre_switch_image_id=old\nwrites_frozen=true\nredis_backup_mode=rdb\n' > metadata/manifest.txt
+redis_started_at=20261214T000001Z postgres_snapshot_at=20261214T000002Z files_copied_at=20261214T000003Z
+printf 'release_id=fixture\ncandidate_image_id=candidate\npre_switch_image_id=old\ntraffic_preserved=true\nredis_backup_mode=rdb\n' > metadata/manifest.txt
+online_snapshot_metadata >> metadata/manifest.txt
 tar -cf recovery-point.tar ./metadata/manifest.txt
 printf 'encrypted' > recovery-point.age
 digest=$(sha256sum recovery-point.age | awk '{print $1}')
-printf 'artifact_sha256=%s\nwrites_frozen=true\nno_restart_path_proven=true\nlocal_restore_point_ready=true\nredis_backup_mode=rdb\n' "$digest" > backup-result
+printf 'artifact_sha256=%s\ntraffic_preserved=true\nno_restart_path_proven=true\nlocal_restore_point_ready=true\nredis_backup_mode=rdb\n' "$digest" > backup-result
+online_snapshot_metadata >> backup-result
+sha256sum backup-result | awk '{print $1}' > promoted-receipt.sha256
 if [[ $failure == marker ]]; then printf 'wrong\n' > backup-result; fi
 for file in recovery-point.tar recovery-point.age backup-result; do
   sha256sum "$file" | awk -v file="$file" '{print $1 "  " file}' > "$file.sha256"

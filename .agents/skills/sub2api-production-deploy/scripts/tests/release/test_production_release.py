@@ -329,9 +329,11 @@ class ProductionRecoveryTest(unittest.TestCase):
         production = (DEPLOY_ROOT / "release" / "production.py").read_text(encoding="utf-8")
 
         self.assertIn("sched:v2:outbox:watermark", freeze)
-        self.assertLess(freeze.index('drain_downtime_ingress'), freeze.index('sched:v2:outbox:watermark'))
-        self.assertLess(freeze.index('sched:v2:outbox:watermark'), freeze.index('docker stop -t 60'))
-        self.assertLess(freeze.index('docker stop -t 60'), freeze.index('writes_frozen=true'))
+        stop = (DEPLOY_ROOT / 'maintenance/release/stop-downtime.sh').read_text()
+        self.assertNotIn('drain_downtime_ingress', freeze)
+        self.assertLess(stop.index('drain_downtime_ingress'), stop.index('wait_for_outbox_checkpoint'))
+        self.assertLess(stop.index('wait_for_outbox_checkpoint'), stop.index('docker stop -t 60'))
+        self.assertLess(stop.index('docker stop -t 60'), stop.index('writes_frozen=true'))
         self.assertNotIn("systemctl stop nginx", freeze)
         self.assertNotIn("docker compose stop -t 30 sub2api", freeze)
         self.assertIn("traffic_preserved=true", freeze)
@@ -889,6 +891,7 @@ class ProductionRecoveryTest(unittest.TestCase):
 
     def test_downtime_switch_failure_runs_recovery_instead_of_route_rollback(self) -> None:
         release = self.release()
+        release.stop_downtime = mock.Mock()
         release.deployment_mode = "downtime"
         release.claimed = True
         release.frozen = False
@@ -916,6 +919,7 @@ class ProductionRecoveryTest(unittest.TestCase):
 
     def test_downtime_public_verification_failure_closes_and_preserves_new_writes(self) -> None:
         release = self.release()
+        release.stop_downtime = mock.Mock()
         release.deployment_mode = "downtime"
         release.claimed = True
         release.migration_started = True
@@ -1805,7 +1809,9 @@ class ReleaseClaimScriptTest(unittest.TestCase):
         switch = self.script("switch.sh")
         execute = production[production.index("def execute(self)"):]
         self.assertLess(execute.index("self.freeze()"), execute.index("self.migration_preflight()"))
-        self.assertLess(execute.index("self.migration_preflight()"), execute.index("self.backup()"))
+        self.assertLess(execute.index('self.backup()'), execute.index('self.stop_downtime()'))
+        self.assertLess(execute.index('self.stop_downtime()'), execute.index('self.migration_preflight()'))
+        self.assertLess(execute.rindex('self.migration_preflight()'), execute.rindex('self.backup()'))
         self.assertLess(execute.index("self.backup()"), execute.index("self.apply_nginx_ingress()"))
         self.assertLess(execute.index("self.apply_nginx_ingress()"), execute.index("self.bind_migration_plan()"))
         self.assertLess(execute.index("self.bind_migration_plan()"), execute.index("self.switch()"))

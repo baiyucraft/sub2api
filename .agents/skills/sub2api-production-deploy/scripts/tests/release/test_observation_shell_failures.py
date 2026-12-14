@@ -21,7 +21,7 @@ from release.environment import load_deployment_environment
 from test_deployment_environment import fixture_config
 from release.manifest import canonical_json
 from release.production import (
-    ProductionRelease, gate_consumption_probe_script, recovered_claim_probe_script, verify_recovered_archive_script,
+    BACKUP_FIELDS, ProductionRelease, gate_consumption_probe_script, recovered_claim_probe_script, verify_recovered_archive_script,
 )
 from release.production_bootstrap import bootstrap_production
 
@@ -114,6 +114,7 @@ class ObservationShellFailuresTest(unittest.TestCase):
             'relay_route': self.environment.relay_route,
             'shlex': shlex, 'trust_sha': 'a' * 64, 'bundle_sha256': 'b' * 64,
             'stage_dir': '/tmp/stage', 'remote_bundle': '/tmp/stage/bundle', 'attempt_id': 'fixture',
+            'fields': BACKUP_FIELDS,
             'profile_name': '273',
         }
         guards = []

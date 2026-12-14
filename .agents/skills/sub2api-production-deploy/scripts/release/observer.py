@@ -28,6 +28,8 @@ _STAGE_TEXT = {
     "downtime_exposure_requires_reconciliation": "公开入口可能已接收写入，需核对现场后再恢复",
     "backup": "正在创建生产备份",
     "backup_verified": "生产备份已通过",
+    "downtime_draining": "已核验异地恢复点，正在排空入口",
+    "downtime_stopped": "已确认旧应用停写和调度水位",
     "migration_preflight": "正在执行迁移预检",
     "migration_and_switch": "正在执行迁移并切换应用",
     "candidate_started": "候选应用已启动，正在健康检查",
