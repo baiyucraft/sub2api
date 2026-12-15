@@ -76,19 +76,25 @@ ${deployment.backup_upload.node}
 
 ## 每日备份
 
-非不兼容 migration 的发布或日常备份按以下顺序：
+生产的 `sub2api-backup.service` 在既有全局备份锁 `sub2api-backup-global.lock` 下运行 `/usr/local/sbin/sub2api-backup`，脚本来源是 `scripts/daily/backup.sh`。上传目标、专用 SSH key 路径和端口来自仅 root 可读的 `/etc/sub2api-daily-upload.json`，省略端口时使用 22。
 
-1. 记录 gate 起始时间。
-2. 确认 `sub2api-backup.service` 未运行，timer 未正在激活。
-3. 启动服务并要求 exit code 为 0。
-4. 要求最新 生产节点 加密包 mtime 晚于 gate 起始时间。
-5. 要求备份机存在同名 `.age` 包和 checksum 文件。
-6. 比较本地和远端加密包 SHA-256。
-7. 要求备份机至少保留 `5 GiB` 可用空间。
-8. 记录包文件名、大小、mtime、checksum 和状态，不记录明文内容。
-9. 如果 `/etc/sub2api-backup.env` 没有 Healthchecks URL，报告：`backup completed, external alerting incomplete`。
+1. 核对当前 active 槽位、容器身份及 Nginx 和应用健康。整个备份期间应用、Nginx、PostgreSQL 和 Redis 保持在线。
+2. 在线采集配置和 data。取得 PostgreSQL 的调度 outbox 清理锁后采集并校验 Redis RDB，再导出 PostgreSQL 只读事务快照并释放清理锁。数据库 dump 与数据库元数据查询共用导出快照，globals 独立读取。包内声明 `backup_capture=online` 和 `cross_store_writes_frozen=false`。
+3. 在私有临时目录生成并校验 `SHA256SUMS`，使用已登记的生产 recipient 加密。生产包写入 `/opt/sub2api/backups/automated`，退出时清理临时文件。
+4. 发出 `upload scheduled <name> <sha256> <size>`。上传成功后复验本地 SHA-256 和在线状态，再发出 `confirm scheduled <name> <sha256> <size>`。确认返回后再次核对在线状态。两份收据都必须匹配文件名、摘要和字节数，且备份机至少有 5 GiB 可用空间。
+5. 确认通过后，仅轮换 `sub2api-YYYYMMDDTHHMMSSZ.tar.age` 格式的生产包，保留最新两份。带 release ID 的资产在轮换范围之外。上传或确认失败时保留生产副本和旧包，输出失败阶段。
 
-旧的 `backups/latest` 流程已经废弃，不得重新引入。中继节点 不参与备份生成、保存、校验或恢复；它只可作为到 生产节点 的加密传输中继。
+备份机唯一受限入口为 `/usr/local/sbin/sub2api-backup-receiver`，脚本来源是 `scripts/daily/receive.py`。只有 `upload baseline` 转交既有的 `/usr/local/libexec/sub2api-backup-receiver-legacy`。发布 transport 继续使用 `upload daily` 接收，收据兼容旧调用，接收过程不触发轮换。
+
+scheduled 模式在 retention 锁下验真。上传时核对空间、密文头、字节数和 SHA-256，再发布成对的密文与 `.sha256`。确认时重新读取同一对文件并核验内容，随后调用由 `release/backup-retention-clean.sh` 安装的 `/usr/local/libexec/sub2api-daily-retention`。清理计划绑定本次名称与摘要，确认该包为最新一组后，同一 `plan_sha256` 才允许 apply。备份机保留该组，旧包按[备份机容量清理合同](#备份机容量清理合同)处理。
+
+接收端使用 Python 3.11 或更高版本。调度清理按顺序独占晋升锁和 retention 锁，二者均由 root 持有，单链接。对 `.release-promotion.lock` 仅给受限上传用户添加读取 ACL，权限显示为 `0640`，所属组无读取权。`.backup-retention.lock` 使用 `0644`。正式发布从上传到晋升全程冻结定时备份，避免尚待晋升的 transport 进入清理候选。
+
+手工触发时记录起始时间，先确认 service 未运行且 timer 未正在激活。服务成功后，核对新包 mtime 晚于起始时间、异地同名密文与校验文件存在、本地及异地 SHA-256 相同。结果只记名称、字节数、mtime、摘要及状态。若 `/etc/sub2api-backup.env` 未配置 Healthchecks URL，报告 `backup completed, external alerting incomplete`。
+
+回归入口为 `test_daily_backup.py`、`test_daily_receive.py` 和 `test_backup_retention_clean.py`，分别覆盖在线采集与失败保留、协议和接收校验、同摘要清理。现场验收以实际服务退出状态、健康检查和异地同摘要收据为准。
+
+旧的 `backups/latest` 流程已废弃。中继节点只承担到生产节点的加密传输。
 
 ## 不兼容迁移恢复点
 
@@ -326,7 +332,7 @@ next_full_drill_due_at: ISO-8601 with timezone | not_defined
 
 “每日生成”不能自动推导为“已达成 24 小时 RPO”；RTO 必须来自真实恢复演练。
 
-daily、release recovery point、candidate、verified 和 previous verified 的保留数量或时间必须以现场配置核验为准。没有核验时写 `unknown`，不得凭空填写保留天数。清理前必须确认没有回滚或 verified 指针引用目标 artifact。
+报告 daily、release recovery point、candidate、verified 和 previous verified 的实际保留数量或时间时，以现场核验为准。未核验的字段记为 `unknown`。清理前须确认目标 artifact 未被回滚或 verified 指针引用。
 
 ### 生产恢复点 retention
 
@@ -358,9 +364,10 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 
 固定策略：
 
-- 只检查 `${BACKUP_ROOT}/daily`；默认清理文件名时间早于 15 天的 daily 包，同时至少保留最新 1 组完整 daily 包及其 `.sha256` 文件。策略可通过 `RETENTION_DAYS` 调整，但不得低于 1 天；`MINIMUM_KEEP_DAILY` 不得低于 1 组。
+- 只检查 `${BACKUP_ROOT}/daily`。手工运行且未设置 `VERIFIED_DAILY_NAME` 和 `VERIFIED_DAILY_SHA256` 时，默认清理文件名时间早于 15 天且超出最低保留数量的 daily 包，默认至少保留最新 2 组完整包及其 `.sha256`。可用 `RETENTION_DAYS` 和 `MINIMUM_KEEP_DAILY` 调整，最小值均为 1。
+- scheduled confirm 成对传入 `VERIFIED_DAILY_NAME` 和 `VERIFIED_DAILY_SHA256`，并设置 `MINIMUM_KEEP_DAILY=1`。清理器要求本次确认包是最新一组，至少保留最新 1 组，并把经验证的其余历史组列为候选。计划绑定包及 sidecar 的身份和摘要，apply 前复核同一计划。
 - 不删除 `baseline`、`releases`、`candidate`、`verified`、`recovery`、`release-logs` 或备份机上的 profile 恢复包。生产机恢复点使用上方独立 retention 入口。
-- 只接受 root 所有、非 symlink、单硬链接且 checksum 匹配的成对 daily 文件。
+- 只接受属主及属组与 daily 目录一致、非 symlink、单硬链接且 checksum 匹配的成对 daily 文件。
 - dry-run 生成候选文件、大小、mtime、checksum 和 `plan_sha256`；apply 必须携带同一 checksum，候选漂移即停止。
 - apply 使用独立锁，逐文件复核后删除；删除后必须重新核对可用空间达到 5 GiB。
 - 禁止 `rm -rf`、`docker/system prune`、手工删除 profile 235，或把 VM 清理器套到备份机。
@@ -379,7 +386,7 @@ backup-retention-clean.sh dry-run
 
 ### 备份机宿主日志清理合同
 
-当 daily 已没有超过 15 天的自动清理候选且至少保留最新 1 组，但备份机根文件系统仍不足以承接下一个上传时，先检查与备份证据无关的宿主机日志占用。只有 `/var/log/journal` 明确异常增长时，允许使用：
+按适用 daily 保留策略已无可清理候选，且备份机根文件系统仍不足以承接下一个上传时，先检查宿主机日志占用。只有 `/var/log/journal` 明确异常增长时，才使用以下入口。
 
 ```text
 .agents/skills/sub2api-production-deploy/scripts/release/backup-host-space-clean.sh
