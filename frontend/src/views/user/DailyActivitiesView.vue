@@ -12,7 +12,7 @@
               <p class="mt-1 text-sm text-gray-500 dark:text-dark-400">{{ t('activities.description') }}</p>
             </div>
           </div>
-          <p v-if="summary" class="mt-3 text-sm text-gray-500 dark:text-dark-400">
+          <p v-if="summary?.enabled" class="mt-3 text-sm text-gray-500 dark:text-dark-400">
             {{ t('activities.activityDate', { date: summary.activity_date }) }}
             <span class="mx-1" aria-hidden="true">·</span>
             {{ t('activities.resetAt', { time: formatDateTime(summary.next_reset_at) }) }}
@@ -33,7 +33,24 @@
         <p class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
         <button class="btn btn-primary mt-4" @click="load">{{ t('common.retry') }}</button>
       </div>
-      <template v-else-if="summary && summary.enabled">
+      <template v-else-if="summary">
+        <section v-if="summary.rate_discount" class="card border border-sky-200 p-5 dark:border-sky-900/60" data-test="activity-rate-discount">
+          <h2 class="text-base font-semibold text-gray-900 dark:text-white">{{ t('activities.rateDiscount.title') }}</h2>
+          <template v-if="summary.rate_discount.coverage_complete">
+            <p class="mt-2 text-sm text-gray-700 dark:text-dark-300">{{ t('activities.rateDiscount.spend', { amount: (summary.rate_discount.spend_usd ?? 0).toFixed(2) }) }}</p>
+          </template>
+          <p v-else class="mt-2 text-sm text-amber-700 dark:text-amber-300">{{ t('activities.rateDiscount.unavailable') }}</p>
+          <p v-if="summary.rate_discount.rate_percent !== null && summary.rate_discount.tier_threshold_usd !== null" class="mt-1 text-sm text-gray-700 dark:text-dark-300">
+            {{ t('activities.rateDiscount.tier', { threshold: summary.rate_discount.tier_threshold_usd, rate: summary.rate_discount.rate_percent }) }}
+          </p>
+          <p v-else-if="summary.rate_discount.coverage_complete" class="mt-1 text-sm text-gray-700 dark:text-dark-300">{{ t('activities.rateDiscount.noTier') }}</p>
+          <p v-if="summary.rate_discount.coverage_complete && summary.rate_discount.next_tier_threshold_usd !== null" class="mt-1 text-sm text-gray-700 dark:text-dark-300">
+            {{ t('activities.rateDiscount.next', { amount: Math.max(0, summary.rate_discount.next_tier_threshold_usd - (summary.rate_discount.spend_usd ?? 0)).toFixed(2) }) }}
+          </p>
+          <p class="mt-1 text-xs text-gray-500 dark:text-dark-400">{{ t('activities.rateDiscount.refresh', { time: formatDateTime(summary.rate_discount.next_refresh_at) }) }}</p>
+          <p class="mt-2 text-xs text-gray-500 dark:text-dark-400">{{ t('activities.rateDiscount.manual') }}</p>
+        </section>
+        <template v-if="summary.enabled">
         <div class="grid gap-4 md:grid-cols-2">
           <section class="card flex h-full flex-col border-l-4 border-l-amber-400 p-5">
             <div class="flex items-start justify-between gap-4">
@@ -70,8 +87,9 @@
           <div v-else class="mt-4 overflow-x-auto"><table class="w-full min-w-[480px] text-left text-sm"><thead><tr class="border-b border-gray-200 text-gray-500 dark:border-dark-700 dark:text-dark-400"><th class="px-3 py-2 font-medium">{{ t('activities.rewards.date') }}</th><th class="px-3 py-2 font-medium">{{ t('activities.rewards.type') }}</th><th class="px-3 py-2 text-right font-medium">{{ t('activities.rewards.amount') }}</th></tr></thead><tbody><tr v-for="reward in rewards" :key="reward.id" class="border-b border-gray-100 last:border-0 dark:border-dark-800"><td class="px-3 py-3 text-gray-600 dark:text-dark-300">{{ formatDateTime(reward.created_at) }}</td><td class="px-3 py-3 text-gray-900 dark:text-white">{{ rewardLabel(reward.type) }}</td><td class="px-3 py-3 text-right font-semibold text-emerald-600 dark:text-emerald-400">{{ formatCurrency(reward.amount) }}</td></tr></tbody></table></div>
           <div v-if="rewardsTotal > rewardsPageSize" class="mt-4 flex items-center justify-between gap-3 text-sm text-gray-500 dark:text-dark-400"><span>{{ rewardsPage }} / {{ rewardsPages }}</span><div class="flex gap-2"><button class="btn btn-secondary btn-sm" :disabled="rewardsPage <= 1 || loading" @click="loadRewards(rewardsPage - 1)">{{ t('activities.rewards.previous') }}</button><button class="btn btn-secondary btn-sm" :disabled="rewardsPage >= rewardsPages || loading" @click="loadRewards(rewardsPage + 1)">{{ t('activities.rewards.next') }}</button></div></div>
         </section>
+        </template>
+        <div v-else class="card p-8 text-center text-sm text-gray-500 dark:text-dark-400">{{ t('activities.disabled') }}</div>
       </template>
-      <div v-else class="card p-8 text-center text-sm text-gray-500 dark:text-dark-400">{{ t('activities.disabled') }}</div>
     </div>
   </AppLayout>
 </template>

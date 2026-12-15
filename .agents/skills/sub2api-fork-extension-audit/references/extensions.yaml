@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "catalog_version": "2026-12-06",
+  "catalog_version": "2026-12-15",
   "version_contract": {
     "upstream_path": "backend/cmd/server/VERSION",
     "fork_suffix": "-baiyu",
@@ -177,15 +177,18 @@
     "291": {"version": "0.2.27-baiyu", "parent": "290", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "292": {"version": "0.2.27-baiyu", "parent": "291", "gate_schema": 2, "new_migrations": ["315_upstream_key_platform_catalog.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "293": {"version": "0.2.28-baiyu", "parent": "292", "gate_schema": 2, "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "294": {"version": "0.2.29-baiyu", "parent": "293", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "294": {"version": "0.2.29-baiyu", "parent": "293", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "295": {"version": "0.2.29-baiyu", "parent": "294", "gate_schema": 2, "new_migrations": ["317_user_rate_discount_activity.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "294",
+    "id": "295",
     "status": "pending",
     "version": "0.2.29-baiyu",
-    "parent": "293",
+    "parent": "294",
     "gate_schema": 2,
-    "new_migrations": [],
+    "new_migrations": [
+      "317_user_rate_discount_activity.sql"
+    ],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
@@ -292,7 +295,8 @@
     "309_add_usage_logs_api_key_cost_index_notx.sql": "789d4d5a5c186531cb6edd65ea2ecc07f5e488272f7876c6f46240e2fed0c30b",
     "310_openai_cache_write_ttl.sql": "c470116c49042425f5663c421f0aea2a6aa6eae75b7e489dc95c12fc303562b2",
     "311_group_force_openai_ultrafast.sql": "f91352f2d3b1bffbbea5f6b7fc17e37c5ad64f04c3426cb7168778d10135a7bf",
-    "312_group_usage_rollup_nonblocking_build.sql": "da504646104cec14aa7bcf5a0af6f06f5cd40883459379ae915db27c1d4cec8b"
+    "312_group_usage_rollup_nonblocking_build.sql": "da504646104cec14aa7bcf5a0af6f06f5cd40883459379ae915db27c1d4cec8b",
+    "317_user_rate_discount_activity.sql": "683631c82c3313c1eb875f1a19ab179c9eaaa2d94549b691f14b856aa6ce49b2"
   },
   "migration_renames": {
     "official_243_ollama_cloud_channel_monitor_provider": "316_ollama_cloud_channel_monitor_provider.sql",
@@ -512,6 +516,11 @@
     "backend/migrations/306_group_image_count_billing.sql": [
       "ALTER TABLE groups",
       "ADD COLUMN IF NOT EXISTS image_count_billing BOOLEAN NOT NULL DEFAULT false"
+    ],
+    "backend/migrations/317_user_rate_discount_activity.sql": [
+      "CREATE TABLE IF NOT EXISTS user_rate_discount_settings",
+      "CREATE TABLE IF NOT EXISTS user_rate_discount_daily_snapshots",
+      "CREATE OR REPLACE FUNCTION capture_rate_discount_late_usage"
     ]
   },
   "semantic_overlap": {
@@ -4056,6 +4065,71 @@
         "过期本地回退不得覆盖实时目录，账号明确提供的窗口与能力优先。",
         "自定义API Key禁用Responses Lite；两款工具调用要求Responses；HTTP和WS按实际映射模型校验。",
         "采用上游价卡和倍率，保留 fork 的 12h 缓存写入单价；未知 6.2 变体没有明确价卡时不套用另一型号。"
+      ]
+    },
+    {
+      "id": "near-30-day-consumption-rate-discounts",
+      "title": "近30天消费阶梯折扣",
+      "description": "使用完整北京自然日窗口的全站实际消费计算独立次日生效费率。余额和订阅消费统一统计，人工定价优先，活动费率只作为普通分组倍率兜底。",
+      "ownership": "fork",
+      "risk_level": "high",
+      "paths": [
+        "backend/internal/service/rate_discount_service.go",
+        "backend/internal/service/user_group_rate.go",
+        "backend/internal/service/user_group_rate_resolver.go",
+        "backend/internal/repository/user_group_rate_repo.go",
+        "backend/internal/service/billing_rate_snapshot.go",
+        "backend/internal/handler/gateway_key_billing.go",
+        "backend/internal/service/daily_activity_service.go",
+        "frontend/src/views/user/DailyActivitiesView.vue",
+        "frontend/src/views/admin/SettingsView.vue",
+        "backend/internal/service/gateway_usage_billing.go",
+        "backend/internal/service/openai_gateway_usage.go",
+        "backend/internal/service/batch_image_public.go",
+        "backend/internal/repository/dashboard_aggregation_repo.go",
+        "backend/internal/handler/admin/rate_discount_handler.go",
+        "backend/internal/handler/admin/user_handler.go",
+        "backend/internal/server/routes/admin.go",
+        "backend/migrations/317_user_rate_discount_activity.sql",
+        "frontend/src/api/admin/settings.ts",
+        "frontend/src/components/admin/user/UserAllowedGroupsModal.vue"
+      ],
+      "symbols": [
+        "RateDiscountService",
+        "ResolveUserGroupRatePricing"
+      ],
+      "api_routes": [
+        "/admin/settings/rate-discounts",
+        "/api/v1/admin/users/:id",
+        "/user/activities/summary",
+        "/api/v1/groups/rates",
+        "/v1/sub2api/billing"
+      ],
+      "settings_keys": [
+        "user_rate_discount_settings"
+      ],
+      "migration_files": [
+        "317_user_rate_discount_activity.sql"
+      ],
+      "required_tests": [
+        "backend/internal/service/rate_discount_service_test.go",
+        "backend/internal/repository/rate_discount_postgres_test.go",
+        "backend/internal/repository/user_group_rate_repo_test.go",
+        "backend/internal/handler/gateway_key_billing_test.go",
+        "frontend/src/views/user/__tests__/DailyActivitiesView.spec.ts",
+        "frontend/src/views/admin/__tests__/SettingsView.spec.ts",
+        "backend/internal/service/upstream_billing_probe_test.go",
+        "backend/internal/service/batch_image_public_test.go",
+        "frontend/src/components/admin/user/__tests__/UserAllowedGroupsModal.spec.ts",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile295_release_contract.py"
+      ],
+      "invariants": [
+        "资格采用北京时间前30个完整自然日，覆盖不足时不得按零消费降档。",
+        "活动配置独立保存，数据库锁串行化设置保存和午夜发布，修改次日生效。",
+        "余额扣款和订阅消费统一以折后 actual_cost 计入全站门槛，人工组消费也计入。",
+        "人工单组设置优先于人工默认值，人工默认值优先于活动；0和100为有效人工值。",
+        "活动结果只作为普通分组倍率兜底，不写入任何人工字段，独立媒体定价保持现有语义。",
+        "发布日资格快照冻结，聚合水位之后迟到的日志通过独立差额计入之后的符合资格窗口。"
       ]
     }
   ]

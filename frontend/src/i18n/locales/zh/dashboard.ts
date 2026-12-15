@@ -846,6 +846,17 @@ export default {
   },
 
   activities: {
+    rateDiscount: {
+      title: '近 30 天全站消费折扣',
+      spend: '近 30 天折后消费：{amount} USD',
+      tier: '当前档位：满 {threshold} USD，普通分组应付费率 {rate}%',
+      noTier: '尚未达到首档，普通分组使用原费率',
+      next: '距离下一档还差 {amount} USD',
+      refresh: '下次资格刷新：{time}',
+      unavailable: '消费覆盖数据暂不可用，已保留最近已验证的费率，等待数据补齐',
+      manual: '人工设置优先，自动折扣仅作为普通分组费率兜底',
+    },
+
     title: '每日活动',
     description: '完成每日任务，领取独立活动奖励',
     disabled: '每日活动暂未开放',

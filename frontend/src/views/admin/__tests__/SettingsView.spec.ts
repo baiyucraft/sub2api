@@ -11,6 +11,8 @@ import SettingsView from "../SettingsView.vue";
 const {
   getSettings,
   updateSettings,
+  getRateDiscountSettings,
+  updateRateDiscountSettings,
   getWebSearchEmulationConfig,
   updateWebSearchEmulationConfig,
   getAdminApiKey,
@@ -45,6 +47,8 @@ const {
 } = vi.hoisted(() => ({
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
+  getRateDiscountSettings: vi.fn(),
+  updateRateDiscountSettings: vi.fn(),
   getWebSearchEmulationConfig: vi.fn(),
   updateWebSearchEmulationConfig: vi.fn(),
   getAdminApiKey: vi.fn(),
@@ -109,6 +113,8 @@ vi.mock("@/api", () => ({
     settings: {
       getSettings,
       updateSettings,
+      getRateDiscountSettings,
+      updateRateDiscountSettings,
       getWebSearchEmulationConfig,
       updateWebSearchEmulationConfig,
       getAdminApiKey,
@@ -695,6 +701,8 @@ describe("admin SettingsView email domain quota copy", () => {
 describe("admin SettingsView payment visible method controls", () => {
   beforeEach(() => {
     getSettings.mockReset();
+    getRateDiscountSettings.mockReset();
+    updateRateDiscountSettings.mockReset();
     updateSettings.mockReset();
     getWebSearchEmulationConfig.mockReset();
     updateWebSearchEmulationConfig.mockReset();
@@ -726,6 +734,7 @@ describe("admin SettingsView payment visible method controls", () => {
     localeRef.value = "zh-CN";
 
     getSettings.mockResolvedValue({ ...baseSettingsResponse });
+    getRateDiscountSettings.mockResolvedValue({active_tiers:[{threshold_usd:200,rate_percent:99}],active_version:1,expected_version:1,updated_at:'2026-01-01T00:00:00Z'});
     updateSettings.mockImplementation(async (payload) => ({
       ...baseSettingsResponse,
       ...payload,
@@ -2527,4 +2536,23 @@ describe("admin SettingsView legacy OpenAI TTFT Guard compatibility", () => {
     expect(wrapper.find('[data-testid="openai-ttft-guard-save"]').exists()).toBe(false);
     expect(updateOpenAITTFTGuardSettings).not.toHaveBeenCalled();
   });
+
+  it("saves rate discount configuration through its independent endpoint", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openFeaturesTab(wrapper);
+    const threshold = wrapper.find('[data-test="rate-discount-settings"]').findAll('input[type="number"]').find(input => (input.element as HTMLInputElement).value === "200");
+    expect(threshold).toBeDefined();
+    await threshold!.setValue("250");
+    updateRateDiscountSettings.mockResolvedValue({
+      active_tiers:[{threshold_usd:200,rate_percent:99}],active_version:1,
+      pending_tiers:[{threshold_usd:250,rate_percent:99}],pending_version:2,
+      effective_on:"2026-12-16",expected_version:2,updated_at:"2026-12-15T00:00:00Z",
+    });
+    await wrapper.get('[data-test="save-rate-discount-settings"]').trigger("click");
+    await flushPromises();
+    expect(updateRateDiscountSettings).toHaveBeenCalledWith({expected_version:1,tiers:[{threshold_usd:250,rate_percent:99}]});
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
 });

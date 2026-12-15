@@ -92,7 +92,7 @@ func TestUserGroupRateRepositoryEffectiveUserMapIncludesInheritedAndExplicitZero
 	t.Cleanup(func() { _ = db.Close() })
 	repo := &userGroupRateRepository{sql: db}
 	mock.ExpectQuery(`SELECT g.id,[\s\S]+u.default_group_rate_percent / 100.0[\s\S]+FROM users u[\s\S]+JOIN groups g ON TRUE[\s\S]+LEFT JOIN user_group_rate_multipliers ugr[\s\S]+us.expires_at > \$2[\s\S]+NOT g.is_exclusive AND NOT u.restrict_public_groups[\s\S]+FROM user_allowed_groups uag`).
-		WithArgs(int64(135), sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"id", "rate"}).AddRow(8, .19).AddRow(21, 0))
+		WithArgs(int64(135), sqlmock.AnyArg(), false).WillReturnRows(sqlmock.NewRows([]string{"id", "rate", "base"}).AddRow(8, .19, .2).AddRow(21, 0, 1))
 	got, err := repo.GetEffectiveByUserID(context.Background(), 135)
 	require.NoError(t, err)
 	require.Equal(t, map[int64]float64{8: .19, 21: 0}, got)
@@ -175,8 +175,8 @@ func TestUserGroupRateRepositoryEffectiveRateIncludesUserDefault(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	repo := &userGroupRateRepository{sql: db}
-	mock.ExpectQuery(`SELECT COALESCE\(g.rate_multiplier \* ugr.rate_percent / 100.0,[\s\S]+ugr.rate_multiplier,[\s\S]+g.rate_multiplier \* u.default_group_rate_percent / 100.0\)[\s\S]+FROM users u[\s\S]+LEFT JOIN user_group_rate_multipliers ugr`).
-		WithArgs(int64(135), int64(8)).WillReturnRows(sqlmock.NewRows([]string{"rate"}).AddRow(0.19))
+	mock.ExpectQuery(`SELECT g.rate_multiplier, ugr.rate_multiplier, ugr.rate_percent, u.default_group_rate_percent FROM users u`).
+		WithArgs(int64(135), int64(8)).WillReturnRows(sqlmock.NewRows([]string{"base", "legacy", "group_percent", "default_percent"}).AddRow(.2, nil, nil, 95))
 	got, err := repo.GetByUserAndGroup(context.Background(), 135, 8)
 	require.NoError(t, err)
 	require.NotNil(t, got)

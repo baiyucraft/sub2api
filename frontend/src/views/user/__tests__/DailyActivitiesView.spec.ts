@@ -125,3 +125,43 @@ describe('DailyActivitiesView', () => {
     expect(inviteCard?.text()).toContain('activities.copyLink')
   })
 })
+
+
+describe('DailyActivitiesView rate discount', () => {
+  it('shows the independent rate-discount snapshot even when daily activities are disabled', async () => {
+    getActivitySummary.mockResolvedValueOnce({
+      enabled: false, activity_date: '2026-09-02', timezone: 'Asia/Shanghai', next_reset_at: '',
+      rate_discount: { user_id: 7, spend_usd: 480, tier_threshold_usd: 200, next_tier_threshold_usd: 500, rate_percent: 99, config_version: 2, qualification_date: '2026-09-02', window_start: '2026-08-03T16:00:00Z', window_end: '2026-09-02T16:00:00Z', next_refresh_at: '2026-09-03T16:00:00Z', coverage_complete: true, captured_at: '2026-09-02T16:00:00Z' },
+    })
+    const wrapper = mount(DailyActivitiesView, { global: { stubs: {
+      AppLayout: { template: '<main><slot /></main>' },
+      Icon: true,
+      RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
+    } } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="activity-rate-discount"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('activities.rateDiscount.next')
+    expect(wrapper.text()).toContain('activities.disabled')
+  })
+
+  it('keeps the last verified tier visible without showing incomplete spend or a gap', async () => {
+    getActivitySummary.mockResolvedValueOnce({
+      enabled: true, activity_date: '2026-12-15', timezone: 'Asia/Shanghai', next_reset_at: '',
+      daily_gift: { eligible: false, claimed: false, amount: 0, threshold: 10, reward_min: 0, reward_max: 0.5 },
+      recharge: { amount: 0, threshold: 50, available_draws: 0, reward_min: 0.5, reward_max: 1 },
+      consumption: { amount: 0, threshold: 50, available_draws: 0, reward_min: 0.5, reward_max: 1 },
+      invite: { qualified_count: 0, required_count: 5, available_draws: 0, qualification_amount: 10, reward_min: 5, reward_max: 10 },
+      rate_discount: { user_id: 7, spend_usd: null, tier_threshold_usd: 200, next_tier_threshold_usd: null, rate_percent: 99, config_version: 2, qualification_date: '2026-12-15', window_start: '2026-11-14T16:00:00Z', window_end: '2026-12-14T16:00:00Z', next_refresh_at: '2026-12-15T16:00:00Z', coverage_complete: false, coverage_reason: 'incomplete_daily_coverage', captured_at: '2026-12-14T16:00:00Z' },
+    })
+    const wrapper = mount(DailyActivitiesView, { global: { stubs: {
+      AppLayout: { template: '<main><slot /></main>' }, Icon: true,
+      RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
+    } } })
+    await flushPromises()
+    const card = wrapper.get('[data-test="activity-rate-discount"]')
+    expect(card.text()).toContain('activities.rateDiscount.tier')
+    expect(card.text()).toContain('activities.rateDiscount.unavailable')
+    expect(card.text()).not.toContain('activities.rateDiscount.spend')
+    expect(card.text()).not.toContain('activities.rateDiscount.next:')
+  })
+})

@@ -1430,3 +1430,16 @@ func TestPreviewUpstreamGroupRejectsBoundAccountsWithoutCallingUpstream(t *testi
 		})
 	}
 }
+
+func TestUpstreamBillingProbeAcceptsActivityResolvedAbsoluteMultiplier(t *testing.T) {
+	body := []byte(`{
+      "object":"sub2api.key_billing","schema_version":1,"billing_scope":"token",
+      "group_rate_multiplier":2.0,"user_rate_multiplier":1.9,"resolved_rate_multiplier":1.9,
+      "peak_rate_enabled":false,"effective_rate_multiplier":1.9,"observed_at":"2026-12-15T00:00:00Z"
+    }`)
+	snapshot, err := parseUpstreamBillingProbeResponse(body)
+	require.NoError(t, err)
+	require.Equal(t, 1.9, snapshot["user_rate_multiplier"])
+	require.Equal(t, 1.9, snapshot["resolved_rate_multiplier"])
+	require.Equal(t, 1.9, snapshot["effective_rate_multiplier"])
+}

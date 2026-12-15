@@ -14,10 +14,12 @@ import (
 // BillingRateSnapshot freezes the base multiplier for an admitted billing
 // identity. Peak pricing continues to use the request or turn pricing time.
 type BillingRateSnapshot struct {
-	UserID       int64   `json:"user_id"`
-	GroupID      int64   `json:"group_id"`
-	Multiplier   float64 `json:"multiplier"`
-	ExplicitZero bool    `json:"explicit_zero"`
+	UserID            int64               `json:"user_id"`
+	GroupID           int64               `json:"group_id"`
+	Multiplier        float64             `json:"multiplier"`
+	ExplicitZero      bool                `json:"explicit_zero"`
+	RateSource        UserGroupRateSource `json:"rate_source"`
+	RateConfigVersion int64               `json:"rate_config_version,omitempty"`
 }
 
 type billingRateSnapshotKey struct{}
@@ -47,6 +49,7 @@ func (s *BillingCacheService) ResolveBillingRate(ctx context.Context, user *User
 		group = apiKey.Group
 	}
 	rate := BillingRateSnapshot{Multiplier: 1}
+	rate.RateSource = UserGroupRateSourceGroupDefault
 	if s.cfg != nil {
 		rate.Multiplier = s.cfg.Default.RateMultiplier
 	}
@@ -68,11 +71,12 @@ func (s *BillingCacheService) ResolveBillingRate(ctx context.Context, user *User
 	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey) {
 		// Simple mode without monetary windows only records usage.
-		rate.Multiplier, rate.ExplicitZero = s.userGroupRateResolver.ResolveWithExplicitZero(ctx, rate.UserID, rate.GroupID, rate.Multiplier)
+		resolved := s.userGroupRateResolver.ResolveWithProvenance(ctx, rate.UserID, rate.GroupID, rate.Multiplier)
+		rate.Multiplier, rate.ExplicitZero, rate.RateSource, rate.RateConfigVersion = resolved.Multiplier, resolved.ExplicitZero, resolved.Source, resolved.ActivityConfigVersion
 		return rate, nil
 	}
 	start := time.Now()
-	multiplier, zero, err := s.userGroupRateResolver.ResolveStrict(ctx, rate.UserID, rate.GroupID, rate.Multiplier)
+	resolved, err := s.userGroupRateResolver.ResolveStrictDetailed(ctx, rate.UserID, rate.GroupID, rate.Multiplier)
 	requestID, _ := ctx.Value(ctxkey.RequestID).(string)
 	if err != nil {
 		slog.Warn("billing.rate_resolution_failed", "request_id", requestID, "user_id", rate.UserID,
@@ -81,7 +85,7 @@ func (s *BillingCacheService) ResolveBillingRate(ctx context.Context, user *User
 	}
 	slog.Debug("billing.rate_resolved", "request_id", requestID, "user_id", rate.UserID,
 		"group_id", rate.GroupID, "elapsed_ms", time.Since(start).Milliseconds())
-	rate.Multiplier, rate.ExplicitZero = multiplier, zero
+	rate.Multiplier, rate.ExplicitZero, rate.RateSource, rate.RateConfigVersion = resolved.Multiplier, resolved.ExplicitZero, resolved.Source, resolved.ActivityConfigVersion
 	if !rate.Matches(rate.UserID, rate.GroupID) {
 		return BillingRateSnapshot{}, ErrBillingServiceUnavailable.WithCause(errors.New("invalid billing rate"))
 	}

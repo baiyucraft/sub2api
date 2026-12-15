@@ -8255,6 +8255,42 @@
           </div>
         </div>
 
+        <section class="card" data-test="rate-discount-settings">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.features.rateDiscount.title') }}</h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.features.rateDiscount.description') }}</p>
+          </div>
+          <div class="space-y-5 p-6">
+            <div v-if="rateDiscountLoading" class="text-sm text-gray-500">{{ t('common.loading') }}</div>
+            <template v-else-if="rateDiscountSettings">
+              <div class="flex flex-wrap gap-x-5 gap-y-2 text-sm text-gray-600 dark:text-gray-300">
+                <span>{{ t('admin.settings.features.rateDiscount.activeVersion', { version: rateDiscountSettings.active_version }) }}</span>
+                <span v-if="rateDiscountSettings.pending_version && rateDiscountSettings.effective_on">
+                  {{ t('admin.settings.features.rateDiscount.pending', { version: rateDiscountSettings.pending_version, date: rateDiscountSettings.effective_on }) }}
+                </span>
+              </div>
+              <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                <fieldset v-for="(tier, index) in rateDiscountTiers" :key="index" class="grid grid-cols-[1fr_1fr_auto] items-end gap-3 rounded-xl border border-gray-200 p-4 dark:border-dark-700">
+                  <legend class="px-2 text-xs font-semibold text-gray-500">{{ t('admin.settings.features.rateDiscount.tier', { number: index + 1 }) }}</legend>
+                  <label class="text-xs text-gray-500">{{ t('admin.settings.features.rateDiscount.threshold') }}
+                    <input v-model.number="tier.threshold_usd" type="number" min="0.01" step="0.01" class="input mt-1" />
+                  </label>
+                  <label class="text-xs text-gray-500">{{ t('admin.settings.features.rateDiscount.rate') }}
+                    <input v-model.number="tier.rate_percent" type="number" min="0" max="100" step="0.01" class="input mt-1" />
+                  </label>
+                  <button type="button" class="btn btn-secondary px-3" :aria-label="t('admin.settings.features.rateDiscount.removeTier')" @click="rateDiscountTiers.splice(index, 1)">×</button>
+                </fieldset>
+              </div>
+              <div class="flex flex-wrap justify-end gap-3">
+                <button type="button" class="btn btn-secondary" :disabled="rateDiscountSaving" @click="addRateDiscountTier">{{ t('admin.settings.features.rateDiscount.addTier') }}</button>
+                <button data-test="save-rate-discount-settings" type="button" class="btn btn-primary" :disabled="rateDiscountSaving || rateDiscountTiers.length === 0" @click="saveRateDiscountSettings">
+                  {{ rateDiscountSaving ? t('common.saving') : t('admin.settings.features.rateDiscount.save') }}
+                </button>
+              </div>
+            </template>
+          </div>
+        </section>
+
         <!-- Affiliate add/edit modal -->
         <div
           v-if="affiliateModal.open"
@@ -9587,6 +9623,8 @@ import type {
   WebSearchTestResult,
   GatewayRequestObserverSettings,
   GatewayCapacityFailoverSettings,
+  RateDiscountSettings,
+  RateDiscountTier,
 } from "@/api/admin/settings";
 import type {
   AdminGroup,
@@ -11929,6 +11967,51 @@ async function loadSettings() {
   }
 }
 
+const rateDiscountSettings = ref<RateDiscountSettings | null>(null);
+const rateDiscountTiers = ref<RateDiscountTier[]>([]);
+const rateDiscountLoading = ref(false);
+const rateDiscountSaving = ref(false);
+
+async function loadRateDiscountSettings() {
+  rateDiscountLoading.value = true;
+  try {
+    const settings = await adminAPI.settings.getRateDiscountSettings();
+    rateDiscountSettings.value = settings;
+    rateDiscountTiers.value = (settings.pending_tiers ?? settings.active_tiers).map((tier) => ({ ...tier }));
+  } catch (error: unknown) {
+    appStore.showError(extractI18nErrorMessage(error, t, "admin.settings.features.rateDiscount", t("common.error")));
+  } finally {
+    rateDiscountLoading.value = false;
+  }
+}
+
+async function saveRateDiscountSettings() {
+  if (!rateDiscountSettings.value || rateDiscountSaving.value) return;
+  rateDiscountSaving.value = true;
+  try {
+    const updated = await adminAPI.settings.updateRateDiscountSettings({
+      expected_version: rateDiscountSettings.value.expected_version,
+      tiers: rateDiscountTiers.value.map((tier) => ({ ...tier })),
+    });
+    rateDiscountSettings.value = updated;
+    rateDiscountTiers.value = (updated.pending_tiers ?? updated.active_tiers).map((tier) => ({ ...tier }));
+    appStore.showSuccess(t("admin.settings.features.rateDiscount.saved"));
+  } catch (error: unknown) {
+    appStore.showError(extractI18nErrorMessage(error, t, "admin.settings.features.rateDiscount", t("common.error")));
+    await loadRateDiscountSettings();
+  } finally {
+    rateDiscountSaving.value = false;
+  }
+}
+
+function addRateDiscountTier() {
+  const last = rateDiscountTiers.value.at(-1);
+  rateDiscountTiers.value.push({
+    threshold_usd: last ? last.threshold_usd + 100 : 200,
+    rate_percent: last ? last.rate_percent : 99,
+  });
+}
+
 async function loadSubscriptionGroups() {
   try {
     const groups = await adminAPI.groups.getAll();
@@ -13854,6 +13937,7 @@ async function handleDeleteProvider() {
 
 onMounted(() => {
   loadSettings();
+  loadRateDiscountSettings();
   loadSubscriptionGroups();
   loadAdminApiKey();
   loadUpstreamBillingProbeSettings();

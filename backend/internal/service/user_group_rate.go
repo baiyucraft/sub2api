@@ -15,6 +15,59 @@ type UserGroupRateEntry struct {
 	RPMOverride    *int     `json:"rpm_override,omitempty"`
 }
 
+type UserGroupRateSource string
+
+const (
+	UserGroupRateSourceGroupDefault  UserGroupRateSource = "group_default"
+	UserGroupRateSourceManualGroup   UserGroupRateSource = "manual_group"
+	UserGroupRateSourceManualDefault UserGroupRateSource = "manual_default"
+	UserGroupRateSourceActivity      UserGroupRateSource = "activity"
+)
+
+// UserGroupRatePricing stores the independent inputs used to resolve a rate.
+// A nil percentage means unset, so explicit 0 and 100 remain manual values.
+type UserGroupRatePricing struct {
+	GroupDefaultMultiplier float64
+	GroupRatePercent       *float64
+	LegacyGroupMultiplier  *float64
+	DefaultRatePercent     *float64
+	ActivityRatePercent    *float64
+	ActivityConfigVersion  int64
+	ActivityCoverageReady  bool
+	ActivityPending        bool
+}
+
+type UserGroupRateResolution struct {
+	Multiplier            float64
+	ExplicitZero          bool
+	Source                UserGroupRateSource
+	ActivityConfigVersion int64
+}
+
+type UserGroupRatePricingReader interface {
+	GetPricingRate(context.Context, int64, int64) (UserGroupRatePricing, error)
+}
+
+func ResolveUserGroupRatePricing(groupDefaultMultiplier float64, pricing UserGroupRatePricing) UserGroupRateResolution {
+	if pricing.GroupRatePercent != nil {
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier * *pricing.GroupRatePercent / 100,
+			ExplicitZero: *pricing.GroupRatePercent == 0, Source: UserGroupRateSourceManualGroup}
+	}
+	if pricing.LegacyGroupMultiplier != nil {
+		return UserGroupRateResolution{Multiplier: *pricing.LegacyGroupMultiplier,
+			ExplicitZero: *pricing.LegacyGroupMultiplier == 0, Source: UserGroupRateSourceManualGroup}
+	}
+	if pricing.DefaultRatePercent != nil {
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier * *pricing.DefaultRatePercent / 100,
+			ExplicitZero: *pricing.DefaultRatePercent == 0, Source: UserGroupRateSourceManualDefault}
+	}
+	if pricing.ActivityCoverageReady && pricing.ActivityRatePercent != nil {
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier * *pricing.ActivityRatePercent / 100,
+			Source: UserGroupRateSourceActivity, ActivityConfigVersion: pricing.ActivityConfigVersion}
+	}
+	return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
+}
+
 // GroupRateMultiplierInput 批量设置分组专属倍率的输入条目。
 // 新客户端提交 RatePercent；RateMultiplier 仅用于兼容旧客户端。两者不可同时设置。
 type GroupRateMultiplierInput struct {

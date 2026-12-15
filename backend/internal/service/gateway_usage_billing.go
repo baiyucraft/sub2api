@@ -21,11 +21,17 @@ func (s *GatewayService) getUserGroupRateMultiplier(ctx context.Context, userID,
 }
 
 func (s *GatewayService) resolveUserGroupRateMultiplierWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
+	r := s.ResolveUserGroupPricing(ctx, userID, groupID, groupDefaultMultiplier)
+	return r.Multiplier, r.ExplicitZero
+}
+
+// ResolveUserGroupPricing returns the same decision used for usage billing.
+func (s *GatewayService) ResolveUserGroupPricing(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) UserGroupRateResolution {
 	if rate, ok := BillingRateSnapshotFromContext(ctx); ok && rate.Matches(userID, groupID) {
-		return rate.Multiplier, rate.ExplicitZero
+		return UserGroupRateResolution{Multiplier: rate.Multiplier, ExplicitZero: rate.ExplicitZero, Source: rate.RateSource, ActivityConfigVersion: rate.RateConfigVersion}
 	}
 	if s == nil {
-		return groupDefaultMultiplier, false
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
 	}
 	resolver := s.userGroupRateResolver
 	if resolver == nil {
@@ -37,7 +43,7 @@ func (s *GatewayService) resolveUserGroupRateMultiplierWithExplicitZero(ctx cont
 			"service.gateway",
 		)
 	}
-	return resolver.ResolveWithExplicitZero(ctx, userID, groupID, groupDefaultMultiplier)
+	return resolver.ResolveWithProvenance(ctx, userID, groupID, groupDefaultMultiplier)
 }
 
 // ResolveUserGroupRateMultiplier resolves the same cached multiplier used by usage billing.

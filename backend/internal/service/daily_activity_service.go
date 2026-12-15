@@ -20,6 +20,7 @@ import (
 type DailyActivityService struct {
 	db           *sql.DB
 	settings     *SettingService
+	rateDiscount *RateDiscountService
 	billingCache interface {
 		InvalidateUserBalance(context.Context, int64) error
 	}
@@ -79,7 +80,28 @@ func ValidateDailyActivityConfig(c DailyActivityConfig) error {
 }
 
 func NewDailyActivityService(db *sql.DB, settings *SettingService) *DailyActivityService {
-	return &DailyActivityService{db: db, settings: settings}
+	return &DailyActivityService{db: db, settings: settings, rateDiscount: NewRateDiscountService(db)}
+}
+
+func (s *DailyActivityService) RateDiscountSettings(ctx context.Context) (*RateDiscountSettings, error) {
+	if s == nil || s.rateDiscount == nil {
+		return nil, errors.New("rate discount service unavailable")
+	}
+	return s.rateDiscount.GetSettings(ctx)
+}
+
+func (s *DailyActivityService) SaveRateDiscountSettings(ctx context.Context, input RateDiscountSettingsInput) (*RateDiscountSettings, error) {
+	if s == nil || s.rateDiscount == nil {
+		return nil, errors.New("rate discount service unavailable")
+	}
+	return s.rateDiscount.SaveSettings(ctx, input)
+}
+
+func (s *DailyActivityService) UserRateDiscount(ctx context.Context, userID int64) (*UserRateDiscountSnapshot, error) {
+	if s == nil || s.rateDiscount == nil {
+		return nil, errors.New("rate discount service unavailable")
+	}
+	return s.rateDiscount.GetUserSnapshot(ctx, userID)
 }
 
 // SetBillingCache attaches the shared balance cache invalidator. Activity
@@ -285,15 +307,16 @@ func normalizeActivityType(value string, allowGift bool) (string, error) {
 }
 
 type DailyActivitySummary struct {
-	Enabled      bool              `json:"enabled"`
-	Balance      float64           `json:"balance"`
-	ActivityDate string            `json:"activity_date"`
-	Timezone     string            `json:"timezone"`
-	NextResetAt  string            `json:"next_reset_at"`
-	DailyGift    DailyGiftProgress `json:"daily_gift"`
-	Recharge     ActivityProgress  `json:"recharge"`
-	Consumption  ActivityProgress  `json:"consumption"`
-	Invite       InviteProgress    `json:"invite"`
+	Enabled      bool                      `json:"enabled"`
+	Balance      float64                   `json:"balance"`
+	ActivityDate string                    `json:"activity_date"`
+	Timezone     string                    `json:"timezone"`
+	NextResetAt  string                    `json:"next_reset_at"`
+	DailyGift    DailyGiftProgress         `json:"daily_gift"`
+	Recharge     ActivityProgress          `json:"recharge"`
+	Consumption  ActivityProgress          `json:"consumption"`
+	Invite       InviteProgress            `json:"invite"`
+	RateDiscount *UserRateDiscountSnapshot `json:"rate_discount,omitempty"`
 }
 
 type ActivityProgress struct {
@@ -368,10 +391,15 @@ func (s *DailyActivityService) Summary(ctx context.Context, userID int64, now ti
 	if s == nil || s.db == nil {
 		return nil, errors.New("activity database unavailable")
 	}
+	rateDiscount, err := s.UserRateDiscount(ctx, userID)
+	if err != nil {
+		slog.WarnContext(ctx, "activity rate discount snapshot unavailable", "user_id", userID, "error", err)
+		rateDiscount = nil
+	}
 	cfg := s.config(ctx)
 	if !cfg.Enabled {
 		_, date := activityDay(now)
-		return &DailyActivitySummary{Enabled: false, ActivityDate: date, Timezone: "Asia/Shanghai"}, nil
+		return &DailyActivitySummary{Enabled: false, ActivityDate: date, Timezone: "Asia/Shanghai", RateDiscount: rateDiscount}, nil
 	}
 	day, date := activityDay(now)
 	start, end := activityPeriod(day)
@@ -413,7 +441,7 @@ func (s *DailyActivityService) Summary(ctx context.Context, userID int64, now ti
 		return nil, err
 	}
 	next := day.AddDate(0, 0, 1).Format(time.RFC3339)
-	return &DailyActivitySummary{Enabled: cfg.Enabled, Balance: balance, ActivityDate: date, Timezone: "Asia/Shanghai", NextResetAt: next,
+	return &DailyActivitySummary{Enabled: cfg.Enabled, Balance: balance, ActivityDate: date, Timezone: "Asia/Shanghai", NextResetAt: next, RateDiscount: rateDiscount,
 		DailyGift:   DailyGiftProgress{Eligible: recharge >= cfg.DailyGiftThreshold && claimed == 0, Claimed: claimed > 0, Threshold: cfg.DailyGiftThreshold, RewardMin: cfg.DailyGiftMinReward, RewardMax: cfg.DailyGiftMaxReward},
 		Recharge:    ActivityProgress{Amount: recharge, Threshold: cfg.RechargeDrawThreshold, AvailableDraws: rechargeCredits, RewardMin: cfg.RechargeDrawMinReward, RewardMax: cfg.RechargeDrawMaxReward},
 		Consumption: ActivityProgress{Amount: spend, Threshold: cfg.ConsumptionDrawThreshold, AvailableDraws: spendCredits, RewardMin: cfg.ConsumptionDrawMinReward, RewardMax: cfg.ConsumptionDrawMaxReward},

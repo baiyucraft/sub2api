@@ -32,6 +32,15 @@ func (r *keyBillingUserGroupRateRepo) GetByUserAndGroup(_ context.Context, userI
 	return r.rate, r.err
 }
 
+type keyBillingPricingRepo struct {
+	service.UserGroupRateRepository
+	pricing service.UserGroupRatePricing
+}
+
+func (r *keyBillingPricingRepo) GetPricingRate(context.Context, int64, int64) (service.UserGroupRatePricing, error) {
+	return r.pricing, nil
+}
+
 func newKeyBillingHandler(repo service.UserGroupRateRepository) *GatewayHandler {
 	return &GatewayHandler{
 		gatewayService:       newKeyBillingGatewayService(repo),
@@ -133,6 +142,27 @@ func TestGatewayHandlerKeyBillingInfoUsesUserOverride(t *testing.T) {
 	require.Equal(t, 0.5, *got.UserRateMultiplier)
 	require.Equal(t, 0.5, got.ResolvedRateMultiplier)
 	require.Equal(t, 0.5, got.EffectiveRateMultiplier)
+}
+
+func TestGatewayHandlerKeyBillingInfoReportsActivityAbsoluteMultiplier(t *testing.T) {
+	groupID := int64(7)
+	activityPercent := 95.0
+	repo := &keyBillingPricingRepo{pricing: service.UserGroupRatePricing{
+		GroupDefaultMultiplier: 2,
+		ActivityRatePercent:    &activityPercent,
+		ActivityCoverageReady:  true,
+		ActivityConfigVersion:  9,
+	}}
+	apiKey := &service.APIKey{UserID: 11, GroupID: &groupID, Group: &service.Group{ID: groupID, RateMultiplier: 2}}
+	c, w := newKeyBillingContext(apiKey)
+	newKeyBillingHandler(repo).KeyBillingInfo(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	var got keyBillingInfoResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+	require.NotNil(t, got.UserRateMultiplier)
+	require.Equal(t, 1.9, *got.UserRateMultiplier)
+	require.Equal(t, 1.9, got.ResolvedRateMultiplier)
+	require.Equal(t, 1.9, got.EffectiveRateMultiplier)
 }
 
 func TestBuildKeyBillingInfoAppliesPeakMultiplier(t *testing.T) {

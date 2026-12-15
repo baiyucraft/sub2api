@@ -40,7 +40,6 @@
                 @input="updateDefaultGroupRatePercent(($event.target as HTMLInputElement).value)"
                 :aria-invalid="defaultGroupRateInvalid"
                 :disabled="!loaded || submitting"
-                placeholder="100"
                 class="hide-spinner w-28 rounded-lg border border-gray-300 bg-white py-2 pl-3 pr-8 text-sm font-medium focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:opacity-50 dark:border-dark-500 dark:bg-dark-700"
               />
               <span class="pointer-events-none absolute right-3 top-2 text-sm text-gray-400">%</span>
@@ -60,6 +59,19 @@
             >{{ t('admin.users.resetGroupRatePercents') }}</button>
           </div>
           <p v-if="resetGroupRatePercents" data-test="group-rate-reset-pending" class="mt-2 text-xs text-primary-600 dark:text-primary-400">{{ t('admin.users.resetGroupRatePercentsPending') }}</p>
+        </section>
+
+        <section v-if="rateDiscount" class="rounded-xl border border-sky-200 bg-sky-50/70 p-4 dark:border-sky-800/60 dark:bg-sky-950/20" data-test="rate-discount-readonly">
+          <h4 class="text-sm font-semibold text-sky-900 dark:text-sky-200">{{ t('admin.users.rateDiscount.title') }}</h4>
+          <template v-if="rateDiscount.coverage_complete">
+            <p class="mt-2 text-sm text-sky-800 dark:text-sky-300">{{ t('admin.users.rateDiscount.spend', { amount: rateDiscount.spend_usd?.toFixed(2) ?? '0.00' }) }}</p>
+          </template>
+          <p v-else class="mt-2 text-sm text-amber-700 dark:text-amber-300">{{ t('admin.users.rateDiscount.unavailable') }}</p>
+          <p v-if="rateDiscount.rate_percent !== null && rateDiscount.tier_threshold_usd !== null" class="mt-1 text-sm text-sky-800 dark:text-sky-300">
+            {{ t('admin.users.rateDiscount.tier', { threshold: rateDiscount.tier_threshold_usd, rate: rateDiscount.rate_percent }) }}
+          </p>
+          <p v-else-if="rateDiscount.coverage_complete" class="mt-1 text-sm text-sky-800 dark:text-sky-300">{{ t('admin.users.rateDiscount.noTier') }}</p>
+          <p class="mt-1 text-xs text-sky-700 dark:text-sky-400">{{ t('admin.users.rateDiscount.refresh', { time: new Date(rateDiscount.next_refresh_at).toLocaleString() }) }}</p>
         </section>
 
         <!-- 专属分组区域 -->
@@ -132,6 +144,9 @@
                     :title="config.defaultRate > 0 ? t('admin.users.actualRateHint') : t('admin.users.actualRateUnavailable')"
                     class="hide-spinner w-24 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400 dark:border-dark-500 dark:bg-dark-700 dark:focus:border-primary-500 dark:disabled:bg-dark-600"
                   />
+                  <p v-if="rateDiscount" class="mt-1 text-xs text-gray-500 dark:text-gray-400" :data-test="`group-resolved-rate-${config.groupId}`">
+                    {{ t('admin.users.rateDiscount.effective', { rate: getResolvedGroupRate(config).toFixed(4) }) }}
+                  </p>
                   </label>
                   <label class="text-xs font-medium text-gray-600 dark:text-gray-400">
                     <span class="mb-1 block">{{ t('admin.users.relativeRatePercent') }}</span>
@@ -232,6 +247,9 @@
                     :title="config.defaultRate > 0 ? t('admin.users.actualRateHint') : t('admin.users.actualRateUnavailable')"
                     class="hide-spinner w-24 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400 dark:border-dark-500 dark:bg-dark-700 dark:focus:border-primary-500 dark:disabled:bg-dark-600"
                   />
+                  <p v-if="rateDiscount" class="mt-1 text-xs text-gray-500 dark:text-gray-400" :data-test="`group-resolved-rate-${config.groupId}`">
+                    {{ t('admin.users.rateDiscount.effective', { rate: getResolvedGroupRate(config).toFixed(4) }) }}
+                  </p>
                   </label>
                   <label class="text-xs font-medium text-gray-600 dark:text-gray-400">
                     <span class="mb-1 block">{{ t('admin.users.relativeRatePercent') }}</span>
@@ -286,7 +304,7 @@ import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
-import type { AdminUser, Group, GroupPlatform } from '@/types'
+import type { AdminUser, Group, GroupPlatform, UserRateDiscountSnapshot } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import { exclusiveRateToPercent, parseNonNegativeNumber, percentToExclusiveRate } from '@/utils/rateMultiplier'
@@ -307,6 +325,7 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const groups = ref<Group[]>([])
+const rateDiscount = ref<UserRateDiscountSnapshot | null>(null)
 const groupConfigs = ref<GroupRateConfig[]>([])
 const originalGroupRatePercents = ref<Record<number, number>>({}) // 记录原始专属比例，用于检测删除
 const originalGroupRateOverrideIds = ref<number[]>([])
@@ -328,6 +347,13 @@ const publicGroups = computed(() => groups.value.filter((g) => !g.is_exclusive))
 const exclusiveGroupConfigs = computed(() => groupConfigs.value.filter((c) => c.isExclusive))
 const publicGroupConfigs = computed(() => groupConfigs.value.filter((c) => !c.isExclusive))
 const effectiveDefaultGroupRatePercent = computed(() => defaultGroupRatePercent.value ?? 100)
+const getResolvedGroupRate = (config: GroupRateConfig) => {
+  const percent = config.customRatePercent
+    ?? defaultGroupRatePercent.value
+    ?? rateDiscount.value?.rate_percent
+    ?? 100
+  return config.defaultRate * percent / 100
+}
 const groupRateOverrideCount = computed(() => {
   const ids = new Set(resetGroupRatePercents.value ? [] : originalGroupRateOverrideIds.value)
   for (const config of groupConfigs.value) {
@@ -338,21 +364,27 @@ const groupRateOverrideCount = computed(() => {
 })
 
 watch(
-  () => props.show,
-  (v) => {
-    if (v && props.user) {
-      load()
-    }
+  () => [props.show, props.user?.id] as const,
+  ([visible, userId]) => {
+    if (visible && userId) load()
   }
 )
 
 const load = async () => {
   loaded.value = false
   loading.value = true
+  rateDiscount.value = null
   resetGroupRatePercents.value = false
   defaultGroupRateInvalid.value = false
   try {
-    const res = await adminAPI.groups.list(1, 1000)
+    const userId = props.user?.id
+    if (!userId) return
+    const [res, snapshot] = await Promise.all([
+      adminAPI.groups.list(1, 1000),
+      adminAPI.users.getById(userId).then((user) => user.rate_discount ?? null).catch(() => null),
+    ])
+    if (userId !== props.user?.id) return
+    rateDiscount.value = snapshot
     // 只显示标准类型且活跃的分组
     groups.value = res.items.filter((g) => g.subscription_type === 'standard' && g.status === 'active')
 

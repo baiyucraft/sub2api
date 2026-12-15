@@ -680,6 +680,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 	{
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
 		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
+		adminSettings.GET("/rate-discounts", h.Admin.Setting.GetRateDiscountSettings)
+		adminSettings.PUT("/rate-discounts", h.Admin.Setting.UpdateRateDiscountSettings)
 		adminSettings.GET("/openai-ttft-guard", h.Admin.Setting.GetOpenAITTFTGuardSettings)
 		adminSettings.PUT("/openai-ttft-guard", h.Admin.Setting.UpdateOpenAITTFTGuardSettings)
 		adminSettings.POST("/test-smtp", h.Admin.Setting.TestSMTPConnection)

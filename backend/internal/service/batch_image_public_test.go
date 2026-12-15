@@ -175,6 +175,23 @@ func TestBatchImagePublicService_Submit(t *testing.T) {
 		require.InDelta(t, 0.25, *job.HoldAmount, 1e-12)
 	})
 
+	t.Run("zero group baseline does not make independent batch image price free", func(t *testing.T) {
+		svc, repo, _, _, _ := newTestBatchImagePublicService(true)
+		groupID := int64(7)
+		svc.GroupRepo = &publicBatchImageGroupRepo{groups: map[int64]*Group{groupID: {
+			ID: groupID, Platform: PlatformGemini, RateMultiplier: 0, AllowImageGeneration: true,
+			AllowBatchImageGeneration: true, ImageRateIndependent: true, ImageRateMultiplier: .6,
+			BatchImageDiscountMultiplier: .8, BatchImageHoldMultiplier: .8,
+		}}}
+		zero := 0.0
+		svc.UserGroupRateRepo = &publicBatchImageUserGroupRateRepo{rates: map[int64]*float64{groupID: &zero}}
+		got, err := svc.Submit(ctx, BatchImageOwner{UserID: 11, APIKeyID: 22, GroupID: &groupID}, validBatchImageSubmitRequest(), "")
+		require.NoError(t, err)
+		job := repo.jobs[got.ID]
+		require.Equal(t, .6, job.GroupRateMultiplier)
+		require.NotZero(t, got.EstimatedCost)
+	})
+
 	t.Run("preserves an explicitly zero upstream price", func(t *testing.T) {
 		svc, repo, _, _, _ := newTestBatchImagePublicService(true)
 		req := validBatchImageSubmitRequest()

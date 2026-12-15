@@ -115,6 +115,9 @@ func TestDashboardAggregationRepositoryEnsureUserUsageBackfillResumesOneDayChunk
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT status, coverage_start, coverage_end, target_end").
+		WillReturnRows(sqlmock.NewRows([]string{"status", "coverage_start", "coverage_end", "target_end"}).
+			AddRow(userUsageBackfillBuilding, start, cursor, targetEnd))
 	mock.ExpectExec("INSERT INTO usage_dashboard_user_daily").
 		WithArgs(cursor, targetEnd, sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -161,6 +164,9 @@ func TestDashboardAggregationRepositoryEnsureUserUsageBackfillFailureIsRetryable
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT status, coverage_start, coverage_end, target_end").
+		WillReturnRows(sqlmock.NewRows([]string{"status", "coverage_start", "coverage_end", "target_end"}).
+			AddRow(userUsageBackfillBuilding, start, start, targetEnd))
 	mock.ExpectExec("INSERT INTO usage_dashboard_user_daily").
 		WithArgs(start, targetEnd, sqlmock.AnyArg()).
 		WillReturnError(backfillErr)

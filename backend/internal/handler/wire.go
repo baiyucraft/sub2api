@@ -69,7 +69,10 @@ func ProvideAdminHandlers(
 	proxyIPGroupService *service.ProxyIPGroupAdminService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
 	claudeResetCredits *service.ClaudeResetCreditService,
+	dailyActivityService *service.DailyActivityService,
 ) *AdminHandlers {
+	settingHandler.SetDailyActivityService(dailyActivityService)
+	userHandler.SetDailyActivityService(dailyActivityService)
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetUpstreamHealthHistoryReader(upstreamConfigHandler)

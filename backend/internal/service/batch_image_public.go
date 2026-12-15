@@ -1035,13 +1035,25 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		effectiveGroupMultiplier := groupDefaultMultiplier
 		explicitZeroRate := false
 		if s.UserGroupRateRepo != nil {
-			userRate, rateErr := s.UserGroupRateRepo.GetByUserAndGroup(ctx, owner.UserID, group.ID)
-			if rateErr != nil {
-				return nil, ErrBatchImageSettlementPricingMissing
-			}
-			if userRate != nil {
-				effectiveGroupMultiplier = *userRate
-				explicitZeroRate = *userRate == 0
+			if detailed, ok := s.UserGroupRateRepo.(UserGroupRatePricingReader); ok {
+				pricing, rateErr := detailed.GetPricingRate(ctx, owner.UserID, group.ID)
+				if rateErr != nil {
+					return nil, ErrBatchImageSettlementPricingMissing
+				}
+				resolved := ResolveUserGroupRatePricing(groupDefaultMultiplier, pricing)
+				effectiveGroupMultiplier = resolved.Multiplier
+				explicitZeroRate = resolved.ExplicitZero
+			} else {
+				userRate, rateErr := s.UserGroupRateRepo.GetByUserAndGroup(ctx, owner.UserID, group.ID)
+				if rateErr != nil {
+					return nil, ErrBatchImageSettlementPricingMissing
+				}
+				if userRate != nil {
+					effectiveGroupMultiplier = *userRate
+					// Legacy repositories cannot express provenance. A zero group
+					// baseline still represents ordinary independent media pricing.
+					explicitZeroRate = *userRate == 0 && groupDefaultMultiplier > 0
+				}
 			}
 		}
 		groupMultiplier = effectiveGroupMultiplier

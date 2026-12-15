@@ -969,6 +969,10 @@ func (r *dashboardAggregationRepository) backfillUserUsageChunkInTx(
 	ctx context.Context,
 	start, end time.Time,
 ) error {
+	// Serialize the raw read with the late-usage trigger, just like incremental aggregation.
+	if _, err := r.getUserUsageBackfillStateForUpdate(ctx); err != nil {
+		return err
+	}
 	if err := r.upsertUserDailyAggregates(ctx, start.UTC(), end.UTC()); err != nil {
 		return err
 	}

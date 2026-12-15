@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,13 +13,14 @@ import (
 )
 
 type userGroupRateRepository struct {
-	sql sqlExecutor
-	db  *sql.DB
+	sql           sqlExecutor
+	db            *sql.DB
+	rateDiscounts *service.RateDiscountService
 }
 
 // NewUserGroupRateRepository 创建用户专属分组倍率/RPM 仓储
 func NewUserGroupRateRepository(sqlDB *sql.DB) service.UserGroupRateRepository {
-	return &userGroupRateRepository{sql: sqlDB, db: sqlDB}
+	return &userGroupRateRepository{sql: sqlDB, db: sqlDB, rateDiscounts: service.NewRateDiscountService(sqlDB)}
 }
 
 func (r *userGroupRateRepository) beginTx(ctx context.Context) (*sql.Tx, error) {
@@ -94,11 +96,19 @@ func (r *userGroupRateRepository) withTransaction(ctx context.Context, fn func(u
 // GetEffectiveByUserID is for public effective-rate displays. Administrative
 // GetByUserID/GetPercentByUserID intentionally continue returning explicit rows.
 func (r *userGroupRateRepository) GetEffectiveByUserID(ctx context.Context, userID int64) (map[int64]float64, error) {
+	var activity *float64
+	if r.rateDiscounts != nil {
+		snapshot, err := r.rateDiscounts.GetUserSnapshot(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		activity = snapshot.RatePercent
+	}
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT g.id,
 		       CAST(COALESCE(g.rate_multiplier * ugr.rate_percent / 100.0,
 		                ugr.rate_multiplier,
-		                g.rate_multiplier * u.default_group_rate_percent / 100.0) AS double precision)
+		                g.rate_multiplier * u.default_group_rate_percent / 100.0) AS double precision), g.rate_multiplier
 		FROM users u
 		JOIN groups g ON TRUE
 		LEFT JOIN user_group_rate_multipliers ugr ON ugr.user_id = u.id AND ugr.group_id = g.id
@@ -106,8 +116,7 @@ func (r *userGroupRateRepository) GetEffectiveByUserID(ctx context.Context, user
 		  AND (
 		    ugr.rate_percent IS NOT NULL OR ugr.rate_multiplier IS NOT NULL
 		    OR (
-		      u.default_group_rate_percent IS NOT NULL
-		      AND g.deleted_at IS NULL AND g.status = 'active'
+		      g.deleted_at IS NULL AND g.status = 'active'
 		      AND CASE WHEN g.subscription_type = 'subscription' THEN EXISTS (
 		        SELECT 1 FROM user_subscriptions us
 		        WHERE us.user_id = u.id AND us.group_id = g.id
@@ -119,9 +128,10 @@ func (r *userGroupRateRepository) GetEffectiveByUserID(ctx context.Context, user
 		          WHERE uag.user_id = u.id AND uag.group_id = g.id
 		        )
 		      ) END
+		      AND (u.default_group_rate_percent IS NOT NULL OR $3)
 		    )
 		  )
-	`, userID, time.Now())
+	`, userID, time.Now(), activity != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -129,11 +139,16 @@ func (r *userGroupRateRepository) GetEffectiveByUserID(ctx context.Context, user
 	rates := make(map[int64]float64)
 	for rows.Next() {
 		var groupID int64
-		var rate float64
-		if err := rows.Scan(&groupID, &rate); err != nil {
+		var rate sql.NullFloat64
+		var groupRate float64
+		if err := rows.Scan(&groupID, &rate, &groupRate); err != nil {
 			return nil, err
 		}
-		rates[groupID] = rate
+		if rate.Valid {
+			rates[groupID] = rate.Float64
+		} else if activity != nil {
+			rates[groupID] = groupRate * *activity / 100
+		}
 	}
 	return rates, rows.Err()
 }
@@ -360,28 +375,60 @@ func (r *userGroupRateRepository) GetByGroupID(ctx context.Context, groupID int6
 // GetByUserAndGroup resolves an explicit group override, then the user's default.
 // Nil means neither is configured; callers retain their existing group fallback.
 func (r *userGroupRateRepository) GetByUserAndGroup(ctx context.Context, userID, groupID int64) (*float64, error) {
-	query := `
-		SELECT COALESCE(g.rate_multiplier * ugr.rate_percent / 100.0,
-		                ugr.rate_multiplier,
-		                g.rate_multiplier * u.default_group_rate_percent / 100.0)::double precision
-		FROM users u
-		JOIN groups g ON g.id = $2 AND g.deleted_at IS NULL
-		LEFT JOIN user_group_rate_multipliers ugr ON ugr.user_id = u.id AND ugr.group_id = g.id
-		WHERE u.id = $1 AND u.deleted_at IS NULL
-	`
-	var rate sql.NullFloat64
-	err := scanSingleRow(ctx, r.sql, query, []any{userID, groupID}, &rate)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+	pricing, err := r.GetPricingRate(ctx, userID, groupID)
 	if err != nil {
+		if errors.Is(err, service.ErrUserGroupRateIdentityMissing) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	if !rate.Valid {
+	resolved := service.ResolveUserGroupRatePricing(pricing.GroupDefaultMultiplier, pricing)
+	if resolved.Source == service.UserGroupRateSourceGroupDefault {
 		return nil, nil
 	}
-	v := rate.Float64
+	v := resolved.Multiplier
 	return &v, nil
+}
+
+func (r *userGroupRateRepository) GetPricingRate(ctx context.Context, userID, groupID int64) (service.UserGroupRatePricing, error) {
+	var groupRate, legacyRate, groupPercent, defaultPercent sql.NullFloat64
+	err := scanSingleRow(ctx, r.sql, `
+		SELECT g.rate_multiplier, ugr.rate_multiplier, ugr.rate_percent, u.default_group_rate_percent
+		FROM users u
+		JOIN groups g ON g.id=$2 AND g.deleted_at IS NULL
+		LEFT JOIN user_group_rate_multipliers ugr ON ugr.user_id=u.id AND ugr.group_id=g.id
+		WHERE u.id=$1 AND u.deleted_at IS NULL`, []any{userID, groupID},
+		&groupRate, &legacyRate, &groupPercent, &defaultPercent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.UserGroupRatePricing{}, service.ErrUserGroupRateIdentityMissing
+	}
+	if err != nil {
+		return service.UserGroupRatePricing{}, err
+	}
+	pricing := service.UserGroupRatePricing{GroupDefaultMultiplier: groupRate.Float64}
+	if groupPercent.Valid {
+		value := groupPercent.Float64
+		pricing.GroupRatePercent = &value
+	}
+	if legacyRate.Valid {
+		value := legacyRate.Float64
+		pricing.LegacyGroupMultiplier = &value
+	}
+	if defaultPercent.Valid {
+		value := defaultPercent.Float64
+		pricing.DefaultRatePercent = &value
+	}
+	if pricing.GroupRatePercent == nil && pricing.LegacyGroupMultiplier == nil && pricing.DefaultRatePercent == nil && r.rateDiscounts != nil {
+		snapshot, err := r.rateDiscounts.GetUserSnapshot(ctx, userID)
+		if err != nil {
+			return service.UserGroupRatePricing{}, err
+		}
+		pricing.ActivityCoverageReady = snapshot.CoverageComplete || snapshot.RatePercent != nil
+		pricing.ActivityPending = !snapshot.CoverageComplete
+		pricing.ActivityConfigVersion = snapshot.ConfigVersion
+		pricing.ActivityRatePercent = snapshot.RatePercent
+	}
+	return pricing, nil
 }
 
 // GetPercentByUserAndGroup returns the explicit group percentage or inherited

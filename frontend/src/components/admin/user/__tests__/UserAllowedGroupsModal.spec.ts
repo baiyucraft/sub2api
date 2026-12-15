@@ -3,9 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 import UserAllowedGroupsModal from '../UserAllowedGroupsModal.vue'
 
-const { listGroups, updateUser, showSuccess, showError } = vi.hoisted(() => ({
+const { listGroups, updateUser, getById, showSuccess, showError } = vi.hoisted(() => ({
   listGroups: vi.fn(),
   updateUser: vi.fn(),
+  getById: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn(),
 }))
@@ -13,7 +14,7 @@ const { listGroups, updateUser, showSuccess, showError } = vi.hoisted(() => ({
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     groups: { list: listGroups },
-    users: { update: updateUser },
+    users: { update: updateUser, getById },
   },
 }))
 
@@ -69,6 +70,8 @@ describe('UserAllowedGroupsModal percentage persistence', () => {
   beforeEach(() => {
     listGroups.mockReset()
     updateUser.mockReset()
+    getById.mockReset()
+    getById.mockResolvedValue({ rate_discount: null })
     showSuccess.mockReset()
     updateUser.mockResolvedValue({})
     vi.spyOn(window, 'confirm').mockReturnValue(true)
@@ -83,6 +86,38 @@ describe('UserAllowedGroupsModal percentage persistence', () => {
     const changed = await mountModal(0.8)
     expect((changed.get('[data-test="group-rate-percent-3"]').element as HTMLInputElement).value).toBe('50')
     expect((changed.get('[data-test="group-effective-rate-3"]').element as HTMLInputElement).value).toBe('0.4')
+  })
+
+  it('shows the activity fallback without pre-filling the editable rate or saving it as manual', async () => {
+    getById.mockResolvedValueOnce({ rate_discount: {
+      user_id: 7, spend_usd: 300, tier_threshold_usd: 200, next_tier_threshold_usd: 500,
+      rate_percent: 99, config_version: 1, qualification_date: '2026-12-15',
+      window_start: '2026-11-14T16:00:00Z', window_end: '2026-12-14T16:00:00Z',
+      next_refresh_at: '2026-12-15T16:00:00Z', coverage_complete: true, captured_at: '2026-12-14T16:00:00Z',
+    } })
+    const wrapper = await mountConfiguredModal({ group_rate_percents: {}, group_rates: {} })
+
+    expect((wrapper.get('[data-test="group-effective-rate-3"]').element as HTMLInputElement).value).toBe('0.5')
+    expect(wrapper.get('[data-test="group-resolved-rate-3"]').text()).toContain('0.4950')
+    await wrapper.get('[data-test="save-group-config"]').trigger('click')
+    await flushPromises()
+    expect(updateUser).toHaveBeenCalledWith(7, {
+      allowed_groups: [3], restrict_public_groups: false, group_rate_percents: undefined,
+    })
+    expect(updateUser.mock.calls[0][1]).not.toHaveProperty('default_group_rate_percent')
+  })
+
+  it('shows manual default and group rates ahead of the activity fallback', async () => {
+    getById.mockResolvedValueOnce({ rate_discount: {
+      user_id: 7, spend_usd: 300, tier_threshold_usd: 200, next_tier_threshold_usd: 500,
+      rate_percent: 99, config_version: 1, qualification_date: '2026-12-15',
+      window_start: '2026-11-14T16:00:00Z', window_end: '2026-12-14T16:00:00Z',
+      next_refresh_at: '2026-12-15T16:00:00Z', coverage_complete: true, captured_at: '2026-12-14T16:00:00Z',
+    } })
+    const wrapper = await mountConfiguredModal({
+      default_group_rate_percent: 50, group_rate_percents: { 3: 25 }, group_rates: { 3: 0.125 },
+    })
+    expect(wrapper.get('[data-test="group-resolved-rate-3"]').text()).toContain('0.1250')
   })
 
   it('converts effective-rate edits and sends group_rate_percents without group_rates', async () => {
@@ -135,6 +170,8 @@ describe('UserAllowedGroupsModal load readiness', () => {
   beforeEach(() => {
     listGroups.mockReset()
     updateUser.mockReset()
+    getById.mockReset()
+    getById.mockResolvedValue({ rate_discount: null })
     vi.spyOn(console, 'error').mockImplementation(() => {})
     listGroups.mockResolvedValue(response)
     updateUser.mockResolvedValue(undefined)
@@ -204,6 +241,8 @@ describe('UserAllowedGroupsModal default group percentage', () => {
   beforeEach(() => {
     listGroups.mockReset()
     updateUser.mockReset()
+    getById.mockReset()
+    getById.mockResolvedValue({ rate_discount: null })
     showSuccess.mockReset()
     showError.mockReset()
     updateUser.mockResolvedValue({})

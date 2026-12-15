@@ -439,6 +439,26 @@ export interface DailyActivityConfig {
   invite_draw_max_reward: number;
 }
 
+export interface RateDiscountTier {
+  threshold_usd: number
+  rate_percent: number
+}
+
+export interface RateDiscountSettings {
+  active_tiers: RateDiscountTier[]
+  active_version: number
+  pending_tiers?: RateDiscountTier[]
+  pending_version?: number
+  effective_on?: string
+  expected_version: number
+  updated_at: string
+}
+
+export interface RateDiscountSettingsInput {
+  expected_version: number
+  tiers: RateDiscountTier[]
+}
+
 /**
  * System settings interface
  */
@@ -1168,6 +1188,18 @@ export async function updateSettings(
   return data;
 }
 
+export async function getRateDiscountSettings(): Promise<RateDiscountSettings> {
+  const { data } = await apiClient.get<RateDiscountSettings>("/admin/settings/rate-discounts");
+  return data;
+}
+
+export async function updateRateDiscountSettings(
+  input: RateDiscountSettingsInput,
+): Promise<RateDiscountSettings> {
+  const { data } = await apiClient.put<RateDiscountSettings>("/admin/settings/rate-discounts", input);
+  return data;
+}
+
 /**
  * Test SMTP connection request
  */
@@ -1794,6 +1826,8 @@ export async function resetWebSearchUsage(payload: {
 export const settingsAPI = {
   getSettings,
   updateSettings,
+  getRateDiscountSettings,
+  updateRateDiscountSettings,
   testSmtpConnection,
   sendTestEmail,
   getEmailTemplates,

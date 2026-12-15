@@ -135,17 +135,23 @@ func (s *OpenAIGatewayService) ResolveUserGroupRateMultiplier(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) resolveUserGroupRateMultiplierWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
+	r := s.ResolveUserGroupPricing(ctx, userID, groupID, groupDefaultMultiplier)
+	return r.Multiplier, r.ExplicitZero
+}
+
+// ResolveUserGroupPricing returns the same decision used for usage billing.
+func (s *OpenAIGatewayService) ResolveUserGroupPricing(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) UserGroupRateResolution {
 	if rate, ok := BillingRateSnapshotFromContext(ctx); ok && rate.Matches(userID, groupID) {
-		return rate.Multiplier, rate.ExplicitZero
+		return UserGroupRateResolution{Multiplier: rate.Multiplier, ExplicitZero: rate.ExplicitZero, Source: rate.RateSource, ActivityConfigVersion: rate.RateConfigVersion}
 	}
 	if s == nil {
-		return groupDefaultMultiplier, false
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
 	}
 	resolver := s.userGroupRateResolver
 	if resolver == nil {
 		resolver = newUserGroupRateResolver(nil, nil, resolveUserGroupRateCacheTTL(s.cfg), nil, "service.openai_gateway")
 	}
-	return resolver.ResolveWithExplicitZero(ctx, userID, groupID, groupDefaultMultiplier)
+	return resolver.ResolveWithProvenance(ctx, userID, groupID, groupDefaultMultiplier)
 }
 
 // openAIUsagePricingAt 返回本次用量记录使用的定价时刻：优先请求级 PricingAt

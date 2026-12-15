@@ -42,6 +42,7 @@ type User struct {
 // 注意：普通用户接口不得返回 notes 等管理员备注信息。
 type AdminUser struct {
 	User
+	RateDiscount *service.UserRateDiscountSnapshot `json:"rate_discount,omitempty"`
 
 	Notes      string     `json:"notes"`
 	LastUsedAt *time.Time `json:"last_used_at"`

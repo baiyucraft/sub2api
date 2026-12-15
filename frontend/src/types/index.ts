@@ -102,6 +102,7 @@ export interface User {
 }
 
 export interface AdminUser extends User {
+  rate_discount?: UserRateDiscountSnapshot
   // 管理员备注（普通用户接口不返回）
   notes: string
   last_used_at?: string | null
@@ -206,6 +207,22 @@ export interface UserActivityInviteProgress {
   reward_max: number
 }
 
+export interface UserRateDiscountSnapshot {
+  user_id: number
+  spend_usd: number | null
+  tier_threshold_usd: number | null
+  next_tier_threshold_usd: number | null
+  rate_percent: number | null
+  config_version: number
+  qualification_date: string
+  window_start: string
+  window_end: string
+  next_refresh_at: string
+  coverage_complete: boolean
+  coverage_reason?: string
+  captured_at: string
+}
+
 export interface UserActivitySummary {
   enabled: boolean
   balance?: number
@@ -216,6 +233,7 @@ export interface UserActivitySummary {
   recharge: UserActivityProgress
   consumption: UserActivityProgress
   invite: UserActivityInviteProgress
+  rate_discount?: UserRateDiscountSnapshot
 }
 
 export interface UserActivityReward {

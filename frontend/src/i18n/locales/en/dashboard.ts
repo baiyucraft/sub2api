@@ -842,6 +842,17 @@ export default {
   },
 
   activities: {
+    rateDiscount: {
+      title: 'Last 30 Days Sitewide Spend Discount',
+      spend: 'Discounted spend in the last 30 days: {amount} USD',
+      tier: 'Current tier: {rate}% payable after {threshold} USD',
+      noTier: 'First tier not reached. Ordinary group rates remain unchanged.',
+      next: '{amount} USD to the next tier',
+      refresh: 'Next qualification refresh: {time}',
+      unavailable: 'Spend coverage is unavailable. The last verified rate is retained while data is recovered.',
+      manual: 'Manual settings take priority. The activity rate is only a fallback for ordinary groups.',
+    },
+
     title: 'Daily Activities',
     description: 'Complete daily tasks and claim independent activity rewards',
     disabled: 'Daily activities are not available yet',

@@ -48,6 +48,14 @@
       "parent": "293",
       "version": "0.2.29-baiyu",
       "new_migrations": []
+    },
+    {
+      "profile": "295",
+      "parent": "294",
+      "version": "0.2.29-baiyu",
+      "new_migrations": [
+        "317_user_rate_discount_activity.sql"
+      ]
     }
   ]
 }

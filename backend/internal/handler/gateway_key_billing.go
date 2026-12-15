@@ -60,7 +60,10 @@ func (h *GatewayHandler) KeyBillingInfo(c *gin.Context) {
 		return
 	}
 
-	info := buildKeyBillingInfo(apiKey, resolvedRate, timezone.Now())
+	info := buildKeyBillingInfo(apiKey, resolvedRate.Multiplier, timezone.Now())
+	if resolvedRate.Source == service.UserGroupRateSourceActivity {
+		info.UserRateMultiplier = &resolvedRate.Multiplier
+	}
 	if keyBillingIncludes(c, "group") {
 		group, err := h.apiKeyService.GetBillingGroupInfo(c.Request.Context(), *apiKey.GroupID, c.GetHeader("Accept-Language"))
 		if err != nil {
@@ -89,19 +92,19 @@ func keyBillingIncludes(c *gin.Context, section string) bool {
 	return false
 }
 
-func (h *GatewayHandler) resolveKeyBillingRate(c *gin.Context, apiKey *service.APIKey) (float64, bool) {
+func (h *GatewayHandler) resolveKeyBillingRate(c *gin.Context, apiKey *service.APIKey) (service.UserGroupRateResolution, bool) {
 	groupRate := apiKey.Group.RateMultiplier
 	switch apiKey.Group.Platform {
 	case service.PlatformOpenAI, service.PlatformGrok:
 		if h.openAIGatewayService == nil {
-			return 0, false
+			return service.UserGroupRateResolution{}, false
 		}
-		return h.openAIGatewayService.ResolveUserGroupRateMultiplier(c.Request.Context(), apiKey.UserID, *apiKey.GroupID, groupRate), true
+		return h.openAIGatewayService.ResolveUserGroupPricing(c.Request.Context(), apiKey.UserID, *apiKey.GroupID, groupRate), true
 	default:
 		if h.gatewayService == nil {
-			return 0, false
+			return service.UserGroupRateResolution{}, false
 		}
-		return h.gatewayService.ResolveUserGroupRateMultiplier(c.Request.Context(), apiKey.UserID, *apiKey.GroupID, groupRate), true
+		return h.gatewayService.ResolveUserGroupPricing(c.Request.Context(), apiKey.UserID, *apiKey.GroupID, groupRate), true
 	}
 }
 

@@ -40,17 +40,27 @@ type cachedUserGroupRate struct {
 	hasOverride          bool
 	usesLegacyMultiplier bool
 	identityConfirmed    bool
+	pricing              *UserGroupRatePricing
+	pricingDay           int64
 }
 
 func (e cachedUserGroupRate) resolve(groupDefaultMultiplier float64) (float64, bool) {
+	resolved := e.resolvePricing(groupDefaultMultiplier)
+	return resolved.Multiplier, resolved.ExplicitZero
+}
+
+func (e cachedUserGroupRate) resolvePricing(groupDefaultMultiplier float64) UserGroupRateResolution {
+	if e.pricing != nil {
+		return ResolveUserGroupRatePricing(groupDefaultMultiplier, *e.pricing)
+	}
 	if !e.hasOverride {
-		return groupDefaultMultiplier, false
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
 	}
 	if e.usesLegacyMultiplier {
-		return e.legacyMultiplier, e.legacyMultiplier == 0
+		return UserGroupRateResolution{Multiplier: e.legacyMultiplier, ExplicitZero: e.legacyMultiplier == 0, Source: UserGroupRateSourceManualGroup}
 	}
 	multiplier := groupDefaultMultiplier * e.percent / 100
-	return multiplier, e.percent == 0
+	return UserGroupRateResolution{Multiplier: multiplier, ExplicitZero: e.percent == 0, Source: UserGroupRateSourceManualGroup}
 }
 
 // All request paths keep their own resolver instance (and therefore their own
@@ -95,39 +105,51 @@ func (r *userGroupRateResolver) Resolve(ctx context.Context, userID, groupID int
 // reports whether the stored value was explicitly zero. Both values come from
 // the same cache/repository lookup so callers do not perform a second query.
 func (r *userGroupRateResolver) ResolveWithExplicitZero(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool) {
+	resolved := r.ResolveWithProvenance(ctx, userID, groupID, groupDefaultMultiplier)
+	return resolved.Multiplier, resolved.ExplicitZero
+}
+
+func (r *userGroupRateResolver) ResolveWithProvenance(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) UserGroupRateResolution {
 	if r == nil || userID <= 0 || groupID <= 0 {
-		return groupDefaultMultiplier, false
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
 	}
 	rate, err := r.loadRate(ctx, userID, groupID)
 	if err != nil {
 		if err == errUserGroupRateReaderUnavailable {
-			return groupDefaultMultiplier, false
+			return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
 		}
 		userGroupRateCacheFallbackTotal.Add(1)
 		logger.LegacyPrintf(r.logComponent, "get user group rate failed, fallback to group default: user=%d group=%d err=%v", userID, groupID, err)
-		return groupDefaultMultiplier, false
+		return UserGroupRateResolution{Multiplier: groupDefaultMultiplier, Source: UserGroupRateSourceGroupDefault}
 	}
-	return rate.resolve(groupDefaultMultiplier)
+	return rate.resolvePricing(groupDefaultMultiplier)
 }
 
 // ResolveStrict allows the group default only after a successful rate lookup.
 func (r *userGroupRateResolver) ResolveStrict(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (float64, bool, error) {
+	resolved, err := r.ResolveStrictDetailed(ctx, userID, groupID, groupDefaultMultiplier)
+	return resolved.Multiplier, resolved.ExplicitZero, err
+}
+
+func (r *userGroupRateResolver) ResolveStrictDetailed(ctx context.Context, userID, groupID int64, groupDefaultMultiplier float64) (UserGroupRateResolution, error) {
 	if userID <= 0 || groupID <= 0 {
-		return 0, false, ErrUserGroupRateIdentityMissing
+		return UserGroupRateResolution{}, ErrUserGroupRateIdentityMissing
 	}
 	if r == nil {
-		return 0, false, errUserGroupRateReaderUnavailable
+		return UserGroupRateResolution{}, errUserGroupRateReaderUnavailable
 	}
 	rate, err := r.loadRate(ctx, userID, groupID)
 	if err != nil {
-		return 0, false, err
+		return UserGroupRateResolution{}, err
 	}
 	if !rate.hasOverride && !rate.identityConfirmed {
-		return 0, false, errUserGroupRateReaderUnavailable
+		return UserGroupRateResolution{}, errUserGroupRateReaderUnavailable
 	}
-	multiplier, explicitZero := rate.resolve(groupDefaultMultiplier)
-	return multiplier, explicitZero, nil
+	return rate.resolvePricing(groupDefaultMultiplier), nil
 }
+
+// Keep in-flight loads and cached activity decisions within one Beijing day.
+func rateDiscountDay(t time.Time) int64 { return (t.Unix() + 8*3600) / 86400 }
 
 func (r *userGroupRateResolver) loadRate(ctx context.Context, userID, groupID int64) (cachedUserGroupRate, error) {
 	key := fmt.Sprintf("%d:%d", userID, groupID)
@@ -139,6 +161,7 @@ func (r *userGroupRateResolver) loadRate(ctx context.Context, userID, groupID in
 		// singleflight, and the same lock makes cache fill atomic with invalidation.
 		r.mu.RLock()
 		epoch := r.epoch
+		day := rateDiscountDay(time.Now())
 		rate, cached := r.getCachedRate(key)
 		r.mu.RUnlock()
 		if cached {
@@ -149,7 +172,7 @@ func (r *userGroupRateResolver) loadRate(ctx context.Context, userID, groupID in
 		}
 		userGroupRateCacheMissTotal.Add(1)
 
-		flightKey := fmt.Sprintf("%s@%d", key, epoch)
+		flightKey := fmt.Sprintf("%s@%d/%d", key, epoch, day)
 		result := r.sf.DoChan(flightKey, func() (any, error) {
 			r.mu.RLock()
 			if r.epoch != epoch {
@@ -176,7 +199,11 @@ func (r *userGroupRateResolver) loadRate(ctx context.Context, userID, groupID in
 			if r.epoch != epoch {
 				return nil, errUserGroupRateLoadInvalidated
 			}
-			if r.cache != nil {
+			if rateDiscountDay(time.Now()) != day {
+				return nil, errUserGroupRateLoadInvalidated
+			}
+			rate.pricingDay = day
+			if r.cache != nil && (rate.pricing == nil || !rate.pricing.ActivityPending) {
 				r.cache.Set(key, rate, r.cacheTTL)
 			}
 			return rate, nil
@@ -198,7 +225,7 @@ func (r *userGroupRateResolver) loadRate(ctx context.Context, userID, groupID in
 				return cachedUserGroupRate{}, err
 			}
 			r.mu.RLock()
-			current := r.epoch == epoch
+			current := r.epoch == epoch && rateDiscountDay(time.Now()) == day
 			r.mu.RUnlock()
 			if current {
 				return loaded.Val.(cachedUserGroupRate), nil
@@ -217,6 +244,9 @@ func (r *userGroupRateResolver) getCachedRate(key string) (cachedUserGroupRate, 
 	}
 	switch rate := value.(type) {
 	case cachedUserGroupRate:
+		if rate.pricing != nil && rate.pricingDay != rateDiscountDay(time.Now()) {
+			return cachedUserGroupRate{}, false
+		}
 		userGroupRateCacheHitTotal.Add(1)
 		return rate, true
 	case float64:
@@ -230,6 +260,10 @@ func (r *userGroupRateResolver) getCachedRate(key string) (cachedUserGroupRate, 
 
 func (r *userGroupRateResolver) readRate(ctx context.Context, userID, groupID int64) (cachedUserGroupRate, error) {
 	userGroupRateCacheLoadTotal.Add(1)
+	if reader, ok := r.repo.(UserGroupRatePricingReader); ok {
+		pricing, err := reader.GetPricingRate(ctx, userID, groupID)
+		return cachedUserGroupRate{pricing: &pricing, identityConfirmed: err == nil}, err
+	}
 	if reader, ok := r.repo.(UserGroupRateStrictPercentReader); ok {
 		percent, err := reader.GetPercentByUserAndGroupStrict(ctx, userID, groupID)
 		rate := cachedUserGroupRate{identityConfirmed: err == nil}

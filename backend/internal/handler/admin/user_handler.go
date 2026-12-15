@@ -35,6 +35,7 @@ type UserHandler struct {
 	totpService           *service.TotpService                // 角色提升为管理员的 step-up 门控
 	userService           *service.UserService
 	settingService        *service.SettingService // step-up 功能开关
+	dailyActivityService  *service.DailyActivityService
 }
 
 // NewUserHandler creates a new admin user handler
@@ -56,6 +57,10 @@ func NewUserHandler(
 		userService:           userService,
 		settingService:        settingService,
 	}
+}
+
+func (h *UserHandler) SetDailyActivityService(svc *service.DailyActivityService) {
+	h.dailyActivityService = svc
 }
 
 // CreateUserRequest represents admin create user request
@@ -245,7 +250,15 @@ func (h *UserHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, adminUserResponse(c, user))
+	result := adminUserResponse(c, user)
+	if detail, ok := result.(*dto.AdminUser); ok && detail != nil && h.dailyActivityService != nil && detail.DeletedAt == nil {
+		detail.RateDiscount, err = h.dailyActivityService.UserRateDiscount(c.Request.Context(), userID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	response.Success(c, result)
 }
 
 // BindAuthIdentity manually binds a canonical auth identity to a user.

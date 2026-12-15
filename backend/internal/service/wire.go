@@ -638,6 +638,7 @@ func ProvideDashboardAggregationService(repo DashboardAggregationRepository, tim
 	svc.settingRepo = settingRepo
 	svc.SetLeaderLock(lockCache, db)
 	startReleaseActivatedTask(svc.Start)
+	startReleaseActivatedTask(func() { NewRateDiscountService(db).start(timingWheel, repo) })
 	return svc
 }
 
