@@ -56,6 +56,14 @@
       "new_migrations": [
         "317_user_rate_discount_activity.sql"
       ]
+    },
+    {
+      "profile": "296",
+      "parent": "295",
+      "version": "0.2.29-baiyu",
+      "new_migrations": [
+        "318_activity_spend_floors.sql"
+      ]
     }
   ]
 }
