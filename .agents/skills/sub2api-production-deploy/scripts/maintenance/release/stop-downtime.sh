@@ -5,24 +5,26 @@ deploy_dir=${DEPLOY_DIR:-/opt/sub2api}
 release_dir=${RELEASE_DIR:?RELEASE_DIR is required}
 source /opt/sub2api/releases/.active-release/assets/context.sh
 source "$assets_dir/downtime.sh"
+source "$assets_dir/freeze-recovery.sh"
 exec 9>/run/lock/sub2api-backup-global.lock
 flock -n 9
 cd "$deploy_dir"
+verify_published_freeze
 assert_downtime_online
 assert_online_backup_receipt "${PROMOTED_RECEIPT_SHA256:?verified receipt required}"
 drain_started_at=$(date -u +%Y%m%dT%H%M%SZ)
 drain_downtime_ingress
-wait_for_outbox_checkpoint
-health=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
-nginx_state=$(sub2api_required_systemctl is-active nginx)
-[[ $health == healthy && $nginx_state == inactive ]]
-assert_before_downtime_migration
-docker stop -t 60 "$active_container" >/dev/null
-downtime_stop_identity > "$state_dir/downtime-stopped.tmp"
+wait_for_outbox_checkpoint || downtime_failure 81 outbox_unconfirmed
+health=$(downtime_probe docker inspect -f '{{.State.Health.Status}}' "$active_container") || downtime_probe_failure "$?" 72 application_unknown
+[[ $health == healthy ]] || downtime_failure 77 application_unhealthy
+verify_published_freeze
+assert_downtime_unmigrated
+stop_downtime_application old "$(<"$state_dir/pre-image-id")"
+downtime_stop_identity > "$state_dir/downtime-stopped.tmp" || downtime_failure 75 application_stop_unconfirmed
 chmod 400 "$state_dir/downtime-stopped.tmp"
 mv -T -- "$state_dir/downtime-stopped.tmp" "$state_dir/downtime-stopped"
 assert_downtime_frozen
-assert_outbox_checkpoint
+assert_outbox_checkpoint || downtime_failure 81 outbox_unconfirmed
 stopped_at=$(date -u +%Y%m%dT%H%M%SZ)
 printf '%s\n' "$PROMOTED_RECEIPT_SHA256" > "$state_dir/promoted-receipt.sha256"
 chmod 400 "$state_dir/promoted-receipt.sha256"

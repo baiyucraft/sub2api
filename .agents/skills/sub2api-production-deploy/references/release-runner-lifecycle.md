@@ -241,6 +241,12 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recove
 
 蓝绿发布路由已经切换但旧 slot 未排空时，失败恢复优先执行 `rollback-route.sh`，恢复 pre-release upstream、`nginx -t`、graceful reload、写回 active slot 并删除未使用 candidate。停机发布在 `freeze` 保存基线，在线备份晋升验证后才进入 `downtime_draining`，写者检查完成后记录 `downtime_stopped`。仅独立灾备恢复会重建数据库或恢复 Redis。
 
+停机入口排空等待最多 600 秒。超时终止发布。自动恢复与 `rollback --mode recover` 共用签名的 `resume-old.sh`，在本次排空意图下另等最多 600 秒。`active` 和 `deactivating` 只表示仍需等待，禁止补发 QUIT 或强停。看到 `inactive` 后仍须核对进程、连接和应用状态。已发出 Docker 停止请求但尚未确认退出时，禁止向正在退出的同一代应用开放入口。旧应用已退出时，复核签名基线、迁移与路由、无其他写者后才能启动。入口恢复前复查旧应用健康和运行合同，未知状态、并发变化或再次超时保留现场对账。自动恢复失败后先按同一 release 查询 `reconcile-inspect`，按允许的恢复决策继续，禁止重发或回灌现库。
+
+停机阶段及其 SSH 命令预算 1200 秒，自动恢复旧应用命令 1200 秒，恢复阶段和人工合并恢复命令预算 1800 秒。等待上限不保证应用请求有总时长上限，也不等同于总停机时间。排空循环的 systemctl、ps 和 Docker 只读采样各至多 5 秒，按剩余时间缩短，截止秒仍可取样，越界结果不采信。停止前后核对同一容器、镜像和启动时间。停止回执丢失后只接受已观察到该代退出的受控重启，恢复重入必须匹配已记录的运行代次。
+
+`production-result.json` 的 `downtime_command_failed` 事件记录 `operation` 与 `downtime_failure_code`。退出码 70 至 78 依次对应入口超时、Nginx 观测不明、应用排空不明、排空状态变化、QUIT 失败、停止未确认、写者未证实、应用不健康、入口恢复失败。79 至 82 依次表示采样超时、旧实例或后台未就绪、outbox 未追平、实际入口未证实。SSH 超时记 `ssh_timeout`，断线或缺退出状态记 `ssh_disconnected`，其他未识别的非零状态记 `unknown`，不复制远端原始输出。恢复未证实则保留对账。
+
 ## 故障边界
 
 候选构建失败的 Linux 故障注入通过版本化集成入口调用成对的 `audit_fixture`/`audit_only` 恢复审计 API。全程保留同一失败 release 的租约并持本地发布/VM 身份锁；远端持真实单元/Gate 锁后才创建唯一隔离 fixture，所有路径改写、容器及进程检查使用 stub。97 项检查及精确清理通过后，重新核对真实现场和原始本地证据；审计只返回 `audited`，不写 preserve 结果、lease、owner 或事件，不代表租约已释放。普通消费者的 `vm_guard` 拒绝保留租约规则保持不变，随后仍须用正式 CLI 重新审计收口。

@@ -103,7 +103,7 @@ scheduled 模式在 retention 锁下验真。上传时核对空间、密文头�
 1. `freeze` 仅冻结备份任务并保存旧槽位、容器、镜像、配置及迁移清单。业务保持在线。只用已验证不会重启服务的备份入口。
 2. 采集前取得调度器的 `scheduler_outbox_cleanup` 清理锁，允许业务写入和消费，防止待重放事件被提前删除。先取 Redis RDB，记录 `redis_started_at` 和采集前后调度水位。再由 PostgreSQL 只读事务导出快照，立即释放清理锁，记录 `postgres_snapshot_at`。`pg_dump --snapshot`、核心表计数和内容摘要、迁移与数据库元数据共用该快照。集群 globals 独立读取，序列只作水位上界。配置与 data 在线复制并记录 `files_copied_at`。跨存储没有原子快照，回执应为 `backup_capture=online`、`cross_store_writes_frozen=false`、`traffic_preserved=true`。
 3. 加密并在 root-only release state 校验 tar、age 的 checksum 和 tar 可读性，再上传密文并记录 `backup_completed_at`。仅上传失败可按现有次数重新采集，回包丢失核对本次 attempt 的完整回执。异地晋升必须验证 release、checksum 与剩余空间。失败保持旧服务在线、恢复备份任务并收口，证据不明保留 claim。
-4. `backup_verified` 后核对回执与本地恢复点，记录 `drain_started_at`。Nginx QUIT 后等工作进程、应用连接及 outbox 排空。停止旧应用，确认正常退出，无其他应用写者、PostgreSQL 客户端或预备事务及额外 Redis 客户端，复核调度水位，记录 `stopped_at` 与 `writes_frozen=true`。超时或观测不明停止发布。
+4. `backup_verified` 后核对回执与本地恢复点，记录 `drain_started_at`。持久化本次排空意图后只发一次 Nginx QUIT。入口在 600 秒内须确认 `inactive`、无残留 Nginx 进程、排空中的 worker 和已建立的应用连接均为零。追平 outbox 后重验入口和写者，记录容器 ID、镜像和启动时间。按完整容器 ID 优雅停止，Docker 不设强杀倒计时，客户端最多等 65 秒。确认正常退出，无其他应用写者、PostgreSQL 客户端或预备事务及额外 Redis 客户端，复核调度水位，记录 `stopped_at` 与 `writes_frozen=true`。超时或观测不明停止发布。
 5. 迁移前在锁内重验同一容器、退出证据、槽位、配置、镜像、迁移清单、停写状态和晋升回执对应的本地 tar、age。生产数据计划基于停写时的实时数据。正常升级与应用回退均保留 PostgreSQL、Redis 和 data。
 
 仅在确认现库无法修复且获独立灾备授权后，才协调恢复 PostgreSQL、Redis、配置、data 和 `pre_switch_image_id`。各自快照至排空停写间的写入可能损失。恢复后核对 PostgreSQL 计数与摘要，Redis 初始水位须位于采样区间内且不领先数据库序列，旧应用启动后须追平快照及当前 outbox，方可恢复入口。尝试公开后禁止直接套用本恢复点。

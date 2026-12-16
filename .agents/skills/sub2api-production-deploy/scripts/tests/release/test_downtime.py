@@ -161,6 +161,12 @@ def test_online_receipt_bound_to_stop_and_promotion(change):
                 drain_started_at='20261214T080004Z', stopped_at='20261214T080005Z')
     if change == 'none':
         assert production.promoted_receipt_sha('fixture', values, stop) == digest
+        release = production.ProductionRelease.__new__(production.ProductionRelease)
+        release.release_id, release.release_dir, release.active_assets = 'fixture', '/fixture', '/assets'
+        release.backup_values, release.run_remote, release.stage = values, mock.Mock(return_value=stop), mock.Mock()
+        release.stop_downtime()
+        assert release.stage.call_args_list[0] == mock.call('downtime_draining', timeout=1200)
+        assert release.run_remote.call_args.kwargs['timeout'] == 1200
         manifest = dict(release_id='fixture', deployment_mode='downtime', release_asset_sha256={
             '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/stop-downtime.sh': 'a' * 64})
         values.update(stop, pre_switch_image_id='sha256:' + 'a' * 64)
@@ -181,6 +187,7 @@ def test_online_receipt_bound_to_stop_and_promotion(change):
 def test_live_data_recovery_never_stages_database_restore(case, tmp_path):
     release = production.ProductionRelease.__new__(production.ProductionRelease)
     release.deployment_mode, release.mask_intent, release.units_masked = 'downtime', True, True
+    release.profile = dict(public_domain='fixture.test', direct_public_ip='192.0.2.1')
     release.migration_started = case not in {'online_failure', 'early', 'early_bad', 'published'}
     release.route_switch_attempted = case == 'exposed'
     release.stage, release.result = mock.Mock(), {}
@@ -245,7 +252,10 @@ assets/reconcile.sh() { echo release_claim_reconciled=true; }
         elif case in {'online_failure', 'empty', 'published'}:
             release.recover()
             release.restore_backup_units.assert_called_once()
-            assert 'resume-old.sh' in release.run_remote.call_args_list[int(case == 'published')].args[1]
+            resume = release.run_remote.call_args_list[int(case == 'published')]
+            assert 'resume-old.sh' in resume.args[1] and resume.kwargs['timeout'] == 1200
+            assert 'PUBLIC_DOMAIN=fixture.test DIRECT_IP=192.0.2.1' in resume.args[1]
+            assert release.stage.call_args_list[0] == mock.call('recovery_started', timeout=1800)
             assert release.result['status'] == 'recovered'
         else:
             with pytest.raises(RuntimeError):
@@ -261,7 +271,7 @@ def test_interrupted_downtime_rechecks_exit_before_any_mutation():
     ssh.assert_not_called()
 
 
-@pytest.mark.parametrize('case', ['ok', 'wrong_runner', 'wrong_image', 'stderr', 'applied', 'unproven_exit',
+@pytest.mark.parametrize('case', ['ok', 'wrong_runner', 'wrong_image', 'stderr', 'drain_timeout', 'applied', 'unproven_exit',
                                   'cleaned', 'archived', 'unproven_before_migration', 'checkpoint', 'recreated', 'partial', 'uncommitted', 'public',
                                   'capturing', 'no_state', 'late', 'unsafe', 'unhealthy', 'missing_preflight', 'repeated_freeze',
                                   'cleaning', 'cleaning_retained', 'cleaning_partial', 'cleaning_public'])
@@ -329,9 +339,13 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
     proof = dict.fromkeys(production.RECOVERED_CLAIM_FIELDS, 'true')
     proof.update(application_health='pass', running_image_id='sha256:' + 'f' * 64 if case == 'wrong_image' else baseline)
     ssh = mock.Mock()
+    ssh.deployment_environment = mock.Mock(public_domain='fixture.test', direct_route={'address': '192.0.2.1'},
+                                           assert_current=mock.Mock())
     monkeypatch.setattr(supervisor, 'SSHRunner', lambda: ssh)
     done = {'release_claim_reconciled': 'true'}
     result = supervisor.UnexpectedRemoteStderr('fixture', done) if case == 'stderr' else mock.Mock(values=done)
+    if case == 'drain_timeout':
+        result = production.RemoteCommandFailed('racknerd', 70)
     responses = [mock.Mock(values=remote), mock.Mock(values=remote)]
     if case != 'archived':
         responses.append(result)
@@ -380,6 +394,11 @@ docker() {
     else:
         ssh.run.side_effect = [*responses, mock.Mock(values=proof)]
     args = argparse.Namespace(release_id=identifier, mode='recover')
+    if case == 'drain_timeout':
+        with pytest.raises(RuntimeError, match='ingress_timeout'):
+            supervisor.reconcile(args)
+        assert ssh.run.call_count == 3 and supervisor._read_json(run / 'runner.json') == runner
+        return
     if case in {'partial', 'uncommitted', 'public', 'late', 'unsafe', 'unhealthy', 'missing_preflight', 'repeated_freeze', 'cleaning_public'}:
         with pytest.raises(RuntimeError, match='not allowed'):
             supervisor.reconcile(args)
@@ -410,6 +429,8 @@ docker() {
         assert ('assets/reconcile.sh' in script) == (case == 'cleaned')
     else:
         assert script.index('flock -n 8') < script.index('sha256sum --strict') < script.index('assets/resume-old.sh')
+        assert 'PUBLIC_DOMAIN=fixture.test DIRECT_IP=192.0.2.1 assets/resume-old.sh' in script
+        assert ssh.run.call_args_list[2].kwargs['timeout'] == 1800
         assert script.index('assets/restore-backup-units.sh >/dev/null') < script.index('assets/cleanup-state.sh') < script.index('assets/reconcile.sh')
         assert ('assets/rollback-nginx-ingress.sh' in script) == (case in {'applied', 'recreated'})
         if case == 'recreated':
@@ -488,7 +509,7 @@ def test_online_dump_and_verified_point_before_stop_and_migration():
     assert backup.index('redis_command --rdb') < backup.index('pg_export_snapshot') < backup.index('--snapshot=')
     assert backup.index('backup_stage=encrypt') < backup.index('backup_stage=local_restore_point') < backup.rindex('then upload_backup;')
     stop = (ASSETS / 'stop-downtime.sh').read_text()
-    assert stop.index('assert_online_backup_receipt') < stop.index('drain_downtime_ingress') < stop.index('docker stop')
+    assert stop.index('assert_online_backup_receipt') < stop.index('drain_downtime_ingress') < stop.index('stop_downtime_application old')
     assert 'assert_downtime_point' not in stop
     assert switch.index('assert_downtime_point') < switch.index('mark_switch_stage migration_started')
     assert switch.index('  begin_migration\n') < switch.index('--migration-apply-plan-json')
@@ -544,6 +565,8 @@ load_release_compose_files() { release_compose_files=(docker-compose.release-act
 assert_sub2api_compose_closure() { cmp -s state/.env deploy/.env && cmp -s state/docker-compose.release-active.yml deploy/docker-compose.release-active.yml; }
 assert_no_application_writers() { [[ -f stopped || $fixture == absent ]]; }
 write_release_activation_marker() { [[ $* == 'sub2api old' ]]; }
+timeout() { shift; "$@"; }
+downtime_nginx_state() { printf inactive; }
 docker() {
   case "$1:$2" in
     ps:-aq) return 0 ;;
@@ -551,10 +574,14 @@ docker() {
     exec:sub2api-postgres) if [[ $fixture == ledger ]]; then printf drift; else printf pre; fi ;;
     image:inspect) if [[ $fixture == image ]]; then printf wrong; else printf '%s' "$old_image"; fi ;;
     inspect:-f)
-      if [[ $3 == *Config.Env* ]]; then
+      if [[ $3 == *State.StartedAt* ]]; then
+        status=running
+        if [[ -f stopped ]]; then status=exited; fi
+        printf '%064d %s started %s\n' 5 "$candidate_image_id" "$status"
+      elif [[ $3 == *Config.Env* ]]; then
         if [[ -f rebuilt ]]; then printf 'SUB2API_INSTANCE_ID=old\n'; else printf 'SUB2API_INSTANCE_ID=fixture-active\n'; fi
       elif [[ -f rebuilt ]]; then printf '%s' "$old_image"; else printf '%s' "$candidate_image_id"; fi ;;
-    stop:-t) [[ $* == 'stop -t 60 sub2api' ]] && touch stopped ;;
+    stop:-t) [[ $* == "stop -t -1 $(printf '%064d' 5)" ]] && touch stopped ;;
     compose:up) [[ $* == 'compose up -d --no-deps --pull never --force-recreate sub2api' && $fixture != start_failed ]] && touch rebuilt ;;
     *) return 88 ;;
   esac
@@ -646,15 +673,273 @@ application_connection_count sub2api
 def test_graceful_drain_requires_positive_proof(tmp_path, drain):
     result = run_shell(tmp_path, r'''
 state_dir=. release_id=fixture active_container=sub2api result=$1
-assert_downtime_baseline() { return 0; }
+assert_downtime_online() { return 0; }
 nginx() { [[ $* == '-s quit' ]] && touch quit; }
-wait_for_application_drain() { [[ -f quit ]] && printf '%s\n' "$result"; }
-sub2api_required_systemctl() { printf 'inactive\n'; }
+timeout() { shift; "$@"; }
+ps() { printf bash; }
+sleep() { SECONDS=$((SECONDS + 3600)); }
+downtime_application_sample() { [[ -f quit ]] && printf '%s\n' "$result"; }
+downtime_nginx_state() { printf 'inactive\n'; }
 drain_downtime_ingress
 printf 'drained\n'
 ''', drain)
     assert (result.returncode == 0) == (drain == '0'), result.stderr
     assert ('drained' in result.stdout) == (drain == '0')
+
+
+@pytest.mark.parametrize('status,reason', [(70, 'ingress_timeout'), (71, 'nginx_unknown'), (72, 'application_drain_unknown'),
+                                           (73, 'drain_state_changed'), (74, 'nginx_quit_failed'),
+                                           (75, 'application_stop_unconfirmed'), (76, 'application_writers_unproven'),
+                                           (77, 'application_unhealthy'), (78, 'nginx_start_failed'), (17, 'unknown'),
+                                           (79, 'sample_timeout'), (80, 'background_not_ready'), (81, 'outbox_unconfirmed'),
+                                           (82, 'ingress_unconfirmed'), (-1, 'ssh_disconnected'),
+                                           (TimeoutError('private'), 'ssh_timeout'), (EOFError('private'), 'ssh_disconnected')])
+def test_downtime_failure_evidence_withholds_remote_output(status, reason, tmp_path):
+    from test_ssh_output import FakeClient
+
+    release = production.ProductionRelease.__new__(production.ProductionRelease)
+    release.runner = object.__new__(production.SSHRunner)
+    release.runner.connect = lambda name: FakeClient(b'private stdout', b'private stderr', status)
+    if isinstance(status, Exception):
+        release.runner.connect = mock.Mock(side_effect=status)
+    release.run_remote = release.runner.run
+    release.result_path = tmp_path / 'production-result.json'
+    release.result = {'history': [], 'status': 'running'}
+    release.release_id = 'fixture'
+    for operation in ('stop', 'resume'):
+        with pytest.raises(RuntimeError if reason.startswith('ssh_') else production.RemoteCommandFailed) as caught:
+            release._downtime_command(operation, 'fixture', set())
+        assert 'private' not in str(caught.value)
+        result = json.loads(release.result_path.read_bytes())
+        assert 'private' not in str(result)
+        assert result['history'][-1]['evidence'] == {'operation': operation, 'downtime_failure_code': reason}
+
+
+def ingress_fixture():
+    contract = (ASSETS / 'compose-contract.sh').read_text()
+    context = (ASSETS / 'context.sh').read_text()
+    return (contract[contract.index('sub2api_required_systemctl()'):contract.index('sub2api_capture_nul()')]
+            + context[context.index('application_connection_count()'):context.index('release_compose_value_with_active_override()')]
+            + r'''
+unset SECONDS
+SECONDS=0 fixture=$1 deployment_mode=downtime release_id=fixture active_container=sub2api
+state_dir=state deploy_dir=. active_claim=claim assets_dir=assets PROMOTED_RECEIPT_SHA256=receipt
+PUBLIC_DOMAIN=fixture.test DIRECT_IP=192.0.2.1 active_port=18080
+fixture_id=$(printf '%064d' 1) image=sha256:$(printf '%064d' 2) candidate_image_id=sha256:$(printf '%064d' 3)
+second_id=$(printf '%064d' 4)
+mkdir state claim
+printf '%s\n' "$image" > state/pre-image-id
+printf '%s\n' "$fixture_id" > state/old-container-id
+printf 'port=18080\ninstance_id=old\nrelease_id=old\n' > state/pre-active-app
+source() { [[ $1 == assets/* ]]; }
+verify_published_freeze() { [[ ! -f bad_freeze ]]; }
+assert_downtime_unmigrated() { [[ ! -e state/migration-committed && ! -e state/route-switch-intent ]]; }
+assert_sub2api_compose_closure() { echo host; }
+assert_sub2api_runtime_contract() { [[ $fixture != wrong_runtime ]]; }
+assert_online_backup_receipt() { [[ $1 == receipt ]]; }
+wait_for_outbox_checkpoint() { echo outbox >> actions; [[ $fixture != outbox_lag ]]; }
+assert_outbox_checkpoint() { :; }
+assert_downtime_frozen() { [[ -f stopped ]]; }
+timeout() {
+  local limit=$1
+  shift
+  [[ $limit == 65s || $limit =~ ^[1-5]s$ ]] || return 90
+  if [[ $fixture == edge && $SECONDS == 599 ]]; then [[ $limit == 1s ]] || return 90; fi
+  case "$fixture:$1:${2:-}" in
+    slow_ctl:systemctl:*|slow_ps:ps:*|slow_inspect:docker:inspect|slow_exec:docker:exec) return 124 ;;
+  esac
+  "$@"
+}
+curl() {
+  local headers= instance=old ready=true endpoint=local
+  if [[ $* == *'https://'* ]]; then
+    [[ $* == *'--resolve fixture.test:443:192.0.2.1'* && $* == *'https://fixture.test/health'* ]] || return 94
+    endpoint=direct
+  else
+    [[ $* == *'http://127.0.0.1:18080/health'* ]] || return 94
+  fi
+  echo "$endpoint" >> probes
+  while (( $# )); do if [[ $1 == -D ]]; then headers=$2; break; fi; shift; done
+  if [[ $fixture == wrong_instance || $fixture == wrong_route && $endpoint == direct ]]; then instance=other; fi
+  if [[ $fixture == background ]]; then ready=false; fi
+  if [[ $fixture == reopen_race && $endpoint == local ]]; then touch switched_generation; fi
+  if [[ $fixture == after_open_race && $endpoint == direct ]]; then touch switched_generation; fi
+  printf 'X-Sub2API-Instance: %s\r\nX-Sub2API-Background-Ready: %s\r\n' "$instance" "$ready" > "$headers"
+  if [[ $fixture == bad_http && $endpoint == direct ]]; then echo 503; else echo 200; fi
+}
+sleep() {
+  case $fixture in
+    long) SECONDS=389 ;;
+    edge) if (( SECONDS == 0 )); then SECONDS=599; else [[ $1 == 1 ]] || exit 97; SECONDS=600; fi ;;
+    wrong_instance|background) SECONDS=$((SECONDS + 60)) ;;
+    at_limit) SECONDS=600 ;;
+    late) if (( SECONDS < 600 )); then SECONDS=600; else SECONDS=601; fi ;;
+    timeout|unknown_time|pending) SECONDS=$((SECONDS + 600)) ;;
+    migrating) touch state/migration-committed; SECONDS=389 ;;
+    exposed) touch state/route-switch-intent; SECONDS=389 ;;
+    corrupt) touch bad_freeze; SECONDS=389 ;;
+    tamper) echo other > state/downtime-drain-intent; SECONDS=389 ;;
+    exit_during_wait|pending_exit) touch stopped; SECONDS=389 ;;
+    *) SECONDS=$((SECONDS + 2)) ;;
+  esac
+  (( SECONDS <= 1200 )) || exit 96
+  echo "wait:$SECONDS" >> actions
+}
+nginx() {
+  if [[ $* == -t ]]; then return 0; fi
+  [[ $* == '-s quit' && -f state/downtime-drain-intent ]] || return 90
+  echo quit >> actions
+  [[ $fixture != quit_failed ]]
+}
+systemctl() {
+  if [[ $* == 'start nginx' ]]; then
+    [[ -f state/downtime-resume-intent && ! -e stopped ]] || return 91
+    [[ $fixture != start_failure ]] || return 17
+    echo "open:$SECONDS" >> actions
+    touch opened
+    return
+  fi
+  [[ $* == 'is-active nginx' ]] || return 92
+  if [[ ! -f state/downtime-drain-intent || -f opened ]]; then echo active; return; fi
+  case $fixture in
+    unknown) echo unknown; return 3 ;;
+    bad_status) echo inactive; return 17 ;;
+    failed) echo failed; return 3 ;;
+    timeout) echo active; return ;;
+    late) if (( SECONDS < 601 )); then echo active; return; fi ;;
+    at_limit|edge) if (( SECONDS < 600 )); then echo active; return; fi ;;
+    long|migrating|exposed|tamper|corrupt|exit_during_wait) if (( SECONDS < 389 )); then echo deactivating; return 3; fi ;;
+    reactivated) if [[ -f sampled ]]; then echo active; return; fi ;;
+    before_stop) if [[ -f actions && $(<actions) == *outbox* ]]; then echo active; return; fi ;;
+  esac
+  echo inactive; return 3
+}
+ps() {
+  echo bash
+  [[ $fixture != ps_error ]] || return 17
+  if [[ $fixture == workers && $SECONDS == 0 ]]; then echo nginx; fi
+}
+docker() {
+  case "$*" in
+    'inspect sub2api') return 0 ;;
+    'inspect '"$second_id")
+      touch second_inspected
+      [[ $fixture != unreadable_writer ]] || return 17
+      echo '[{"Config":{"Labels":{"com.docker.compose.service":"sub2api"}}}]' ;;
+    *'{{.HostConfig.NetworkMode}} sub2api') echo host ;;
+    'exec sub2api awk '*)
+      if [[ $fixture == exit_during_sample && ! -f sampled ]]; then touch stopped sampled; return 17; fi
+      touch sampled
+      if [[ $fixture == connections && $SECONDS == 0 ]]; then echo 1; else echo 0; fi
+      [[ $fixture != connection_error ]] ;;
+    'inspect -f {{.State.Status}} sub2api')
+      if [[ -f stopped ]]; then echo exited; elif [[ $fixture == restarting ]]; then echo restarting; else echo running; fi ;;
+    *'{{.State.Health.Status}} '*) if [[ $fixture == unhealthy ]]; then echo unhealthy; else echo healthy; fi ;;
+    *'{{.Id}} sub2api') if [[ $fixture == switched ]]; then printf '%064d\n' 9; else echo "$fixture_id"; fi ;;
+    *'{{.State.StartedAt}} {{.State.Status}} sub2api')
+      local status=running generation=original id=$fixture_id
+      if [[ -f stopped ]]; then status=exited; elif [[ $fixture == restarting ]]; then status=restarting; fi
+      if [[ $fixture == switched ]]; then id=$second_id; fi
+      if [[ -f switched_generation || $fixture == pending_other || $fixture == stop_race && -f state/downtime-stop-intent ]]; then generation=other; fi
+      if [[ -f restarted ]]; then generation=restarted; fi
+      echo "$id $image $generation $status" ;;
+    *'{{.State.ExitCode}} sub2api')
+      if [[ $fixture == wrong_exit ]]; then echo "$fixture_id other end exited 0"; else echo "$fixture_id original end exited 0"; fi ;;
+    'ps -q --no-trunc')
+      if [[ $fixture == writer_race ]]; then touch switched_generation; fi
+      if [[ ! -f stopped ]]; then echo "$fixture_id"; fi
+      if [[ $fixture == *writer ]]; then echo "$second_id"; fi ;;
+    'stop -t -1 '"$fixture_id")
+      echo "stop:$SECONDS" >> actions
+      if [[ $fixture == late_race ]]; then touch switched_generation; return 124; fi
+      [[ $fixture != stop_timeout ]] || return 124; touch stopped ;;
+    'start '"$fixture_id") echo "start:$SECONDS" >> actions; [[ -f stopped ]] && rm stopped && touch restarted ;;
+    *) echo "unexpected docker probe $1" >&2; return 93 ;;
+  esac
+}
+''')
+
+
+@pytest.mark.parametrize('case,code', [('long', 0), ('at_limit', 0), ('edge', 0), ('connections', 0), ('workers', 0),
+                                        ('late', 70), ('timeout', 70), ('unknown', 71), ('bad_status', 71),
+                                        ('failed', 71), ('ps_error', 71), ('restarting', 72), ('connection_error', 72),
+                                        ('reactivated', 73), ('quit_failed', 74), ('stop_timeout', 75),
+                                        ('before_stop', 73), ('writer', 76), ('unreadable_writer', 76), ('migrating', 1),
+                                        ('slow_ps', 79), ('slow_ctl', 79), ('slow_inspect', 79), ('slow_exec', 79),
+                                        ('writer_race', 73), ('stop_race', 73), ('late_race', 75), ('wrong_exit', 75),
+                                        ('outbox_lag', 81)])
+def test_downtime_stop_under_lock(tmp_path, case, code):
+    stop = (ASSETS / 'stop-downtime.sh').read_text()
+    result = run_shell(tmp_path, ingress_fixture() + stop[stop.index('cd "$deploy_dir"'):], case)
+    assert result.returncode == code, (result.stdout, result.stderr)
+    assert ('writes_frozen=true' in result.stdout) == (code == 0)
+    actions = (tmp_path / 'actions').read_text().splitlines()
+    assert actions[0] == 'quit' and actions.count('quit') == 1
+    if code == 0:
+        end = {'long': 389, 'at_limit': 600, 'edge': 600}.get(case, 2)
+        assert actions == ['quit', *(['wait:599'] if case == 'edge' else []), f'wait:{end}', 'outbox', f'stop:{end}']
+    elif case not in {'stop_timeout', 'late_race', 'wrong_exit'}:
+        assert 'stop:' not in str(actions)
+    if case in {'writer', 'unreadable_writer'}:
+        assert (tmp_path / 'second_inspected').exists()
+    if case == 'late_race':
+        result = run_shell(tmp_path, ingress_fixture().replace('mkdir state claim', ':') + resume_body(), case)
+        assert result.returncode != 0 and not (tmp_path / 'opened').exists()
+        assert not (tmp_path / 'claim/downtime-resumed').exists()
+    if case == 'late':
+        assert actions == ['quit', 'wait:600']
+        result = run_shell(tmp_path, ingress_fixture().replace('mkdir state claim', 'SECONDS=600') + resume_body(), case)
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / 'actions').read_text().splitlines()[-3:] == ['wait:601', 'outbox', 'open:601']
+        assert 'old_application_resumed=true' in result.stdout
+
+
+def resume_body():
+    resume = (ASSETS / 'resume-old.sh').read_text()
+    return resume[resume.index('[[ -d $state_dir'):resume.index('load_release_compose_files "$state_dir"')]
+
+
+@pytest.mark.parametrize('case,success', [('long', True), ('exit_during_wait', True), ('reenter', True), ('reopen', True),
+                                          ('pending_exit', True), ('exit_during_sample', True), ('start_failure', False),
+                                          ('timeout', False), ('pending', False), ('bad_status', False), ('reenter_writer', False),
+                                          ('reactivated', False), ('unknown', False), ('migrating', False),
+                                          ('exposed', False), ('tamper', False), ('corrupt', False),
+                                          ('switched', False), ('writer', False), ('wrong_runtime', False), ('unhealthy', False),
+                                          ('pending_other', False), ('reopen_race', False), ('reenter_other', False),
+                                          ('background', False), ('wrong_instance', False), ('outbox_lag', False),
+                                          ('wrong_route', False), ('bad_http', False), ('after_open_race', False),
+                                          ('slow_ps', False), ('slow_ctl', False), ('slow_inspect', False), ('slow_exec', False)])
+def test_downtime_resume_rereads_state_after_wait(tmp_path, case, success):
+    result = run_shell(tmp_path, ingress_fixture() + r'''
+echo fixture > state/downtime-drain-intent
+if [[ $fixture == reenter* || $fixture == reopen* ]]; then
+  echo fixture > state/downtime-resume-intent
+  echo "fixture $fixture_id $image original" > state/downtime-resume-generation
+  if [[ $fixture == reenter* ]]; then touch opened; fi
+  if [[ $fixture == reenter_other ]]; then touch switched_generation; fi
+fi
+if [[ $fixture == pending* ]]; then echo "$fixture_id $image original" > state/downtime-stop-intent; fi
+touch actions
+''' + resume_body(), case)
+    assert (result.returncode == 0) == success, result.stderr
+    assert ('old_application_resumed=true' in result.stdout) == success
+    assert (tmp_path / 'claim/downtime-resumed').exists() == success
+    actions = (tmp_path / 'actions').read_text().splitlines()
+    assert 'quit' not in actions and 'stop:' not in str(actions)
+    assert ('start:389' in actions) == (case in {'exit_during_wait', 'pending_exit'})
+    assert ('open:389' in actions) == (case in {'long', 'exit_during_wait', 'pending_exit'})
+    assert ('start:0' in actions) == (case == 'exit_during_sample')
+    post_open = {'bad_http', 'wrong_route', 'after_open_race'}
+    assert ('open:0' in actions) == (case in {'exit_during_sample', 'reopen'} | post_open)
+    if success:
+        probes = (tmp_path / 'probes').read_text().splitlines()
+        assert probes[0] == 'local' and probes[-1] == 'direct' and 'outbox' in actions
+    if case in {'writer', 'reenter_writer'}:
+        assert (tmp_path / 'second_inspected').exists()
+    if case in {'wrong_instance', 'background', 'outbox_lag', 'wrong_route', 'bad_http'}:
+        assert result.returncode == (82 if case in post_open else 81 if case == 'outbox_lag' else 80)
+    if not success and case not in post_open:
+        assert 'open:' not in str(actions) and 'start:' not in str(actions)
 
 
 @pytest.mark.parametrize('failure', ['none', 'restart', 'active', 'ps', 'pg', 'redis', 'checksum', 'marker'])

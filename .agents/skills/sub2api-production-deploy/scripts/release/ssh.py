@@ -77,6 +77,17 @@ class SSHResult:
     values: dict[str, str]
 
 
+SSH_TRANSPORT_ERRORS = (EOFError, OSError, paramiko.SSHException, socks.ProxyError)
+
+
+class RemoteCommandFailed(RuntimeError):
+    """Expose the process status without carrying any remote output."""
+
+    def __init__(self, name: str, exit_code: int) -> None:
+        super().__init__(f"{name} stage failed with exit code {exit_code}; remote stderr withheld")
+        self.exit_code = exit_code
+
+
 class UnexpectedRemoteStderr(RuntimeError):
     """A remote command exited successfully but wrote to stderr."""
 
@@ -337,7 +348,7 @@ exit "$code"
                     message="SSH connection verified", command_id=identifier, attempt=attempt,
                 )
                 return client
-            except (EOFError, OSError, paramiko.SSHException, socks.ProxyError) as error:
+            except SSH_TRANSPORT_ERRORS as error:
                 last_error = error
                 if client is not None:
                     client.close()
@@ -402,7 +413,7 @@ exit "$code"
                     command_id=command_id, level="error", exit_code=exit_code,
                     details={"stdout_bytes": len(output.encode("utf-8")), "stderr_bytes": len(error_output.encode("utf-8"))},
                 )
-                raise RuntimeError(f"{name} stage failed with exit code {exit_code}; remote stderr withheld")
+                raise RemoteCommandFailed(name, exit_code)
             values: dict[str, str] = {}
             for line in output.splitlines():
                 if not line or "=" not in line:

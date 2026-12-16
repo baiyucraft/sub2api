@@ -22,7 +22,7 @@ from .process import popen_detached_worker, process_identity
 from .profiles import get_profile, get_release_profile
 from .recovery_bundle import stage_recovery_bundle, recovery_command, RECOVERY_RESULT_FIELDS, bundle_from_manifest
 from .recovery_gate import assert_release_allowed
-from .ssh import SSHRunner, UnexpectedRemoteStderr
+from .ssh import SSH_TRANSPORT_ERRORS, RemoteCommandFailed, SSHRunner, UnexpectedRemoteStderr
 from .state import RunLock, RunState, TERMINAL_STATES
 from .vm_lifecycle import VMLease, lifecycle_view
 from .worker_errors import failure_details, preserve_secondary
@@ -47,7 +47,7 @@ STATUS_FIELDS = (
     "finalization_status", "runner_terminal_receipt",
 )
 DANGEROUS_STAGES = {
-    "release_state_captured", "downtime_exposure_requires_reconciliation", "downtime_draining", "downtime_stopped",
+    "release_state_captured", "downtime_exposure_requires_reconciliation", "downtime_draining", "downtime_stopped", "downtime_command_failed",
     "production_preflight", "pre_switch_streaming_verified", "freeze", "freeze_verified",
     "migration_preflight", "backup", "backup_verified", "nginx_ingress_apply", "nginx_ingress_applied",
     "migration_and_switch",
@@ -1842,8 +1842,9 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
 
 
 def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
-    from .production import (RECOVERED_CLAIM_FIELDS, downtime_claim_guard, freeze_recovery_contract,
-                             frozen_backup_contract, recovered_claim_probe_script, validate_recovered_claim_evidence)
+    from .production import (DOWNTIME_FAILURE_CODES, DOWNTIME_RECONCILE_TIMEOUT, RECOVERED_CLAIM_FIELDS,
+                             downtime_claim_guard, freeze_recovery_contract,
+                             frozen_backup_contract, quoted_env, recovered_claim_probe_script, validate_recovered_claim_evidence)
 
     run_dir = _run_dir(identifier)
     gate_dir = run_dir / "gate"
@@ -1884,10 +1885,6 @@ def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
   {guard}
   RELEASE_LOCK_HELD=true assets/rollback-nginx-ingress.sh >/dev/null
 )'''
-    resume = f'''{rollback_ingress}
-assets/resume-old.sh >/dev/null
-STATE_ROOT=/opt/sub2api/backups/release-state STATE_DIR=/opt/sub2api/backups/release-state/{identifier} assets/restore-backup-units.sh >/dev/null
-assets/cleanup-state.sh >/dev/null'''
     if inspection['failure_code'] == 'incomplete_freeze':
         if (not freeze_recovery_contract(manifest) or inspection['ingress_transaction'] != 'absent'
                 or not _freeze_intent_only(production)):
@@ -1901,12 +1898,29 @@ assets/cleanup-state.sh >/dev/null'''
         resume = f'''test -f downtime-resumed && test ! -L downtime-resumed || exit 1
 grep -Fxq '{identifier} {baseline}' downtime-resumed
 test -f plaintext-cleaned && test ! -L plaintext-cleaned || exit 1'''
+    else:
+        environment = ssh.deployment_environment
+        if environment is None:
+            raise RuntimeError('downtime recovery route is unproven')
+        environment.assert_current()
+        route = quoted_env({'PUBLIC_DOMAIN': environment.public_domain, 'DIRECT_IP': environment.direct_route['address']})
+        resume = f'''{rollback_ingress}
+{route} assets/resume-old.sh >/dev/null
+STATE_ROOT=/opt/sub2api/backups/release-state STATE_DIR=/opt/sub2api/backups/release-state/{identifier} assets/restore-backup-units.sh >/dev/null
+assets/cleanup-state.sh >/dev/null'''
     script = downtime_claim_guard(manifest, gate_sha, signature_sha) + f'''
 {resume}
 assets/reconcile.sh
 '''
     try:
-        result = ssh.run("racknerd", script, {"release_claim_reconciled"}, timeout=600).values
+        result = ssh.run("racknerd", script, {"release_claim_reconciled"}, timeout=DOWNTIME_RECONCILE_TIMEOUT).values
+    except RemoteCommandFailed as error:
+        if error.exit_code not in DOWNTIME_FAILURE_CODES:
+            raise
+        raise RuntimeError(f"downtime recovery failed: {DOWNTIME_FAILURE_CODES[error.exit_code]}") from error
+    except SSH_TRANSPORT_ERRORS as error:
+        reason = 'ssh_timeout' if isinstance(error, TimeoutError) else 'ssh_disconnected'
+        raise RuntimeError(f'downtime recovery unconfirmed: {reason}') from None
     except UnexpectedRemoteStderr as error:
         result = error.values
     if result.get("release_claim_reconciled") != "true":

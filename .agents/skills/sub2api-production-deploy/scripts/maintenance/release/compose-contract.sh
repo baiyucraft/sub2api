@@ -10,8 +10,15 @@
 # never be accepted merely because they printed a familiar state first.
 sub2api_required_systemctl() {
   local value code=0
-  value=$(systemctl "$@" 2>/dev/null) || code=$?
+  if [[ $1 == --downtime-probe ]]; then
+    shift
+    value=$(downtime_probe systemctl "$@" 2>/dev/null) || code=$?
+    case $code in 70|79) return "$code" ;; esac
+  else
+    value=$(systemctl "$@" 2>/dev/null) || code=$?
+  fi
   case "$1:$value:$code" in
+    is-active:deactivating:3) [[ ${2:-} == nginx ]] || return 1 ;;
     is-active:active:0|is-active:inactive:3|is-active:failed:3|is-enabled:enabled:0|is-enabled:enabled-runtime:0|is-enabled:static:0|is-enabled:indirect:0|is-enabled:generated:0|is-enabled:alias:0|is-enabled:masked:1|is-enabled:masked-runtime:1|is-enabled:disabled:1) ;;
     *) return 1 ;;
   esac

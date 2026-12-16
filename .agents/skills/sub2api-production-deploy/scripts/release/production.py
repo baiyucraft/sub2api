@@ -23,7 +23,7 @@ from .paths import MAINTENANCE_ROOT, RELEASE_PACKAGE_ROOT, SSH_CONFIG, TRUSTED_V
 from .recovery_bundle import stage_recovery_bundle, recovery_command, RECOVERY_RESULT_FIELDS
 from .profiles import get_profile, get_release_profile
 from .recovery_gate import assert_release_allowed
-from .ssh import SSHRunner, UnexpectedRemoteStderr
+from .ssh import SSH_TRANSPORT_ERRORS, RemoteCommandFailed, SSHRunner, UnexpectedRemoteStderr
 
 
 TRUSTED_KEY = TRUSTED_VM_PUBLIC_KEY
@@ -37,6 +37,17 @@ BACKUP_RESULT_RECONCILE_RETRY_DELAYS = (2, 5, 10, 20)
 BACKUP_GENERATION_UPLOAD_RETRY_DELAYS = (5, 15)
 STAGE_BUNDLE_UPLOAD_RETRY_DELAYS = (5, 15, 30)
 STAGE_BUNDLE_NAME = "stage-assets.tar"
+# Signed downtime.sh owns the inner waits. Reserve time for receipt checks,
+# outbox, graceful container stop or health checks after the ingress wait.
+DOWNTIME_COMMAND_TIMEOUT = 600 + 600
+DOWNTIME_RECONCILE_TIMEOUT = DOWNTIME_COMMAND_TIMEOUT + 600
+DOWNTIME_FAILURE_CODES = {
+    70: 'ingress_timeout', 71: 'nginx_unknown', 72: 'application_drain_unknown',
+    73: 'drain_state_changed', 74: 'nginx_quit_failed', 75: 'application_stop_unconfirmed',
+    76: 'application_writers_unproven', 77: 'application_unhealthy', 78: 'nginx_start_failed',
+    79: 'sample_timeout', 80: 'background_not_ready', 81: 'outbox_unconfirmed', 82: 'ingress_unconfirmed',
+    -1: 'ssh_disconnected',
+}
 RECOVERED_CLAIM_FIELDS = {
     "recovery_marker_verified", "release_claim_reconciled", "plaintext_state_removed",
     "active_slot_verified", "application_health", "nginx_active", "backup_timer_enabled",
@@ -357,6 +368,7 @@ observed_systemctl() {
   local value code=0
   value=$(systemctl "$@" 2>/dev/null) || code=$?
   case "$1:$value:$code" in
+    is-active:deactivating:3) [[ ${2:-} == nginx ]] || return 1 ;;
     is-active:active:0|is-active:inactive:3|is-active:failed:3|is-enabled:enabled:0|is-enabled:enabled-runtime:0|is-enabled:static:0|is-enabled:indirect:0|is-enabled:alias:0|is-enabled:masked:1|is-enabled:masked-runtime:1|is-enabled:disabled:1) ;;
     *) return 1;;
   esac
@@ -1353,13 +1365,26 @@ exit "$code"
             promoted_receipt_sha(self.release_id, self.backup_values)
         self.stage("backup_verified", self.backup_values)
 
+    def _downtime_command(self, phase: str, script: str, fields: set[str]) -> dict[str, str]:
+        try:
+            return self.run_remote('racknerd', script, fields, timeout=DOWNTIME_COMMAND_TIMEOUT)
+        except (RemoteCommandFailed, *SSH_TRANSPORT_ERRORS) as error:
+            if isinstance(error, RemoteCommandFailed):
+                reason = DOWNTIME_FAILURE_CODES.get(error.exit_code, 'unknown')
+            else:
+                reason = 'ssh_timeout' if isinstance(error, TimeoutError) else 'ssh_disconnected'
+            self.stage('downtime_command_failed', {'operation': phase, 'downtime_failure_code': reason})
+            if reason in {'ssh_timeout', 'ssh_disconnected'}:
+                raise RuntimeError(f'downtime command unconfirmed: {reason}') from None
+            raise
+
     def stop_downtime(self) -> None:
         digest = promoted_receipt_sha(self.release_id, self.backup_values)
-        self.stage('downtime_draining', timeout=1200)
+        self.stage('downtime_draining', timeout=DOWNTIME_COMMAND_TIMEOUT)
         env = quoted_env({'RELEASE_DIR': self.release_dir, 'PROMOTED_RECEIPT_SHA256': digest})
-        values = self.run_remote('racknerd', f'{env} {self.active_assets}/stop-downtime.sh', {
+        values = self._downtime_command('stop', f'{env} {self.active_assets}/stop-downtime.sh', {
             'writes_frozen', 'outbox_checkpoint', 'drain_started_at', 'stopped_at', 'promoted_receipt_sha256',
-        }, timeout=1200)
+        })
         promoted_receipt_sha(self.release_id, self.backup_values, values)
         self.stage('downtime_stopped', values)
 
@@ -2061,8 +2086,8 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
         self.stage("production_verified", {**verified, **route_evidence, **attribution, **final, **external_final, **backup_units, **consumed, **slot_cleanup, **cleaned})
 
     def recover(self) -> None:
-        self.stage("recovery_started")
         downtime = getattr(self, 'deployment_mode', None) == 'downtime'
+        self.stage("recovery_started", timeout=DOWNTIME_RECONCILE_TIMEOUT if downtime else None)
         if downtime and (getattr(self, 'route_switch_attempted', False) or getattr(self, 'public_exposed', False)):
             raise RuntimeError('public writes must be preserved')
         # A failed Compose recreation can leave the slot temporarily absent.
@@ -2119,12 +2144,12 @@ fi
                 return
         if recovery_needed or (downtime and self.mask_intent):
             env = quoted_env({"RELEASE_DIR": self.release_dir})
-            values = self.run_remote(
-                "racknerd",
-                f"{env} {self.active_assets}/resume-old.sh",
-                {"old_application_resumed", "running_image_id"},
-                timeout=600,
-            )
+            if downtime:
+                env += ' ' + quoted_env({'PUBLIC_DOMAIN': self.profile['public_domain'], 'DIRECT_IP': self.profile['direct_public_ip']})
+            script = f"{env} {self.active_assets}/resume-old.sh"
+            fields = {"old_application_resumed", "running_image_id"}
+            values = (self._downtime_command('resume', script, fields) if downtime
+                      else self.run_remote('racknerd', script, fields, timeout=600))
             if downtime and (values.get("old_application_resumed") != "true" or
                              values.get("running_image_id") != self.evidence["production_current_image_id"]):
                 raise RuntimeError("resumed application differs from signed baseline")

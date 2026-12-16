@@ -130,6 +130,7 @@ def isolate(source):
 HOST = r'''
 export work=$PWD
 export RELEASE_DIR=$work/opt/sub2api/releases/$ID unit_root=$work/etc/systemd/system
+export PUBLIC_DOMAIN=fixture.test DIRECT_IP=192.0.2.1
 units=$unit_root
 deploy=$work/opt/sub2api
 claim=$deploy/releases/.active-release
@@ -148,7 +149,18 @@ printf 'timer\n' > "$units/sub2api-backup.timer"
 touch "$work/timer"
 flock() { :; }
 nginx() { [[ $1 == -t ]]; }
-curl() { [[ ${fault:-} != unhealthy ]]; }
+curl() {
+  [[ ${fault:-} != unhealthy ]] || return 22
+  while (( $# )); do
+    if [[ $1 == -D ]]; then
+      printf 'X-Sub2API-Instance: old-active\r\nX-Sub2API-Background-Ready: true\r\n' > "$2"
+      printf '200'
+      return
+    fi
+    shift
+  done
+}
+timeout() { shift; "$@"; }
 stat() {
   if [[ $2 == %d:%i ]]; then command stat "$@"; return; fi
   case "$3" in
@@ -162,6 +174,11 @@ docker() {
     'image inspect -f {{.Id}} '"$OLD") echo "$OLD" ;;
     'compose '*config*) echo "$COMPOSE" ;;
     'inspect sub2api') echo "$RUNTIME" ;;
+    'inspect sub2api-redis') echo '[{"Config":{"Cmd":["--requirepass","fixture"]}}]' ;;
+    'exec -i sub2api-redis '*) read -r password; [[ $password == fixture ]] && echo 3 ;;
+    *scheduler_outbox_id_seq*) echo '3|3' ;;
+    'ps -q --no-trunc') printf '%064d\n' 1 ;;
+    *'{{.Image}} {{.State.StartedAt}} {{.State.Status}}'*) printf '%064d %s 2026-12-01T00:00:00Z running\n' 1 "$OLD" ;;
     'inspect -f {{.State.Status}} sub2api') echo running ;;
     'image inspect -f {{.Id}} '*) echo "$CANDIDATE" ;;
     *RepoTags*) echo '["sub2api:baiyu-0.2.28-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]' ;;
@@ -226,7 +243,7 @@ rm() {
   if [[ ${fault:-} == cleanup && $* == *backup-units.sha256* ]]; then command rm -f "$state/.env"; return 55; fi
   command rm "$@"
 }
-export -f docker systemctl stat curl flock install mv rm nginx
+export -f docker systemctl stat curl flock install mv rm nginx timeout
 '''
 
 

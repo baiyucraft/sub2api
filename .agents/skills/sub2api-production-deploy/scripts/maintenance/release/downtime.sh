@@ -134,7 +134,7 @@ resume_empty_plan_application() {
   fi
   [[ $nginx_state == inactive ]] || return 1
   if [[ $current == "$candidate_image_id" ]]; then
-    docker stop -t 60 sub2api >/dev/null || return 1
+    stop_downtime_application candidate "$candidate_image_id" || return $?
   fi
   for file in .env docker-compose.release-active.yml; do
     [[ ! -L $deploy_dir/$file && ! -L $state_dir/$file ]] || return 1
@@ -210,20 +210,31 @@ wait_for_outbox_checkpoint() {
 }
 
 assert_no_application_writers() {
-  local container containers inspection is_application
-  containers=$(docker ps -q) || return 1
+  local container containers inspection is_application allowed=${1:-}
+  local -a probe=()
+  if [[ -n $allowed ]]; then probe=(downtime_probe); fi
+  [[ -z $allowed || $allowed =~ ^[a-f0-9]{64}$ ]] || return 1
+  containers=$("${probe[@]}" docker ps -q --no-trunc) || return $?
   while IFS= read -r container; do
     [[ -n $container ]] || continue
-    inspection=$(docker inspect "$container") || return 1
+    if [[ $container == "$allowed" ]]; then allowed=; continue; fi
+    inspection=$("${probe[@]}" docker inspect "$container") || return $?
     is_application=$(jq -er 'if type!="array" or length!=1 or (.[0].Config|type)!="object" then error("invalid container state") else any(.[]; (.Config.Labels["com.docker.compose.service"] == "sub2api") or any([.Path, .Config.Entrypoint[]?, .Config.Cmd[]?][]; type=="string" and (.=="sub2api" or test("(^|[^A-Za-z0-9_./-])/app/sub2api([^A-Za-z0-9_./-]|$)")))) | tostring end' <<<"$inspection") || return 1
     [[ $is_application == false ]] || return 1
   done <<<"$containers"
+  [[ -z $allowed ]]
 }
 
 downtime_stop_identity() {
-  local identity
+  local identity stop
   identity=$(docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.State.FinishedAt}} {{.State.Status}} {{.State.ExitCode}}' "$active_container") || return 1
   [[ $identity =~ ^[0-9a-f]{64}\ [^[:space:]]+\ [^[:space:]]+\ exited\ 0$ ]] || return 1
+  if [[ -e $state_dir/downtime-stop-intent || -L $state_dir/downtime-stop-intent ]]; then
+    [[ -f $state_dir/downtime-stop-intent && ! -L $state_dir/downtime-stop-intent ]] || return 1
+    stop=$(<"$state_dir/downtime-stop-intent") || return 1
+    [[ $stop == "$(<"$state_dir/old-container-id") $(<"$state_dir/pre-image-id") ${stop##* }" &&
+       $identity == "${stop%% *} ${stop##* } "* ]] || return 1
+  fi
   printf '%s\n' "$identity"
 }
 
@@ -249,26 +260,213 @@ assert_downtime_frozen() {
   [[ $clients == 1 ]]
 }
 
-drain_downtime_ingress() {
-  local drained state deadline=$((SECONDS + 300))
-  assert_downtime_baseline || return 1
-  # QUIT closes listeners and lets existing workers finish without systemd's
-  # stop timeout killing active requests. Never escalate a drain timeout.
-  printf '%s\n' "$release_id" > "$state_dir/downtime-drain-intent" || return 1
-  nginx -s quit >/dev/null 2>&1 || return 1
-  drained=$(wait_for_application_drain "$active_container" 300) || return 1
-  [[ $drained == 0 ]] || return 1
-  while (( SECONDS < deadline )); do
-    state=$(sub2api_required_systemctl is-active nginx) || return 1
-    if [[ $state == inactive ]]; then
-      drained=$(wait_for_application_drain "$active_container" 5) || return 1
-      [[ $drained == 0 ]] || return 1
-      return 0
+downtime_failure() {
+  # Only fixed reason codes leave this helper. SSH withholds raw stderr.
+  printf 'downtime_failure=%s\n' "$2" >&2
+  return "$1"
+}
+
+assert_downtime_drain_intent() {
+  [[ -f $state_dir/downtime-drain-intent && ! -L $state_dir/downtime-drain-intent &&
+     $(<"$state_dir/downtime-drain-intent") == "$release_id" && ! -L $state_dir/downtime-resume-intent ]] || return 1
+  if [[ $1 == reopen ]]; then
+    [[ -f $state_dir/downtime-resume-intent && $(<"$state_dir/downtime-resume-intent") == "$release_id" ]]
+  else
+    [[ ! -e $state_dir/downtime-resume-intent ]]
+  fi
+}
+
+# SECONDS is integral. At the inclusive deadline allow one final sample, but
+# never accept a result that crosses the deadline. Bound only read-only clients.
+downtime_probe() {
+  local remaining=5 code=0
+  if [[ -n ${downtime_deadline:-} ]]; then
+    remaining=$((downtime_deadline - SECONDS))
+    (( remaining >= 0 )) || return 70
+    (( remaining > 0 )) || remaining=1
+    (( remaining <= 5 )) || remaining=5
+  fi
+  timeout "${remaining}s" "$@" || code=$?
+  if (( code == 124 )); then return 79; fi
+  return "$code"
+}
+
+downtime_nginx_state() {
+  sub2api_required_systemctl --downtime-probe is-active nginx
+}
+
+downtime_probe_failure() {
+  case $1 in
+    70) downtime_failure 70 ingress_timeout ;;
+    79) downtime_failure 79 sample_timeout ;;
+    *) downtime_failure "$2" "$3" ;;
+  esac
+}
+
+downtime_runtime() {
+  local value
+  value=$(downtime_probe docker inspect -f '{{.Id}} {{.Image}} {{.State.StartedAt}} {{.State.Status}}' "$active_container") || return $?
+  [[ $value =~ ^[a-f0-9]{64}\ sha256:[a-f0-9]{64}\ [^[:space:]]+\ (running|exited)$ ]] || return 1
+  printf '%s\n' "$value"
+}
+
+# A lost stop reply is not evidence of exit. A different StartedAt can only
+# resume after a matching exit was observed and a restart authorized here.
+assert_downtime_generation() {
+  local runtime=$1 generation=${1% *} stop restart intent="$state_dir/downtime-stop-intent"
+  [[ ${generation#* } == "$(<"$state_dir/pre-image-id") "* ]] || return 1
+  if [[ ${empty_plan:-false} == false ]]; then
+    [[ ${generation%% *} == "$(<"$state_dir/old-container-id")" ]] || return 1
+    if [[ -e $intent || -L $intent ]]; then
+      [[ -f $intent && ! -L $intent ]] || return 1
+      stop=$(<"$intent") || return 1
+      [[ $stop =~ ^[a-f0-9]{64}\ sha256:[a-f0-9]{64}\ [^[:space:]]+$ && ${stop% *} == "${generation% *}" ]] || return 1
+      if [[ $generation == "$stop" ]]; then
+        [[ $runtime == *' exited' ]] || return 75
+      else
+        restart="$state_dir/downtime-restart-intent"
+        [[ $runtime == *' running' && -f $restart && ! -L $restart && $(<"$restart") == "$release_id $stop" &&
+           ( ${2:-} == started || -f $state_dir/downtime-resume-generation ) ]] || return 1
+      fi
     fi
-    [[ $state == active ]] || return 1
-    sleep 1
+  fi
+  if [[ -e $state_dir/downtime-resume-generation || -L $state_dir/downtime-resume-generation ]]; then
+    [[ $runtime == *' running' && -f $state_dir/downtime-resume-generation && ! -L $state_dir/downtime-resume-generation &&
+       $(<"$state_dir/downtime-resume-generation") == "$release_id $generation" ]] || return 1
+  else
+    [[ ! -e $state_dir/downtime-resume-intent && ! -L $state_dir/downtime-resume-intent ]] || return 1
+  fi
+}
+
+downtime_application_sample() {
+  local phase=$1 runtime after connections workers code=0
+  runtime=$(downtime_runtime) || return $?
+  assert_downtime_generation "$runtime" || code=$?
+  if [[ $code == 75 && $phase == resume ]]; then printf 'timeout\n'; return; fi
+  [[ $code == 0 ]] || return 1
+  if [[ $runtime == *' exited' ]]; then
+    [[ $phase == resume ]] || return 1
+    printf '0\n'; return
+  fi
+  connections=$(application_connection_count "$active_container" downtime_probe) || code=$?
+  case $code in 70|79) return "$code" ;; esac
+  after=$(downtime_runtime) || return $?
+  if [[ $phase == resume && $after == "${runtime% *} exited" ]]; then
+    printf '0\n'; return
+  fi
+  [[ $code == 0 && $after == "$runtime" && $connections =~ ^[0-9]+$ ]] || return 1
+  workers=$(nginx_draining_worker_count downtime_probe) || return $?
+  [[ $workers =~ ^[0-9]+$ ]] || return 1
+  if [[ $connections == 0 && $workers == 0 ]]; then printf '0\n'; else printf 'timeout\n'; fi
+}
+
+# A QUIT in flight can leave systemd active while the last response drains.
+# Use one deadline for the service, workers and connections, including retries.
+wait_for_downtime_ingress() {
+  local phase=$1 downtime_deadline state drained processes seen_inactive=false remaining
+  case $phase in
+    drain|resume) downtime_deadline=$((SECONDS + 600)) ;;
+    verify|reopen) downtime_deadline=$((SECONDS + 10)) ;;
+    *) return 1 ;;
+  esac
+  while :; do
+    assert_downtime_drain_intent "$phase" || { downtime_failure 73 drain_intent_changed; return $?; }
+    state=$(downtime_nginx_state) || { downtime_probe_failure "$?" 71 nginx_unknown; return $?; }
+    case $state in
+      active|deactivating)
+        [[ $phase != verify && $phase != reopen && $seen_inactive == false ]] || { downtime_failure 73 nginx_reactivated; return $?; } ;;
+      inactive)
+        seen_inactive=true
+        # A service state alone cannot exclude lingering or unmanaged workers.
+        processes=$(downtime_probe ps -eo comm=) || { downtime_probe_failure "$?" 71 processes_unknown; return $?; }
+        [[ -n $processes ]] || { downtime_failure 71 processes_unknown; return $?; }
+        if [[ ! $processes =~ (^|[[:space:]])nginx($|[[:space:]]) ]]; then
+          drained=$(downtime_application_sample "$phase") || { downtime_probe_failure "$?" 72 drain_unknown; return $?; }
+          case $drained in
+            0)
+              state=$(downtime_nginx_state) || { downtime_probe_failure "$?" 71 nginx_unknown; return $?; }
+              [[ $state == inactive ]] || { downtime_failure 73 nginx_reactivated; return $?; }
+              assert_downtime_drain_intent "$phase" || { downtime_failure 73 drain_intent_changed; return $?; }
+              (( SECONDS <= downtime_deadline )) || { downtime_failure 70 ingress_timeout; return $?; }
+              return 0 ;;
+            timeout) ;;
+            *) downtime_failure 72 drain_unknown; return $? ;;
+          esac
+        fi ;;
+      *) downtime_failure 71 nginx_unknown; return $? ;;
+    esac
+    remaining=$((downtime_deadline - SECONDS))
+    [[ $phase == drain || $phase == resume ]] && (( remaining > 0 )) || { downtime_failure 70 ingress_timeout; return $?; }
+    sleep "$((remaining < 2 ? remaining : 2))" || return 1
   done
-  return 1
+}
+
+drain_downtime_ingress() {
+  assert_downtime_online || return 1
+  [[ ! -e $state_dir/downtime-resume-intent && ! -L $state_dir/downtime-resume-intent &&
+     ! -e $state_dir/downtime-stop-intent && ! -L $state_dir/downtime-stop-intent ]] || return 1
+  printf '%s\n' "$release_id" > "$state_dir/downtime-drain-intent.tmp" || return 1
+  mv -T -- "$state_dir/downtime-drain-intent.tmp" "$state_dir/downtime-drain-intent" || return 1
+  nginx -s quit >/dev/null 2>&1 || { downtime_failure 74 nginx_quit_failed; return $?; }
+  wait_for_downtime_ingress drain
+}
+
+stop_downtime_application() {
+  local role=$1 expected_image=$2 runtime id state current
+  runtime=$(downtime_runtime) || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
+  id=${runtime%% *}
+  [[ $runtime == "$id $expected_image "* ]] || return 1
+  if [[ $role == old ]]; then
+    [[ $id == "$(<"$state_dir/old-container-id")" && $runtime == *' running' ]] || return 1
+    assert_no_application_writers "$id" || { downtime_probe_failure "$?" 76 application_writers_unproven; return $?; }
+    wait_for_downtime_ingress verify || return $?
+  else
+    [[ $role == candidate && $expected_image == "$candidate_image_id" ]] || return 1
+  fi
+  state=$(downtime_nginx_state) || { downtime_probe_failure "$?" 71 nginx_unknown; return $?; }
+  [[ $state == inactive ]] || { downtime_failure 73 nginx_reactivated; return $?; }
+  if [[ $role == old ]]; then
+    current=$(downtime_runtime) || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
+    [[ $current == "$runtime" ]] || { downtime_failure 73 generation_changed; return $?; }
+    printf '%s\n' "${runtime% *}" > "$state_dir/downtime-stop-intent.tmp" || return 1
+    mv -T -- "$state_dir/downtime-stop-intent.tmp" "$state_dir/downtime-stop-intent" || return 1
+  fi
+  current=$(downtime_runtime) || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
+  [[ $current == "$runtime" ]] || { downtime_failure 73 generation_changed; return $?; }
+  # Only bound the client. A finite Docker grace period escalates to SIGKILL.
+  timeout 65s docker stop -t -1 "$id" >/dev/null || { downtime_failure 75 application_stop_unconfirmed; return $?; }
+  current=$(downtime_runtime) || { downtime_probe_failure "$?" 75 application_stop_unconfirmed; return $?; }
+  [[ $current == "${runtime% *} exited" ]] || { downtime_failure 75 application_stop_unconfirmed; return $?; }
+}
+
+downtime_old_http_ready() {
+  local headers=$1 url=$2 code
+  shift 2
+  : > "$headers" || return 1
+  code=$(curl -sS --max-time 3 -D "$headers" -o /dev/null -w '%{http_code}' -H 'Connection: close' "$@" "$url" 2>/dev/null) || return 1
+  [[ $code == 200 ]] || return 1
+  if [[ -n $old_instance_id ]]; then
+    assert_http_header_equals "$headers" X-Sub2API-Instance "$old_instance_id" || return 1
+    assert_http_header_equals "$headers" X-Sub2API-Background-Ready true || return 1
+  fi
+}
+
+assert_resume_runtime() {
+  local observed health
+  observed=$(downtime_runtime) || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
+  [[ $observed == "$running_runtime" ]] && assert_downtime_generation "$observed" || { downtime_failure 73 generation_changed; return $?; }
+  health=$(downtime_probe docker inspect -f '{{.State.Health.Status}}' "$running_id") || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
+  [[ $health == healthy ]] || { downtime_failure 77 application_unhealthy; return $?; }
+}
+
+check_resume_readiness() {
+  local deadline=$((SECONDS + 60))
+  while ! downtime_old_http_ready "$headers" "http://127.0.0.1:$old_port/health"; do
+    (( SECONDS < deadline )) || { downtime_failure 80 background_not_ready; return $?; }
+    sleep 1 || return 1
+  done
+  wait_for_outbox_checkpoint || { downtime_failure 81 outbox_unconfirmed; return $?; }
+  assert_resume_runtime
 }
 
 assert_backup_files() {

@@ -247,15 +247,16 @@ release_redis_argument() {
 
 application_connection_count() {
   local container=${1:?container is required}
+  shift
   local mode port=8080 hex
-  mode=$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$container") || return 1
+  mode=$("$@" docker inspect -f '{{.HostConfig.NetworkMode}}' "$container") || return $?
   [[ -n $mode ]] || return 1
   if [[ $mode == host ]]; then
     if [[ $container == "$active_container" ]]; then port=$active_port; else port=$candidate_port; fi
     [[ $port == 18080 || $port == 18081 ]] || return 1
   fi
   printf -v hex '%04X' "$port" || return 1
-  docker exec "$container" awk -v port=":$hex" 'FNR==1 {if ($2!="local_address") exit 1; headers++; next} $2 ~ (port "$") && $4=="01" {count++} END {if (headers!=2) exit 1; print count+0}' /proc/net/tcp /proc/net/tcp6
+  "$@" docker exec "$container" awk -v port=":$hex" 'FNR==1 {if ($2!="local_address") exit 1; headers++; next} $2 ~ (port "$") && $4=="01" {count++} END {if (headers!=2) exit 1; print count+0}' /proc/net/tcp /proc/net/tcp6
 }
 
 critical_startup_log_count() {
@@ -268,7 +269,7 @@ critical_startup_log_count() {
 
 nginx_draining_worker_count() {
   local processes
-  processes=$(ps -eo args=) || return 1
+  processes=$("$@" ps -eo args=) || return $?
   awk '$0 == "nginx: worker process is shutting down" {count++} END {print count+0}' <<<"$processes"
 }
 
