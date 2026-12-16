@@ -67,7 +67,7 @@ CREATE TABLE redeem_codes (used_by BIGINT, type TEXT, status TEXT, value NUMERIC
 CREATE TABLE usage_logs (user_id BIGINT, actual_cost NUMERIC(20,8), created_at TIMESTAMPTZ);
 CREATE TABLE user_affiliates (user_id BIGINT PRIMARY KEY, aff_rebate_rate_percent NUMERIC);`)
 	require.NoError(t, err)
-	for _, name := range []string{"209_user_usage_aggregation.sql", "260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "262_extra_cost_entries.sql", "289_activity_reward_costs.sql", "318_activity_spend_floors.sql", "318_activity_spend_floors.sql"} {
+	for _, name := range []string{"209_user_usage_aggregation.sql", "260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "262_extra_cost_entries.sql", "289_activity_reward_costs.sql", "317_user_rate_discount_activity.sql", "318_activity_spend_floors.sql", "318_activity_spend_floors.sql"} {
 		migration, readErr := migrations.FS.ReadFile(name)
 		require.NoError(t, readErr)
 		_, err = db.Exec(string(migration))
@@ -333,6 +333,97 @@ VALUES ($1,'spend_draw',0,'threshold','2026-09-04 00:20+08','2026-09-04 00:21+08
 			require.Equal(t, int64(1), issued(id))
 		}
 	})
+}
+
+func TestDailyActivitySpendDrawLateUsagePostgres(t *testing.T) {
+	previous := timezone.Name()
+	require.NoError(t, timezone.Init("Asia/Shanghai"))
+	t.Cleanup(func() { require.NoError(t, timezone.Init(previous)) })
+	db, svc := newActivityRewardCostFixture(t)
+	ctx := context.Background()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := db.Exec(query, args...)
+		require.NoError(t, err)
+	}
+	var today time.Time
+	require.NoError(t, db.QueryRow(`SELECT date_trunc('day', statement_timestamp(), 'Asia/Shanghai')`).Scan(&today))
+	day := today.In(timezone.Location()).AddDate(0, 0, -29)
+	start := day.Add(-23 * time.Hour)
+	next := day.AddDate(0, 0, 1)
+	exec(`UPDATE settings SET value=$1 WHERE key=$2`, strconv.FormatInt(start.Unix(), 10), SettingKeyDailyActivityStartedAt)
+	grant := activityIntegrationUser(t, db, activitySpendDraw, 0)
+	expired := activityIntegrationUser(t, db, activitySpendDraw, 0)
+	below := activityIntegrationUser(t, db, activitySpendDraw, 0)
+	nearTwo := activityIntegrationUser(t, db, activitySpendDraw, 0)
+	onlyLate := activityIntegrationUser(t, db, activitySpendDraw, 0)
+	for _, id := range []int64{grant, expired, below, nearTwo} {
+		base := 49
+		if id == below {
+			base = 48
+		}
+		exec(`INSERT INTO usage_logs VALUES ($1,$2,$3)`, id, base, day)
+		exec(`INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES ($1,$2,$3)`, id, day.Format(time.DateOnly), base)
+	}
+	exec(`UPDATE usage_dashboard_user_backfill_state SET status='available', coverage_start=$1, coverage_end=$2`, day.AddDate(0, 0, -2), next)
+	exec(`INSERT INTO usage_logs VALUES ($1,1,$6),($2,1,$6),($3,1,$6),($4,50,$6),($5,50,$6),
+($1,500,$7),($1,500,$8),($1,500,$9)`, grant, expired, below, nearTwo, onlyLate, next.Add(-time.Microsecond), next, start.Add(-time.Minute), day.AddDate(0, 0, -2))
+	require.Equal(t, int64(2), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM user_rate_discount_late_usage WHERE user_id=$1`, grant))
+	require.Equal(t, int64(1), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM user_rate_discount_late_usage WHERE user_id=$1 AND bucket_date=$2 AND spend_usd=1`, grant, day.Format(time.DateOnly)))
+	check := func(id int64, want int64) {
+		t.Helper()
+		got, err := svc.cumulativeSpendDrawCredits(ctx, db, id, start, next.AddDate(0, 0, 1), 50)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	exec(`DELETE FROM usage_logs WHERE created_at >= $1`, next)
+	check(grant, 1)
+	check(below, 0)
+	check(nearTwo, 1)
+	exec(`DELETE FROM usage_logs WHERE created_at <= $1`, day)
+	check(grant, 1)
+	check(nearTwo, 1)
+	exec(`DELETE FROM usage_logs`)
+	check(grant, 1)
+	check(below, 0)
+	check(onlyLate, 1)
+	for _, status := range []string{"building", "partial", "unavailable"} {
+		exec(`UPDATE usage_dashboard_user_backfill_state SET status=$1`, status)
+		check(grant, 0)
+	}
+	exec(`UPDATE usage_dashboard_user_backfill_state SET status='available', coverage_start=$1`, day.Add(time.Microsecond))
+	check(grant, 0)
+	exec(`UPDATE usage_dashboard_user_backfill_state SET coverage_start=$1, coverage_end=$2`, day, next.Add(-time.Microsecond))
+	check(grant, 0)
+	exec(`UPDATE usage_dashboard_user_backfill_state SET coverage_end=$1`, next)
+	require.NoError(t, timezone.Init("UTC"))
+	check(grant, 0)
+	require.NoError(t, timezone.Init("Asia/Shanghai"))
+	check(grant, 1)
+	for _, id := range []int64{grant, nearTwo, onlyLate} {
+		for range 2 {
+			require.NoError(t, svc.SyncCredits(ctx, id, next))
+			check(id, 1)
+		}
+		require.Equal(t, int64(1), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1`, id))
+	}
+	require.Equal(t, int64(1), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=$1 AND amount=99`, nearTwo))
+	check(expired, 1)
+	publishDay := day.AddDate(0, 0, 31)
+	exec(`UPDATE usage_dashboard_user_backfill_state SET coverage_end=$1`, publishDay)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, svc.rateDiscount.publishQualifications(ctx, tx, publishDay.Format(time.DateOnly), []byte(`[{"threshold_usd":200,"rate_percent":99}]`), 1))
+	require.NoError(t, tx.Commit())
+	require.Zero(t, activityIntegrationCount(t, db, `SELECT COUNT(*) FROM user_rate_discount_late_usage`))
+	check(grant, 1)
+	check(onlyLate, 1)
+	check(nearTwo, 1)
+	check(expired, 0)
+	exec(`INSERT INTO usage_logs VALUES ($1,50,$2)`, grant, publishDay)
+	require.NoError(t, svc.SyncCredits(ctx, grant, publishDay))
+	require.Equal(t, int64(2), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1`, grant))
 }
 
 func TestActivityRewardCostsPostgres(t *testing.T) {

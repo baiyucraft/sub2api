@@ -66,6 +66,16 @@ FROM (
   WHERE bucket_date >= ($%[3]d::timestamptz AT TIME ZONE 'Asia/Shanghai')::date
     AND bucket_date < $%[4]d::date AND user_spend < 'Infinity'::numeric %[5]s
   UNION ALL
+  SELECT user_id, bucket_date, GREATEST(daily.user_spend, 0) + late.spend_usd, FALSE
+  FROM user_rate_discount_late_usage late
+  LEFT JOIN usage_dashboard_user_daily daily USING (bucket_date, user_id)
+  JOIN usage_dashboard_user_backfill_state coverage ON coverage.id=1 AND coverage.status='available'
+    AND coverage.coverage_start <= (bucket_date::timestamp AT TIME ZONE 'Asia/Shanghai')
+    AND coverage.coverage_end >= ((bucket_date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
+  WHERE bucket_date >= ($%[3]d::timestamptz AT TIME ZONE 'Asia/Shanghai')::date
+    AND bucket_date < $%[4]d::date AND late.spend_usd > 0 AND late.spend_usd < 'Infinity'::numeric
+    AND (daily.user_spend IS NULL OR daily.user_spend < 'Infinity'::numeric) %[5]s
+  UNION ALL
   SELECT user_id, (bucket_start AT TIME ZONE 'Asia/Shanghai')::date, SUM(GREATEST(user_spend, 0)), TRUE
   FROM usage_dashboard_user_hourly
   WHERE bucket_start >= $%[1]d AND bucket_start < $%[3]d
