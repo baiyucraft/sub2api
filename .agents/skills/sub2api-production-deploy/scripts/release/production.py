@@ -1373,6 +1373,8 @@ exit "$code"
                 reason = DOWNTIME_FAILURE_CODES.get(error.exit_code, 'unknown')
             else:
                 reason = 'ssh_timeout' if isinstance(error, TimeoutError) else 'ssh_disconnected'
+            if reason in {'sample_timeout', 'ssh_timeout', 'ssh_disconnected'}:
+                self.result['status'] = 'blocked_reconciliation'
             self.stage('downtime_command_failed', {'operation': phase, 'downtime_failure_code': reason})
             if reason in {'ssh_timeout', 'ssh_disconnected'}:
                 raise RuntimeError(f'downtime command unconfirmed: {reason}') from None
@@ -2541,6 +2543,10 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                 self.postflight_migration_hooks_v2()
             self.verify_and_finalize()
         except BaseException:
+            # The stop may still be in flight or its observations incomplete.
+            # Preserve the claim for inspection before issuing any more commands.
+            if getattr(self, 'deployment_mode', None) == 'downtime' and self.result.get('status') == 'blocked_reconciliation':
+                raise
             if not self.claimed:
                 claimed = self.remote_gate_claimed()
                 if claimed is None:

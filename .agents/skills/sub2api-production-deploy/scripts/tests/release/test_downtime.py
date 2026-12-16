@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from unittest import mock
 
 import pytest
@@ -231,7 +232,7 @@ assets/reconcile.sh() { echo release_claim_reconciled=true; }
             if case == 'extra': output += 'unexpected=true\n'
             if case == 'early_bad': output = output.replace('backup_units_restored=true', 'backup_units_restored=false')
             if case == 'published_bad': output = output.replace('state_cleanup=pending', 'state_cleanup=removed')
-            runner.connect = lambda name: FakeClient(output.encode(), b'', 0)
+            runner.connect = lambda name, **kwargs: FakeClient(output.encode(), b'', 0)
             return runner.run(host, script, fields, timeout=timeout).values
 
         release.run_remote.side_effect = parse_receipt
@@ -387,7 +388,7 @@ docker() {
             observed = shell(tmp_path, setup + isolate(script), require_jq=False, ID=identifier, OLD=baseline, CASE=case)
             assert observed.returncode == 0, observed.stderr
             parser = object.__new__(production.SSHRunner)
-            parser.connect = lambda name: FakeClient(observed.stdout.encode(), observed.stderr.encode(), 0)
+            parser.connect = lambda name, **kwargs: FakeClient(observed.stdout.encode(), observed.stderr.encode(), 0)
             return parser.run(host, script, fields)
 
         ssh.run.side_effect = inspect_cleanup
@@ -565,7 +566,7 @@ load_release_compose_files() { release_compose_files=(docker-compose.release-act
 assert_sub2api_compose_closure() { cmp -s state/.env deploy/.env && cmp -s state/docker-compose.release-active.yml deploy/docker-compose.release-active.yml; }
 assert_no_application_writers() { [[ -f stopped || $fixture == absent ]]; }
 write_release_activation_marker() { [[ $* == 'sub2api old' ]]; }
-timeout() { shift; "$@"; }
+timeout() { if [[ $1 == --signal=KILL ]]; then shift; fi; shift; "$@"; }
 downtime_nginx_state() { printf inactive; }
 docker() {
   case "$1:$2" in
@@ -675,7 +676,7 @@ def test_graceful_drain_requires_positive_proof(tmp_path, drain):
 state_dir=. release_id=fixture active_container=sub2api result=$1
 assert_downtime_online() { return 0; }
 nginx() { [[ $* == '-s quit' ]] && touch quit; }
-timeout() { shift; "$@"; }
+timeout() { [[ $1 == --signal=KILL ]]; shift 2; "$@"; }
 ps() { printf bash; }
 sleep() { SECONDS=$((SECONDS + 3600)); }
 downtime_application_sample() { [[ -f quit ]] && printf '%s\n' "$result"; }
@@ -699,7 +700,7 @@ def test_downtime_failure_evidence_withholds_remote_output(status, reason, tmp_p
 
     release = production.ProductionRelease.__new__(production.ProductionRelease)
     release.runner = object.__new__(production.SSHRunner)
-    release.runner.connect = lambda name: FakeClient(b'private stdout', b'private stderr', status)
+    release.runner.connect = lambda name, **kwargs: FakeClient(b'private stdout\xff', b'private stderr', status)
     if isinstance(status, Exception):
         release.runner.connect = mock.Mock(side_effect=status)
     release.run_remote = release.runner.run
@@ -713,6 +714,63 @@ def test_downtime_failure_evidence_withholds_remote_output(status, reason, tmp_p
         result = json.loads(release.result_path.read_bytes())
         assert 'private' not in str(result)
         assert result['history'][-1]['evidence'] == {'operation': operation, 'downtime_failure_code': reason}
+        assert (result['status'] == 'blocked_reconciliation') == (reason in {'ssh_timeout', 'ssh_disconnected', 'sample_timeout'})
+
+
+@pytest.mark.parametrize('error', [TimeoutError(), EOFError(), production.RemoteCommandFailed('fixture', 79),
+                                   production.RemoteCommandFailed('fixture', 70)])
+def test_downtime_command_preserves_unconfirmed_claim_without_redispatch(error, tmp_path):
+    release = production.ProductionRelease.__new__(production.ProductionRelease)
+    release.release_id, release.release_dir, release.active_assets = 'fixture', '/fixture', '/assets'
+    release.gate_dir, release.deployment_mode = tmp_path, 'downtime'
+    release.result, release.result_path = {'history': [], 'status': 'running'}, tmp_path / 'production-result.json'
+    release.profile, release.runner, release.environment = {'minimum_backup_free_bytes': 1}, mock.Mock(), mock.Mock()
+    release.claimed, release.frozen, release.migration_started, release.public_exposed = True, True, False, False
+    release.backup_values = dict(online_values(), release_artifact='fixture', backup_promotion='verified', release_sha256='e' * 64)
+    release.upload_assets, release.preflight, release.verify_public_health_routes = mock.Mock(), mock.Mock(), mock.Mock()
+    release.freeze, release.backup, release.migration_preflight = mock.Mock(), mock.Mock(), mock.Mock()
+    release.remote_gate_consumed, release.recover = mock.Mock(return_value=False), mock.Mock()
+    release.run_remote = mock.Mock(side_effect=error)
+    with mock.patch.object(production, 'ensure_backup_capacity'), pytest.raises(RuntimeError):
+        release.execute()
+    release.run_remote.assert_called_once()
+    release.migration_preflight.assert_not_called()
+    if getattr(error, 'exit_code', None) == 70:
+        release.recover.assert_called_once()
+    else:
+        assert release.claimed and json.loads(release.result_path.read_bytes())['status'] == 'blocked_reconciliation'
+        release.remote_gate_consumed.assert_not_called()
+        release.recover.assert_not_called()
+
+
+def test_downtime_probe_hard_deadline_for_term_ignoring_client(tmp_path):
+    client = tmp_path / 'ps'
+    client.write_text("#!/usr/bin/env bash\ntrap '' TERM\necho started > probe\nsleep 4\necho late >> probe\n",
+                      encoding='ascii', newline='\n')
+    client.chmod(0o755)
+    start = time.monotonic()
+    result = run_shell(tmp_path, r'''
+PATH="$PWD:$PATH"
+downtime_deadline=$((SECONDS + 1))
+code=0
+downtime_probe ps -eo comm= || code=$?
+downtime_probe_failure "$code" 71 processes_unknown
+''')
+    elapsed = time.monotonic() - start
+    assert result.returncode == 79, (result.stdout, result.stderr)
+    assert 'downtime_failure=sample_timeout' in result.stderr
+    assert 0.9 <= elapsed < 3.5, elapsed
+    assert (tmp_path / 'probe').read_text().splitlines() == ['started']
+
+
+def test_downtime_probe_never_signals_service_commands(tmp_path):
+    result = run_shell(tmp_path, r'''
+timeout() { echo unexpected; return 1; }
+! downtime_probe docker stop -t -1 sub2api
+! downtime_probe systemctl start nginx
+! downtime_probe docker exec sub2api sh -c true
+''')
+    assert result.returncode == 0 and not result.stdout
 
 
 def ingress_fixture():
@@ -741,12 +799,18 @@ wait_for_outbox_checkpoint() { echo outbox >> actions; [[ $fixture != outbox_lag
 assert_outbox_checkpoint() { :; }
 assert_downtime_frozen() { [[ -f stopped ]]; }
 timeout() {
+  if [[ $1 == --signal=KILL ]]; then
+    shift
+    [[ $1 =~ ^[1-5]s$ && ${3:-} != stop ]] || return 90
+  else
+    [[ $* == "65s docker stop -t -1 $fixture_id" ]] || return 90
+  fi
   local limit=$1
   shift
   [[ $limit == 65s || $limit =~ ^[1-5]s$ ]] || return 90
   if [[ $fixture == edge && $SECONDS == 599 ]]; then [[ $limit == 1s ]] || return 90; fi
   case "$fixture:$1:${2:-}" in
-    slow_ctl:systemctl:*|slow_ps:ps:*|slow_inspect:docker:inspect|slow_exec:docker:exec) return 124 ;;
+    slow_ctl:systemctl:*|slow_ps:ps:*|slow_inspect:docker:inspect|slow_exec:docker:exec) return 137 ;;
   esac
   "$@"
 }
@@ -825,7 +889,11 @@ docker() {
     'inspect '"$second_id")
       touch second_inspected
       [[ $fixture != unreadable_writer ]] || return 17
-      echo '[{"Config":{"Labels":{"com.docker.compose.service":"sub2api"}}}]' ;;
+      if [[ $fixture == sidecar ]]; then
+        echo '[{"Path":"redis-server","Config":{"Labels":{"com.docker.compose.service":"redis"},"Entrypoint":null,"Cmd":["redis-server"]}}]'
+      else
+        echo '[{"Path":"/app/sub2api","Config":{"Labels":{"com.docker.compose.service":"sub2api"},"Entrypoint":["/app/sub2api"],"Cmd":null}}]'
+      fi ;;
     *'{{.HostConfig.NetworkMode}} sub2api') echo host ;;
     'exec sub2api awk '*)
       if [[ $fixture == exit_during_sample && ! -f sampled ]]; then touch stopped sampled; return 17; fi
@@ -848,7 +916,7 @@ docker() {
     'ps -q --no-trunc')
       if [[ $fixture == writer_race ]]; then touch switched_generation; fi
       if [[ ! -f stopped ]]; then echo "$fixture_id"; fi
-      if [[ $fixture == *writer ]]; then echo "$second_id"; fi ;;
+      if [[ $fixture == *writer || $fixture == sidecar ]]; then echo "$second_id"; fi ;;
     'stop -t -1 '"$fixture_id")
       echo "stop:$SECONDS" >> actions
       if [[ $fixture == late_race ]]; then touch switched_generation; return 124; fi
@@ -860,7 +928,14 @@ docker() {
 ''')
 
 
-@pytest.mark.parametrize('case,code', [('long', 0), ('at_limit', 0), ('edge', 0), ('connections', 0), ('workers', 0),
+def require_container_jq(case):
+    if case.endswith('writer') or case == 'sidecar':
+        if not shutil.which('jq'):
+            pytest.skip('real jq required for container inspection')
+        subprocess.run(['jq', '-en', 'true'], capture_output=True, check=True, timeout=5)
+
+
+@pytest.mark.parametrize('case,code', [('long', 0), ('at_limit', 0), ('edge', 0), ('connections', 0), ('workers', 0), ('sidecar', 0),
                                         ('late', 70), ('timeout', 70), ('unknown', 71), ('bad_status', 71),
                                         ('failed', 71), ('ps_error', 71), ('restarting', 72), ('connection_error', 72),
                                         ('reactivated', 73), ('quit_failed', 74), ('stop_timeout', 75),
@@ -869,6 +944,7 @@ docker() {
                                         ('writer_race', 73), ('stop_race', 73), ('late_race', 75), ('wrong_exit', 75),
                                         ('outbox_lag', 81)])
 def test_downtime_stop_under_lock(tmp_path, case, code):
+    require_container_jq(case)
     stop = (ASSETS / 'stop-downtime.sh').read_text()
     result = run_shell(tmp_path, ingress_fixture() + stop[stop.index('cd "$deploy_dir"'):], case)
     assert result.returncode == code, (result.stdout, result.stderr)
@@ -876,12 +952,13 @@ def test_downtime_stop_under_lock(tmp_path, case, code):
     actions = (tmp_path / 'actions').read_text().splitlines()
     assert actions[0] == 'quit' and actions.count('quit') == 1
     if code == 0:
-        end = {'long': 389, 'at_limit': 600, 'edge': 600}.get(case, 2)
-        assert actions == ['quit', *(['wait:599'] if case == 'edge' else []), f'wait:{end}', 'outbox', f'stop:{end}']
+        end = {'long': 389, 'at_limit': 600, 'edge': 600, 'sidecar': 0}.get(case, 2)
+        assert actions == ['quit', *(['wait:599'] if case == 'edge' else []), *([f'wait:{end}'] if end else []), 'outbox', f'stop:{end}']
     elif case not in {'stop_timeout', 'late_race', 'wrong_exit'}:
         assert 'stop:' not in str(actions)
-    if case in {'writer', 'unreadable_writer'}:
+    if case in {'writer', 'unreadable_writer', 'sidecar'}:
         assert (tmp_path / 'second_inspected').exists()
+        assert 'jq:' not in result.stderr
     if case == 'late_race':
         result = run_shell(tmp_path, ingress_fixture().replace('mkdir state claim', ':') + resume_body(), case)
         assert result.returncode != 0 and not (tmp_path / 'opened').exists()
@@ -899,7 +976,7 @@ def resume_body():
     return resume[resume.index('[[ -d $state_dir'):resume.index('load_release_compose_files "$state_dir"')]
 
 
-@pytest.mark.parametrize('case,success', [('long', True), ('exit_during_wait', True), ('reenter', True), ('reopen', True),
+@pytest.mark.parametrize('case,success', [('long', True), ('exit_during_wait', True), ('reenter', True), ('reopen', True), ('sidecar', True),
                                           ('pending_exit', True), ('exit_during_sample', True), ('start_failure', False),
                                           ('timeout', False), ('pending', False), ('bad_status', False), ('reenter_writer', False),
                                           ('reactivated', False), ('unknown', False), ('migrating', False),
@@ -910,6 +987,7 @@ def resume_body():
                                           ('wrong_route', False), ('bad_http', False), ('after_open_race', False),
                                           ('slow_ps', False), ('slow_ctl', False), ('slow_inspect', False), ('slow_exec', False)])
 def test_downtime_resume_rereads_state_after_wait(tmp_path, case, success):
+    require_container_jq(case)
     result = run_shell(tmp_path, ingress_fixture() + r'''
 echo fixture > state/downtime-drain-intent
 if [[ $fixture == reenter* || $fixture == reopen* ]]; then
@@ -930,12 +1008,13 @@ touch actions
     assert ('open:389' in actions) == (case in {'long', 'exit_during_wait', 'pending_exit'})
     assert ('start:0' in actions) == (case == 'exit_during_sample')
     post_open = {'bad_http', 'wrong_route', 'after_open_race'}
-    assert ('open:0' in actions) == (case in {'exit_during_sample', 'reopen'} | post_open)
+    assert ('open:0' in actions) == (case in {'exit_during_sample', 'reopen', 'sidecar'} | post_open)
     if success:
         probes = (tmp_path / 'probes').read_text().splitlines()
         assert probes[0] == 'local' and probes[-1] == 'direct' and 'outbox' in actions
-    if case in {'writer', 'reenter_writer'}:
+    if case in {'writer', 'reenter_writer', 'sidecar'}:
         assert (tmp_path / 'second_inspected').exists()
+        assert 'jq:' not in result.stderr
     if case in {'wrong_instance', 'background', 'outbox_lag', 'wrong_route', 'bad_http'}:
         assert result.returncode == (82 if case in post_open else 81 if case == 'outbox_lag' else 80)
     if not success and case not in post_open:

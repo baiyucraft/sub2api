@@ -280,14 +280,21 @@ assert_downtime_drain_intent() {
 # never accept a result that crosses the deadline. Bound only read-only clients.
 downtime_probe() {
   local remaining=5 code=0
+  # The timeout signal must reach only local read-only clients, never a stop,
+  # start or other service mutation. Docker exec here only reads TCP counters.
+  case "$*" in
+    'systemctl is-active nginx'|'ps -eo comm='|'ps -eo args='|'docker ps -q --no-trunc'|'docker inspect '*) ;;
+    'docker exec sub2api awk -v port='*' /proc/net/tcp /proc/net/tcp6') ;;
+    *) return 1 ;;
+  esac
   if [[ -n ${downtime_deadline:-} ]]; then
     remaining=$((downtime_deadline - SECONDS))
     (( remaining >= 0 )) || return 70
     (( remaining > 0 )) || remaining=1
     (( remaining <= 5 )) || remaining=5
   fi
-  timeout "${remaining}s" "$@" || code=$?
-  if (( code == 124 )); then return 79; fi
+  timeout --signal=KILL "${remaining}s" "$@" || code=$?
+  if (( code == 124 || code == 137 )); then return 79; fi
   return "$code"
 }
 

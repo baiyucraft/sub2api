@@ -336,7 +336,7 @@ Vertex 健康探针执行 `upstream_health_probe_client_test.go`：Service Accou
 
 ## 发布进程身份与构建依赖前置合同
 
-停机排空与应用恢复运行 `test_downtime.py`、`test_production_release.py`、`test_supervisor.py`、`test_freeze_recovery.py` 和 `test_ssh_output.py`。以离线 Bash 时钟覆盖 389 秒请求、600 秒期限、601 秒才结束后的恢复、残留 worker、停止回执丢失、并发状态变化和 SSH 脱敏错误码。未知状态不得提前开放入口或开始迁移，失败不得强杀或回退数据库。签名资产、版本和恢复分类按最终提交另行复核。
+停机排空与应用恢复运行 `test_downtime.py`、`test_production_release.py`、`test_supervisor.py`、`test_freeze_recovery.py` 和 `test_ssh_output.py`。以离线 Bash 时钟覆盖 389 秒请求、600 秒期限、601 秒才结束后的恢复、残留 worker、停止回执丢失、并发状态变化和 SSH 脱敏错误码。实测忽略 TERM 的只读探针硬截止，用真实 jq 区分旁容器和第二写者。验证 SSH 中继、退避、命令确认、双流分次读取和 EOF 后退出码共用截止时间，超时不重发并保留 claim。未知状态不得提前开放入口或开始迁移，失败不得强杀服务或回退数据库。签名资产、版本和恢复分类按最终提交另行复核。
 
 备份自动清理运行 `test_backup_maintenance.py`、`test_backup_release_retention_clean.py` 和 `test_backup_release_retention_concurrency.py`。覆盖 295 已回退且 294 在服、候选顺序反转、其他同 profile 历史包、验签失败和核验期间槽位变更。证据不明或命中在服包时不得进入 apply。
 

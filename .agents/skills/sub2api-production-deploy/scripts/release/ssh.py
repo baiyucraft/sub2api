@@ -13,7 +13,9 @@ import stat
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -78,6 +80,17 @@ class SSHResult:
 
 
 SSH_TRANSPORT_ERRORS = (EOFError, OSError, paramiko.SSHException, socks.ProxyError)
+
+
+class _CommandDeadline:
+    def __init__(self, timeout: float) -> None:
+        self.end = time.monotonic() + timeout
+
+    def remaining(self, limit: float = float('inf')) -> float:
+        remaining = self.end - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('SSH command deadline exceeded')
+        return min(limit, remaining)
 
 
 class RemoteCommandFailed(RuntimeError):
@@ -152,18 +165,22 @@ class SSHRunner:
             self._parse_proxy_endpoint(config.get("proxy"))
 
     @staticmethod
-    def _establish_http_connect(channel, target_host: str, target_port: int) -> None:
+    def _establish_http_connect(channel, target_host: str, target_port: int, deadline: _CommandDeadline | None = None) -> None:
         authority = f"{target_host}:{target_port}"
         request = (
             f"CONNECT {authority} HTTP/1.1\r\n"
             f"Host: {authority}\r\n"
             "Proxy-Connection: keep-alive\r\n\r\n"
         ).encode("ascii")
+        if deadline is not None:
+            channel.settimeout(deadline.remaining(30))
         channel.sendall(request)
         response = bytearray()
         while not response.endswith(b"\r\n\r\n"):
             if len(response) >= HTTP_CONNECT_MAX_HEADER_BYTES:
                 raise OSError("HTTP CONNECT proxy response is too large")
+            if deadline is not None:
+                channel.settimeout(deadline.remaining(30))
             chunk = channel.recv(1)
             if not chunk:
                 raise OSError("HTTP CONNECT proxy closed before the tunnel was established")
@@ -173,9 +190,9 @@ class SSHRunner:
         if len(parts) < 2 or parts[0] not in {b"HTTP/1.0", b"HTTP/1.1"} or parts[1] != b"200":
             raise OSError("HTTP CONNECT proxy rejected the tunnel")
 
-    def _open_http_connect_via_ssh(self, name: str, config: dict, command_id: str):
+    def _open_http_connect_via_ssh(self, name: str, config: dict, command_id: str, deadline: _CommandDeadline):
         relay_name = config["proxy_via"]
-        relay_client = self.connect(relay_name, command_id=f"{command_id}-relay")
+        relay_client = self.connect(relay_name, command_id=f"{command_id}-relay", deadline=deadline)
         try:
             relay_transport = relay_client.get_transport()
             if relay_transport is None:
@@ -185,10 +202,9 @@ class SSHRunner:
                 "direct-tcpip",
                 (proxy_host, proxy_port),
                 ("127.0.0.1", 0),
-                timeout=30,
+                timeout=deadline.remaining(30),
             )
-            channel.settimeout(30)
-            self._establish_http_connect(channel, config["host"], int(config.get("port", 22)))
+            self._establish_http_connect(channel, config["host"], int(config.get("port", 22)), deadline)
             return relay_client, channel
         except BaseException:
             relay_client.close()
@@ -269,12 +285,18 @@ exit "$code"
         if not any(host == name and (normalized == root or normalized.startswith(root + "/")) for host, root in roots):
             raise RuntimeError("SFTP path is outside a registered remote temporary directory")
 
-    def connect(self, name: str, command_id: str | None = None) -> paramiko.SSHClient:
+    def connect(
+        self, name: str, command_id: str | None = None, *, deadline: _CommandDeadline | None = None,
+    ) -> paramiko.SSHClient:
+        # Standalone SFTP sessions retain their independent per-operation limits.
+        if deadline is None:
+            deadline = _CommandDeadline(float('inf'))
         self.assert_configuration_current()
         config = self.servers[self.resolve_server_name(name)]
         last_error: BaseException | None = None
         identifier = command_id or secrets.token_hex(8)
         for attempt in range(1, 4):
+            deadline.remaining()
             client: paramiko.SSHClient | None = None
             proxy_socket = None
             relay_client: paramiko.SSHClient | None = None
@@ -291,9 +313,6 @@ exit "$code"
                     "hostname": config["host"],
                     "port": int(config.get("port", 22)),
                     "username": config["user"],
-                    "timeout": 30,
-                    "banner_timeout": 30,
-                    "auth_timeout": 30,
                     "look_for_keys": False,
                     "allow_agent": False,
                 }
@@ -302,13 +321,13 @@ exit "$code"
                 else:
                     kwargs["password"] = config["password"]
                 if config.get("proxy_via"):
-                    relay_client, proxy_socket = self._open_http_connect_via_ssh(name, config, identifier)
+                    relay_client, proxy_socket = self._open_http_connect_via_ssh(name, config, identifier, deadline)
                     kwargs["sock"] = proxy_socket
                 elif config.get("proxy"):
                     host, port = config["proxy"].rsplit(":", 1)
                     proxy_socket = socks.socksocket()
                     proxy_socket.set_proxy(socks.SOCKS5, host, int(port))
-                    proxy_socket.settimeout(30)
+                    proxy_socket.settimeout(deadline.remaining(30))
                     proxy_socket.connect((config["host"], int(config.get("port", 22))))
                     kwargs["sock"] = proxy_socket
                 client = paramiko.SSHClient()
@@ -321,7 +340,9 @@ exit "$code"
                         for key_type, key in bare.items():
                             client.get_host_keys().add(f"[{host}]:{port}", key_type, key)
                 client.set_missing_host_key_policy(paramiko.RejectPolicy())
+                kwargs["timeout"] = kwargs["banner_timeout"] = kwargs["auth_timeout"] = deadline.remaining(30)
                 client.connect(**kwargs)
+                deadline.remaining()
                 transport = client.get_transport()
                 if transport is None:
                     raise RuntimeError(f"{name} SSH transport is unavailable")
@@ -356,18 +377,110 @@ exit "$code"
                     proxy_socket.close()
                 if relay_client is not None:
                     relay_client.close()
+                delay = 2 ** (attempt - 1)
+                retry = attempt < 3 and deadline.end - time.monotonic() > delay
                 self._emit(
                     name, stage="ssh_connect", event="connection_attempt_failed",
                     message="SSH connection attempt failed", command_id=identifier, attempt=attempt,
-                    level="warn" if attempt < 3 else "error", exit_code=1,
-                    details={"error_type": type(error).__name__, "will_retry": attempt < 3},
+                    level="warn" if retry else "error", exit_code=1,
+                    details={"error_type": type(error).__name__, "will_retry": retry},
                 )
-                if attempt < 3:
-                    time.sleep(2 ** (attempt - 1))
+                deadline.remaining()
+                if retry:
+                    time.sleep(deadline.remaining(delay))
                     continue
                 raise
         assert last_error is not None
         raise last_error
+
+    @staticmethod
+    def _exchange(client, command: str, data: bytes | bytearray, deadline: _CommandDeadline) -> tuple[bytes, bytes, int]:
+        transport = client.get_transport()
+        if transport is None:
+            raise EOFError('SSH transport unavailable')
+        channel = transport.open_session(timeout=deadline.remaining())
+        # Opening a channel may itself consume the budget. Never dispatch late.
+        channel.settimeout(deadline.remaining())
+        deadline.remaining()
+        channel.exec_command(command)
+        if data:
+            channel.settimeout(deadline.remaining())
+            channel.sendall(bytes(data))
+        deadline.remaining()
+        channel.shutdown_write()
+        output, errors = bytearray(), bytearray()
+        while True:
+            deadline.remaining()
+            # Both streams share a window. Drain both before waiting for status,
+            # including output buffered before a close or a premature exit reply.
+            read = False
+            if channel.recv_ready():
+                channel.settimeout(deadline.remaining())
+                output.extend(channel.recv(65536))
+                read = True
+            if channel.recv_stderr_ready():
+                channel.settimeout(deadline.remaining())
+                errors.extend(channel.recv_stderr(65536))
+                read = True
+            if read:
+                continue
+            if (channel.eof_received or channel.closed) and channel.exit_status_ready():
+                if channel.recv_ready() or channel.recv_stderr_ready():
+                    continue
+                status = channel.recv_exit_status()
+                deadline.remaining()
+                if status == -1:
+                    raise EOFError('SSH channel closed without exit status')
+                return bytes(output), bytes(errors), status
+            time.sleep(deadline.remaining(0.05))
+
+    def _run_command(self, name: str, command: str, data: bytes | bytearray, timeout: int) -> tuple[bytes, bytes, int]:
+        deadline = _CommandDeadline(timeout)
+        result: Future[tuple[bytes, bytes, int]] = Future()
+        close_lock = threading.Lock()
+        client = None
+
+        def close_client() -> None:
+            nonlocal client
+            with close_lock:
+                current, client = client, None
+            if current is not None:
+                current.close()
+
+        def exchange() -> None:
+            nonlocal client
+            try:
+                connection = self.connect(name, deadline=deadline)
+                with close_lock:
+                    client = connection
+                try:
+                    response = self._exchange(connection, command, data, deadline)
+                finally:
+                    close_client()
+                result.set_result(response)
+            except BaseException as error:
+                result.set_exception(error)
+
+        # Paramiko's exec ACK and exit-status events have no socket timeout.
+        # Bound the entire exchange, including DNS, authentication and close.
+        # A timeout only disconnects this client and never resends the command.
+        threading.Thread(target=exchange, daemon=True).start()
+        try:
+            response = result.result(timeout=deadline.remaining())
+            deadline.remaining()
+            return response
+        except BaseException as error:
+            deadline.end = 0
+            if not result.done() and client is not None:
+                def disconnect() -> None:
+                    with suppress(Exception):
+                        close_client()
+
+                threading.Thread(target=disconnect, daemon=True).start()
+            # concurrent.futures.TimeoutError is distinct on Python 3.10.
+            if isinstance(error, FutureTimeoutError):
+                raise TimeoutError('SSH command deadline exceeded') from None
+            raise
 
     def run(
         self,
@@ -396,24 +509,18 @@ exit "$code"
             name, stage="ssh_command", event="command_started", message="Remote structured command started",
             command_id=command_id, details={"timeout_seconds": timeout, "input_bytes": len(data), "allowed_fields": sorted(allowlist)},
         )
-        client = self.connect(name)
         try:
             command = self._wrap_remote_raw_logging(name, script, command_id)
-            stdin, stdout, stderr = client.exec_command(command, timeout=timeout, get_pty=False)
-            if data:
-                stdin.write(data)
-                stdin.flush()
-            stdin.channel.shutdown_write()
-            output = stdout.read().decode("utf-8", "strict")
-            error_output = stderr.read().decode("utf-8", "replace")
-            exit_code = stdout.channel.recv_exit_status()
+            stdout, stderr, exit_code = self._run_command(name, command, data, timeout)
             if exit_code:
                 self._emit(
                     name, stage="ssh_command", event="command_failed", message="Remote command returned a non-zero exit code",
                     command_id=command_id, level="error", exit_code=exit_code,
-                    details={"stdout_bytes": len(output.encode("utf-8")), "stderr_bytes": len(error_output.encode("utf-8"))},
+                    details={"stdout_bytes": len(stdout), "stderr_bytes": len(stderr)},
                 )
                 raise RemoteCommandFailed(name, exit_code)
+            output = stdout.decode("utf-8", "strict")
+            error_output = stderr.decode("utf-8", "replace")
             values: dict[str, str] = {}
             for line in output.splitlines():
                 if not line or "=" not in line:
@@ -446,8 +553,6 @@ exit "$code"
                     details={"error_type": type(error).__name__},
                 )
             raise
-        finally:
-            client.close()
 
     def run_with_sensitive_input(
         self,
@@ -486,17 +591,11 @@ exit "$code"
             command_id=command_id,
             details={"timeout_seconds": timeout, "input_mode": "sensitive", "allowed_fields": sorted(allowlist)},
         )
-        client = self.connect(name)
         try:
             command = "bash -lc " + shlex.quote(script)
-            stdin, stdout, stderr = client.exec_command(command, timeout=timeout, get_pty=False)
-            if data:
-                stdin.write(bytes(data))
-                stdin.flush()
-            stdin.channel.shutdown_write()
-            output = stdout.read().decode("utf-8", "strict")
-            error_output = stderr.read().decode("utf-8", "replace")
-            exit_code = stdout.channel.recv_exit_status()
+            stdout, stderr, exit_code = self._run_command(name, command, data, timeout)
+            output = stdout.decode("utf-8", "strict")
+            error_output = stderr.decode("utf-8", "replace")
             if exit_code:
                 self._emit(
                     name,
@@ -547,7 +646,6 @@ exit "$code"
         finally:
             for index in range(len(data)):
                 data[index] = 0
-            client.close()
 
     def read_release_events(self, name: str, release_id: str, max_bytes: int = MAX_EVENT_LOG_BYTES) -> bytes:
         """Read a remote redacted JSONL event log, never a raw stdout/stderr log."""

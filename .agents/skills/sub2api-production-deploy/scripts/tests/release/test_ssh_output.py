@@ -5,6 +5,8 @@ import ast
 import json
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
@@ -30,51 +32,25 @@ from release.ssh import (
 )
 
 
-class FakeChannel:
-    def __init__(self, exit_code: int = 0):
-        self.exit_code = exit_code
-
-    def recv_exit_status(self) -> int:
-        return self.exit_code
-
-
-class FakeStream:
-    def __init__(self, value: bytes, channel=None):
-        self.value = value
-        self.channel = channel or FakeChannel()
-
-    def read(self) -> bytes:
-        return self.value
-
-    def write(self, value: bytes) -> None:
-        self.value += value
-
-    def flush(self) -> None:
-        pass
-
-
-class FakeInputChannel:
-    def shutdown_write(self) -> None:
-        pass
-
-
-class FakeInput(FakeStream):
-    def __init__(self):
-        super().__init__(b"")
-        self.channel = FakeInputChannel()
-
-
 class FakeClient:
     def __init__(self, stdout: bytes, stderr: bytes = b"", exit_code: int = 0):
-        self.stdout = stdout
-        self.stderr = stderr
-        self.exit_code = exit_code
+        self.closed = threading.Event()
+        self.channel = paramiko.Channel(1)
+        self.channel.in_buffer.feed(stdout)
+        self.channel.in_stderr_buffer.feed(stderr)
+        self.channel.eof_received = True
+        self.channel.exit_status = exit_code
+        self.channel.status_event.set()
+        self.channel.exec_command = mock.Mock()
+        self.channel.sendall = mock.Mock()
+        self.channel.shutdown_write = mock.Mock()
+        self.open_session = mock.Mock(return_value=self.channel)
 
-    def exec_command(self, command: str, timeout: int, get_pty: bool):
-        return FakeInput(), FakeStream(self.stdout, FakeChannel(self.exit_code)), FakeStream(self.stderr)
+    def get_transport(self):
+        return self
 
     def close(self) -> None:
-        pass
+        self.closed.set()
 
 
 class FakeSFTPFile:
@@ -123,7 +99,7 @@ class SSHOutputTest(unittest.TestCase):
         secret = bytearray(sentinel)
         client = FakeClient(b"result_status=verified\n")
         runner = object.__new__(SSHRunner)
-        runner.connect = lambda _name, command_id=None: client
+        runner.connect = lambda _name, **kwargs: client
         runner.release_id = "baiyu.codex-state-0.1.0-deadbeef"
         runner.deployment_mode = "plugin-package"
         events: list[dict[str, object]] = []
@@ -150,7 +126,7 @@ class SSHOutputTest(unittest.TestCase):
         secret = bytearray(sentinel)
         client = FakeClient(b"", sentinel)
         runner = object.__new__(SSHRunner)
-        runner.connect = lambda _name, command_id=None: client
+        runner.connect = lambda _name, **kwargs: client
         runner.release_id = "baiyu.codex-state-0.1.0-deadbeef"
         runner.deployment_mode = "plugin-package"
         events: list[dict[str, object]] = []
@@ -304,7 +280,7 @@ class SSHOutputTest(unittest.TestCase):
             def __init__(self):
                 self.position = 0
                 self.prefetch_args = None
-                self.channel = FakeChannel()
+                self.channel = paramiko.Channel(1)
 
             def __enter__(self):
                 return self
@@ -514,13 +490,195 @@ class SSHOutputTest(unittest.TestCase):
 
     def runner(self, stdout: bytes, stderr: bytes = b"", exit_code: int = 0) -> SSHRunner:
         instance = object.__new__(SSHRunner)
-        instance.connect = lambda name: FakeClient(stdout, stderr, exit_code)
+        instance.connect = lambda name, **kwargs: FakeClient(stdout, stderr, exit_code)
         instance.temp_dirs = set()
         return instance
 
     def test_accepts_only_declared_fields(self) -> None:
         result = self.runner(b"health=pass\nimage=sha256\n").run("vm", "true", {"health", "image"})
         self.assertEqual(result.values["health"], "pass")
+
+    def test_connection_and_channel_open_cannot_dispatch_late(self) -> None:
+        for phase in ('connect', 'open_session'):
+            with self.subTest(phase=phase):
+                runner = object.__new__(SSHRunner)
+                client = FakeClient(b'health=pass\n')
+                unblock = threading.Event()
+
+                def delayed(**_kwargs):
+                    unblock.wait(2)
+                    return client if phase == 'connect' else client.channel
+
+                runner.connect = mock.Mock(return_value=client)
+                if phase == 'connect':
+                    runner.connect.side_effect = lambda _name, **kwargs: delayed(**kwargs)
+                else:
+                    client.open_session.side_effect = delayed
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(TimeoutError):
+                        runner.run('vm', 'once', {'health'}, timeout=0.15)
+                    self.assertLess(time.monotonic() - started, 1)
+                finally:
+                    unblock.set()
+                self.assertTrue(client.closed.wait(1))
+                runner.connect.assert_called_once()
+                client.channel.exec_command.assert_not_called()
+
+    def test_ack_input_and_status_waits_have_a_hard_deadline(self) -> None:
+        for phase in ('exec_command', 'sendall', 'shutdown_write', 'recv_exit_status'):
+            with self.subTest(phase=phase):
+                runner = object.__new__(SSHRunner)
+                client = FakeClient(b'health=pass\n')
+                runner.connect = mock.Mock(return_value=client)
+                client.close = mock.Mock(wraps=client.close)
+                blocked = mock.Mock(side_effect=lambda *_args: client.closed.wait(2))
+                setattr(client.channel, phase, blocked)
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    runner.run_with_input('vm', 'once', {'health'}, b'fixture', timeout=0.15)
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertTrue(client.closed.wait(1))
+                runner.connect.assert_called_once()
+                client.close.assert_called_once()
+                client.channel.exec_command.assert_called_once()
+                blocked.assert_called_once()
+                if phase == 'exec_command':
+                    client.channel.sendall.assert_not_called()
+
+    def test_eof_without_exit_status_times_out_without_logging_or_retry(self) -> None:
+        for sensitive in (False, True):
+            with self.subTest(sensitive=sensitive):
+                runner = object.__new__(SSHRunner)
+                client = FakeClient(b'health=pass\n', b'private-output')
+                client.channel.status_event.clear()
+                client.channel.recv_exit_status = mock.Mock(side_effect=AssertionError('no exit status'))
+                runner.connect = mock.Mock(return_value=client)
+                events = []
+                runner._emit = lambda _name, **event: events.append(event)
+                data = bytearray(b'private-input')
+                run = runner.run_with_sensitive_input if sensitive else runner.run_with_input
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    run('vm', 'private-command', {'health'}, data, timeout=0.15)
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertTrue(client.closed.wait(1))
+                runner.connect.assert_called_once()
+                client.channel.exec_command.assert_called_once()
+                client.channel.recv_exit_status.assert_not_called()
+                self.assertEqual([event['event'] for event in events], ['command_started', 'command_failed'])
+                self.assertNotIn('private', json.dumps(events))
+                if sensitive:
+                    self.assertEqual(data, bytearray(len(data)))
+
+    def test_closed_channel_without_status_is_disconnected(self) -> None:
+        client = FakeClient(b'\xff', exit_code=-1)
+        client.channel.closed = True
+        runner = object.__new__(SSHRunner)
+        runner.connect = mock.Mock(return_value=client)
+        with self.assertRaises(EOFError):
+            runner.run('vm', 'once', set(), timeout=1)
+        client.channel.exec_command.assert_called_once()
+
+    def test_sensitive_input_zeroed_even_when_connection_fails(self) -> None:
+        runner = object.__new__(SSHRunner)
+        runner.connect = mock.Mock(side_effect=TimeoutError())
+        secret = bytearray(b'fixture')
+        with self.assertRaises(TimeoutError):
+            runner.run_with_sensitive_input('vm', 'once', set(), secret)
+        self.assertEqual(secret, bytearray(len(secret)))
+        runner.connect.assert_called_once()
+
+    def test_output_trickle_cannot_reset_the_command_deadline(self) -> None:
+        client = FakeClient(b'')
+        client.channel.eof_received = False
+        client.channel.status_event.clear()
+        runner = object.__new__(SSHRunner)
+        runner.connect = mock.Mock(return_value=client)
+
+        def trickle(_size):
+            time.sleep(0.02)
+            return b'x'
+
+        client.channel.recv_ready = mock.Mock(return_value=True)
+        client.channel.recv = mock.Mock(side_effect=trickle)
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            runner.run('vm', 'once', set(), timeout=0.2)
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertGreater(client.channel.recv.call_count, 1)
+        self.assertTrue(client.closed.wait(1))
+        client.channel.exec_command.assert_called_once()
+
+    def test_both_streams_drain_before_status_and_share_connect_budget(self) -> None:
+        client = FakeClient(b'health=' + b'x' * 70000 + b'\n', b'w' * 70000)
+        runner = object.__new__(SSHRunner)
+        now = [20.0]
+        reads = []
+
+        def connect(_name, **_kwargs):
+            now[0] += 2
+            return client
+
+        def read(stream, receive, size):
+            reads.append(stream)
+            now[0] += 1
+            return receive(size)
+
+        runner.connect = connect
+        stdout, stderr = client.channel.recv, client.channel.recv_stderr
+        client.channel.recv = lambda size: read('stdout', stdout, size)
+        client.channel.recv_stderr = lambda size: read('stderr', stderr, size)
+        with mock.patch('release.ssh.time.monotonic', side_effect=lambda: now[0]):
+            with self.assertRaises(TimeoutError):
+                runner.run('vm', 'once', {'health'}, timeout=5, allow_stderr=True)
+        client.open_session.assert_called_once_with(timeout=3)
+        self.assertEqual(reads, ['stdout', 'stderr', 'stdout'])
+        client.channel.exec_command.assert_called_once()
+
+    def test_eof_can_precede_a_valid_exit_status(self) -> None:
+        client = FakeClient(b'health=pass\n', b'warning\n')
+        client.channel.status_event.clear()
+        runner = object.__new__(SSHRunner)
+        runner.connect = mock.Mock(return_value=client)
+        with mock.patch('release.ssh.time.sleep', side_effect=lambda _delay: client.channel.status_event.set()):
+            result = runner.run('vm', 'once', {'health'}, timeout=1, allow_stderr=True)
+        self.assertEqual(result.values, {'health': 'pass'})
+        self.assertFalse(client.channel.recv_ready() or client.channel.recv_stderr_ready())
+        client.channel.exec_command.assert_called_once()
+
+    def test_connection_retries_and_relay_share_one_deadline(self) -> None:
+        runner = object.__new__(SSHRunner)
+        runner.servers = {
+            'relay': {'host': 'relay.test', 'user': 'root', 'password': 'fixture'},
+            'vm': {'host': 'vm.test', 'user': 'root', 'password': 'fixture',
+                   'proxy_via': 'relay', 'proxy': '192.0.2.30:1080'},
+        }
+        clients = [mock.Mock(), mock.Mock(), mock.Mock()]
+        clients[0].connect.side_effect = paramiko.SSHException('banner')
+        channel = clients[1].get_transport.return_value.open_channel.return_value
+        now = [1.0]
+
+        def advance(delay):
+            now[0] += delay
+
+        def trickle(_size):
+            advance(0.5)
+            return b'x'
+
+        channel.recv.side_effect = trickle
+        with (mock.patch('release.ssh.paramiko.SSHClient', side_effect=clients) as create,
+              mock.patch('release.ssh.time.monotonic', side_effect=lambda: now[0]),
+              mock.patch('release.ssh.time.sleep', side_effect=advance)):
+            with self.assertRaises(TimeoutError):
+                runner.run('vm', 'once', set(), timeout=3)
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(clients[0].connect.call_args.kwargs['timeout'], 3)
+        self.assertEqual(clients[1].connect.call_args.kwargs['timeout'], 2)
+        self.assertEqual(channel.settimeout.call_args.args, (0.5,))
+        self.assertEqual(channel.recv.call_count, 4)
+        clients[1].close.assert_called_once()
+        clients[2].connect.assert_not_called()
 
     def test_structured_ssh_events_never_record_command_or_input(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

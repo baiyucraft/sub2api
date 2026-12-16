@@ -160,7 +160,7 @@ curl() {
     shift
   done
 }
-timeout() { shift; "$@"; }
+timeout() { if [[ $1 == --signal=KILL ]]; then shift; fi; shift; "$@"; }
 stat() {
   if [[ $2 == %d:%i ]]; then command stat "$@"; return; fi
   case "$3" in

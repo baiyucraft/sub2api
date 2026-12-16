@@ -3052,7 +3052,7 @@
         "当前合同为284/downtime、0.2.21-baiyu、parent283及309/310迁移；目标是否已部署以该release独立验真为准。既有合同内普通应用只更新本地commit，连接和拓扑只改.ssh.local，按实际生产base与目标auto分类，不从历史案例复制283或full要求。新增profile/迁移仍需同步Python/Shell/签名/备份与必要断言，未实现配置单点合同；当前deploy仍可能安装VM工具/jq，不能宣称独立工具版本已交付。",
         "2026-11-11 profile284完成同目标真实Full DR、VM Gate及停机生产验真；原runner在生产verified/consumed后因容量doctor失败，现有cleanup-production按同hash计划清理旧image/archive及有界BuildKit，再由finalize-consumed preserve-running分支独立验真、保留VM并释放owner。原失败runner不回写，应用不重发；备份自动容量维护不冒称生产自动容量维护。",
         "下次复用现有入口：runner前只读检查生产容量，必要时绑定当前已上线且consumed release按dry-run同hash计划维护并预留新资产余量；后验和verify-result完成前保持checkout干净，复盘草稿留在Git忽略目录。finalization验旧结果使用记录helper SHA的干净checkout；正常runner成功与consumed后独立收口分别验真，不为消除原exit1重发应用。",
-        "停机入口在备份晋升后仅发一次 QUIT，正常排空及恢复各自最多等待 600 秒。保留旧应用与实时数据，复查进程、连接、写者、迁移和路由后才能恢复。签名资产及目标变化按实际差异重新验真，SSH 失败仅回传固定分类。",
+        "停机入口在备份晋升后仅发一次 QUIT，正常排空及恢复各自最多等待 600 秒。只有只读采样客户端可在截止时强制终止。SSH 命令从连接到退出码共用总预算，采样硬超时或远端回执不明时保留 claim 对账，禁止重发。保留旧应用与实时数据，复查进程、连接、写者、迁移和路由后才能恢复。签名资产及目标变化按实际差异重新验真，SSH 失败仅回传固定分类。",
         "备份自动容量维护在 apply 前核实生产在服 release ID，核对实际槽位、实例及已签名的消费记录。在服身份不明或其备份进入候选时整份计划阻断，覆盖更高 profile 已晋升备份但随后回退的情形。"
       ]
     },
