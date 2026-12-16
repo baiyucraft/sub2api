@@ -10,9 +10,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dailyactivity"
 )
 
 // DailyActivityService contains the server-owned rules for the user activity page.
@@ -154,9 +155,8 @@ func (s *DailyActivityService) config(ctx context.Context) DailyActivityConfig {
 func (s *DailyActivityService) startedAt(ctx context.Context) time.Time {
 	if s != nil && s.settings != nil && s.settings.settingRepo != nil {
 		if raw, err := s.settings.settingRepo.GetValue(ctx, SettingKeyDailyActivityStartedAt); err == nil {
-			if epoch, parseErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); parseErr == nil && epoch > 0 {
-				seconds, fraction := math.Modf(epoch)
-				return time.Unix(int64(seconds), int64(fraction*float64(time.Second))).UTC()
+			if start, ok := dailyactivity.ParseStartedAt(raw); ok {
+				return start
 			}
 		}
 	}
@@ -200,17 +200,13 @@ FROM (
 }
 
 func (s *DailyActivityService) cumulativeSpendDrawCredits(ctx context.Context, q activityQueryRower, userID int64, start, end time.Time, threshold float64) (int64, error) {
-	const query = `
+	query := fmt.Sprintf(`
 SELECT COALESCE(SUM(FLOOR(daily.amount / $4)), 0)::bigint
-FROM (
-  SELECT (created_at AT TIME ZONE 'Asia/Shanghai')::date AS activity_date,
-         SUM(GREATEST(actual_cost, 0)) AS amount
-  FROM usage_logs
-  WHERE user_id=$1 AND created_at >= $2 AND created_at < $3
-  GROUP BY (created_at AT TIME ZONE 'Asia/Shanghai')::date
-) daily`
+FROM (%s) daily`, dailyactivity.SpendByDaySQL(2, 3, 5, 6, 1))
+	currentDay := end.AddDate(0, 0, -1)
 	var credits int64
-	if err := q.QueryRowContext(ctx, query, userID, start, end, threshold).Scan(&credits); err != nil {
+	if err := q.QueryRowContext(ctx, query, userID, start, end, threshold,
+		dailyactivity.FirstFullDay(start), dailyactivity.AggregateEnd(currentDay)).Scan(&credits); err != nil {
 		return 0, err
 	}
 	return credits, nil

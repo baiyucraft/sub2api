@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/migrations"
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/require"
@@ -66,7 +67,7 @@ CREATE TABLE redeem_codes (used_by BIGINT, type TEXT, status TEXT, value NUMERIC
 CREATE TABLE usage_logs (user_id BIGINT, actual_cost NUMERIC(20,8), created_at TIMESTAMPTZ);
 CREATE TABLE user_affiliates (user_id BIGINT PRIMARY KEY, aff_rebate_rate_percent NUMERIC);`)
 	require.NoError(t, err)
-	for _, name := range []string{"260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "262_extra_cost_entries.sql", "289_activity_reward_costs.sql"} {
+	for _, name := range []string{"209_user_usage_aggregation.sql", "260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "262_extra_cost_entries.sql", "289_activity_reward_costs.sql"} {
 		migration, readErr := migrations.FS.ReadFile(name)
 		require.NoError(t, readErr)
 		_, err = db.Exec(string(migration))
@@ -151,6 +152,65 @@ func assertActivityIntegrationLedger(t *testing.T, db *sql.DB, userID int64, exp
 	var equal bool
 	require.NoError(t, db.QueryRow(`SELECT balance=(SELECT COALESCE(SUM(amount),0) FROM activity_reward_records WHERE user_id=$1) FROM users WHERE id=$1`, userID).Scan(&equal))
 	require.True(t, equal, "balance, award and cost ledgers must commit together")
+}
+
+func TestDailyActivitySpendDrawRetentionPostgres(t *testing.T) {
+	db, svc := newActivityRewardCostFixture(t)
+	previous := timezone.Name()
+	require.NoError(t, timezone.Init("Asia/Shanghai"))
+	t.Cleanup(func() { require.NoError(t, timezone.Init(previous)) })
+	ctx := context.Background()
+	userID := activityIntegrationUser(t, db, activitySpendDraw, 2)
+	other := activityIntegrationUser(t, db, activitySpendDraw, 0)
+	start := time.Date(2026, 9, 3, 16, 15, 47, 123456000, time.UTC)
+	now := time.Date(2026, 9, 8, 1, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 9, 8, 16, 0, 0, 0, time.UTC)
+	_, err := db.Exec(`UPDATE settings SET value=$1 WHERE key=$2`, fmt.Sprintf("%d.123456", start.Unix()), SettingKeyDailyActivityStartedAt)
+	require.NoError(t, err)
+	require.Equal(t, start, svc.startedAt(ctx))
+	_, err = db.Exec(`UPDATE activity_draw_credits SET consumed_at=NOW() WHERE user_id=$1`, userID)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES
+($1,'2026-09-03',500),($1,'2026-09-04',500),($1,'2026-09-05',100),($1,'2026-09-06',40),
+($1,'2026-09-07',-50),($1,'2026-09-08',500),($2,'2026-09-05',500)`, userID, other)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO usage_dashboard_user_hourly(user_id,bucket_start,user_spend) VALUES
+($1,'2026-09-04 00:00+08',500),($1,'2026-09-04 01:00+08',75),($1,'2026-09-04 23:00+08',45),
+($1,'2026-09-05 00:00+08',500),($2,'2026-09-04 01:00+08',500)`, userID, other)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO usage_logs(user_id,created_at,actual_cost) VALUES
+($1,$2::timestamptz - INTERVAL '1 microsecond',500),($1,$2,50),($1,'2026-09-05 22:00+08',50),
+($1,'2026-09-06 23:59+08',40),($1,'2026-09-07 00:00+08',40),($1,'2026-09-08 00:00+08',50),
+($1,'2026-09-08 01:00+08',-50),($1,'2026-09-09 00:00+08',500),($3,'2026-09-08 00:00+08',500)`, userID, start, other)
+	require.NoError(t, err)
+	check := func(want int64) {
+		t.Helper()
+		got, queryErr := svc.cumulativeSpendDrawCredits(ctx, db, userID, start, end, 50)
+		require.NoError(t, queryErr)
+		require.Equal(t, want, got)
+	}
+	check(5)
+	_, err = db.Exec(`DELETE FROM usage_logs WHERE created_at < '2026-09-06 00:00+08'`)
+	require.NoError(t, err)
+	check(5)
+	var group sync.WaitGroup
+	errs := make(chan error, 6)
+	for range cap(errs) {
+		group.Go(func() { errs <- svc.SyncCredits(ctx, userID, now) })
+	}
+	group.Wait()
+	close(errs)
+	for syncErr := range errs {
+		require.NoError(t, syncErr)
+	}
+	require.Equal(t, int64(5), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1`, userID))
+	require.Equal(t, int64(3), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND consumed_at IS NULL AND credit_index BETWEEN 2 AND 4`, userID))
+	_, err = db.Exec(`INSERT INTO usage_logs(user_id,created_at,actual_cost) VALUES ($1,$2,50)`, userID, now)
+	require.NoError(t, err)
+	require.NoError(t, svc.SyncCredits(ctx, userID, now))
+	require.Equal(t, int64(6), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1`, userID))
+	require.NoError(t, timezone.Init("UTC"))
+	check(2)
 }
 
 func TestActivityRewardCostsPostgres(t *testing.T) {

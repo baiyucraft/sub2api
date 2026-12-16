@@ -13,16 +13,14 @@ import (
 	"math"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dailyactivity"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 )
-
-const shanghaiTimezone = "Asia/Shanghai"
 
 type activityConfig struct {
 	Enabled                   bool    `json:"enabled"`
@@ -130,7 +128,7 @@ func main() {
 	expectedPlan := flag.String("plan-sha256", "", "required dry-run plan checksum for apply")
 	flag.Parse()
 
-	loc, err := time.LoadLocation(shanghaiTimezone)
+	loc, err := time.LoadLocation(dailyactivity.Shanghai)
 	if err != nil {
 		log.Fatalf("load activity timezone: %v", err)
 	}
@@ -205,12 +203,10 @@ SELECT COALESCE((SELECT value FROM settings WHERE key='daily_activity_config'), 
 			return cfg, "", time.Time{}, time.Time{}, errors.New("non-finite daily activity threshold")
 		}
 	}
-	epoch, err := strconv.ParseFloat(strings.TrimSpace(startedRaw), 64)
-	if err != nil || epoch <= 0 || math.IsNaN(epoch) || math.IsInf(epoch, 0) {
+	startedAt, ok := dailyactivity.ParseStartedAt(startedRaw)
+	if !ok {
 		return cfg, "", time.Time{}, time.Time{}, errors.New("daily activity start time unavailable")
 	}
-	seconds, fraction := math.Modf(epoch)
-	startedAt := time.Unix(int64(seconds), int64(fraction*float64(time.Second))).UTC()
 	digest := sha256.Sum256([]byte(raw))
 	return cfg, hex.EncodeToString(digest[:]), startedAt, configUpdatedAt.UTC(), nil
 }
@@ -257,13 +253,7 @@ recharge_totals AS (
          COALESCE(SUM(FLOOR(amount/$4)),0)::bigint AS entitled
   FROM recharge_daily GROUP BY user_id
 ),
-spend_daily AS (
-  SELECT user_id, (created_at AT TIME ZONE 'Asia/Shanghai')::date AS activity_date,
-         SUM(GREATEST(actual_cost,0)) AS amount
-  FROM usage_logs
-  WHERE created_at >= $1 AND created_at < $2
-  GROUP BY user_id, activity_date
-),
+spend_daily AS (%s),
 spend_totals AS (
   SELECT user_id,
          COALESCE(SUM(amount) FILTER (WHERE activity_date=($3 AT TIME ZONE 'Asia/Shanghai')::date),0) AS target_amount,
@@ -330,7 +320,7 @@ LEFT JOIN credit_stats cr ON cr.user_id=u.user_id AND cr.activity_type='recharge
 LEFT JOIN credit_stats cs ON cs.user_id=u.user_id AND cs.activity_type='spend_draw'
 LEFT JOIN credit_stats ci ON ci.user_id=u.user_id AND ci.activity_type='invite_draw'
 LEFT JOIN gift_claims gc ON gc.user_id=u.user_id
-ORDER BY u.user_id`, rechargeEventsSQL())
+ORDER BY u.user_id`, rechargeEventsSQL(), dailyactivity.SpendByDaySQL(1, 2, 8, 9, 0))
 }
 
 func missingMilestonesSQL() string {
@@ -352,7 +342,7 @@ crossings AS (
   SELECT DISTINCT ON (invitee_id) inviter_id, invitee_id, running_amount,
          qualifying_order_id, event_at
   FROM invitation_running
-  WHERE running_amount >= $4
+  WHERE running_amount >= $3
   ORDER BY invitee_id, event_at, source_rank, source_id
 )
 SELECT c.inviter_id, c.invitee_id, c.running_amount, c.qualifying_order_id, c.event_at
@@ -376,7 +366,8 @@ func buildPlan(ctx context.Context, q queryer, targetDay time.Time) (plan, []ent
 
 	rows, err := q.QueryContext(ctx, entitlementSQL(), startedAt, targetEnd, targetStart,
 		cfg.RechargeDrawThreshold, cfg.ConsumptionDrawThreshold,
-		cfg.InviteQualificationAmount, cfg.InviteDrawRequiredCount)
+		cfg.InviteQualificationAmount, cfg.InviteDrawRequiredCount,
+		dailyactivity.FirstFullDay(startedAt), dailyactivity.AggregateEnd(targetEnd))
 	if err != nil {
 		return plan{}, nil, nil, err
 	}
@@ -402,7 +393,7 @@ func buildPlan(ctx context.Context, q queryer, targetDay time.Time) (plan, []ent
 		return plan{}, nil, nil, err
 	}
 
-	milestoneRows, err := q.QueryContext(ctx, missingMilestonesSQL(), startedAt, targetEnd, targetStart, cfg.InviteQualificationAmount)
+	milestoneRows, err := q.QueryContext(ctx, missingMilestonesSQL(), startedAt, targetEnd, cfg.InviteQualificationAmount)
 	if err != nil {
 		return plan{}, nil, nil, err
 	}

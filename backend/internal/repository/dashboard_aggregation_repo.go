@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/dailyactivity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
@@ -301,7 +302,18 @@ func (r *dashboardAggregationRepository) CleanupAggregates(ctx context.Context, 
 	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_hourly_users WHERE bucket_start < $1", hourlyCutoffUTC); err != nil {
 		return err
 	}
-	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_user_hourly WHERE bucket_start < $1", hourlyCutoffUTC); err != nil {
+	var startedRaw string
+	err := scanSingleRow(ctx, r.sql, `SELECT value FROM settings WHERE key=$1`, []any{service.SettingKeyDailyActivityStartedAt}, &startedRaw)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	query := "DELETE FROM usage_dashboard_user_hourly WHERE bucket_start < $1"
+	args := []any{hourlyCutoffUTC}
+	if start, ok := dailyactivity.ParseStartedAt(startedRaw); ok && start.Before(hourlyCutoffUTC) {
+		query += " AND (bucket_start < $2 OR bucket_start >= $3)"
+		args = append(args, start, dailyactivity.FirstFullDay(start))
+	}
+	if _, err := r.sql.ExecContext(ctx, query, args...); err != nil {
 		return err
 	}
 	if _, err := r.sql.ExecContext(ctx, "DELETE FROM usage_dashboard_daily WHERE bucket_date < $1::date", dailyCutoffUTC); err != nil {

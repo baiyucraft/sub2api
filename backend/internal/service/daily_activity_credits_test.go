@@ -39,8 +39,8 @@ func TestDailyActivityCumulativeSpendCreditsUsesNonNegativeCostAndShanghaiDays(t
 	svc := NewDailyActivityService(db, nil)
 	start := time.Date(2026, time.September, 2, 16, 0, 0, 0, time.UTC)
 	end := time.Date(2026, time.September, 3, 16, 0, 0, 0, time.UTC)
-	mock.ExpectQuery("(?s)SUM\\(GREATEST\\(actual_cost, 0\\)\\).*AT TIME ZONE 'Asia/Shanghai'").
-		WithArgs(int64(7), start, end, 50.0).
+	mock.ExpectQuery("(?s)MAX\\(amount\\).*SUM\\(GREATEST\\(actual_cost, 0\\)\\).*AT TIME ZONE 'Asia/Shanghai'.*usage_dashboard_user_daily.*usage_dashboard_user_hourly").
+		WithArgs(int64(7), start, end, 50.0, start, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(int64(1)))
 
 	credits, err := svc.cumulativeSpendDrawCredits(context.Background(), db, 7, start, end, 50)
@@ -82,7 +82,7 @@ func TestDailyActivitySyncCreditsUsesLifetimeIssuedCountAndStableIndexes(t *test
 		WithArgs(int64(7), startedAt, end, DefaultDailyActivityConfig().RechargeDrawThreshold).
 		WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(int64(2)))
 	mock.ExpectQuery("(?s)SUM\\(GREATEST\\(actual_cost, 0\\)\\).*AT TIME ZONE 'Asia/Shanghai'").
-		WithArgs(int64(7), startedAt, end, DefaultDailyActivityConfig().ConsumptionDrawThreshold).
+		WithArgs(int64(7), startedAt, end, DefaultDailyActivityConfig().ConsumptionDrawThreshold, startedAt, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(int64(1)))
 	mock.ExpectQuery("SELECT aff_rebate_rate_percent IS NOT NULL FROM user_affiliates WHERE user_id=\\$1 FOR UPDATE").
 		WithArgs(int64(7)).
@@ -130,7 +130,7 @@ func TestDailyActivitySyncCreditsSkipsNewInviteCreditsForExclusiveRebateUser(t *
 		WithArgs(int64(7), startedAt, end, DefaultDailyActivityConfig().RechargeDrawThreshold).
 		WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(int64(2)))
 	mock.ExpectQuery("(?s)SUM\\(GREATEST\\(actual_cost, 0\\)\\).*AT TIME ZONE 'Asia/Shanghai'").
-		WithArgs(int64(7), startedAt, end, DefaultDailyActivityConfig().ConsumptionDrawThreshold).
+		WithArgs(int64(7), startedAt, end, DefaultDailyActivityConfig().ConsumptionDrawThreshold, startedAt, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(int64(1)))
 	mock.ExpectQuery("SELECT aff_rebate_rate_percent IS NOT NULL FROM user_affiliates WHERE user_id=\\$1 FOR UPDATE").
 		WithArgs(int64(7)).

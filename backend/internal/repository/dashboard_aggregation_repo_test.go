@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"testing"
 	"time"
 
@@ -199,7 +200,11 @@ func TestDashboardAggregationRepositoryCleanupAggregatesRetainsUserDaily(t *test
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("DELETE FROM usage_dashboard_hourly_users WHERE").WithArgs(hourlyCutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DELETE FROM usage_dashboard_user_hourly WHERE").WithArgs(hourlyCutoff).
+	activation := time.Date(2026, 1, 2, 16, 15, 47, 0, time.UTC)
+	mock.ExpectQuery("SELECT value FROM settings WHERE key=\\$1").WithArgs(service.SettingKeyDailyActivityStartedAt).
+		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(strconv.FormatInt(activation.Unix(), 10)))
+	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM usage_dashboard_user_hourly WHERE bucket_start < $1 AND (bucket_start < $2 OR bucket_start >= $3)")).
+		WithArgs(hourlyCutoff, activation, time.Date(2026, 1, 3, 16, 0, 0, 0, time.UTC)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("DELETE FROM usage_dashboard_daily WHERE").WithArgs(dailyCutoff).
 		WillReturnResult(sqlmock.NewResult(0, 1))
