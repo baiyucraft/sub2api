@@ -528,9 +528,12 @@ def run_shell(tmp_path, script, *args):
     bash = str(git_bash) if git_bash.is_file() else shutil.which('bash')
     if not bash:
         pytest.skip('Bash required')
+    # Git Bash launches a Windows process for each external tool. The fixture
+    # advances its own virtual clock and asserts the production deadlines.
+    harness_timeout = 60 if git_bash.is_file() else 15
     source = (ASSETS / 'downtime.sh').read_text()
     return subprocess.run([bash, '--noprofile', '--norc', '-s', '--', *args], input='set -Eeuo pipefail\n' + source + '\n' + script,
-                          cwd=tmp_path, capture_output=True, text=True, timeout=15,
+                          cwd=tmp_path, capture_output=True, text=True, timeout=harness_timeout,
                           env={k: v for k, v in os.environ.items() if k not in {'ENV', 'BASH_ENV', 'SHELLOPTS'}})
 
 
@@ -648,6 +651,36 @@ docker() {
         assert '--snapshot=00000001-00000002-1' in calls
         assert calls.count("SET TRANSACTION SNAPSHOT '00000001-00000002-1'") == 4
         assert (tmp_path / 'metadata/outbox.txt').read_text().strip() == '3|4|5'
+
+
+@pytest.mark.parametrize('mode,persistent', [('host', '1'), ('bridge', '0'), ('bad_inode', None), ('changed', None)])
+def test_online_observer_checks_socket_identity_and_only_returns_counts(tmp_path, mode, persistent):
+    result = run_shell(tmp_path, r'''
+active_container=sub2api active_port=18080 fixture=$1
+assert_downtime_online() { return 0; }
+assert_downtime_generation() { return 0; }
+downtime_runtime() {
+  if [[ $fixture == changed && -f second ]]; then echo 'new running'; else echo 'old running'; fi
+}
+sleep() { [[ $1 == 10 ]] && touch second; }
+timeout() { shift 2; "$@"; }
+docker() {
+  if [[ $1 == inspect ]]; then printf '%s\n' "$fixture"; return; fi
+  local inode=12000
+  if [[ -f second ]]; then inode=13000; fi
+  if [[ $fixture == bad_inode ]]; then inode=bad; fi
+  printf 'sl local_address rem_address st\n0: 00000000:46A0 00000000:0000 01 a b c d e 11111\n' > tcp
+  printf 'sl local_address rem_address st\n0: 00000000:1F90 00000000:0000 01 a b c d e %s\n' "$inode" > tcp6
+  shift 2
+  "${@:1:4}" tcp tcp6
+}
+observe_downtime_requests
+''', mode)
+    if persistent is None:
+        assert result.returncode != 0
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f'active_connections=1\npersistent_connections={persistent}\n'
 
 
 @pytest.mark.parametrize('mode,count', [('host', '1'), ('bridge', '2'), ('broken', '')])

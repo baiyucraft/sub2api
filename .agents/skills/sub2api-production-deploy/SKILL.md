@@ -9,7 +9,9 @@ description: 面向 Sub2API fork 的构建、开发门禁、应用与独立插�
 
 ## 日常部署参数
 
-普通停机发布完成最终 SHA 的适用业务回归并推送后，运行一次 `release.py deploy-downtime`。默认使用 HEAD 完整 SHA、当前登记的 profile 和 downtime。存在本地 `.release/deploy.local.json` 时复用 `schema/profile/mode` 并核对 `commit`，更新失效的本地目标或显式提供完整参数。后台 worker 在同一把锁下运行本地 doctor。原 `release.py deploy-follow --recovery-gate-mode auto --lang zh-CN --heartbeat 60` 也可用。配置不能改变迁移、发布限制或恢复门禁。具体命令和验收见 [下次发布只调整输入](references/release-runner-lifecycle.md#下次发布只调整输入)。
+发布前按[预检与失败处理](references/release-runner-lifecycle.md#预检与失败处理)核对签名恢复证据、容量和构建依赖。发布后核对 `release-report.json` 与 `verify-result`，再按[只读业务抽验](references/postrelease-business.md)核对折扣和抽奖资格。
+
+普通停机发布完成最终 SHA 的适用业务回归并推送后，运行一次 `release.py deploy-downtime`。默认使用 HEAD 完整 SHA、当前登记的 profile 和 downtime。存在本地 `.release/deploy.local.json` 时复用 `schema/profile/mode` 并核对 `commit`，`deploy-downtime` 仅在未指定 `--config`、`--commit` 和 `--profile`、本地配置为停机模式且登记版本已过期时，核实旧提交属于 HEAD 历史，再同时选用当前登记版本与完整 HEAD。在启动时再次比对 HEAD。显式指定的目标、当前版本配置及其他命令沿用原有校验。后台 worker 在同一把锁下运行本地 doctor。原 `release.py deploy-follow --recovery-gate-mode auto --lang zh-CN --heartbeat 60` 也可用。配置不能改变迁移、发布限制或恢复门禁。具体命令和验收见 [下次发布只调整输入](references/release-runner-lifecycle.md#下次发布只调整输入)。
 
 连接及机器路径保留在 `.ssh.local`；`vm_lifecycle.shared_dir` 指向已有的规范物理共享目录，复用其中原 `lease.lock` 和 `owner.json`，不得因 checkout 不同新建发布所有权域。配置生成、支持命令与观察重连见 [本地部署参数](references/release-runner-lifecycle.md#本地部署参数)。
 

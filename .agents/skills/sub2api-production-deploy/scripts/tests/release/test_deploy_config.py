@@ -32,6 +32,24 @@ class DeployConfigTest(unittest.TestCase):
     def write_config(self, value=None) -> None:
         self.config.write_text(json.dumps(DOCUMENT if value is None else value), encoding="utf-8")
 
+    def test_downtime_refreshes_only_implicit_historical_pair(self):
+        from release.profiles import CURRENT_RELEASE_PROFILE
+
+        self.write_config()
+        head = "b" * 40
+        with mock.patch("release.manifest._git_output", side_effect=[head, DOCUMENT["commit"]]):
+            result = prepare_arguments(["deploy-downtime"], self.workspace)
+        self.assertEqual(result, ["deploy-downtime", "--profile", CURRENT_RELEASE_PROFILE,
+                                  "--commit", head, "--mode", "downtime"])
+        self.assertEqual(load_config(self.config), DOCUMENT)
+        with mock.patch("release.manifest._git_output", side_effect=[head, "c" * 40]):
+            with self.assertRaisesRegex(ValueError, "ancestor"):
+                prepare_arguments(["deploy-downtime"], self.workspace)
+        for options in (["--config", str(self.config)], ["--profile", "276"], ["--commit", DOCUMENT["commit"]]):
+            args = prepare_arguments(["deploy-downtime", *options], self.workspace)
+            self.assertEqual(args[args.index("--commit") + 1], DOCUMENT["commit"])
+            self.assertEqual(args[args.index("--profile") + 1], "276")
+
     def test_default_config_fills_only_options_supported_by_each_command(self):
         self.write_config()
         for command in ("deploy", "deploy-start", "deploy-follow", "vm-validate", "doctor", "vm-only-validate", "recovery-review-scope"):

@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any
 
 from .supervisor import _read_json, _run_dir, start, status_view, verified_result_view
+from .release_report import summary
 from .vm_build import BUILD_FAILURE_CODES
 from .worker_errors import DOCTOR_FAILURE_CODES
 
@@ -28,6 +29,8 @@ _STAGE_TEXT = {
     "downtime_exposure_requires_reconciliation": "公开入口可能已接收写入，需核对现场后再恢复",
     "backup": "正在创建生产备份",
     "backup_verified": "生产备份已通过",
+    "downtime_waiting_for_requests": "入口仍开放，正在等待持续连接结束",
+    "downtime_requests_checked": "已完成持续连接检查，即将排空入口",
     "downtime_draining": "已核验异地恢复点，正在排空入口",
     "downtime_stopped": "已确认旧应用停写和调度水位",
     "migration_preflight": "正在执行迁移预检",
@@ -147,6 +150,7 @@ def _status_fingerprint(value: dict[str, Any]) -> tuple[Any, ...]:
         value.get("vm_power_status"),
         value.get("vm_cleanup_status"),
         value.get("finalization_status"),
+        value.get("before_claim_status"),
     )
 
 
@@ -157,6 +161,19 @@ def _print_change(identifier: str, value: dict[str, Any]) -> None:
     stage = production_stage if production_stage not in {"not_started", "init"} else vm_stage
     stage_text = _STAGE_TEXT.get(stage, _STATUS_TEXT.get(runner_status, "发布状态更新"))
     status_text = _STATUS_TEXT.get(runner_status)
+    before_claim = value.get("before_claim_status")
+    if before_claim == "verified":
+        print(f"[{_now()}] 领取前续办已完成，正在复核验真结果，原 runner 失败证据已保留", flush=True)
+        return
+    if before_claim == "released_preserved_running":
+        print(f"[{_now()}] 已解租并保留虚拟机运行，本次未发布应用", flush=True)
+        return
+    if before_claim == "recovered":
+        print(f"[{_now()}] 领取前续办后旧版本已恢复，本次发布未完成", flush=True)
+        return
+    if before_claim == "blocked_reconciliation":
+        print(f"[{_now()}] 领取前处置未验真，请保留证据并核对状态，禁止重发", flush=True)
+        return
     if value.get("finalization_status") == "verified":
         print(f"[{_now()}] 生产发布和独立后置收口已验真；原 runner 失败证据已保留", flush=True)
         return
@@ -199,9 +216,22 @@ def follow(args: argparse.Namespace) -> int:
                 last_output = time.monotonic()
             if not value.get("runner_alive"):
                 status = value.get("runner_status")
-                if status == "verified" or value.get("finalization_status") == "verified":
+                before_claim = value.get("before_claim_status", "not_started")
+                try:
+                    details = "" if value.get("finalization_status") == "verified" else summary(
+                        _run_dir(args.release_id), before_claim_status=before_claim,
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    details = ""
+                if details:
+                    print(f"[{_now()}] {details}", flush=True)
+                if before_claim in {"blocked_reconciliation", "released_preserved_running", "recovered"}:
+                    return 1
+                if status == "verified" or value.get("finalization_status") == "verified" or before_claim == "verified":
                     try:
                         result = verified_result_view(args.release_id)
+                        if before_claim == "verified" and result.get("before_claim_resumed") is not True:
+                            raise RuntimeError("resume evidence missing")
                     except Exception:
                         print(f"[{_now()}] runner 已结束，但最终验真未通过（unknown）", flush=True)
                         return 1

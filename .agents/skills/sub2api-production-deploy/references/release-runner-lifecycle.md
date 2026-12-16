@@ -161,7 +161,7 @@ python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py depl
 
 ### 固定入口与环境预检
 
-普通停机发布准备干净且已推送的完整 SHA 后，执行一次 `python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py deploy-downtime`。无配置时默认使用当前 HEAD、`.release/contract.json` 的当前 profile 和 downtime。存在四字段配置时先补齐缺省选项，目标不等于 HEAD、历史 profile、非停机模式都会被拒绝。worker 复用启动 VM 前同一锁内的本地 doctor。签名 Gate 前生产检查、领取后快照核对、备份容量检查、生产后验 doctor 和 VM 释放条件各自保留。`auto` 按最终 diff、生产基线与 pending migration 判断恢复层级，涉及恢复工具改动时仍需独立审阅的 Full DR 证据。
+普通停机发布准备干净且已推送的完整 SHA 后，执行一次 `python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py deploy-downtime`。无配置时默认使用当前 HEAD、`.release/contract.json` 的当前 profile 和 downtime。`deploy-downtime` 仅在未指定 `--config`、`--commit` 和 `--profile`、本地配置为停机模式且登记版本已过期时，核实旧提交属于 HEAD 历史，再同时选用当前登记版本与完整 HEAD。在启动时再次比对 HEAD。显式指定的目标、当前版本配置及其他命令沿用原有校验。worker 复用启动 VM 前同一锁内的本地 doctor。签名 Gate 前生产检查、领取后快照核对、备份容量检查、生产后验 doctor 和 VM 释放条件各自保留。`auto` 按最终 diff、生产基线与 pending migration 判断恢复层级，涉及恢复工具改动时仍需独立审阅的 Full DR 证据。
 
 断线后 `status <release_id>` 读取原任务，`resume <release_id>` 只重新连接观察器。原 worker 已退出时先执行 `reconcile-inspect <release_id>`。`downtime_resume_old` 允许尝试 `rollback <release_id>`，等价于 `reconcile <release_id> --mode recover`。执行前复验原签名、进程退出、锁、旧镜像及未迁移证据，或验证已提交的签名空计划和现场完整迁移清单。普通 rollback 不提供数据恢复。仅确认现库不可修复后按[独立灾备流程](release-doctor-and-recovery.md#committed-state-恢复决策)处理。若已尝试公开流量，先核对新增写入及补偿方案。已 consumed 只允许按原合同 `finalize-consumed`，随后 `verify-result`。恢复后用 `verify-recovery-result` 独立验真，VM 另按原租约流程收口。
 
@@ -186,6 +186,18 @@ python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py clea
 ```
 
 清理后重新执行生产 doctor 并核对余量；新 release 尚未完成生产验真时不能用其 ID 授权清理。当前/切换前和容器、恢复点引用的镜像均受保护，备份、恢复点与在用 Guest 不在这个清理入口的删除范围。空间仍不足就保留阻断结果，不扩大计划、删除保护资产或修改门槛。服务器、代理或磁盘问题按环境维护处理，普通应用发布不因此重写脚本。
+
+### 预检与失败处理
+
+1. 按目标与生产快照分类。需要受信复审时，默认只查 `.tmp/full-dr-<profile>-<目标前12位>[-rN]/full-recovery-evidence.json`。核对签名、时效、完整提交、基线、在服镜像及工具范围。有多份不同的有效证明时用 `--full-recovery-evidence` 指明原件。显式路径无效时立即停止。按签名 `drill_id` 定位登记目录，核对接收方及身份双指纹和加解密自检。预检与正式使用之间有变化时重新评估。
+2. 查看 `capacity-preflight.json` 的生产、VM 与备份文件系统峰值。候选生成后，`capacity-production.json` 根据归档及解压实测值复核生产和备份节点。按同盘并存量预留下一份日备，清理候选在实际释放前计入占用。
+3. 五个构建角色先锁定平台与子摘要。命中缓存时核对镜像 ID 和仓库摘要，明确缺失才按摘要拉取一次。单次拉取最多 1800 秒，依赖预检共享 2880 秒。超时后先检查依赖阶段记录和租约，缓存命中仍要完成本轮构建和签名验证。
+4. 停机发布在在线备份期间按 10 秒窗口观察持续连接。它只能提示可能存在长请求。查看 `downtime_waiting_for_requests` 和 `downtime_requests_checked`，额外等待约 120 秒后进入正式排空，继续核实入口和写者状态。发布通知应在进入排空前完成。
+5. 原发布若仅从 `stage_assets` 进入 `failed_before_claim`，先用 `reconcile-inspect` 核实现场。对于受支持的 295、296 保留运行租约，核对原进程退出、双 owner、启动身份、基线和无领取无消费后，选择以下一个分支。每个命令均通过 `release.py` 运行，参数为原 release ID。
+   - 放弃续办时执行 `reconcile-before-claim-preserve <release_id>`，随后 `verify-before-claim-preserve <release_id>` 核实释放及 VM 保持运行。
+   - 同 Gate 续办使用 `resume-before-claim <release_id>`，要求签名、时效、目标和执行器仍匹配。新证据保存在 `before-claim-resume/`，原失败记录保留。中断后保留现场对账，禁止重复执行或移除尝试目录。
+   - 续办中断后先按原 ID 执行 `reconcile-inspect`。仍无领取且现场与原观察相符时用 `close-before-claim <release_id>` 收口。已领取且允许恢复时用 `rollback <release_id> --mode recover`。已消费且生产验证成功时用 `finalize-consumed <release_id> --preserve-running-vm` 核实终态。共享 owner 已提交而终态回执缺失时，按既有提交证明核对后补回执。若续办新建的暂存目录归属无法核实，即使目录为空也保留租约和原件。意图或回执损坏、消费状态不明、需要协调灾备时同样停止自动收口。
+6. 从 `release-report.json` 查看分段时长、迁移、镜像、备份、失败阶段和待核项。以签名、原生 `verify-result` 及发布后 doctor 判定结果。按[只读业务抽验](postrelease-business.md)核对实际切流后样本，证据不足时记录缺项。
 
 普通发布不携带上一轮的 `--full-recovery-evidence`，也不调用 `.tmp/full-dr-*` 中的临时 driver。实际分类要求 full 时，先按 [Full DR 调度依赖](backup-and-restore.md#full-dr-与发布后基线的可重跑调度串) 完成当前目标、当前 helper 和新真实恢复资产的独审与受信签名，再将验真的新证据传给同一 `deploy-follow`；本次临时调度器仍绑定本代输入，尚不是可直接替换配置复用的正式入口。
 
@@ -227,6 +239,18 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recove
 `wait --timeout` 到期只返回 `still_running`，绝不杀进程、重启发布或并发执行第二个 `deploy`。成功不能由退出码、健康接口或 Gate 单项推出；`verify-result` 必须重新验签并核对持久化的 VM 状态、production-result、双链路、备份 units、claim 和 signed candidate image 证据。
 
 普通成功 runner 的 `verify-result` 分支核对本地签名 Gate、终态 production result 和完成收据，不主动重新查询线上；不能把该命令的执行时间当作生产最新巡检时间。生产当前状态由同次 post-deploy doctor 或额外字段白名单只读检查证明，并记录实际 `checked_at`。独立 `finalize-consumed` 分支另有远端复核合同，不能与普通分支混同。
+
+### 发布报告
+
+后台 worker 结束时自动在本次 release 目录写 `release-report.json`。独立 `deploy` 和标准 Gate 目录的 `release` 也生成本地摘要。成功的 before-claim 续办将报告写在 `before-claim-resume/`，保留原失败报告。`follow` 在报告可读时附带展示摘要。报告写入失败不改变原退出状态，不触发重试。`status`、`follow` 和 `verify-result` 均不补写收据或报告。
+
+`duration_seconds` 记录本地各阶段和生产里程碑耗时。`doctor` 扣除与构建依赖检查和 `postdoctor` 重叠的时间，缺少独立后验事件时 `postdoctor` 为 `null`。生产预检统计对应版本开始至验真完成的时间。
+
+`downtime_seconds` 单列请求等待、排空与停写、切换前检查、迁移与启动、重开入口、双路验真和收尾。`drain_to_reopen` 和 `stopped_to_reopen` 优先从停写回执中的 UTC `drain_started_at` 和 `stopped_at` 分别算至 `nginx_reloaded`，`downtime_timing_source` 为 `utc_receipt`。回执缺失或无效时用 `downtime_draining` 和 `downtime_stopped` 的阶段时间估算，明确标为 `stage_estimate`。生产历史按秒记录，零秒表示两个事件处于同一秒，区间端点缺失或倒序返回 `null`。这些区间有重叠，不能相加估算公网中断时间。
+
+`migrations.profile_new` 与 `migrations.gate_pending` 分别列出版本增量与本次候选迁移计划。`verification` 只有在现有验真入口及镜像、claim 证据一致时才标为 `verified`。`outstanding` 记录未验项目，发布后 DR 基线另行核对。报告只用于复盘，验收仍需原始签名和收据。
+
+`failure` 汇总失败阶段、类别、退出码和处理建议。`full_dr_export` 表示按目标提交导出恢复工具包，`vm_validate` 表示 VM 子进程。生产发布保留异常发生时的阶段，另列最终生产状态，子进程退出码与远端退出码分开记录。报告不收集命令行、异常原文、原始日志或远端输出。
 
 验收按原 runner 与独立收口两条路径记录：
 

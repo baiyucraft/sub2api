@@ -14,7 +14,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
 
-from release import cli, gate, paths, supervisor
+from release import backup_keys, cli, gate, paths, supervisor
 from release import recovery_evidence as evidence
 from release.atomic import canonical_json
 from release.recovery_gate import classify, require_full, require_specialized
@@ -51,7 +51,15 @@ class RecoveryReviewCLITests(unittest.TestCase):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        self.snapshot = {"production_current_commit_sha": self.fixture.base, "schema_migrations": []}
+        self.snapshot = {"production_current_commit_sha": self.fixture.base, "schema_migrations": [],
+                         "current_image_id": self.fixture.payload["source"]["pre_image_id"]}
+        self.fixture.payload["source"]["recipient_type"] = "age1"
+        self.identity = mock.patch.object(backup_keys, "reviewed_recipient", return_value="age1" + "a" * 58)
+        self.lookup = self.identity.start()
+        self.addCleanup(self.identity.stop)
+        self.discovery = self.fixture.workspace / ".tmp"
+        self.discovery.mkdir(exist_ok=True)
+        self.prefix = f"full-dr-{CURRENT_RELEASE_PROFILE}-{self.fixture.target[:12]}"
 
     def proof(self, report=None, *, filename="proof.json", payload=None):
         if payload is None:
@@ -62,7 +70,100 @@ class RecoveryReviewCLITests(unittest.TestCase):
         return path
 
     def accept(self, path=None, catalog=None, requested="auto"):
-        return cli._recovery_gate_report(self.fixture.target, self.snapshot, catalog or [], requested, str(path) if path else None)
+        return cli._recovery_gate_report(self.fixture.target, self.snapshot, catalog or [], requested, str(path) if path else None,
+                                         profile=CURRENT_RELEASE_PROFILE)
+
+    def session(self, suffix="", *, payload=None, prefix=None):
+        directory = self.discovery / ((prefix or self.prefix) + suffix)
+        directory.mkdir()
+        path = directory / "full-recovery-evidence.json"
+        self.addCleanup(directory.rmdir)
+        self.addCleanup(path.unlink, missing_ok=True)
+        path.write_bytes(canonical_json(self.fixture.signed(payload)))
+        return path
+
+    def test_auto_discovery_rejects_unrelated_directories_and_missing_review(self):
+        self.session("-postrelease")
+        self.session("-r0")
+        self.session(prefix="full-dr-000-" + self.fixture.target[:12])
+        self.session(prefix=f"full-dr-{CURRENT_RELEASE_PROFILE}-000000000000")
+        with self.assertRaisesRegex(RuntimeError, "independent full DR drill"):
+            self.accept()
+        self.lookup.assert_not_called()
+        self.assertFalse((self.run_root / ".full-recovery-evidence").exists())
+
+    def test_auto_discovery_verifies_each_round_and_rejects_ambiguity(self):
+        first = self.session()
+        same = self.session("-r3")
+        self.assertEqual(self.accept()["schema"], 2)
+        altered = deepcopy(self.fixture.payload)
+        altered["review"]["findings_sha256"] = "b" * 64
+        same.write_bytes(canonical_json(self.fixture.signed(altered)))
+        with self.assertRaisesRegex(RuntimeError, "multiple valid"):
+            self.accept()
+        self.assertEqual(self.accept(first)["schema"], 2)
+        first.write_bytes(b"{}")
+        with self.assertRaisesRegex(RuntimeError, "signed envelope"):
+            self.accept(first)
+
+    def test_auto_rejects_tampering_expiry_image_and_classification_drift(self):
+        proof = self.session("-r3")
+        original = proof.read_bytes()
+        invalid = json.loads(original)
+        invalid["payload"]["review"]["findings_sha256"] = "b" * 64
+        proof.write_bytes(canonical_json(invalid))
+        with self.assertRaisesRegex(RuntimeError, "independent full DR drill"):
+            self.accept()
+        proof.write_bytes(original)
+        with self.assertRaisesRegex(RuntimeError, "independent full DR drill"):
+            self.accept(requested="full")
+        with mock.patch.dict(self.snapshot, current_image_id="sha256:" + "0" * 64):
+            with self.assertRaisesRegex(RuntimeError, "independent full DR drill"):
+                self.accept()
+            with self.assertRaisesRegex(RuntimeError, "image differs"):
+                self.accept(proof)
+        self.fixture.now += 86401
+        with self.assertRaisesRegex(RuntimeError, "independent full DR drill"):
+            self.accept()
+        self.lookup.assert_not_called()
+        self.assertFalse((self.run_root / ".full-recovery-evidence").exists())
+
+    def test_auto_discovery_preserves_git_export_failure(self):
+        from release.worker_errors import ReleaseChildFailure
+
+        self.session()
+        with mock.patch.object(evidence, "check_output_hidden", side_effect=OSError("export failed")):
+            with self.assertRaises(ReleaseChildFailure):
+                evidence.select_release_review(self.fixture.report, workspace=self.fixture.workspace,
+                                               profile=CURRENT_RELEASE_PROFILE, image_id=self.snapshot["current_image_id"],
+                                               explicit_path=None)
+
+    def test_identity_failure_precedes_registration(self):
+        self.session()
+        self.lookup.side_effect = backup_keys.KeyPreparationError("identity unavailable")
+        with self.assertRaisesRegex(RuntimeError, "identity unavailable"):
+            self.accept()
+        self.assertFalse((self.run_root / ".full-recovery-evidence").exists())
+
+    def test_preflight_pins_auto_copy_without_registration_and_refuses_replacement(self):
+        proof = self.session("-r3")
+        args = argparse.Namespace(profile=CURRENT_RELEASE_PROFILE, commit=self.fixture.target)
+        doctor = mock.Mock()
+        doctor._run_racknerd_readonly.return_value = {"snapshot_b64": "snapshot"}
+        with mock.patch.object(cli, "decode_snapshot", return_value=self.snapshot):
+            cli.preflight_recovery(args, doctor, {"migration_catalog": []}, self.run_root)
+        path = Path(args.full_recovery_evidence)
+        self.assertEqual(path.read_bytes(), proof.read_bytes())
+        self.assertEqual(args.recovery_evidence_sha256, evidence.checksum(self.fixture.signed()))
+        self.assertFalse((self.run_root / ".full-recovery-evidence").exists())
+        altered = deepcopy(self.fixture.payload)
+        altered["review"]["findings_sha256"] = "b" * 64
+        path.chmod(0o600)
+        path.write_bytes(canonical_json(self.fixture.signed(altered)))
+        with self.assertRaisesRegex(RuntimeError, "changed after preflight"):
+            cli._recovery_gate_report(args.commit, self.snapshot, [], full_recovery_evidence=str(path),
+                                      expected_digest=args.recovery_evidence_sha256)
+        self.assertFalse((self.run_root / ".full-recovery-evidence").exists())
 
     def test_cli_freezes_pending_and_manual_reasons_before_verifying(self):
         catalog = [{"filename": "001_example.sql", "checksum": "a" * 64, "non_transactional": False}]

@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -163,10 +164,10 @@ def exclusive_write(path: Path, data: bytes) -> None:
     private_permissions(path, initialize=True)
 
 
-def tool_run(tool: Path, args: list[str], *, timeout: int = 60) -> bytes:
+def tool_run(tool: Path, args: list[str], *, timeout: int = 60, input_data: bytes | None = None) -> bytes:
     no_links(tool)
     require(tool.is_file(), "age tool unavailable")
-    result = run_hidden([str(tool), *args], capture_output=True, timeout=timeout)
+    result = run_hidden([str(tool), *args], input=input_data, capture_output=True, timeout=timeout)
     require(result.returncode == 0, "age operation failed; tool output withheld")
     return result.stdout
 
@@ -213,33 +214,112 @@ def selftest(directory: Path, identity: Path, recipient: str, age: Path) -> None
                 path.unlink()
 
 
-def _validate_existing(directory: Path, age: Path, keygen: Path) -> PreparedIdentity:
+def _read_registry(directory: Path) -> dict:
+    from .recovery_evidence import read_regular_bytes, strict_json
+
     private_permissions(directory)
     require(VERSION.fullmatch(directory.name) is not None, "identity version invalid")
-    identity = directory / "identity.agekey"
     metadata_path = directory / "registry.json"
-    private_permissions(identity)
     private_permissions(metadata_path)
-    require(identity.stat().st_size <= 4096 and metadata_path.stat().st_size <= 4096, "identity registry size invalid")
-    def unique(pairs):
-        value = {}
-        for k, v in pairs:
-            require(k not in value, "duplicate identity registry field")
-            value[k] = v
-        return value
-    document = json.loads(metadata_path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    try:
+        document = strict_json(read_regular_bytes(metadata_path, maximum=4096))
+    except RuntimeError:
+        raise KeyPreparationError("identity registry invalid") from None
     require(isinstance(document, dict) and set(document) == FIELDS and type(document["schema"]) is int and document["schema"] == 1 and document["version"] == directory.name, "identity registry contract invalid")
     require(isinstance(document["created_at"], str) and isinstance(document["recipient"], str) and RECIPIENT.fullmatch(document["recipient"]) is not None, "identity registry public metadata invalid")
+    return document
+
+
+def _matching_versions(root: Path, recipient_sha256: str, identity_sha256: str | None = None):
+    """Filter direct children by registry only. Fully verify each selected identity separately."""
+    for directory in sorted(root.iterdir(), reverse=True):
+        if not VERSION.fullmatch(directory.name):
+            continue
+        try:
+            document = _read_registry(directory)
+        except (KeyPreparationError, OSError, subprocess.SubprocessError):
+            continue
+        if document["recipient_sha256"] != recipient_sha256:
+            continue
+        if identity_sha256 is None or document["identity_sha256"] == identity_sha256:
+            yield directory
+
+
+def _validate_existing(directory: Path, age: Path, keygen: Path) -> PreparedIdentity:
+    document = _read_registry(directory)
+    identity = directory / "identity.agekey"
+    private_permissions(identity)
+    require(identity.stat().st_size <= 4096, "identity size invalid")
     require(document["identity_sha256"] == sha(identity.read_bytes()), "identity fingerprint differs from registry")
     require(document["tool_sha256"] == {"age": sha(age.read_bytes()), "age-keygen": sha(keygen.read_bytes())}, "age tool bytes differ from registered version")
     recipient = tool_run(keygen, ["-y", str(identity)]).decode("ascii").strip()
     require(RECIPIENT.fullmatch(recipient) is not None and recipient == document["recipient"] and sha(recipient.encode()) == document["recipient_sha256"], "recipient differs from registered identity")
-    selftest(directory, identity, recipient, age)
+    payload = secrets.token_bytes(64)
+    encrypted = tool_run(age, ["-r", recipient], input_data=payload)
+    restored = tool_run(age, ["--decrypt", "-i", str(identity)], input_data=encrypted)
+    require(restored == payload, "age selftest plaintext differs")
     return PreparedIdentity(identity, document)
 
 
-def prepare_identity(*, root: Path | None = None, tool_dir: Path | None = None, expected_recipient_sha256: str | None = None) -> PreparedIdentity:
+def _reviewed_identity(root: Path, drill_id: str, recipient_sha256: str, identity_sha256: str, tool_dir: Path | None) -> PreparedIdentity:
+    from .recovery_evidence import DRILL, sha as valid_digest
+
+    require(isinstance(drill_id, str) and DRILL.fullmatch(drill_id) is not None, "signed drill identity invalid")
+    require(valid_digest(recipient_sha256) and valid_digest(identity_sha256), "signed backup fingerprints invalid")
+    outside_workspace(root)
+    scoped = root / drill_id
+    try:
+        scoped.lstat()
+    except FileNotFoundError:
+        scoped = root
+    private_permissions(scoped)
+    require(scoped.is_dir() and not os.path.lexists(scoped / ".preparation.lock"), "backup identity storage unavailable or busy")
+    matches = list(_matching_versions(scoped, recipient_sha256, identity_sha256))
+    require(matches, "matching signed backup identity unavailable")
+    require(len(matches) == 1, "ambiguous signed backup identity")
+    if tool_dir is None:
+        tool_dir = default_root().parent / "age-tools" / AGE_VERSION
+        outside_workspace(tool_dir)
+        private_permissions(tool_dir)
+    else:
+        tool_dir = tool_dir.absolute()
+    suffix = ".exe" if os.name == "nt" else ""
+    age, keygen = tool_dir / ("age" + suffix), tool_dir / ("age-keygen" + suffix)
+    for tool in (age, keygen):
+        private_permissions(tool, executable=True)
+        verify_tool_version(tool)
+    selected = _validate_existing(matches[0], age, keygen)
+    require((selected.metadata["recipient_sha256"], selected.metadata["identity_sha256"]) == (recipient_sha256, identity_sha256),
+            "signed backup identity changed during verification")
+    return selected
+
+
+def reviewed_recipient(report: dict) -> str:
+    """Resolve the public recipient after the caller verifies the signed review."""
+    payload = report["full_recovery_evidence"]["payload"]
+    source = payload["source"]
+    require(source.get("recipient_type") == "age1", "signed full review backup recipient is unsupported")
+    expected = source.get("approved_recipient_sha256")
+    identity = source.get("approved_identity_sha256")
+    require(expected and identity and payload.get("drill_id"), "signed backup identity incomplete")
+    prepared = prepare_identity(drill_id=payload["drill_id"], expected_recipient_sha256=expected, expected_identity_sha256=identity)
+    require(prepared.metadata.get("recipient_sha256") == expected and prepared.metadata.get("identity_sha256") == identity,
+            "release backup identity differs from signed full review")
+    recipient = prepared.metadata["recipient"]
+    require(RECIPIENT.fullmatch(recipient) and sha(recipient.encode("ascii")) == expected, "release backup recipient fingerprint differs")
+    return recipient
+
+
+def prepare_identity(*, root: Path | None = None, tool_dir: Path | None = None, expected_recipient_sha256: str | None = None,
+                     expected_identity_sha256: str | None = None, drill_id: str | None = None) -> PreparedIdentity:
     root = default_root() if root is None else root
+    if drill_id is not None or expected_identity_sha256 is not None:
+        require(drill_id is not None and expected_recipient_sha256 is not None and expected_identity_sha256 is not None,
+                "drill identity and both fingerprints required")
+        try:
+            return _reviewed_identity(root, drill_id, expected_recipient_sha256, expected_identity_sha256, tool_dir)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            raise KeyPreparationError("signed backup identity verification failed") from None
     prepare_root(root)
     suffix = ".exe" if os.name == "nt" else ""
     if tool_dir is None:
@@ -259,7 +339,9 @@ def prepare_identity(*, root: Path | None = None, tool_dir: Path | None = None, 
     lock = root / ".preparation.lock"
     exclusive_write(lock, b"age-identity-preparation\n")
     try:
-        for directory in sorted(root.iterdir(), reverse=True):
+        versions = (_matching_versions(root, expected_recipient_sha256) if expected_recipient_sha256 is not None
+                    else sorted(root.iterdir(), reverse=True))
+        for directory in versions:
             if not VERSION.fullmatch(directory.name):
                 continue
             prepared = _validate_existing(directory, age, keygen)
@@ -291,9 +373,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool-dir", type=Path)
     parser.add_argument("--expected-recipient-sha256")
+    parser.add_argument("--expected-identity-sha256")
+    parser.add_argument("--drill-id")
     args = parser.parse_args()
     try:
-        result = prepare_identity(tool_dir=args.tool_dir, expected_recipient_sha256=args.expected_recipient_sha256)
+        result = prepare_identity(tool_dir=args.tool_dir, expected_recipient_sha256=args.expected_recipient_sha256,
+                                  expected_identity_sha256=args.expected_identity_sha256, drill_id=args.drill_id)
         print(json.dumps(result.public(), sort_keys=True))
     except Exception as exc:
         # Do not emit paths, tool stderr or key material from exceptions.

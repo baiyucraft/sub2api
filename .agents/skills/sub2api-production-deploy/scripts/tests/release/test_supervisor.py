@@ -266,6 +266,24 @@ class SupervisorTest(unittest.TestCase):
         lease.enabled = True
         return run_dir, args, lease
 
+    def test_full_review_identity_failure_before_acquiring_vm_lease(self) -> None:
+        run_dir, args, lease = self._owned_worker()
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        self.write(run_dir.name, "manifest.json", {**manifest, "schema": 2, "migration_catalog": []})
+        with (
+            mock.patch.object(supervisor, "RunLock"),
+            mock.patch.object(supervisor, "VMLease", return_value=lease) as acquire,
+            mock.patch("release.doctor.ReleaseDoctor") as doctor,
+            mock.patch("release.cli.preflight_recovery", side_effect=RuntimeError("identity unavailable")),
+            mock.patch("release.cli.deploy") as deploy,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "identity unavailable"):
+                supervisor.worker(args)
+        doctor.return_value.run.assert_called_once_with(("local",))
+        acquire.assert_not_called()
+        deploy.assert_not_called()
+        self.assertEqual(json.loads((run_dir / "runner.json").read_text())["status"], "failed")
+
     def test_owned_vm_starts_before_deploy_and_closes_after_evidence_and_postdoctor(self) -> None:
         run_dir, args, lease = self._owned_worker()
         calls = []

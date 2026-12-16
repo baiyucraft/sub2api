@@ -6,7 +6,9 @@ release_id=${RELEASE_ID:?RELEASE_ID is required}
 transport_name=${TRANSPORT_ARTIFACT_NAME:?TRANSPORT_ARTIFACT_NAME is required}
 artifact_sha=${ARTIFACT_SHA256:?ARTIFACT_SHA256 is required}
 minimum_free_bytes=${MINIMUM_FREE_BYTES:-5368709120}
+next_daily_bytes=${NEXT_DAILY_BYTES:-0}
 [[ $minimum_free_bytes =~ ^[1-9][0-9]{0,17}$ ]]
+[[ $next_daily_bytes =~ ^(0|[1-9][0-9]{0,17})$ ]]
 [[ $release_id =~ ^([1-9][0-9]{0,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
 if (( ${release_id%%-*} <= 286 )); then
   [[ $release_id =~ ^(182|187|191|192|194|195|197|198|199|202|206|207|208|209|210|212|213|215|232|233|234|235|236|237|238|239|240|241|242|243|244|245|246|247|248|249|250|251|252|253|254|255|256|257|258|259|260|261|262|263|264|265|266|267|268|269|270|271|272|273|274|275|276|277|278|279|280|281|282|283|284|285|286)-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
@@ -33,12 +35,10 @@ _required_2=$(sha256sum "$source_artifact" | awk '{print $1}')
 [[ ${_required_2} == "$artifact_sha" ]]
 read_free_bytes() {
   local observed
-  observed=$(df -PB1 "$backup_root" | awk 'NR==2{print $4}') || return $?
+  observed=$(df -PB1 "$1" | awk 'NR==2{print $4}') || return $?
   [[ $observed =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
   printf '%s\n' "$observed"
 }
-free_bytes=$(read_free_bytes)
-(( free_bytes >= minimum_free_bytes ))
 profile=${release_id%%-*}
 release_root="$backup_root/releases/$profile"
 for dir in "$backup_root/releases" "$release_root"; do
@@ -50,6 +50,32 @@ for dir in "$backup_root/releases" "$release_root"; do
   _required_3=$(realpath -e -- "$dir")
   [[ ${_required_3} == "$dir" ]]
 done
+release_device=$(stat -Lc %d -- "$release_root")
+if (( next_daily_bytes > 0 )); then
+  daily="$backup_root/daily"
+  [[ -d $daily && ! -L $daily && $source_artifact == "$daily/$transport_name" ]]
+  daily_device=$(stat -Lc %d -- "$daily")
+  daily_minimum=$((minimum_free_bytes + next_daily_bytes))
+  if [[ $daily_device == "$release_device" ]]; then
+    minimum_free_bytes=$daily_minimum
+  fi
+fi
+check_space() {
+  local current_device daily_free
+  current_device=$(stat -Lc %d -- "$release_root")
+  [[ $current_device == "$release_device" ]]
+  free_bytes=$(read_free_bytes "$release_root")
+  (( free_bytes >= minimum_free_bytes ))
+  if (( next_daily_bytes > 0 )); then
+    current_device=$(stat -Lc %d -- "$daily")
+    [[ $current_device == "$daily_device" ]]
+    if [[ $daily_device != "$release_device" ]]; then
+      daily_free=$(read_free_bytes "$daily")
+      (( daily_free >= daily_minimum ))
+    fi
+  fi
+}
+check_space
 target="$release_root/$release_id"
 staging="$release_root/.$release_id.staging.$$"
 
@@ -78,8 +104,7 @@ verify_bundle() {
 
 if [[ -d $target && ! -L $target ]]; then
   verify_bundle "$target"
-  free_bytes=$(read_free_bytes)
-  (( free_bytes >= minimum_free_bytes ))
+  check_space
   printf 'backup_promotion=verified\n'
   printf 'release_artifact=%s\n' "$release_id"
   printf 'release_sha256=%s\n' "$artifact_sha"
@@ -99,8 +124,7 @@ printf '%s  artifact.tar.age\n' "$artifact_sha" > "$staging/artifact.tar.age.sha
 printf 'release_id=%s\ntransport_artifact=%s\nsha256=%s\n' "$release_id" "$transport_name" "$artifact_sha" > "$staging/manifest"
 (cd "$staging" && sha256sum artifact.tar.age artifact.tar.age.sha256 manifest > bundle.sha256)
 verify_bundle "$staging"
-free_bytes=$(read_free_bytes)
-(( free_bytes >= minimum_free_bytes ))
+check_space
 mv -T -- "$staging" "$target"
 trap - EXIT
 printf 'backup_promotion=verified\n'

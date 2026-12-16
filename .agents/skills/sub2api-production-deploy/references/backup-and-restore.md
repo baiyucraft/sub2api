@@ -488,6 +488,12 @@ python -m release.backup_keys
 
 入口不更改 daily recipient 或签名信任根。私有 registry 持久保存公开 recipient 和 key 引用；`PreparedIdentity.identity_path` 仅供执行器受控传输到隔离 Guest，不写入公开报告。`--expected-recipient-sha256` 用于查找特定历史资产的身份；未找到时明确拒绝，不能生成新 key 冒充匹配身份。新资产使用不带该历史指纹约束的自动准备流程。
 
+已签 Full DR 的发布身份按签名 `drill_id` 定位到持久存储根下的同名目录。只在该目录不存在时兼容根下旧版 `age-x25519-*` 目录，不遍历其他演练。`--drill-id`、`--expected-recipient-sha256` 和 `--expected-identity-sha256` 同时传入可独立复核这一步。查找只读，核对私有权限、registry、工具版本和字节、身份原始字节和派生 recipient 的 SHA-256，执行内存加解密自检。没有唯一匹配、目录忙或校验失败时阻断，不补装工具、不创建密钥。单独通过身份检查不能代替签名和范围验真。
+
+发布执行器按生产快照、目标提交差异、待迁移项和请求模式计算恢复分类。需要独立审阅时，显式 `--full-recovery-evidence` 优先，失败不回退。未指定时仅检查 `.tmp/full-dr-<profile>-<目标前12位>[-r正整数]/full-recovery-evidence.json`。候选须通过签名、24 小时时效、完整 BASE/TARGET、Git 文件清单、恢复工具包、分类、旧镜像和恢复测量校验。相同证据的多份副本按同一份处理，存在不同的有效证据时需显式指定。普通 fast、specialized 和仅手动升级的 VM 全量恢复不自动使用独审证据。
+
+后台 worker 在申请 VM 租约前预检，自动选中的证据在本次发布目录内保留副本。正式绑定生产快照时重新验签、核对证据摘要和双指纹，再登记或核对原始收据。生产执行器在容量维护前和上传前分别核对身份，只将公开 recipient 写入发布资产。
+
 `maintenance/release/full-recovery-capture.sh` 是 Gate 前的新基线捕获入口：绑定已核验的 active container/旧 image、持有备份全局锁、通过显式公开 recipient 加密新资产，保持应用和既有 timer 运行。PostgreSQL dump、counts、content digests 和迁移观察使用同一 export snapshot；globals 独立读取，Redis 使用独立 RDB，明确记录 `cross_store_writes_frozen=false`。这是灾备验证来源，不替代正式停写阶段的即时协调恢复点，也不发行 Gate 或恢复通过证据。
 
 ### Full DR 与发布后基线的可重跑调度串

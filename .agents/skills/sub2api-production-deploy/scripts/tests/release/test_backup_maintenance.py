@@ -41,12 +41,20 @@ def applied():
     }
 
 
+def storage(free, *, daily=None, root=None):
+    return SimpleNamespace(values={
+        'backup_free_bytes': str(free), 'release_device': '1',
+        'daily_free_bytes': str(free if daily is None else daily), 'daily_device': '1' if daily is None else '2',
+        'root_free_bytes': str(free if root is None else root), 'root_device': '1' if root is None else '3',
+    })
+
+
 def context(free=MINIMUM - 1):
     runner = mock.Mock()
     runner.assert_configuration_current = mock.Mock()
-    runner.run.side_effect = [SimpleNamespace(values={"backup_free_bytes": str(free)}),
+    runner.run.side_effect = [storage(free),
                               SimpleNamespace(values={"active_release_id": ACTIVE}),
-                              SimpleNamespace(values={"backup_free_bytes": str(REQUIRED + 50)})]
+                              storage(REQUIRED + 50)]
     runner.run_with_input.side_effect = [SimpleNamespace(values=plan()), SimpleNamespace(values=applied())]
     environment = SimpleNamespace(assert_current=mock.Mock(), direct_route={"target_node": "synthetic-production"},
                                   deployment={"backup_upload": {"node": "synthetic-backup"}})
@@ -120,7 +128,7 @@ def test_protects_exact_serving_release_not_an_entire_profile(tmp_path):
 @pytest.mark.parametrize("result", [{}, {"active_release_id": "unknown"}, {"active_release_id": ACTIVE, "extra": ""}, None])
 def test_unproven_active_release_blocks_entire_plan(tmp_path, result):
     runner, environment = context()
-    runner.run.side_effect = [SimpleNamespace(values={"backup_free_bytes": "1"}),
+    runner.run.side_effect = [storage(1),
                               SimpleNamespace(values=result) if result is not None else TimeoutError()]
     with pytest.raises((RuntimeError, TimeoutError)):
         call(tmp_path, runner, environment)
@@ -238,9 +246,9 @@ def test_environment_drift_stops_before_apply(tmp_path):
 
 def test_post_cleanup_drift_blocks_success(tmp_path):
     runner, environment = context()
-    runner.run.side_effect = [SimpleNamespace(values={"backup_free_bytes": str(MINIMUM - 1)}),
+    runner.run.side_effect = [storage(MINIMUM - 1),
                               SimpleNamespace(values={"active_release_id": ACTIVE}),
-                              SimpleNamespace(values={"backup_free_bytes": "1"})]
+                              storage(1)]
     with pytest.raises(RuntimeError, match="drifted"):
         call(tmp_path, runner, environment)
     assert receipt(tmp_path)["status"] == "blocked"
@@ -329,9 +337,9 @@ def test_uploaded_transport_requires_space_for_promotion_copy(tmp_path):
     runner2, environment2 = context()
     result_values = applied(); result_values["free_after"] = str(required + 100)
     runner2.run.side_effect = [
-        SimpleNamespace(values={"backup_free_bytes": str(MINIMUM - 1)}),
+        storage(MINIMUM - 1),
         SimpleNamespace(values={"active_release_id": ACTIVE}),
-        SimpleNamespace(values={"backup_free_bytes": str(required + 50)}),
+        storage(required + 50),
     ]
     runner2.run_with_input.side_effect = [SimpleNamespace(values=plan()), SimpleNamespace(values=result_values)]
     result = ensure_backup_capacity(runner2, environment2, MINIMUM, tmp_path, CURRENT,
@@ -386,3 +394,34 @@ def test_pending_copy_cannot_use_an_insufficient_cleanup_projection(tmp_path):
                                pending_write_bytes=2 * 1024 ** 3)
     assert runner.run_with_input.call_count == 1
     assert receipt(tmp_path)["status"] == "blocked"
+
+
+@pytest.mark.parametrize('separate', [True, False])
+def test_charge_daily_write_only_to_its_device(tmp_path, separate):
+    required = REQUIRED + 100 + (0 if separate else 200)
+    runner, environment = context()
+    runner.run.side_effect = [storage(required, daily=REQUIRED + 200 if separate else None, root=REQUIRED)]
+    result = ensure_backup_capacity(runner, environment, MINIMUM, tmp_path, CURRENT,
+                                    pending_write_bytes=100, next_daily_bytes=200)
+    assert result['last_required_free_bytes'] == required
+    runner.run_with_input.assert_not_called()
+
+
+@pytest.mark.parametrize('daily,root', [(REQUIRED + 199, REQUIRED), (REQUIRED + 200, REQUIRED - 1)])
+def test_insufficient_separate_device_never_cleans_release_storage(tmp_path, daily, root):
+    runner, environment = context()
+    runner.run.side_effect = [storage(REQUIRED - 1, daily=daily, root=root)]
+    with pytest.raises(RuntimeError, match='insufficient separate'):
+        ensure_backup_capacity(runner, environment, MINIMUM, tmp_path, CURRENT,
+                               pending_write_bytes=100, next_daily_bytes=200)
+    runner.run_with_input.assert_not_called()
+
+
+def test_retention_measures_release_device_before_and_after_cleanup(tmp_path):
+    runner, environment = context()
+    runner.run.side_effect = [storage(MINIMUM - 1, daily=REQUIRED, root=REQUIRED),
+                              SimpleNamespace(values={'active_release_id': ACTIVE}),
+                              storage(REQUIRED + 50, daily=REQUIRED, root=REQUIRED)]
+    result = call(tmp_path, runner, environment)
+    assert result['status'] == 'verified' and result['free_after'] == REQUIRED + 50
+    assert runner.run_with_input.call_args.args[3].count(b'df -PB1 "$release_root"') == 2

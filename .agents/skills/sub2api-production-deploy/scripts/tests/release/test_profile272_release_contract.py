@@ -57,7 +57,7 @@ class Profile272ReleaseContractTest(unittest.TestCase):
         for number in (297, 298, 299):
             helper = next((ROOT / "maintenance/release").glob(f"migration-{number}-assert.sh"))
             source = helper.read_text(encoding="utf-8")
-            match = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" '(.*?)' \"\$document\"", source, re.S)
+            match = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" --arg profile \"\$profile\" --argjson configured \"\$configured_profile\" '(.*?)' \"\$document\"", source, re.S)
             self.assertIsNotNone(match, helper.name)
             row = next(row for row in catalog if row["filename"].startswith(f"{number}_"))
             checksum = re.search(r"^catalog_checksum=([0-9a-f]{64})$", source, re.M)[1]
@@ -72,7 +72,8 @@ class Profile272ReleaseContractTest(unittest.TestCase):
             for document, allowed in ((manifest, True), ({"manifest": manifest}, True), *((item, False) for item in invalid)):
                 with self.subTest(helper=helper.name, document=document):
                     result = subprocess.run(
-                        [JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", checksum, match[1]],
+                        [JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", checksum,
+                         "--arg", "profile", "272", "--argjson", "configured", "false", match[1]],
                         input=json.dumps(document), text=True, capture_output=True, timeout=10,
                     )
                     self.assertEqual(result.returncode == 0, allowed, result.stderr)

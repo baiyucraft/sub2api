@@ -168,7 +168,7 @@ plan_sha=$(sha256sum "$plan" | awk '{print $1}')
 candidate_count=$(wc -l < "$plan" | tr -d '[:space:]')
 candidate_bytes=$(awk -F '\t' '{s += $4} END {printf "%.0f\n", s+0}' "$plan")
 candidate_release_ids=$(paste -sd, "$candidate_ids")
-free_before=$(df -PB1 "$backup_root" | awk 'NR==2 {print $4}')
+free_before=$(df -PB1 "$release_root" | awk 'NR==2 {print $4}')
 
 if [[ $mode == dry-run ]]; then
   printf 'cleanup_mode=dry-run\ncleanup_status=ready\nplan_sha256=%s\ncandidate_count=%s\ncandidate_bytes=%s\ncandidate_release_ids=%s\nfree_before=%s\nkeep_recent=%s\nkeep_latest_profile_only=%s\nlatest_profile=%s\nretention_days=%s\n' "$plan_sha" "$candidate_count" "$candidate_bytes" "$candidate_release_ids" "$free_before" "$keep_recent" "$keep_latest_profile_only" "$latest_profile" "$retention_days"
@@ -208,5 +208,5 @@ while IFS=$'\t' read -r release_id bundle bundle_mtime bundle_bytes bundle_diges
   deleted_bytes=$((deleted_bytes + bundle_bytes))
 done < "$plan"
 
-free_after=$(df -PB1 "$backup_root" | awk 'NR==2 {print $4}')
+free_after=$(df -PB1 "$release_root" | awk 'NR==2 {print $4}')
 printf 'cleanup_mode=apply\ncleanup_status=completed\nplan_sha256=%s\ndeleted_count=%s\ndeleted_bytes=%s\nfree_before=%s\nfree_after=%s\n' "$plan_sha" "$deleted" "$deleted_bytes" "$free_before" "$free_after"

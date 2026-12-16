@@ -124,7 +124,7 @@ class Profile282ReleaseContractTest(unittest.TestCase):
         historical = {**manifest, "profile": "281", "parent_profile": "280", "new_migrations": get_profile("281")["new_migrations"]}
         for number in (297, 298, 299, 301):
             source = (ROOT / f"maintenance/release/migration-{number}-assert.sh").read_text(encoding="utf-8")
-            expression = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" '(.*?)' \"\$document\"", source, re.S)[1]
+            expression = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" --arg profile \"\$profile\" --argjson configured \"\$configured_profile\" '(.*?)' \"\$document\"", source, re.S)[1]
             row = next(r for r in catalog if r["filename"].startswith(f"{number}_"))
             invalid = [{**manifest, key: value} for key, value in (("profile", "283"), ("parent_profile", "280"), ("new_migrations", []), ("new_migrations", [MIGRATION, MIGRATION]), ("schema", 1))]
             if number == 301:
@@ -133,7 +133,8 @@ class Profile282ReleaseContractTest(unittest.TestCase):
             next(r for r in wrong_checksum["migration_catalog"] if r["filename"] == row["filename"])["checksum"] = "0" * 64
             invalid += [wrong_checksum, {**manifest, "migration_catalog": []}, {**manifest, "migration_catalog": catalog + [row]}]
             for document, allowed in ((manifest, True), ({"manifest": manifest}, True), (historical, True), *((m, False) for m in invalid)):
-                result = subprocess.run([JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", row["checksum"], expression],
+                result = subprocess.run([JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", row["checksum"],
+                                         "--arg", "profile", "282", "--argjson", "configured", "false", expression],
                                         input=json.dumps(document), text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode == 0, allowed, (number, document.get("profile"), document.get("parent_profile"), result.stderr))
 

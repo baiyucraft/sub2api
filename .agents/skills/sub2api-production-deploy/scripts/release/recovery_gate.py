@@ -651,6 +651,7 @@ _RECOVERY_RUNTIME_FILES = frozenset(
 _RECOVERY_CONTROL_FILES = frozenset({
     _SCRIPTS_PREFIX + suffix for suffix in (
         "release.py", "release/deploy_config.py", "release/__init__.py", "release/ssh.py", "release/process.py",
+        "release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py", "release/release_report.py",
         "release/vm_only.py", "release/vm-only-switch.sh", "release/vm_build.py",
         "release/plugin_api.py", "release/plugin_cli.py", "release/plugin_credentials.py",
         "release/plugin_package.py", "release/plugin_state.py", "release/plugin_supervisor.py",

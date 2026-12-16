@@ -98,7 +98,7 @@ class Profile276ReleaseContractTest(unittest.TestCase):
                     "deployment_mode": "downtime", "migration_catalog": catalog}
         for number in (297, 298, 299, 301):
             source = (ROOT / f"maintenance/release/migration-{number}-assert.sh").read_text(encoding="utf-8")
-            expression = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" '(.*?)' \"\$document\"", source, re.S)[1]
+            expression = re.search(r"jq -e --arg filename \"\$filename\" --arg checksum \"\$catalog_checksum\" --arg profile \"\$profile\" --argjson configured \"\$configured_profile\" '(.*?)' \"\$document\"", source, re.S)[1]
             row = next(r for r in catalog if r["filename"].startswith(f"{number}_"))
             checksum_error = copy.deepcopy(manifest)
             next(r for r in checksum_error["migration_catalog"] if r["filename"] == row["filename"])["checksum"] = "0" * 64
@@ -107,7 +107,8 @@ class Profile276ReleaseContractTest(unittest.TestCase):
             if number == 301:
                 invalid.append({**manifest, "deployment_mode": "blue-green"})
             for document, allowed in ((manifest, True), ({"manifest": manifest}, True), *((m, False) for m in invalid)):
-                result = subprocess.run([predecessor.JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", row["checksum"], expression],
+                result = subprocess.run([predecessor.JQ, "-e", "--arg", "filename", row["filename"], "--arg", "checksum", row["checksum"],
+                                         "--arg", "profile", "276", "--argjson", "configured", "false", expression],
                                         input=json.dumps(document), text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode == 0, allowed, (number, document, result.stderr))
 

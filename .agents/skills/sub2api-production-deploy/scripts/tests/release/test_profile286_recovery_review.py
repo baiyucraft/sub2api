@@ -118,6 +118,13 @@ def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
         if names & set(new_groups):
             removed.update(names)
             continue
+        if "_RECOVERY_CONTROL_FILES" in names:
+            additions = {"release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py", "release/release_report.py"}
+            roles = node.value.args[0].generators[0].iter.elts
+            added = [role for role in roles if isinstance(role, ast.Constant) and role.value in additions]
+            assert {role.value for role in added} == additions and len(added) == len(additions)
+            for role in added:
+                roles.remove(role)
         if "_REVIEWED_SCOPED_TRANCHES" in names:
             for review, group in reversed(tuple(zip((TRANCHE, CLOSURE_TRANCHE, retention), new_groups))):
                 arguments = ", ".join((*map(repr, review[:3]), group))
@@ -266,7 +273,7 @@ def test_inherited_assertion_jq_profile_branch(number):
     script = WORKSPACE / PREFIX / f"maintenance/release/migration-{number}-assert.sh"
     source = script.read_text(encoding="utf-8")
     match = re.search(
-        r'''jq -e --arg filename "\$filename" --arg checksum "\$(?:catalog_)?checksum" '\n(.*?)\n\s*' ''',
+        r'''jq -e --arg filename "\$filename" --arg checksum "\$(?:catalog_)?checksum" --arg profile "\$profile" --argjson configured "\$configured_profile" '\n(.*?)\n\s*' ''',
         source,
         re.DOTALL,
     )
@@ -287,7 +294,8 @@ def test_inherited_assertion_jq_profile_branch(number):
 
     def verify(document, code):
         result = subprocess.run(
-            [jq, "-e", "--arg", "filename", filename, "--arg", "checksum", checksum, expression],
+            [jq, "-e", "--arg", "filename", filename, "--arg", "checksum", checksum,
+             "--arg", "profile", "286", "--argjson", "configured", "false", expression],
             input=json.dumps(document), capture_output=True, text=True, timeout=10,
         )
         assert result.returncode == code, result.stderr

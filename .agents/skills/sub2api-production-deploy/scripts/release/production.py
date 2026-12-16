@@ -9,11 +9,14 @@ import re
 import shlex
 import secrets
 import tarfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .atomic import atomic_write, canonical_json
-from .backup_maintenance import ensure_backup_capacity
+from .backup_maintenance import UPLOAD_RESERVE_BYTES, ensure_backup_capacity
+from .capacity import check_peak_capacity, promotion_reserve
 from .environment import DeploymentEnvironment, deployment_role_nodes, load_deployment_environment
 from .gate import verify_gate
 from .manifest import committed_profile_contract, sha256_file, validate_image_id
@@ -24,6 +27,7 @@ from .recovery_bundle import stage_recovery_bundle, recovery_command, RECOVERY_R
 from .profiles import get_profile, get_release_profile
 from .recovery_gate import assert_release_allowed
 from .ssh import SSH_TRANSPORT_ERRORS, RemoteCommandFailed, SSHRunner, UnexpectedRemoteStderr
+from .worker_errors import ReleaseChildFailure, diagnostic
 
 
 TRUSTED_KEY = TRUSTED_VM_PUBLIC_KEY
@@ -318,6 +322,17 @@ def frozen_backup_contract(manifest: dict) -> bool:
     return manifest.get('deployment_mode') == 'downtime' and asset in manifest.get('release_asset_sha256', {})
 
 
+def downtime_observer_available(manifest: dict) -> bool:
+    asset = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/downtime.sh'
+    digest = manifest.get('release_asset_sha256', {}).get(asset)
+    if digest is None:
+        return False
+    script = (MAINTENANCE_ROOT / 'downtime.sh').read_bytes()
+    if hashlib.sha256(script).hexdigest() != digest:
+        raise RuntimeError('downtime asset differs from signed Gate')
+    return re.search(rb'^observe_downtime_requests\(\)\s*\{', script, re.MULTILINE) is not None
+
+
 def freeze_recovery_contract(manifest: dict) -> bool:
     asset = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/freeze-recovery.sh'
     return (manifest.get('schema') == 2 and frozen_backup_contract(manifest)
@@ -607,28 +622,22 @@ class ProductionRelease:
         report = self.manifest.get("recovery_gate", {})
         if not isinstance(report, dict) or report.get("schema") != 2:
             return None
-        source = report.get("full_recovery_evidence", {}).get("payload", {}).get("source", {})
-        expected = source.get("approved_recipient_sha256")
-        if source.get("recipient_type") != "age1" or not isinstance(expected, str) or len(expected) != 64:
-            raise RuntimeError("signed full review backup recipient is unsupported")
-        from .backup_keys import prepare_identity
-        prepared = prepare_identity(expected_recipient_sha256=expected)
-        if (prepared.metadata.get("recipient_sha256") != expected
-                or prepared.metadata.get("identity_sha256") != source.get("approved_identity_sha256")):
-            raise RuntimeError("release backup identity differs from signed full review")
-        recipient = prepared.metadata["recipient"]
-        if hashlib.sha256(recipient.encode("ascii")).hexdigest() != expected:
-            raise RuntimeError("release backup recipient fingerprint differs")
+        from .backup_keys import reviewed_recipient
+        recipient = reviewed_recipient(report)
         path = self.gate_dir / "backup-recipient.txt"
         atomic_write(path, (recipient + "\n").encode("ascii"), mode=0o400)
         return path
 
-    def __init__(self, gate_dir: Path, profile_name: str, environment: DeploymentEnvironment | None = None) -> None:
+    def __init__(self, gate_dir: Path, profile_name: str, environment: DeploymentEnvironment | None = None,
+                 *, before_claim_guard=None) -> None:
         self.gate_dir = gate_dir
         self.profile = get_release_profile(profile_name)
         self.document = verify_gate(gate_dir, TRUSTED_KEY, profile_name, accepted_schemas=frozenset({2}))
         self.manifest = self.document["manifest"]
         assert_release_allowed(self.manifest.get("recovery_gate"))
+        if (self.manifest.get("recovery_gate") or {}).get("schema") == 2:
+            from .backup_keys import reviewed_recipient
+            reviewed_recipient(self.manifest["recovery_gate"])
         self.environment = environment or load_deployment_environment(SSH_CONFIG)
         self.environment.assert_current()
         expected_config_sha = os.environ.get("SUB2API_DEPLOYMENT_CONFIG_SHA256")
@@ -712,6 +721,9 @@ class ProductionRelease:
         self.migration_244_status: str | None = None
         self.migration_245_status: str | None = None
         self.result_path = gate_dir / "production-result.json"
+        self.before_claim_guard = before_claim_guard
+        if (gate_dir.parent.name == "before-claim-resume") != callable(before_claim_guard):
+            raise RuntimeError("before-claim resume requires the supervised reconciliation path")
         self.result: dict[str, object] = {
             "release_id": self.release_id,
             "deployment_mode": self.deployment_mode,
@@ -719,7 +731,10 @@ class ProductionRelease:
             "stage": "init",
             "history": [],
         }
-        self._save_result()
+        with self.result_path.open("xb") as result_file:
+            result_file.write(canonical_json(self.result) + b"\n")
+            result_file.flush()
+            os.fsync(result_file.fileno())
 
     def _save_result(self) -> None:
         atomic_write(self.result_path, canonical_json(self.result) + b"\n", 0o600)
@@ -826,6 +841,7 @@ exit "$code"
 """
 
     def upload_assets(self) -> None:
+        recipient_asset = self._backup_recipient_asset()
         self.stage("stage_assets")
         trust_sha = sha256_file(TRUSTED_KEY)
         trust = self.run_remote(
@@ -846,7 +862,6 @@ exit "$code"
             contract_path = self.gate_dir.parent / "profile-contract.json"
             atomic_write(contract_path, contract, 0o400)
             files[contract_path.name] = contract_path
-        recipient_asset = self._backup_recipient_asset()
         if recipient_asset is not None:
             files["backup-recipient.txt"] = recipient_asset
         for path in sorted(MAINTENANCE_ROOT.glob("*")):
@@ -1303,10 +1318,31 @@ exit "$code"
             raise RuntimeError("backup artifact size is invalid")
         # The transport copy is already uploaded. Promotion writes another
         # complete encrypted copy, so reserve its exact size before proceeding.
-        ensure_backup_capacity(
-            self.runner, self.environment, self.profile["minimum_backup_free_bytes"],
-            self.gate_dir.parent, self.release_id, pending_write_bytes=int(artifact_size),
-        )
+        capacity = getattr(self, 'capacity_report', None)
+        daily_reserve = promotion_reserve(capacity, int(artifact_size)) if capacity is not None else 0
+        minimum_free = self.profile['minimum_backup_free_bytes'] + (UPLOAD_RESERVE_BYTES if capacity is not None else 0)
+        if getattr(self, 'before_claim_guard', None) is not None:
+            from .capacity import filesystem_peaks, measure
+
+            if capacity is None:
+                raise RuntimeError('before-claim backup estimate unavailable')
+            self.environment.assert_current()
+            self.runner.assert_configuration_current()
+            storage = measure(self.runner, self.environment.deployment['backup_upload']['node'], 'backup')
+            phases = {'promotion': {'releases': int(artifact_size), 'daily': daily_reserve}}
+            devices = filesystem_peaks('backup', storage, phases, minimum_free)
+            if not all(device['sufficient'] for device in devices):
+                raise RuntimeError('insufficient before-claim backup promotion capacity')
+            storage_check = {'last_required_free_bytes': next(device['required_bytes'] for device in devices
+                                                              if 'releases' in device['paths'])}
+        else:
+            storage_check = ensure_backup_capacity(
+                self.runner, self.environment, self.profile["minimum_backup_free_bytes"],
+                self.gate_dir.parent, self.release_id, pending_write_bytes=int(artifact_size), next_daily_bytes=daily_reserve,
+            )
+        minimum_after_copy = minimum_free
+        if capacity is not None:
+            minimum_after_copy = max(minimum_free, storage_check['last_required_free_bytes'] - int(artifact_size))
         promotion_script = MAINTENANCE_ROOT / "promote-backup.sh"
         temp_dir: str | None = None
         staging_error: BaseException | None = None
@@ -1331,7 +1367,8 @@ exit "$code"
                     "RELEASE_ID": self.release_id,
                     "TRANSPORT_ARTIFACT_NAME": values["transport_artifact"],
                     "ARTIFACT_SHA256": values["artifact_sha256"],
-                    "MINIMUM_FREE_BYTES": self.profile["minimum_backup_free_bytes"],
+                    "MINIMUM_FREE_BYTES": minimum_free,
+                    "NEXT_DAILY_BYTES": daily_reserve,
                 }
             )
             promoted = None
@@ -1358,7 +1395,7 @@ exit "$code"
             raise RuntimeError("promoted recovery point checksum differs from RackNerd")
         free_bytes = promoted.get("release_free_bytes", "")
         if (not isinstance(free_bytes, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", free_bytes)
-                or int(free_bytes) < self.profile["minimum_backup_free_bytes"]):
+                or int(free_bytes) < minimum_after_copy):
             raise RuntimeError("promoted recovery point has insufficient backup capacity")
         self.backup_values = {**values, **promoted}
         if getattr(self, 'deployment_mode', None) == 'downtime':
@@ -1379,6 +1416,58 @@ exit "$code"
             if reason in {'ssh_timeout', 'ssh_disconnected'}:
                 raise RuntimeError(f'downtime command unconfirmed: {reason}') from None
             raise
+
+    def observe_downtime_requests(self, ready: threading.Event) -> dict[str, str]:
+        command = f'''set -Eeuo pipefail
+deploy_dir=/opt/sub2api
+export RELEASE_DIR={shlex.quote(self.release_dir)}
+source {shlex.quote(self.active_assets)}/context.sh
+source "$assets_dir/downtime.sh"
+observe_downtime_requests
+'''
+        fields = {'active_connections', 'persistent_connections'}
+        samples = peak = 0
+        while True:
+            self.environment.assert_current()
+            self.runner.assert_configuration_current()
+            values = self.runner.run(self._resolve_host('racknerd'), command, fields, timeout=60).values
+            if (set(values) != fields or any(not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]{0,4}', value)
+                                             for value in values.values()) or
+                    not 0 <= int(values['persistent_connections']) <= int(values['active_connections']) <= 65536):
+                raise RuntimeError('invalid downtime request observation')
+            samples += 1
+            persistent = int(values['persistent_connections'])
+            peak = max(peak, persistent)
+            if ready.is_set():
+                return {**values, 'samples': str(samples), 'peak_persistent_connections': str(peak), 'window_seconds': '10'}
+
+    def prepare_downtime(self) -> None:
+        if not downtime_observer_available(self.manifest):
+            self.migration_preflight_v2(online=True)
+            self.backup()
+            return
+        ready = threading.Event()
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='downtime-observation') as executor:
+            observation = executor.submit(self.observe_downtime_requests, ready)
+            try:
+                self.migration_preflight_v2(online=True)
+                self.backup()
+            finally:
+                ready.set()
+            values = observation.result()
+        deadline = time.monotonic() + 120
+        while values['persistent_connections'] != '0':
+            if time.monotonic() >= deadline:
+                break
+            self.stage('downtime_waiting_for_requests', values)
+            current = self.observe_downtime_requests(ready)
+            current['samples'] = str(int(values['samples']) + 1)
+            current['peak_persistent_connections'] = str(max(int(values['peak_persistent_connections']),
+                                                             int(current['persistent_connections'])))
+            values = current
+        self.stage('downtime_requests_checked', {
+            **values, 'wait_result': 'quiet' if values['persistent_connections'] == '0' else 'graceful_drain_required',
+        })
 
     def stop_downtime(self) -> None:
         digest = promoted_receipt_sha(self.release_id, self.backup_values)
@@ -1622,10 +1711,14 @@ exit "$code"
         ]
         return [*pending, *replay]
 
-    def migration_preflight_v2(self) -> None:
+    def migration_preflight_v2(self, *, online: bool = False) -> None:
         for item in self.migration_hook_items_v2():
             hook = HOOK_REGISTRY.get(str(item["filename"]))
             if not hook:
+                continue
+            replay = (getattr(self, 'deployment_mode', None) == 'downtime' and hook.get('replay') is True
+                      and item.get('status') == 'verified' and item in self.migration_plan['existing'])
+            if online != replay:
                 continue
             self.stage(f"migration_hook_preflight_{item['filename'].split('.')[0]}")
             status = item.get("status", "absent")
@@ -2520,17 +2613,35 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
         return values.get("active_claim") == "true"
 
     def execute(self) -> None:
+        resume_preflight = getattr(self, "before_claim_guard", None) is not None
         try:
-            ensure_backup_capacity(
-                self.runner, self.environment, self.profile["minimum_backup_free_bytes"],
-                self.gate_dir.parent, self.release_id,
-            )
+            if resume_preflight:
+                self.before_claim_guard()
+                if self.manifest.get('schema') != 2:
+                    raise RuntimeError('before-claim resume requires Gate v2')
+            else:
+                ensure_backup_capacity(
+                    self.runner, self.environment, self.profile["minimum_backup_free_bytes"],
+                    self.gate_dir.parent, self.release_id,
+                )
+            if getattr(self, 'manifest', {}).get('schema') == 2:
+                self.capacity_report = check_peak_capacity(
+                    self.runner, self.environment, self.profile, self.gate_dir.parent,
+                    self.release_id, (self.manifest.get('recovery_gate') or {}).get('mode', 'specialized'),
+                    self.evidence['candidate_size'],
+                )
+            if resume_preflight:
+                self.before_claim_guard()
+                resume_preflight = False
             self.upload_assets()
             self.preflight()
             self.verify_public_health_routes("pre_switch")
             self.freeze()
             if getattr(self, 'deployment_mode', None) == 'downtime':
-                self.backup()
+                if getattr(self, 'manifest', {}).get('schema') == 2:
+                    self.prepare_downtime()
+                else:
+                    self.backup()
                 self.stop_downtime()
                 self.migration_preflight()
             else:
@@ -2542,7 +2653,12 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
             if getattr(self, "manifest", {}).get("schema") == 2:
                 self.postflight_migration_hooks_v2()
             self.verify_and_finalize()
-        except BaseException:
+        except BaseException as error:
+            self.failure_diagnostic = diagnostic(self.result.get("stage", "production_release"), error)
+            if resume_preflight:
+                self.result["status"] = "blocked_reconciliation"
+                self.stage("resume_before_claim_blocked")
+                raise
             # The stop may still be in flight or its observations incomplete.
             # Preserve the claim for inspection before issuing any more commands.
             if getattr(self, 'deployment_mode', None) == 'downtime' and self.result.get('status') == 'blocked_reconciliation':
@@ -2634,7 +2750,9 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                 raise
             try:
                 self.recover()
-            except BaseException:
+            except BaseException as recovery_error:
+                if isinstance(recovery_error, ReleaseChildFailure):
+                    self.failure_diagnostic["recovery_failure"] = recovery_error.diagnostic
                 self.result["status"] = "blocked_reconciliation"
                 self.stage("blocked_reconciliation")
             else:
@@ -2651,7 +2769,16 @@ def main() -> None:
     parser.add_argument("--gate", required=True)
     parser.add_argument("--profile", required=True)
     args = parser.parse_args()
-    ProductionRelease(Path(args.gate).resolve(), args.profile).execute()
+    release = None
+    try:
+        release = ProductionRelease(Path(args.gate).resolve(), args.profile)
+        release.execute()
+    except BaseException as error:
+        import sys
+
+        detail = getattr(release, "failure_diagnostic", None) or diagnostic("production_release", error)
+        print(json.dumps(detail), file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

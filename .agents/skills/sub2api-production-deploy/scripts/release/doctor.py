@@ -12,6 +12,7 @@ import paramiko
 import yaml
 
 from .atomic import read_replaceable_bytes
+from .capacity import check_peak_capacity
 from .manifest import RELEASE_ID, _git_output, migration_checksums, sha256_file, validate_commit, validate_image_id
 from .migration_planner import discover_migration_catalog
 from .environment import DeploymentEnvironment, load_deployment_environment
@@ -127,6 +128,11 @@ class ReleaseDoctor:
                 last_error = error
         assert last_error is not None
         raise last_error
+
+    def check_peak_capacity(self, run_dir: Path, identifier: str, mode: str) -> dict:
+        if self.environment is None:
+            raise RuntimeError("local deployment configuration is required")
+        return check_peak_capacity(self._ssh(), self.environment, self.profile, run_dir, identifier, mode)
 
     def check_vm(self) -> dict[str, str]:
         if self.environment is None:

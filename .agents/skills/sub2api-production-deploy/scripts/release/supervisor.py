@@ -22,6 +22,7 @@ from .process import popen_detached_worker, process_identity
 from .profiles import get_profile, get_release_profile
 from .recovery_bundle import stage_recovery_bundle, recovery_command, RECOVERY_RESULT_FIELDS, bundle_from_manifest
 from .recovery_gate import assert_release_allowed
+from .release_report import publish_report
 from .ssh import SSH_TRANSPORT_ERRORS, RemoteCommandFailed, SSHRunner, UnexpectedRemoteStderr
 from .state import RunLock, RunState, TERMINAL_STATES
 from .vm_lifecycle import VMLease, lifecycle_view
@@ -44,7 +45,7 @@ STATUS_FIELDS = (
     "vm_stage", "vm_status", "production_stage", "production_status",
     "candidate_image_id", "running_image_id", "image_ids_match", "claim_final_state", "updated_at",
     "vm_power_status", "vm_started_by_release", "vm_cleanup_status",
-    "finalization_status", "runner_terminal_receipt",
+    "finalization_status", "runner_terminal_receipt", "before_claim_status",
 )
 DANGEROUS_STAGES = {
     "release_state_captured", "downtime_exposure_requires_reconciliation", "downtime_draining", "downtime_stopped", "downtime_command_failed",
@@ -225,6 +226,7 @@ def start(args: argparse.Namespace, *, announce: bool = True) -> str:
             process = popen_detached_worker(command, cwd=DEPLOY_ROOT, stdout=stdout, stderr=stderr)
     except BaseException as error:
         _update_runner(run_dir, status="failed", exit_code=1, finished_at=int(time.time()))
+        publish_report(run_dir, error=error)
         logger.emit(
             stage="runner", script="release.supervisor", event="runner_start_failed",
             message="Detached release worker failed to start", level="error", exit_code=1,
@@ -267,7 +269,8 @@ def start(args: argparse.Namespace, *, announce: bool = True) -> str:
 
 
 def worker(args: argparse.Namespace) -> None:
-    from .cli import deploy
+    from .cli import deploy, preflight_recovery
+    from .doctor import ReleaseDoctor
 
     run_dir = _run_dir(args.release_id)
     manifest = _read_json(run_dir / "manifest.json", required=True)
@@ -298,12 +301,16 @@ def worker(args: argparse.Namespace) -> None:
         with RunLock(RUN_ROOT / ".release.lock"):
             _update_runner(run_dir, status="running")
             logger.emit(stage="runner", script="release.supervisor", event="lock_acquired", message="Release worker acquired the release lock")
+            local_doctor = None
+            if manifest.get("schema") == 2:
+                local_doctor = ReleaseDoctor(args.profile, args.commit)
+                local_doctor.run(("local",))
+                preflight_recovery(args, local_doctor, manifest, run_dir)
             with VMLease(run_dir, args.release_id, process_token=runner["process_token"], commit=args.commit) as lease:
                 if lease.enabled:
-                    from .doctor import ReleaseDoctor
-
-                    local_doctor = ReleaseDoctor(args.profile, args.commit)
-                    local_doctor.run(("local",))
+                    if local_doctor is None:
+                        local_doctor = ReleaseDoctor(args.profile, args.commit)
+                        local_doctor.run(("local",))
                     lease.ensure_ready()
                 deploy(
                     argparse.Namespace(
@@ -311,13 +318,16 @@ def worker(args: argparse.Namespace) -> None:
                         deployment_mode=deployment_mode,
                         recovery_gate_mode=getattr(args, "recovery_gate_mode", "auto"),
                         full_recovery_evidence=getattr(args, "full_recovery_evidence", None),
+                        recovery_evidence_sha256=getattr(args, "recovery_evidence_sha256", None),
                     ),
-                    acquire_lock=False, local_doctor=local_doctor if lease.enabled else None,
+                    acquire_lock=False, local_doctor=local_doctor,
                 )
                 if lease.enabled:
                     # Share evidence checks, not the public terminal-runner precondition.
                     _verified_evidence_view(args.release_id)
+                    logger.emit(stage="postdoctor", script="release.supervisor", event="stage_started", message="Post-release checks started")
                     ReleaseDoctor(args.profile, args.commit, runner=lease.ssh).run()
+                    logger.emit(stage="postdoctor", script="release.supervisor", event="stage_finished", message="Post-release checks verified", exit_code=0)
                     logger.emit(stage="vm_shutdown", script="release.supervisor", event="stage_started", message="Owned VM cleanup started")
                     lease.complete()
                     logger.emit(stage="vm_shutdown", script="release.supervisor", event="stage_finished", message="Owned VM cleanup verified", exit_code=0)
@@ -359,6 +369,7 @@ def worker(args: argparse.Namespace) -> None:
                 )
             except BaseException as log_error:
                 preserve_secondary(primary_error, log_error, "log_terminal_commit_failure")
+            publish_report(run_dir, error=primary_error, failed_stage="terminal_receipt")
             if primary_error is secondary:
                 raise
         else:
@@ -373,9 +384,12 @@ def worker(args: argparse.Namespace) -> None:
                 sys.stderr.flush()
                 publish_terminal_receipt(run_dir, terminal_runner, canonical_json(terminal_runner) + b"\n")
             except BaseException as secondary:
+                publish_report(run_dir, error=primary_error or secondary, failed_stage="terminal_receipt")
                 if primary_error is None:
                     raise
                 preserve_secondary(primary_error, secondary, "log_worker_finished")
+            else:
+                publish_report(run_dir, verify=verified_result_view, error=primary_error)
 
 
 def status_view(identifier: str) -> dict[str, Any]:
@@ -443,6 +457,22 @@ def status_view(identifier: str) -> dict[str, Any]:
             finalization_status=finalized["finalization_status"],
             vm_power_status=finalized["vm_power_status"], vm_cleanup_status=finalized["vm_cleanup_status"],
         )
+    value["before_claim_status"] = "not_started"
+    if any(os.path.lexists(run_dir / name) for name in ("before-claim-resume", "before-claim-preserve")):
+        from .before_claim import terminal_view
+
+        try:
+            terminal = terminal_view(run_dir)
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, IndexError):
+            value.update(before_claim_status="blocked_reconciliation", claim_final_state="unknown")
+        else:
+            value.update(before_claim_status=terminal["status"], claim_final_state=terminal["claim_final_state"],
+                         vm_cleanup_status="preserved", vm_power_status="running")
+            if terminal["status"] == "verified":
+                value.update(production_status="verified", production_stage="production_verified",
+                             running_image_id=terminal["running_image_id"], image_ids_match=True)
+            elif terminal["status"] == "recovered":
+                value.update(production_status="recovered", production_stage="recovered_after_interruption")
     return {field: value[field] for field in STATUS_FIELDS}
 
 
@@ -913,7 +943,8 @@ def wait(args: argparse.Namespace) -> None:
         value = status_view(args.release_id)
         if not value["runner_alive"]:
             print(canonical_json(value).decode("ascii"))
-            if value["runner_status"] not in {"verified", "recovered"} and value.get("finalization_status") != "verified":
+            if (value["runner_status"] not in {"verified", "recovered"} and value.get("finalization_status") != "verified"
+                    and value.get("before_claim_status") not in {"verified", "recovered"}):
                 raise SystemExit(1)
             return
         if deadline is not None and time.monotonic() >= deadline:
@@ -943,6 +974,10 @@ def _final_evidence(production: dict[str, Any]) -> dict[str, Any]:
 
 def verified_result_view(identifier: str) -> dict[str, Any]:
     run_dir = _run_dir(identifier)
+    if os.path.lexists(run_dir / "before-claim-resume"):
+        from .before_claim import verified_resume
+
+        return verified_resume(run_dir)
     runner, runner_raw = _json_snapshot(run_dir / "runner.json", required=True)
     runner = runner or {}
     if (run_dir / "finalization-result.json").exists():
@@ -955,12 +990,14 @@ def verified_result_view(identifier: str) -> dict[str, Any]:
     return _verified_evidence_view(identifier)
 
 
-def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = False) -> dict[str, Any]:
+def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = False, resumed: bool = False,
+                            consumed_reconciliation: bool = False) -> dict[str, Any]:
     run_dir = _run_dir(identifier)
+    result_dir = run_dir / "before-claim-resume" if resumed else run_dir
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
     vm = _read_json(run_dir / "state.json", required=True) or {}
-    release_state = _read_json(run_dir / "release-state.json", required=True) or {}
-    production = _read_json(run_dir / "gate" / "production-result.json", required=True) or {}
+    release_state = _read_json(result_dir / "release-state.json", required=True) or {}
+    production = _read_json(result_dir / "gate" / "production-result.json", required=True) or {}
     gate_options = {"allow_expired": True}
     if allow_historical_runner:
         gate_options["allow_historical_runner"] = True
@@ -969,7 +1006,14 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
         raise RuntimeError("manifest and signed Gate identity differ")
     if vm.get("stage") != "vm_validate" or vm.get("status") != "verified":
         raise RuntimeError("VM Gate state is not verified")
-    if release_state.get("stage") != "production_release" or release_state.get("status") != "verified":
+    if resumed and consumed_reconciliation and release_state.get("status") == "running":
+        history = release_state.get("history", [])
+        if (release_state.get("release_id") != identifier or release_state.get("schema") != 1
+                or release_state.get("stage") != "production_release" or len(history) != 1
+                or type(history[0].get("at")) is not int
+                or history[0] != dict(stage="production_release", status="running", at=history[0]["at"])):
+            raise RuntimeError("interrupted production orchestration state is unproven")
+    elif release_state.get("stage") != "production_release" or release_state.get("status") != "verified":
         raise RuntimeError("production orchestration state is not verified")
     if production.get("status") != "verified" or production.get("stage") not in {"production_verified", "production_verified_after_reconciliation"}:
         raise RuntimeError("production result is not verified")
@@ -1077,6 +1121,12 @@ def recovered_result_view(
     from .production import frozen_backup_contract, verify_recovered_archive_script
 
     run_dir = _run_dir(identifier)
+    if os.path.lexists(run_dir / "before-claim-resume"):
+        from .before_claim import verified_recovery
+
+        if require_coordinated_archive_retirement or _proposed_finish_result is not None:
+            raise RuntimeError("before-claim recovery is not verified for this operation")
+        return verified_recovery(run_dir)
     manifest = _read_json(run_dir / "manifest.json", required=True) or {}
     runner, runner_raw = _json_snapshot(run_dir / "runner.json", required=True)
     runner = runner or {}
@@ -1413,7 +1463,11 @@ def _inspect_reconciliation(identifier: str, *, include_archive_state: bool = Fa
     runner_document = _read_json(run_dir / "runner.json")
     runner_metadata_present = runner_document is not None
     runner = runner_document or {}
-    production = _read_json(run_dir / "gate" / "production-result.json", required=True) or {}
+    attempt = run_dir / "before-claim-resume"
+    result_dir = attempt if os.path.lexists(attempt) else run_dir
+    if result_dir != run_dir and (attempt.is_symlink() or attempt.resolve().parent != run_dir.resolve()):
+        raise RuntimeError("unsafe before-claim resume path")
+    production = _read_json(result_dir / "gate" / "production-result.json", required=result_dir == run_dir) or {}
     document = verify_gate(run_dir / "gate", TRUSTED_VM_PUBLIC_KEY, str(manifest.get("profile")), allow_expired=True, allow_historical_runner=True)
     candidate = document["evidence"]["candidate_image_id"]
     release_dir = f"/opt/sub2api/releases/{identifier}"
@@ -1484,9 +1538,16 @@ elif test -e "$ingress_txn"; then ingress_transaction=unsafe
 fi
 plaintext_cleaned=false; test -f /opt/sub2api/releases/.active-release/plaintext-cleaned && test ! -L /opt/sub2api/releases/.active-release/plaintext-cleaned && plaintext_cleaned=true
 route_started=false; if test -e {state_dir}/route-switch-intent || test -L {state_dir}/route-switch-intent || test -e {state_dir}/route-switched || test -L {state_dir}/route-switched; then route_started=true; fi
-migration_roots=({release_dir})
+migration_roots=()
+if test -L {release_dir}; then exit 1
+elif test -d {release_dir}; then migration_roots+=({release_dir})
+elif test -e {release_dir}; then exit 1
+fi
 if test "$state_present" = true; then migration_roots+=({state_dir}); fi
-migration_markers=$(find "${{migration_roots[@]}}" -maxdepth 2 -type f -name '*migration*committed*' -print -quit 2>/dev/null) || exit $?
+migration_markers=
+if (( ${{#migration_roots[@]}} )); then
+  migration_markers=$(find "${{migration_roots[@]}}" -maxdepth 2 -type f -name '*migration*committed*' -print -quit 2>/dev/null) || exit $?
+fi
 migration_started=false
 if test -e {state_dir}/migration-committed || test -L {state_dir}/migration-committed || test -n "$migration_markers"; then migration_started=true; fi
 if test -e {state_dir}/switch-stage || test -L {state_dir}/switch-stage; then
@@ -1711,10 +1772,65 @@ def reconcile_inspect(args: argparse.Namespace) -> None:
     print(canonical_json(_inspect_reconciliation(args.release_id)).decode("ascii"))
 
 
+def finalize_consumed(args: argparse.Namespace) -> None:
+    from . import finalization
+
+    root = _run_dir(args.release_id)
+    if os.path.lexists(root / "before-claim-resume"):
+        if not args.preserve_running_vm:
+            raise RuntimeError("before-claim finalization requires --preserve-running-vm")
+        before_claim(args, operation="finalize")
+        return
+    finalization.finalize_consumed(args)
+
+
+def before_claim(args: argparse.Namespace, *, operation: str | None = None) -> None:
+    from .before_claim import reconcile
+
+    operation = operation or args.before_claim_operation
+    run_dir = _run_dir(args.release_id)
+    with RunLock(RUN_ROOT / ".release.lock", require_existing=True):
+        attempt = run_dir / "before-claim-resume"
+        starting = operation == "resume" and not os.path.lexists(attempt)
+        try:
+            result = reconcile(run_dir, operation)
+        except BaseException as error:
+            if starting and attempt.is_dir() and not attempt.is_symlink() and attempt.resolve().parent == run_dir.resolve():
+                publish_report(run_dir, resumed=True, error=error, failed_stage="production_release")
+            raise
+    if result.get("status") == "verified":
+        verify_result(args)
+        publish_report(run_dir, resumed=True, verify=verified_result_view)
+    else:
+        print(canonical_json(result).decode("ascii"))
+
+
+def _pre_state_recovery_script(run_dir: Path, document: dict) -> str:
+    from .production import pre_state_claim_probe_script
+
+    identifier = run_dir.name
+    probe = pre_state_claim_probe_script(document, run_dir / "gate", TRUSTED_VM_PUBLIC_KEY)
+    return f'''set -Eeuo pipefail
+exec 9>/run/lock/sub2api-production-release.lock
+flock -n 9
+exec 8>/run/lock/sub2api-backup-global.lock
+flock -n 8
+observations=$(bash -Eeuo pipefail -c {shlex.quote(probe)})
+grep -Fxq 'pre_state_claim=verified' <<<"$observations"
+snapshot=$(sed -n 's/^snapshot_b64=//p' <<<"$observations")
+observed_sha=$(printf '%s' "$snapshot" | base64 -d | jq -cS . | tr -d '\\n' | sha256sum)
+observed_sha=${{observed_sha%% *}}
+test "$observed_sha" = {document['evidence']['production_snapshot_sha256']}
+export RELEASE_DIR=/opt/sub2api/releases/{identifier}
+/opt/sub2api/releases/.active-release/assets/cleanup-state.sh >/dev/null
+/opt/sub2api/releases/.active-release/assets/reconcile.sh >/dev/null
+printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
+'''
+
+
 def _reconcile_pre_state_claim(identifier: str) -> dict:
     """Close only the claim; preserve every failed runner/production byte."""
     from . import vm_lifecycle as lifecycle
-    from .production import pre_state_claim_probe_script
 
     run_dir = _run_dir(identifier)
     settings = lifecycle.load_settings()
@@ -1786,26 +1902,7 @@ def _reconcile_pre_state_claim(identifier: str) -> dict:
             raise RuntimeError("pre-state claim result conflicts with active claim")
         if inspection.get("failure_code") == "freeze_failed_before_state":
             unchanged()
-            probe = pre_state_claim_probe_script(document, run_dir / "gate", TRUSTED_VM_PUBLIC_KEY)
-            # Both shared production locks remain held from the final read-only
-            # proof through the existing cleanup/reconcile helpers. The live
-            # migration snapshot is re-hashed before any write, not after it.
-            script = f'''set -Eeuo pipefail
-exec 9>/run/lock/sub2api-production-release.lock
-flock -n 9
-exec 8>/run/lock/sub2api-backup-global.lock
-flock -n 8
-observations=$(bash -Eeuo pipefail -c {shlex.quote(probe)})
-grep -Fxq 'pre_state_claim=verified' <<<"$observations"
-snapshot=$(sed -n 's/^snapshot_b64=//p' <<<"$observations")
-observed_sha=$(printf '%s' "$snapshot" | base64 -d | jq -cS . | tr -d '\\n' | sha256sum)
-observed_sha=${{observed_sha%% *}}
-test "$observed_sha" = {document['evidence']['production_snapshot_sha256']}
-export RELEASE_DIR=/opt/sub2api/releases/{identifier}
-/opt/sub2api/releases/.active-release/assets/cleanup-state.sh >/dev/null
-/opt/sub2api/releases/.active-release/assets/reconcile.sh >/dev/null
-printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
-'''
+            script = _pre_state_recovery_script(run_dir, document)
             values = SSHRunner().run(
                 "racknerd", script, {"release_claim_reconciled", "plaintext_state_removed"},
                 timeout=600, allow_stderr=True,
@@ -1841,13 +1938,13 @@ printf 'release_claim_reconciled=true\\nplaintext_state_removed=true\\n'
         return result
 
 
-def _resume_interrupted_downtime(identifier: str) -> dict[str, str]:
+def _resume_interrupted_downtime(identifier: str, *, resumed: bool = False) -> dict[str, str]:
     from .production import (DOWNTIME_FAILURE_CODES, DOWNTIME_RECONCILE_TIMEOUT, RECOVERED_CLAIM_FIELDS,
                              downtime_claim_guard, freeze_recovery_contract,
                              frozen_backup_contract, quoted_env, recovered_claim_probe_script, validate_recovered_claim_evidence)
 
     run_dir = _run_dir(identifier)
-    gate_dir = run_dir / "gate"
+    gate_dir = (run_dir / "before-claim-resume" if resumed else run_dir) / "gate"
     inspection = _inspect_reconciliation(identifier)
     if inspection["decision"] not in {"downtime_resume_old", "downtime_finish_old"} or not inspection["runner_exit_proven"]:
         raise RuntimeError("interrupted downtime is no longer eligible for application recovery")
@@ -1942,6 +2039,11 @@ def _reconcile(args: argparse.Namespace) -> None:
     if finish_only and (args.mode != "coordinated-recover" or not getattr(args, "recovery_helper_gate", None)):
         raise RuntimeError("finish-only requires coordinated recovery and a signed helper Gate")
     identifier = args.release_id
+    if os.path.lexists(_run_dir(identifier) / "before-claim-resume") and args.mode == "recover" and not finish_only:
+        before_claim(args, operation="recover")
+        return
+    if any(os.path.lexists(_run_dir(identifier) / name) for name in ("before-claim-resume", "before-claim-preserve")):
+        raise RuntimeError("before-claim reconciliation cannot rewrite the original failure")
     if finish_only:
         finish_dir = _run_dir(identifier)
         finish_path = finish_dir / RECOVERY_FINISH_RESULT

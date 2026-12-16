@@ -37,15 +37,24 @@ vm_build_docker() {
       *) registry_no_proxy="${registry_no_proxy:+$registry_no_proxy,}$registry_host" ;;
     esac
   done
+  local limit=90 grace=10 remaining
   if [[ ${1:-} == buildx && ${2:-} == build ]]; then
-    if [[ ${VM_BUILD_OPERATION:-candidate} == dependency ]]; then
-      DOCKER_BUILDKIT=1 NO_PROXY="$registry_no_proxy" no_proxy="$registry_no_proxy" timeout --kill-after=30s 1200s docker "$@"
-    else
+    if [[ ${VM_BUILD_OPERATION:-candidate} != dependency ]]; then
       DOCKER_BUILDKIT=1 NO_PROXY="$registry_no_proxy" no_proxy="$registry_no_proxy" docker "$@"
+      return $?
     fi
-  else
-    DOCKER_BUILDKIT=1 NO_PROXY="$registry_no_proxy" no_proxy="$registry_no_proxy" timeout --kill-after=10s 90s docker "$@"
+    limit=1200
+    grace=30
+  elif [[ ${1:-} == pull ]]; then
+    limit=1800
+    grace=30
   fi
+  if [[ ${VM_BUILD_OPERATION:-candidate} == dependency ]]; then
+    remaining=$((VM_BUILD_DEADLINE - SECONDS))
+    (( remaining > 0 )) || return 124
+    if (( remaining < limit )); then limit=$remaining; fi
+  fi
+  DOCKER_BUILDKIT=1 NO_PROXY="$registry_no_proxy" no_proxy="$registry_no_proxy" timeout --kill-after="${grace}s" "${limit}s" docker "$@"
 }
 
 vm_build_failure_code() {
@@ -56,7 +65,7 @@ vm_build_failure_code() {
     printf '%s' build_space
   elif grep -Eiq 'authentication required|insufficient.scope|unauthorized:|requested access .*denied|status([[:space:]_-]+code)?[[:space:]:=]+(401|403)([^0-9]|$)|http(/[0-9.]+)?[[:space:]]+(401|403)([^0-9]|$)|401[[:space:]]+unauthorized|403[[:space:]]+forbidden' "$@"; then
     printf '%s' build_registry_auth
-  elif [[ $exit_code == 124 || ( $phase == metadata && $exit_code == 137 ) ]] || grep -Eiq 'i/o timeout|context deadline exceeded|timed out|timeout awaiting|handshake timeout' "$@"; then
+  elif [[ $exit_code == 124 || ( $phase != candidate && $exit_code == 137 ) ]] || grep -Eiq 'i/o timeout|context deadline exceeded|timed out|timeout awaiting|handshake timeout' "$@"; then
     printf '%s' build_timeout
   elif grep -Eiq 'x509:|tls:|tls handshake|certificate (verify|verification|has expired|signed by unknown)|ssl certificate' "$@"; then
     printf '%s' build_registry_tls
@@ -222,6 +231,64 @@ vm_build_lock_role() {
   chmod 600 "$directory/$role-lock.json"
 }
 
+vm_build_inspect_local() {
+  local prefix=$1 pinned=$2 config=$3 familiar exit_code diagnostic
+  familiar=${pinned#docker.io/}
+  if [[ $pinned == docker.io/library/* ]]; then familiar=${familiar#library/}; fi
+  vm_build_new_log "$prefix.json" && vm_build_new_log "$prefix.stderr" || return 1
+  if vm_build_docker image inspect --format '{{json .Os}} {{json .Architecture}} {{json .Id}} {{json .RepoDigests}}' "$pinned" >"$prefix.json" 2>"$prefix.stderr"; then
+    jq -se --arg pinned "$pinned" --arg familiar "$familiar" --arg config "$config" '
+      length == 4 and .[0] == "linux" and .[1] == "amd64" and
+      (.[2] == $config or .[2] == ($pinned | split("@")[1])) and
+      (.[3] | type == "array" and any(.[]; . == $pinned or . == $familiar))
+    ' "$prefix.json" >/dev/null 2>>"$prefix.stderr" || return 1
+    return 0
+  else
+    exit_code=$?
+  fi
+  if [[ $exit_code == 1 ]]; then
+    diagnostic=$(<"$prefix.stderr")
+    case $diagnostic in
+      "Error response from daemon: No such image: "*|"Error: No such image: "*)
+        diagnostic=${diagnostic#*No such image: }
+        if [[ $diagnostic == "$pinned" || $diagnostic == "$familiar" ]]; then return 2; fi;;
+    esac
+  fi
+  VM_BUILD_FAILURE_CODE=$(vm_build_failure_code dependency "$exit_code" "$prefix.stderr")
+  vm_build_transport_method "$prefix.stderr"
+  return 1
+}
+
+vm_build_prewarm_role() {
+  local directory=$1 role=$2 image=$3 locked pinned config pull_log exit_code
+  VM_BUILD_FAILURE_CODE=build_preflight_unproven
+  VM_BUILD_FAILURE_PHASE=dependency
+  VM_BUILD_FAILURE_ROLE=$role
+  VM_BUILD_FAILURE_METHOD=unknown
+  locked=$(jq -sej --arg ref "$image" --arg repo "${image%:*}" '
+    select(length == 1) | .[0] |
+    select(.declared_ref == $ref and .pinned_ref == ($repo + "@" + .manifest_digest) and
+      (.manifest_digest | test("^sha256:[0-9a-f]{64}$")) and (.config.digest | test("^sha256:[0-9a-f]{64}$"))) |
+    [.pinned_ref, .config.digest] | @tsv
+  ' "$directory/$role-lock.json" 2>/dev/null) || return 1
+  read -r pinned config <<<"$locked" || return 1
+  if vm_build_inspect_local "$directory/$role-cache" "$pinned" "$config"; then
+    return 0
+  else
+    [[ $? == 2 ]] || return 1
+  fi
+  pull_log="$directory/$role-pull.log"
+  vm_build_new_log "$pull_log" || return 1
+  if vm_build_docker pull --platform "$VM_BUILD_PLATFORM" "$pinned" >"$pull_log" 2>&1; then
+    vm_build_inspect_local "$directory/$role-pulled" "$pinned" "$config" || return 1
+  else
+    exit_code=$?
+    VM_BUILD_FAILURE_CODE=$(vm_build_failure_code dependency "$exit_code" "$pull_log")
+    vm_build_transport_method "$pull_log"
+    return 1
+  fi
+}
+
 vm_build_proof_shape() {
   local proof=$1
   jq -se 'length==1' "$proof" >/dev/null 2>&1 || return 1
@@ -251,8 +318,9 @@ vm_build_proof_shape() {
 }
 
 vm_build_preflight() {
-  local directory=$1 release_id=$2 commit=$3 dockerfile=$4 role index=0 exit_code hash file marker materialized='{}'
-  local VM_BUILD_OPERATION=dependency
+  local directory=$1 release_id=$2 commit=$3 dockerfile=$4 role index exit_code hash marker materialized='{}'
+  local VM_BUILD_OPERATION=dependency VM_BUILD_DEADLINE=$((SECONDS + 2880))
+  local -a images=("${VM_BUILD_IMAGES[@]}" "$VM_BUILD_FRONTEND")
   VM_BUILD_FAILURE_CODE=build_dependency_contract
   VM_BUILD_FAILURE_PHASE=contract
   VM_BUILD_FAILURE_ROLE=none
@@ -267,12 +335,14 @@ vm_build_preflight() {
   install -d -m 700 "$directory/identity-preflight" || return 1
   VM_BUILD_FAILURE_PHASE=identity
   vm_build_capture_identity "$directory/identity-preflight" || return 1
-  for role in "${VM_BUILD_ROLES[@]}"; do
-    if [[ $role == frontend ]]; then file=$VM_BUILD_FRONTEND; else file=${VM_BUILD_IMAGES[$index]}; fi
-    vm_build_lock_role "$directory" "$role" "$file" || return 1
-    VM_BUILD_DEPENDENCY_VERIFIED_COUNT=$((VM_BUILD_DEPENDENCY_VERIFIED_COUNT + 1))
-    index=$((index + 1))
+  for index in "${!VM_BUILD_ROLES[@]}"; do
+    vm_build_lock_role "$directory" "${VM_BUILD_ROLES[$index]}" "${images[$index]}" || return 1
   done
+  for index in "${!VM_BUILD_ROLES[@]}"; do
+    vm_build_prewarm_role "$directory" "${VM_BUILD_ROLES[$index]}" "${images[$index]}" || return 1
+    VM_BUILD_DEPENDENCY_VERIFIED_COUNT=$((VM_BUILD_DEPENDENCY_VERIFIED_COUNT + 1))
+  done
+  VM_BUILD_FAILURE_ROLE=none
   # Each source is reachable from the exported stage, so BuildKit cannot prune
   # the source or satisfy this validation with a manifest-only operation.
   vm_build_new_log "$directory/Dependency.Dockerfile" && vm_build_new_log "$directory/solve.log" || return 1

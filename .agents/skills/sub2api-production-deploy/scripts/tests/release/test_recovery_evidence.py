@@ -110,8 +110,18 @@ class RecoveryEvidenceTests(unittest.TestCase):
         record = scope["inventory"][0]
         self.assertNotEqual(record["before"]["blob_sha1"], record["after"]["blob_sha1"])
         self.assertEqual(record["after"]["mode"], "100644")
+        for side in ("before", "after"):
+            raw = self.git("cat-file", "blob", record[side]["blob_sha1"])
+            self.assertEqual(record[side]["raw_sha256"], hashlib.sha256(raw).hexdigest())
         verified = evidence.verify_full_recovery_evidence(self.signed(), workspace=self.workspace, report=self.report, now=self.now)
         self.assertEqual(verified.drill_id, self.drill)
+
+    def test_batch_blob_validation_rejects_misaligned_or_incomplete_output(self):
+        blob = "1" * 40
+        header = blob.encode() + b" blob 4\n"
+        for invalid in (b"", header + b"abc\n", header + b"abcd\nextra", b"0" * 40 + b" blob 4\nabcd\n"):
+            with mock.patch.object(evidence, "check_output_hidden", return_value=invalid), self.assertRaises(RuntimeError):
+                evidence._blob_digests(self.workspace, {blob})
 
     def test_review_preserves_original_reason_and_audit_identity(self):
         envelope = self.signed()

@@ -345,6 +345,44 @@ assert_downtime_generation() {
   fi
 }
 
+downtime_listener_sockets() {
+  local mode port=8080 hex
+  mode=$(downtime_probe docker inspect -f '{{.HostConfig.NetworkMode}}' "$active_container") || return $?
+  [[ -n $mode ]] || return 1
+  if [[ $mode == host ]]; then
+    port=$active_port
+    [[ $port == 18080 || $port == 18081 ]] || return 1
+  fi
+  printf -v hex '%04X' "$port" || return 1
+  downtime_probe docker exec "$active_container" awk -v port=":$hex" '
+    FNR==1 { if ($2!="local_address") exit 1; headers++; next }
+    $2 ~ (port "$") && $4=="01" {
+      if ($10 !~ /^[0-9]+$/ || $10==0 || ++count>65536) exit 1
+      print $10
+    }
+    END { if (headers!=2) exit 1 }' /proc/net/tcp /proc/net/tcp6
+}
+
+observe_downtime_requests() {
+  local runtime before after current
+  assert_downtime_online || return 1
+  runtime=$(downtime_runtime) || return $?
+  assert_downtime_generation "$runtime" || return 1
+  before=$(downtime_listener_sockets) || return $?
+  sleep 10 || return 1
+  after=$(downtime_listener_sockets) || return $?
+  current=$(downtime_runtime) || return $?
+  [[ $current == "$runtime" && $current == *' running' ]] || return 1
+  assert_downtime_online || return 1
+  printf '%s\n--\n%s\n' "$before" "$after" | awk '
+    /^--$/ { second=1; next }
+    NF==0 { next }
+    !/^[1-9][0-9]*$/ { exit 1 }
+    !second { seen[$1]=1; next }
+    { active++; if ($1 in seen) persistent++ }
+    END { printf "active_connections=%d\npersistent_connections=%d\n", active,persistent }'
+}
+
 downtime_application_sample() {
   local phase=$1 runtime after connections workers code=0
   runtime=$(downtime_runtime) || return $?

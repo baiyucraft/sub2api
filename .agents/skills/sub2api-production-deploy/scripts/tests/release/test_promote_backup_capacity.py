@@ -23,7 +23,7 @@ def promoter(tmp_path):
     if not bash:
         pytest.skip("Bash is required for the promotion capacity behavior fixture")
     root = tmp_path / "backup"
-    incoming = root / "incoming"
+    incoming = root / "daily"
     incoming.mkdir(parents=True)
     artifact = incoming / TRANSPORT
     artifact.write_bytes(b"x" * ARTIFACT_BYTES)
@@ -33,7 +33,7 @@ def promoter(tmp_path):
     sentinel.write_bytes(b"preserved")
     target = root / "releases/284" / RELEASE_ID
 
-    def run(free=(1128, 1000), *, fail_df=0, fail_stat=False, fail_install=False):
+    def run(free=(1128, 1000), *, fail_df=0, fail_stat=False, fail_install=False, next_daily=0, daily=None):
         # Only measurements and locking are simulated. The production script
         # performs real checksums, copies, verification, rename and cleanup.
         # Git Bash has no flock and cannot set Unix install modes on NTFS.
@@ -46,6 +46,13 @@ printf '0\n' > "$CAPACITY_COUNT"
 flock() { return 0; }
 df() {
   local count value
+  if [[ $2 == "$BACKUP_ROOT/daily" ]]; then
+    count=$(<"$CAPACITY_COUNT")
+    if (( count == 1 )); then value=$DAILY_FIRST; else value=$DAILY_LATER; fi
+    printf 'Filesystem 1-blocks Used Available Use%% Mounted\ndaily 99999 1 %s 1%% /\n' "$value"
+    return 0
+  fi
+  [[ $2 == "$BACKUP_ROOT/releases/284" ]] || return 38
   count=$(<"$CAPACITY_COUNT"); count=$((count + 1))
   printf '%s\n' "$count" > "$CAPACITY_COUNT"
   if [[ "$count" == "$FAIL_DF" ]]; then return 37; fi
@@ -54,6 +61,10 @@ df() {
 }
 stat() {
   if [[ "$FAIL_STAT" == true && "$1" == -c && "$2" == %s ]]; then return 39; fi
+  if [[ $2 == %d ]]; then
+    if [[ $4 == "$BACKUP_ROOT/daily" && $DAILY_FIRST != '' ]]; then printf '2\n'; else printf '1\n'; fi
+    return 0
+  fi
   command stat "$@"
 }
 install() {
@@ -72,6 +83,8 @@ source "$1"
             env={**os.environ, "RELEASE_ID": RELEASE_ID, "TRANSPORT_ARTIFACT_NAME": TRANSPORT,
                  "ARTIFACT_SHA256": digest, "MINIMUM_FREE_BYTES": str(MINIMUM),
                  "FREE_FIRST": str(free[0]), "FREE_LATER": str(free[1]),
+                 "NEXT_DAILY_BYTES": str(next_daily), "DAILY_FIRST": str(daily[0]) if daily else '',
+                 "DAILY_LATER": str(daily[1]) if daily else '',
                  "FAIL_DF": str(fail_df), "FAIL_STAT": str(fail_stat).lower(),
                  "FAIL_INSTALL": str(fail_install).lower()},
             capture_output=True, text=True, encoding="utf-8", timeout=20,
@@ -82,6 +95,19 @@ source "$1"
         return result
 
     return run, target
+
+
+@pytest.mark.parametrize('free,daily,success', [
+    ((1328, 1200), None, True), ((1327, 1200), None, False), ((1328, 1199), None, False),
+    ((1128, 1000), (1200, 1200), True), ((1128, 1000), (1199, 1200), False),
+    ((1128, 1000), (1200, 1199), False), ((1127, 1000), (1400, 1400), False),
+])
+def test_promotion_checks_daily_and_release_devices_before_and_after_copy(promoter, free, daily, success):
+    run, target = promoter
+    result = run(free, next_daily=200, daily=daily)
+    assert (result.returncode == 0) is success, result.stderr
+    assert target.is_dir() is success
+    assert ('backup_promotion=verified' in result.stdout) is success
 
 
 def test_copy_reserves_exact_size_and_reports_actual_postcopy_space(promoter):

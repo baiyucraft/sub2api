@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,7 +34,8 @@ from .recovery_gate import assert_release_allowed, require_full, require_special
 from .state import TERMINAL_STATES, RunLock, RunState
 from .vm_lifecycle import recovery_vm_guard, vm_guard
 from .vm_build import VMCandidateBuildError, bind_build_dependencies, ensure_vm_build_dependencies, validate_build_dependency_report
-from .worker_errors import failure_details
+from .release_report import publish_report
+from .worker_errors import failure_details, preserve_secondary, run_release_child
 
 
 LOGGING_ROOT = SCRIPTS_ROOT / "logging"
@@ -86,12 +88,11 @@ def _check_build_dependencies(runner, manifest: dict, run_dir: Path, logger) -> 
     return bound_manifest
 
 
-def _recovery_gate_report(
+def _classify_recovery(
     commit: str,
     production_snapshot: dict,
     migration_catalog: list[dict[str, str]],
-    requested_mode: str = "auto",
-    full_recovery_evidence: str | None = None,
+    requested_mode: str,
 ) -> dict:
     base_commit = production_snapshot.get("production_current_commit_sha") or None
     report = classify_recovery_gate(WORKSPACE, base_commit, commit)
@@ -102,20 +103,63 @@ def _recovery_gate_report(
         report = require_full(report)
     elif requested_mode != "auto":
         raise ValueError("recovery Gate mode must be auto or full")
-    if full_recovery_evidence:
-        from .recovery_evidence import apply_review, load_signed_evidence, verify_reviewed_report, EvidenceLedger
-        report = apply_review(report, load_signed_evidence(Path(full_recovery_evidence).absolute()), workspace=WORKSPACE)
-        verified = verify_reviewed_report(report, workspace=WORKSPACE)
-        ledger_path = RUN_ROOT / ".full-recovery-evidence"
+    return report
+
+
+def _recovery_gate_report(
+    commit: str,
+    production_snapshot: dict,
+    migration_catalog: list[dict[str, str]],
+    requested_mode: str = "auto",
+    full_recovery_evidence: str | None = None,
+    *, profile: str | None = None, register: bool = True, expected_digest: str | None = None,
+) -> dict:
+    from .backup_keys import reviewed_recipient
+    from .recovery_evidence import EvidenceLedger, select_release_review
+
+    report = _classify_recovery(commit, production_snapshot, migration_catalog, requested_mode)
+    selection = select_release_review(report, workspace=WORKSPACE, profile=profile,
+                                      image_id=production_snapshot.get("current_image_id", ""),
+                                      explicit_path=full_recovery_evidence)
+    if selection is None:
+        assert_release_allowed(report)
+        if expected_digest is not None:
+            raise RuntimeError("Full DR evidence missing after preflight")
+        return report
+    report, verified = selection
+    if expected_digest is not None and verified.evidence_sha256 != expected_digest:
+        raise RuntimeError("Full DR evidence changed after preflight")
+    reviewed_recipient(report)
+    ledger_path = (RUN_ROOT / ".full-recovery-evidence").absolute()
+    if register:
         ledger_path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        ledger = EvidenceLedger(ledger_path.absolute())
+        ledger = EvidenceLedger(ledger_path)
         try:
             ledger.register(verified)
         except RuntimeError:
-            # Only an exact receipt may be reused by the same immutable proof.
             ledger.read_registered(verified)
-    assert_release_allowed(report)
+    elif os.path.lexists(ledger_path / (verified.drill_id + ".json")):
+        EvidenceLedger(ledger_path).read_registered(verified)
     return report
+
+
+def preflight_recovery(args: argparse.Namespace, doctor: ReleaseDoctor, manifest: dict, run_dir: Path) -> None:
+    from .production_snapshot import snapshot_script
+
+    observed = doctor._run_racknerd_readonly(snapshot_script(), {"snapshot_b64"}, timeout=120)
+    snapshot = decode_snapshot(observed["snapshot_b64"])
+    explicit = getattr(args, "full_recovery_evidence", None)
+    report = _recovery_gate_report(args.commit, snapshot, manifest["migration_catalog"],
+                                   getattr(args, "recovery_gate_mode", "auto"), explicit,
+                                   profile=args.profile, register=False)
+    if report.get("schema") == 2:
+        if explicit is None:
+            path = run_dir / "full-recovery-evidence.json"
+            if os.path.lexists(path):
+                raise RuntimeError("release Full DR copy already exists")
+            atomic_write(path, canonical_json(report["full_recovery_evidence"]), mode=0o400)
+            args.full_recovery_evidence = str(path)
+        args.recovery_evidence_sha256 = report["evidence_sha256"]
 
 
 def recovery_review_scope(args: argparse.Namespace) -> None:
@@ -127,11 +171,7 @@ def recovery_review_scope(args: argparse.Namespace) -> None:
     recovery = {} if recovery_release_id is None else {"recovery_release_id": recovery_release_id}
     observed = doctor.run(("racknerd",), require_ingress_policy=False, **recovery)
     snapshot = decode_snapshot(observed["production_snapshot_b64"])
-    report = classify_recovery_gate(WORKSPACE, snapshot.get("production_current_commit_sha"), args.commit)
-    if plan_migrations(discover_migration_catalog(WORKSPACE, args.commit), snapshot.get("schema_migrations", [])).get("pending"):
-        report = require_specialized(report, "pending_migrations")
-    if args.recovery_gate_mode == "full":
-        report = require_full(report)
+    report = _classify_recovery(args.commit, snapshot, discover_migration_catalog(WORKSPACE, args.commit), args.recovery_gate_mode)
     print(canonical_json({"report": report, "scope": derive_expected_scope(WORKSPACE, report), "production_current_image_id": observed["production_current_image_id"]}).decode("ascii"))
 
 
@@ -385,15 +425,18 @@ def create_vm_gate(profile_name: str, commit: str, deployment_mode: str, identif
             child_env["SUB2API_RELEASE_ID"] = identifier
             child_env["SUB2API_DEPLOYMENT_MODE"] = deployment_mode
             child_env["SUB2API_EVENT_LOG"] = str(run_dir / "logs" / "events.jsonl")
-            run_hidden(command, cwd=SCRIPTS_ROOT, check=True, env=child_env)
+            run_release_child("vm_validate", run_hidden, command, cwd=SCRIPTS_ROOT, env=child_env)
             verify_gate(gate_path, TRUSTED_VM_PUBLIC_KEY, profile_name, accepted_schemas=frozenset({2}))
         except BaseException as error:
-            state.transition("vm_validate", "failed")
-            logger.emit(
-                stage="vm_validate", script="release.cli", event="stage_failed",
-                message="VM validation failed", level="error", exit_code=getattr(error, "returncode", 1),
-                details={"error_type": type(error).__name__},
-            )
+            try:
+                state.transition("vm_validate", "failed")
+                logger.emit(
+                    stage="vm_validate", script="release.cli", event="stage_failed",
+                    message="VM validation failed", level="error", exit_code=getattr(error, "returncode", 1),
+                    details=failure_details(error),
+                )
+            except Exception as secondary:
+                preserve_secondary(error, secondary, "record_vm_failure")
             raise
         state.transition("vm_validate", "verified", {"gate_dir": str(gate_path)})
         logger.emit(stage="vm_validate", script="release.cli", event="stage_finished", message="VM validation verified", exit_code=0)
@@ -419,7 +462,8 @@ def vm_validate(args: argparse.Namespace) -> None:
     if run_dir.exists() or run_dir.is_symlink():
         raise RuntimeError("release directory already exists or is unsafe")
     run_dir.mkdir(parents=True, mode=0o700)
-    write_manifest_once(run_dir / "manifest.json", create_manifest(args.commit, profile, identifier, deployment_mode))
+    initial_manifest = create_manifest(args.commit, profile, identifier, deployment_mode)
+    write_manifest_once(run_dir / "manifest.json", initial_manifest)
     state = RunState.create(run_dir / "state.json", identifier)
     logger = _event_logger(run_dir, identifier, deployment_mode)
     emit_progress(f"release_id={identifier} stage=vm_preflight status=running")
@@ -427,17 +471,19 @@ def vm_validate(args: argparse.Namespace) -> None:
 
     rack_pre_gate_dir = vm_pre_gate_dir = None
     pre_gate_input = None
-    if boot_stopped_recovery_vm:
-        vm_admission = recovery_vm_guard(recovery_release_id, stopped_helper_dir=run_dir)
-    elif recovery_release_id is not None:
-        vm_admission = recovery_vm_guard(recovery_release_id)
-    else:
-        vm_admission = vm_guard()
-    with RunLock(RUN_ROOT / ".release.lock"), vm_admission:
+    with RunLock(RUN_ROOT / ".release.lock"), ExitStack() as admission:
         try:
             state.transition("vm_preflight", "running")
             doctor = ReleaseDoctor(args.profile, args.commit)
             doctor.run(("local",))
+            if initial_manifest.get("schema") == 2:
+                preflight_recovery(args, doctor, initial_manifest, run_dir)
+            if boot_stopped_recovery_vm:
+                admission.enter_context(recovery_vm_guard(recovery_release_id, stopped_helper_dir=run_dir))
+            elif recovery_release_id is not None:
+                admission.enter_context(recovery_vm_guard(recovery_release_id))
+            else:
+                admission.enter_context(vm_guard())
             runner = doctor._ssh()
             install_vm_validator(runner)
             ensure_backup_capacity(runner, doctor.environment, profile["minimum_backup_free_bytes"], run_dir, identifier)
@@ -458,8 +504,10 @@ def vm_validate(args: argparse.Namespace) -> None:
                 current_manifest.get("migration_catalog", []),
                 getattr(args, "recovery_gate_mode", "auto"),
                 getattr(args, "full_recovery_evidence", None),
+                profile=args.profile, expected_digest=getattr(args, "recovery_evidence_sha256", None),
             )
             current_manifest, production_snapshot = _bind_preflight_snapshot(current_manifest, production_snapshot, production_image_id, recovery_gate, run_dir)
+            doctor.check_peak_capacity(run_dir, identifier, recovery_gate["mode"])
             current_manifest = _check_build_dependencies(runner, current_manifest, run_dir, logger)
             if recovery_gate["mode"] != "fast":
                 pre_gate_input, rack_pre_gate_dir, vm_pre_gate_dir = prepare_pre_gate_inputs(
@@ -520,21 +568,31 @@ def release(args: argparse.Namespace, acquire_lock: bool = True) -> None:
         try:
             child_env = os.environ.copy()
             child_env["PYTHONUNBUFFERED"] = "1"
-            run_hidden(command, cwd=SCRIPTS_ROOT, check=True, env=child_env)
+            run_release_child("production_release", run_hidden, command, cwd=SCRIPTS_ROOT, env=child_env)
         except BaseException as error:
             result_path = gate_dir / "production-result.json"
-            result = json.loads(read_replaceable_text(result_path)) if result_path.exists() else {}
-            failure_status = result.get("status") if result.get("status") in {"failed", "recovered", "blocked_reconciliation"} else "blocked_reconciliation"
-            state.transition("production_release", failure_status)
-            logger.emit(
-                stage="production_release", script="release.cli", event="stage_failed",
-                message="Production release failed", level="error", exit_code=getattr(error, "returncode", 1),
-                details={"error_type": type(error).__name__, "failure_status": failure_status},
-            )
+            failure_status = "blocked_reconciliation"
+            try:
+                result = json.loads(read_replaceable_text(result_path)) if result_path.exists() else {}
+                if result.get("release_id") == identifier and result.get("status") in {"failed", "recovered"}:
+                    failure_status = result["status"]
+            except Exception as secondary:
+                preserve_secondary(error, secondary, "read_production_failure")
+            try:
+                state.transition("production_release", failure_status)
+                logger.emit(
+                    stage="production_release", script="release.cli", event="stage_failed",
+                    message="Production release failed", level="error", exit_code=getattr(error, "returncode", 1),
+                    details={**failure_details(error), "failure_status": failure_status},
+                )
+            except Exception as secondary:
+                preserve_secondary(error, secondary, "record_production_failure")
             raise
         state.transition("production_release", "verified")
         logger.emit(stage="production_release", script="release.cli", event="stage_finished", message="Production release verified", exit_code=0)
     finally:
+        if acquire_lock and gate_dir == run_dir / "gate":
+            publish_report(run_dir, error=sys.exc_info()[1], failed_stage="production_release")
         if lock:
             lock.__exit__(None, None, None)
 
@@ -569,6 +627,17 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
         if doctor is None:
             doctor = ReleaseDoctor(args.profile, args.commit)
             doctor.run(("local",))
+            if get_profile(args.profile).get("gate_schema") == 2:
+                run_dir = RUN_ROOT / identifier
+                manifest_path = run_dir / "manifest.json"
+                if getattr(args, "release_id", None) is None:
+                    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    manifest = create_manifest(args.commit, get_profile(args.profile), identifier, deployment_mode)
+                    write_manifest_once(manifest_path, manifest)
+                    RunState.create(run_dir / "state.json", identifier)
+                else:
+                    manifest = json.loads(read_replaceable_text(manifest_path))
+                preflight_recovery(args, doctor, manifest, run_dir)
         elif doctor.commit != args.commit or doctor.profile["name"] != args.profile:
             raise RuntimeError("local doctor does not match the worker target")
         runner = doctor._ssh()
@@ -599,8 +668,10 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
                 current_manifest.get("migration_catalog", []),
                 getattr(args, "recovery_gate_mode", "auto"),
                 getattr(args, "full_recovery_evidence", None),
+                profile=args.profile, expected_digest=getattr(args, "recovery_evidence_sha256", None),
             )
             current_manifest, production_snapshot = _bind_preflight_snapshot(current_manifest, production_snapshot, str(production_doctor.get("production_current_image_id", "")), recovery_gate, RUN_ROOT / identifier)
+            doctor.check_peak_capacity(RUN_ROOT / identifier, identifier, recovery_gate["mode"])
             current_manifest = _check_build_dependencies(runner, current_manifest, RUN_ROOT / identifier, logger)
             if recovery_gate["mode"] != "fast":
                 pre_gate_input, rack_pre_gate_dir, vm_pre_gate_dir = prepare_pre_gate_inputs(
@@ -623,12 +694,17 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
         release(argparse.Namespace(gate=str(gate), profile=args.profile, deployment_mode=deployment_mode), acquire_lock=False)
     except BaseException as error:
         if "logger" in locals() and logger:
-            logger.emit(
-                stage="orchestration", script="release.cli", event="deploy_failed", message="Release orchestration failed",
-                level="error", exit_code=getattr(error, "returncode", 1), details=failure_details(error),
-            )
+            try:
+                logger.emit(
+                    stage="orchestration", script="release.cli", event="deploy_failed", message="Release orchestration failed",
+                    level="error", exit_code=getattr(error, "returncode", 1), details=failure_details(error),
+                )
+            except Exception as secondary:
+                preserve_secondary(error, secondary, "log_deploy_failure")
         raise
     finally:
+        if not getattr(args, "release_id", None) and "identifier" in locals():
+            publish_report(RUN_ROOT / identifier, error=sys.exc_info()[1])
         if lock:
             lock.__exit__(None, None, None)
     emit_progress(f"release=verified gate={gate}")
@@ -917,7 +993,7 @@ def main() -> None:
     finalization_parser = subparsers.add_parser("finalize-consumed")
     finalization_parser.add_argument("release_id")
     finalization_parser.add_argument("--preserve-running-vm", action="store_true")
-    finalization_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.finalization", fromlist=["finalize_consumed"]).finalize_consumed(args))
+    finalization_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["finalize_consumed"]).finalize_consumed(args))
     verify_recovery_parser = subparsers.add_parser("verify-recovery-result")
     verify_recovery_parser.add_argument("release_id")
     verify_recovery_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["verify_recovery_result"]).verify_recovery_result(args))
@@ -942,6 +1018,14 @@ def main() -> None:
     inspect_parser = subparsers.add_parser("reconcile-inspect")
     inspect_parser.add_argument("release_id")
     inspect_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["reconcile_inspect"]).reconcile_inspect(args))
+    for command, operation in (("reconcile-before-claim-preserve", "preserve"),
+                               ("verify-before-claim-preserve", "verify"),
+                               ("close-before-claim", "close"),
+                               ("resume-before-claim", "resume")):
+        before_claim = subparsers.add_parser(command, allow_abbrev=False)
+        before_claim.add_argument("release_id")
+        before_claim.set_defaults(requires_deployment_environment=True, before_claim_operation=operation,
+                                  handler=lambda args: __import__("release.supervisor", fromlist=["before_claim"]).before_claim(args))
     preserve_parser = subparsers.add_parser("reconcile-vm-preserve")
     preserve_parser.add_argument("release_id")
     preserve_parser.add_argument("--failed-stage", choices=("pre-validator", "build-dependencies", "candidate-build", "migration-preflight"), default="pre-validator")

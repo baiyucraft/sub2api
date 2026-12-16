@@ -246,7 +246,7 @@ stat() {
 docker() {
   case "$*" in
     'image inspect -f {{.Id}} '*) echo "$5" ;;
-    'ps -q') echo ctr ;;
+    'ps -q --no-trunc') echo ctr ;;
     'inspect ctr') printf '[{"Config":{"Labels":{"com.docker.compose.service":"%s"}}}]\n' "${WRITER:-redis}" ;;
     *) return 96 ;;
   esac

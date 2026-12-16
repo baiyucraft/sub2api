@@ -24,13 +24,24 @@ APPLY_FIELDS = frozenset({
     "cleanup_mode", "cleanup_status", "plan_sha256", "deleted_count", "deleted_bytes",
     "free_before", "free_after",
 })
-SPACE_PROBE = """set -Eeuo pipefail
+SPACE_FIELDS = {'backup_free_bytes', 'daily_free_bytes', 'root_free_bytes', 'daily_device', 'release_device', 'root_device'}
+SPACE_PROBE = r"""set -Eeuo pipefail
 root=/srv/sub2api-backups
 test -d "$root"; test ! -L "$root"; test -w "$root"
 observed=$(realpath -e -- "$root")
 test "$observed" = "$root"
-free_bytes=$(df -PB1 "$root" | awk 'NR==2 {print $4}')
-printf 'backup_free_bytes=%s\\n' "$free_bytes"
+daily="$root/daily"
+releases="$root/releases"
+if [[ ! -e $releases && ! -L $releases ]]; then releases=$root; fi
+for path in "$daily" "$releases"; do [[ -d $path && ! -L $path && -w $path ]]; done
+root_free=$(df -PB1 "$root" | awk 'NR==2 {print $4}')
+daily_free=$(df -PB1 "$daily" | awk 'NR==2 {print $4}')
+free_bytes=$(df -PB1 "$releases" | awk 'NR==2 {print $4}')
+root_device=$(stat -Lc %d -- "$root")
+daily_device=$(stat -Lc %d -- "$daily")
+release_device=$(stat -Lc %d -- "$releases")
+printf 'backup_free_bytes=%s\ndaily_free_bytes=%s\nroot_free_bytes=%s\n' "$free_bytes" "$daily_free" "$root_free"
+printf 'daily_device=%s\nrelease_device=%s\nroot_device=%s\n' "$daily_device" "$release_device" "$root_device"
 """
 # An uploaded bundle from a recovered release can outrank the serving one.
 # The backup host cannot infer the serving identity from its inventory.
@@ -114,6 +125,7 @@ def ensure_backup_capacity(
     release_id: str,
     *,
     pending_write_bytes: int = 0,
+    next_daily_bytes: int = 0,
 ) -> dict[str, Any]:
     """Perform one bounded, receipt-backed release-bundle cleanup if needed.
 
@@ -124,7 +136,8 @@ def ensure_backup_capacity(
         raise ValueError("backup maintenance context is invalid")
     base_required = minimum_free_bytes + UPLOAD_RESERVE_BYTES
     if (type(pending_write_bytes) is not int or pending_write_bytes < 0
-            or base_required + pending_write_bytes >= 2 ** 63):
+            or type(next_daily_bytes) is not int or next_daily_bytes < 0
+            or base_required + pending_write_bytes + next_daily_bytes >= 2 ** 63):
         raise ValueError("backup pending write size is invalid")
     if run_dir.is_symlink():
         raise RuntimeError("backup maintenance receipt directory is unsafe")
@@ -150,6 +163,7 @@ def ensure_backup_capacity(
                 raise RuntimeError("verified backup maintenance receipt has insufficient capacity")
         receipt = prior
     receipt["pending_write_bytes"] = pending_write_bytes
+    receipt["next_daily_bytes"] = next_daily_bytes
     receipt["last_required_free_bytes"] = required
 
     def save(status: str) -> None:
@@ -163,11 +177,26 @@ def ensure_backup_capacity(
     node = environment.deployment["backup_upload"]["node"]
 
     def free_space() -> int:
+        nonlocal required
         current()
-        values = runner.run(node, SPACE_PROBE, {"backup_free_bytes"}, timeout=30).values
-        if set(values) != {"backup_free_bytes"}:
+        values = runner.run(node, SPACE_PROBE, SPACE_FIELDS, timeout=30).values
+        if set(values) != SPACE_FIELDS:
             raise RuntimeError("backup capacity protocol is invalid")
-        return _number(values, "backup_free_bytes")
+        space = {name: _number(values, name) for name in SPACE_FIELDS}
+        receipt['storage'] = space
+        available = space['backup_free_bytes']
+        required = base_required + pending_write_bytes
+        if space['root_device'] == space['release_device']:
+            available = min(available, space['root_free_bytes'])
+        elif space['root_free_bytes'] < base_required:
+            raise RuntimeError('insufficient separate backup root storage')
+        if space['daily_device'] == space['release_device']:
+            available = min(available, space['daily_free_bytes'])
+            required += next_daily_bytes
+        elif space['daily_free_bytes'] < base_required + next_daily_bytes:
+            raise RuntimeError('insufficient separate daily storage')
+        receipt['last_required_free_bytes'] = required
+        return available
 
     try:
         observed_free = free_space()

@@ -291,6 +291,23 @@ class DeployCommandTest(unittest.TestCase):
         self.assertFalse(doctor.return_value.run.call_args_list[2].kwargs["require_ingress_policy"])
         install_unit.assert_called_once_with(doctor.return_value._ssh.return_value)
 
+    def test_failed_identity_preflight_prevents_stopped_recovery_vm_start(self) -> None:
+        args = argparse.Namespace(profile="242", commit="a" * 40, deployment_mode="downtime",
+                                  recovery_release_id="293-0123456789ab-1700000000-01234567",
+                                  boot_stopped_recovery_vm=True)
+        with (
+            mock.patch.object(cli, "get_profile", return_value={"gate_schema": 2}),
+            mock.patch.object(cli, "create_manifest", return_value={"release_id": "fixture", "schema": 2}),
+            mock.patch.object(cli, "ReleaseDoctor") as doctor,
+            mock.patch.object(cli, "preflight_recovery", side_effect=RuntimeError("identity unavailable")),
+            mock.patch.object(cli, "recovery_vm_guard") as admission,
+            self.assertRaisesRegex(RuntimeError, "identity unavailable"),
+        ):
+            cli.vm_validate(args)
+        doctor.return_value.run.assert_called_once_with(("local",))
+        admission.assert_not_called()
+        self.maintenance.assert_not_called()
+
     def test_recovery_preparation_routes_only_production_doctor_through_claim_check(self) -> None:
         identifier = "293-0123456789ab-1700000000-01234567"
         args = argparse.Namespace(
@@ -545,6 +562,7 @@ class DeployCommandTest(unittest.TestCase):
         runner = mock.Mock()
         doctor_instance = mock.Mock()
         doctor_instance._ssh.return_value = runner
+        doctor_instance._run_racknerd_readonly.return_value = {"snapshot_b64": "encoded"}
         doctor_instance.run.side_effect = [
             {}, {}, {"production_current_image_id": production_image, "production_snapshot_b64": "encoded"},
         ]

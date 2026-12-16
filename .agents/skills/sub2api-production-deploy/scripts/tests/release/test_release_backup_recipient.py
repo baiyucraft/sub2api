@@ -20,12 +20,14 @@ class ReleaseBackupRecipientTests(unittest.TestCase):
         recipient = "age1" + "a" * 58
         self.metadata = {"recipient": recipient, "recipient_sha256": hashlib.sha256(recipient.encode()).hexdigest(), "identity_sha256": "1" * 64}
         self.source = {"recipient_type": "age1", "approved_recipient_sha256": self.metadata["recipient_sha256"], "approved_identity_sha256": self.metadata["identity_sha256"]}
-        self.release.manifest = {"recovery_gate": {"schema": 2, "full_recovery_evidence": {"payload": {"source": self.source}}}}
+        self.drill = "full-dr-11111111-1111-4111-8111-111111111111"
+        self.release.manifest = {"recovery_gate": {"schema": 2, "full_recovery_evidence": {"payload": {"source": self.source, "drill_id": self.drill}}}}
 
     def test_public_asset_is_selected_from_the_approved_persistent_identity(self):
         with mock.patch("release.backup_keys.prepare_identity", return_value=SimpleNamespace(metadata=self.metadata)) as prepare:
             path = self.release._backup_recipient_asset()
-        prepare.assert_called_once_with(expected_recipient_sha256=self.metadata["recipient_sha256"])
+        prepare.assert_called_once_with(drill_id=self.drill, expected_recipient_sha256=self.metadata["recipient_sha256"],
+                                        expected_identity_sha256=self.metadata["identity_sha256"])
         self.assertEqual(path.read_text(), self.metadata["recipient"] + "\n")
         self.assertEqual(path.parent, self.release.gate_dir)
         self.assertNotIn("identity", path.name)
@@ -48,6 +50,15 @@ class ReleaseBackupRecipientTests(unittest.TestCase):
         with mock.patch("release.backup_keys.prepare_identity") as prepare:
             self.assertIsNone(self.release._backup_recipient_asset())
         prepare.assert_not_called()
+
+    def test_missing_drill_fails_before_staging_or_remote_operations(self):
+        del self.release.manifest["recovery_gate"]["full_recovery_evidence"]["payload"]["drill_id"]
+        with mock.patch.object(self.release, "stage") as stage, mock.patch.object(self.release, "run_remote") as remote:
+            with self.assertRaisesRegex(RuntimeError, "identity incomplete"):
+                self.release.upload_assets()
+        stage.assert_not_called()
+        remote.assert_not_called()
+        self.assertFalse((self.release.gate_dir / "backup-recipient.txt").exists())
 
 
 if __name__ == "__main__":

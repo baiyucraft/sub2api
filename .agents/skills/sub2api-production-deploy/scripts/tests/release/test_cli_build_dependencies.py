@@ -28,6 +28,7 @@ class BuildDependencyOrderingTest(unittest.TestCase):
         order = []
         doctor = mock.Mock()
         doctor.environment = load_deployment_environment(WORKSPACE / ".ssh.local.example.yaml")
+        doctor._run_racknerd_readonly.return_value = {"snapshot_b64": "encoded"}
         doctor.run.side_effect = [{}, {}, {
             "production_current_image_id": "sha256:" + "b" * 64,
             "production_snapshot_b64": "encoded",

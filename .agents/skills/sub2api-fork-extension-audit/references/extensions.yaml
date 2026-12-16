@@ -2992,7 +2992,8 @@
         "日常备份由 sub2api-backup.service 在全局锁下运行 /usr/local/sbin/sub2api-backup，采用在线 Redis RDB、PostgreSQL 导出快照及配置/data 采集，校验、加密后经 /etc/sub2api-daily-upload.json 路由上传；不停止 active app、Nginx、PostgreSQL 或 Redis。生产端只轮换纯时间戳 daily 文件并保留最新两份，release ID 资产不匹配该轮换模式。",
         "备份机 /usr/local/sbin/sub2api-backup-receiver 仅将 upload baseline 转交旧 /usr/local/libexec/sub2api-backup-receiver-legacy；兼容 upload daily 接收但不执行旧轮换。新 scheduled upload/confirm 协议按文件名、长度、SHA-256 确认，confirm 后调用 /usr/local/libexec/sub2api-daily-retention，以同名 VERIFIED_DAILY_NAME 和同摘要 VERIFIED_DAILY_SHA256 生成、应用同一 plan_sha256 的清理计划；调度清理保留本轮确认包和最新一组，其余符合规则的历史 daily 可清理。独立手工调用未设置 VERIFIED_DAILY_NAME/VERIFIED_DAILY_SHA256 时沿用 15 天与 MINIMUM_KEEP_DAILY=2 的默认保留策略。",
         "daily receive 与 retention 只接受普通单链接文件并校验 SHA-256；daily 文件属主须与 daily 目录属主一致，不要求固定 root 属主。测试登记：test_daily_backup.py、test_daily_receive.py、test_backup_retention_clean.py；在线备份与协议使用真实 Git Bash/本地离线夹具，远端服务由桩隔离，离线通过不声称现场备份或部署完成。",
-        "本地.release/deploy.local.json只含schema=1、完整40位小写commit、已登记profile及mode；显式完整CLI参数优先，重复键/未知字段/非法值在SSH前拒绝。配置仅补齐原入口参数，不改变Gate、备份、迁移、恢复和验真；观察/验真及内部worker不读下一次发布默认配置，脚本变化仍按原合同审阅和验证",
+        "恢复分类按签名范围和线上基线选择 Full DR，按 drill_id 校验双指纹。三端分盘峰值预算、构建五角色摘要预热、停机前持续连接观测、领取前保留运行解租或同 Gate 单次续办、release-report.json 与发布后只读业务验收均须保留原生验真和历史证据。",
+        "本地.release/deploy.local.json只含schema=1、完整40位小写commit、已登记profile及mode；显式完整CLI参数优先。`deploy-downtime` 仅在未指定 `--config`、`--commit` 和 `--profile`、本地配置为停机模式且登记版本已过期时，核实旧提交属于 HEAD 历史，再同时选用当前登记版本与完整 HEAD。在启动时再次比对 HEAD。显式指定的目标、当前版本配置及其他命令沿用原有校验。重复键/未知字段/非法值在SSH前拒绝。配置仅补齐原入口参数，不改变Gate、备份、迁移、恢复和验真；观察/验真及内部worker不读下一次发布默认配置，脚本变化仍按原合同审阅和验证",
         "机器连接与路径保存在.ssh.local；vm_lifecycle.shared_dir只复用已有规范物理目录中的原lease.lock和匹配VM身份的owner.json，缺失/冲突/在途owner继续阻断，禁止因checkout不同新建目录或替换原锁形成并行发布域",
         "Gate生产plan-before与隔离probe的plan-actual分离：fast生产必须零pending且VM先执行独立完整计划fixture bootstrap再运行verified语义hooks，不虚称生产迁移前置验证；specialized/full仍核对两源pending一致；hooks/apply只用probe计划，对外Gate只用生产snapshot计划",
         "隔离probe恢复由vm-probe-config.py基于VM有效DATABASE_*凭据生成私有临时连接闭包；probe配置只改副本，生产配置与恢复包不动。创建隔离库前使用当前不可变PostgreSQL image、隔离network和postgres.env完成current_user|current_database认证预检，数据库固定为sub2api_dev且角色为规范化应用角色；不再要求生产config.yaml的database.user与VM owner相同，仍拒绝别名、merge、重复键和歧义写法。fast与specialized/full均以pg_restore --no-owner --role该应用角色建立对象；不以GRANT替代DDL所有权，不修改源库或生产权限；计划/执行失败先保留退出码与输出，再阻断后续签名和发布。临时连接目录及env文件为私有0700/0600，成功或失败均清除，仅保留私有有界失败诊断。",
@@ -3415,6 +3416,7 @@
       "paths": [
         ".agents/skills/sub2api-production-deploy/scripts/release/atomic.py",
         ".agents/skills/sub2api-production-deploy/scripts/release/worker_errors.py",
+        ".agents/skills/sub2api-production-deploy/scripts/release/release_report.py",
         ".agents/skills/sub2api-production-deploy/scripts/release/terminal_receipt.py",
         ".agents/skills/sub2api-production-deploy/scripts/release/state.py",
         ".agents/skills/sub2api-production-deploy/scripts/release/supervisor.py",
@@ -3436,6 +3438,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_windows_atomic.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_replaceable_state_readers.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_terminal_receipt.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_release_report.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_windows_state_recovery_review.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_supervisor.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_plugin_supervisor.py",
@@ -3444,6 +3447,7 @@
       ],
       "invariants": [
         "Windows 共享读取和安全替换配套；旧句柄读完整旧快照，新句柄读完整新快照；JSON、哈希与原字节快照均覆盖",
+        "本地 release-report.json 仅汇总白名单证据，分列停机排空、重开和双路验真时间。Full DR 工具包导出、VM 与生产子进程失败保留阶段、分类、退出码和恢复建议，报告不可作为签名或成功凭证",
         "读取绑定同一打开句柄的长度并拒绝增长；显式大小上限保留；大文件哈希分块，不全量载入候选镜像",
         "既有目标替换保留独占旧备份，核对提交结果后清理；首次创建不覆盖竞争目标；POSIX 模式、fsync 和替换算法不变",
         "权限错误和不确定中间态失败封闭，保留可用源、目标与备份，区分提交前和提交后清理失败，不自动恢复或重跑 release",

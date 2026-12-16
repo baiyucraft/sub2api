@@ -174,7 +174,7 @@ if [[ $OSTYPE == msys* ]]; then
 fi
 timeout() { shift 2; "$@"; }
 ''' + body
-    result = run_hidden([bash_path(), "--noprofile", "--norc", "-s"], input=script, text=True, encoding="utf-8", capture_output=True, timeout=30)
+    result = run_hidden([bash_path(), "--noprofile", "--norc", "-s"], input=script, text=True, encoding="utf-8", capture_output=True, timeout=90)
     assert result.returncode == 0, result.stderr
     assert "secret-token-value" not in result.stdout + result.stderr
     return result.stdout.strip()
@@ -209,6 +209,7 @@ def registry_setup(damage=None):
     return jq_setup() + "\n".join(f"{k}={shlex.quote(v)}" for k, v in {
         "root_descriptor": json.dumps(root_descriptor), "raw_index": raw_index,
         "raw_child": raw_child, "index_digest": index_digest, "child_digest": child_digest,
+        "config_digest": child["config"]["digest"],
     }.items()) + r'''
 printf '# syntax=docker/dockerfile:1.7\nFROM scratch\n' >"$scratch/Dockerfile"
 release_id=274-aaaaaaaaaaaa-1792330000-aaaaaaaa
@@ -237,6 +238,19 @@ docker() {
         esac;;
       *) return 99;;
     esac
+  elif [[ $1 == image && $2 == inspect ]]; then
+    [[ $# == 5 && $3 == --format && $4 == *RepoDigests* && $5 == *@"$child_digest" ]] || return 90
+    local familiar=${5#docker.io/}
+    familiar=${familiar#library/}
+    if [[ $5 == "${missing_ref:-}" && ! -e $scratch/pulled ]]; then
+      printf 'Error response from daemon: No such image: %s\n' "$familiar" >&2
+      return 1
+    fi
+    printf '"linux" "amd64" "%s" ["%s"]\n' "$config_digest" "$familiar"
+  elif [[ $1 == pull ]]; then
+    [[ $# == 4 && $2 == --platform && $3 == linux/amd64 && $4 == "$missing_ref" && $4 == *@"$child_digest" ]] || return 91
+    printf '%s\n' "$4" >>"$scratch/pulled"
+    printf 'secret-token-value\n'
   elif [[ $1 == buildx && $2 == build ]]; then
     local arg destination=
     for arg in "$@"; do
@@ -269,9 +283,120 @@ def test_real_solve_proof_contains_five_locked_roles_and_four_materializations()
     body = registry_setup() + r'''
 vm_build_preflight "$scratch" "$release_id" "$commit" "$scratch/Dockerfile"
 jq -e '(.roles|length)==5 and (.materialized_sha256|length)==4 and .dependency_solve_count==1' "$scratch/proof.json" >/dev/null
+[[ $(grep -c '^image inspect ' "$scratch/docker-arguments") == 5 && ! -e $scratch/pulled ]]
+[[ $(grep -c '^buildx build ' "$scratch/docker-arguments") == 1 ]]
 printf '%s %s %s' "$VM_BUILD_FAILURE_CODE" "$VM_BUILD_DEPENDENCY_VERIFIED_COUNT" "$(wc -c <"$scratch/docker-calls")"
 '''
-    assert run_bash(body) == "none 5 16"
+    assert run_bash(body) == "none 5 21"
+
+
+def test_only_missing_postgres_is_pulled_by_child_digest_before_the_single_solve():
+    body = registry_setup() + r'''
+missing_ref="docker.io/library/postgres@$child_digest"
+vm_build_preflight "$scratch" "$release_id" "$commit" "$scratch/Dockerfile"
+mapfile -t calls <"$scratch/docker-arguments"
+[[ ${#calls[@]} == 23 && ${calls[14]} == 'buildx imagetools inspect --raw docker.io/docker/dockerfile@'* ]]
+[[ ${calls[18]} == 'image inspect '*"$missing_ref" && ${calls[19]} == "pull --platform linux/amd64 $missing_ref" ]]
+[[ ${calls[20]} == "${calls[18]}" && ${calls[21]} == 'image inspect '*"docker.io/docker/dockerfile@$child_digest" ]]
+[[ ${calls[22]} == 'buildx build '* && $(cat "$scratch/pulled") == "$missing_ref" ]]
+[[ -s $scratch/postgres-pull.log && ! -e $scratch/candidate-calls ]]
+jq -e --arg pinned "$missing_ref" '.roles.postgres.pinned_ref == $pinned and .dependency_solve_count == 1' "$scratch/proof.json" >/dev/null
+printf '%s %s' "$VM_BUILD_FAILURE_CODE" "$VM_BUILD_DEPENDENCY_VERIFIED_COUNT"
+'''
+    assert run_bash(body) == "none 5"
+
+
+def postgres_prewarm_setup():
+    return registry_setup() + r'''
+pinned_ref="docker.io/library/postgres@$child_digest"
+jq -cn --arg ref "${VM_BUILD_IMAGES[3]}" --arg pinned "$pinned_ref" --arg digest "$child_digest" --arg config "$config_digest" '
+  {declared_ref:$ref,pinned_ref:$pinned,manifest_digest:$digest,config:{digest:$config}}' >"$scratch/postgres-lock.json"
+'''
+
+
+def test_prewarm_accepts_exact_canonical_repo_digest_and_manifest_image_id():
+    body = postgres_prewarm_setup() + r'''
+docker() {
+  [[ $1 == image && $2 == inspect && $5 == "$pinned_ref" ]] || return 97
+  printf '"linux" "amd64" "%s" ["%s"]\n' "$child_digest" "$pinned_ref"
+}
+vm_build_prewarm_role "$scratch" postgres "${VM_BUILD_IMAGES[3]}"
+[[ ! -e $scratch/postgres-pull.log ]]
+'''
+    assert run_bash(body) == ""
+
+
+@pytest.mark.parametrize("damage,expected", [
+    ("platform", "build_preflight_unproven"), ("digest", "build_preflight_unproven"),
+    ("repo", "build_preflight_unproven"), ("image_id", "build_preflight_unproven"),
+    ("invalid", "build_preflight_unproven"), ("other_missing", "build_unknown"),
+    ("daemon", "build_unknown"), ("timeout", "build_timeout"),
+])
+@pytest.mark.parametrize("after_pull", [False, True])
+def test_ambiguous_or_invalid_cache_never_triggers_a_pull_or_retry(damage, expected, after_pull):
+    body = postgres_prewarm_setup() + f'damage={damage}\nafter_pull={int(after_pull)}\n' + r'''
+docker() {
+  printf '%s\n' "$1" >>"$scratch/calls"
+  if [[ $1 == pull ]]; then touch "$scratch/pulled"; return 0; fi
+  if [[ $after_pull == 1 && ! -e $scratch/pulled ]]; then
+    printf 'Error: No such image: %s\n' "$pinned_ref" >&2
+    return 1
+  fi
+  local arch=amd64 image_id=$config_digest repo_digest=$pinned_ref
+  case $damage in
+    platform) arch=arm64;;
+    digest) repo_digest="docker.io/library/postgres@$index_digest";;
+    repo) repo_digest="docker.io/library/node@$child_digest";;
+    image_id) image_id=$index_digest;;
+    invalid) printf 'secret-token-value'; return 0;;
+    other_missing) printf 'Error: No such image: postgres:18-alpine' >&2; return 1;;
+    daemon) printf 'secret-token-value' >&2; return 1;;
+    timeout) return 124;;
+  esac
+  printf '"linux" "%s" "%s" ["%s"]\n' "$arch" "$image_id" "$repo_digest"
+}
+if vm_build_prewarm_role "$scratch" postgres "${VM_BUILD_IMAGES[3]}"; then exit 98; fi
+if [[ $after_pull == 1 ]]; then [[ $(cat "$scratch/calls") == $'image\npull\nimage' ]]; else [[ $(cat "$scratch/calls") == image ]]; fi
+printf '%s %s %s' "$VM_BUILD_FAILURE_CODE" "$VM_BUILD_FAILURE_PHASE" "$VM_BUILD_FAILURE_ROLE"
+'''
+    assert run_bash(body) == f"{expected} dependency postgres"
+
+
+def test_prewarm_pull_timeout_stops_before_solve_without_exposing_diagnostics():
+    body = postgres_prewarm_setup() + r'''
+vm_build_lock_role() { :; }
+VM_BUILD_IMAGES=("${VM_BUILD_IMAGES[3]}")
+VM_BUILD_ROLES=(postgres)
+docker() {
+  printf '%s\n' "$1" >>"$scratch/calls"
+  if [[ $1 == image ]]; then printf 'Error: No such image: %s' "$pinned_ref" >&2; return 1; fi
+  printf 'Get "https://secret-token-value": i/o timeout' >&2
+  return 124
+}
+if vm_build_preflight "$scratch" "$release_id" "$commit" "$scratch/Dockerfile"; then exit 98; fi
+[[ $(cat "$scratch/calls") == $'image\npull' && -s $scratch/postgres-pull.log ]]
+[[ ! -e $scratch/proof.json && ! -e $scratch/solve.log && ! -e $scratch/candidate-calls ]]
+printf '%s %s %s %s %s' "$VM_BUILD_FAILURE_CODE" "$VM_BUILD_FAILURE_PHASE" "$VM_BUILD_FAILURE_ROLE" "$VM_BUILD_FAILURE_METHOD" "$VM_BUILD_DEPENDENCY_VERIFIED_COUNT"
+'''
+    assert run_bash(body) == "build_timeout dependency postgres GET 0"
+
+
+def test_prewarm_and_solve_share_the_preflight_deadline():
+    body = r'''
+timeout() { printf '%s ' "$2"; }
+unset SECONDS
+SECONDS=100
+VM_BUILD_OPERATION=dependency
+VM_BUILD_DEADLINE=$((SECONDS + 2880))
+vm_build_docker pull
+vm_build_docker buildx build
+vm_build_docker image inspect
+VM_BUILD_DEADLINE=$((SECONDS + 45))
+vm_build_docker pull
+VM_BUILD_DEADLINE=$SECONDS
+if vm_build_docker buildx build; then exit 98; else printf '%s' "$?"; fi
+'''
+    assert run_bash(body) == "1800s 1200s 90s 45s 124"
 
 
 def test_candidate_consumes_proof_and_uses_all_five_pinned_refs_once():
@@ -284,17 +409,28 @@ vm_build_candidate "$scratch/build.log" --build-arg COMMIT="$commit" --build-arg
 [[ $(cat "$scratch/candidate-calls") == candidate ]]
 printf '%s %s' "$VM_BUILD_FAILURE_CODE" "$(wc -c <"$scratch/docker-calls")"
 '''
-    assert run_bash(body) == "none 17"
+    assert run_bash(body) == "none 22"
+
+
+@pytest.fixture(scope="module")
+def verified_bash_setup():
+    setup = registry_setup()
+    proof = run_bash(setup + r'''
+vm_build_preflight "$scratch" "$release_id" "$commit" "$scratch/Dockerfile"
+cat "$scratch/proof.json"
+''')
+    return setup + f'printf "%s\\n" {shlex.quote(proof)} >"$scratch/proof.json"\n' + r'''
+chmod 400 "$scratch/proof.json"
+proof_hash=$(sha256sum "$scratch/proof.json" | awk '{print $1}')
+'''
 
 
 @pytest.mark.parametrize("override", [
     "--build-arg NODE_IMAGE=evil", "--build-arg BUILDKIT_SYNTAX=evil", "--platform linux/arm64",
     "--builder other", "--build-arg COMMIT=wrong", "--file other", "--output type=registry",
 ])
-def test_later_candidate_arguments_cannot_override_verified_inputs(override):
-    body = registry_setup() + r'''
-vm_build_preflight "$scratch" "$release_id" "$commit" "$scratch/Dockerfile"
-proof_hash=$(sha256sum "$scratch/proof.json" | awk '{print $1}')
+def test_later_candidate_arguments_cannot_override_verified_inputs(override, verified_bash_setup):
+    body = verified_bash_setup + r'''
 vm_build_use_proof "$scratch/proof.json" "$proof_hash" "$release_id" "$commit" "$scratch/Dockerfile"
 cd "$scratch"
 '''
@@ -343,11 +479,8 @@ def test_fixed_failure_codes_never_return_raw_diagnostics(message, status, code,
 
 
 @pytest.mark.parametrize("change", ["identity", "commit", "helper", "role", "digest"])
-def test_proof_drift_is_rejected_before_candidate(change):
-    body = registry_setup() + r'''
-vm_build_preflight "$scratch" "$release_id" "$commit" "$scratch/Dockerfile"
-proof_hash=$(sha256sum "$scratch/proof.json" | awk '{print $1}')
-'''
+def test_proof_drift_is_rejected_before_candidate(change, verified_bash_setup):
+    body = verified_bash_setup
     if change == "identity": body += "identity_hash=" + "c" * 64 + "\n"
     elif change == "commit": body += "commit=" + "c" * 40 + "\n"
     elif change == "helper": body += 'VM_BUILD_HELPER_PATH="$scratch/Dockerfile"\n'

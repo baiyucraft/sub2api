@@ -135,5 +135,162 @@ class BackupKeyBoundaryTest(unittest.TestCase):
         self.assertEqual(keys.install_failure_category(b'unknown private-path credentials'), 'unclassified_install_failure')
 
 
+class ReviewedBackupIdentityTests(unittest.TestCase):
+    drill = "full-dr-11111111-1111-4111-8111-111111111111"
+    recipient = "age1" + "a" * 58
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve() / "private"
+        self.root.mkdir()
+        self.tools = self.root.parent / "tools"
+        self.tools.mkdir()
+        for name in ("age", "age-keygen"):
+            (self.tools / (name + (".exe" if os.name == "nt" else ""))).write_bytes(name.encode())
+        self.options = dict(root=self.root, tool_dir=self.tools, drill_id=self.drill,
+                            expected_recipient_sha256=keys.sha(self.recipient.encode()),
+                            expected_identity_sha256=keys.sha(b"approved"))
+        for name, effect in (("private_permissions", lambda path, **kwargs: keys.no_links(path)),
+                             ("tool_run", self.tool), ("prepare_tools", AssertionError("install")),
+                             ("prepare_root", AssertionError("create")), ("exclusive_write", AssertionError("write"))):
+            patch = mock.patch.object(keys, name, side_effect=effect)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def tool(self, tool, args, *, input_data=None):
+        if args == ["--version"]:
+            return keys.AGE_VERSION.encode()
+        if args[0] == "-y":
+            return self.recipient.encode()
+        if args[0] == "-r":
+            return b"encrypted" + input_data
+        if args[0] == "--decrypt":
+            return input_data.removeprefix(b"encrypted")
+        self.fail("unexpected tool invocation")
+
+    def version(self, parent, identity=b"approved", index=1):
+        directory = parent / f"age-x25519-20261015T010203Z-{index:016x}"
+        directory.mkdir(parents=True)
+        (directory / "identity.agekey").write_bytes(identity)
+        document = dict(schema=1, version=directory.name, created_at="time", recipient=self.recipient,
+                        identity_sha256=keys.sha(identity), recipient_sha256=keys.sha(self.recipient.encode()),
+                        tool_sha256={name: keys.sha(name.encode()) for name in ("age", "age-keygen")})
+        (directory / "registry.json").write_text(json.dumps(document), encoding="utf-8")
+        return directory
+
+    def test_exact_drill_and_both_digests_select_only_the_approved_version(self):
+        self.version(self.root)
+        self.version(self.root / self.drill.replace("1111", "2222"))
+        selected = self.version(self.root / self.drill)
+        self.version(self.root / self.drill, b"same recipient, different identity", index=2)
+        result = keys.prepare_identity(**self.options)
+        self.assertEqual(result.identity_path.parent, selected)
+        self.assertNotIn(str(self.root), json.dumps(result.public()))
+        self.assertNotIn(self.recipient, json.dumps(result.public()))
+
+    def test_missing_drill_uses_only_exact_legacy_identity(self):
+        self.version(self.root / self.drill.replace("1111", "2222"))
+        with self.assertRaisesRegex(keys.KeyPreparationError, "unavailable"):
+            keys.prepare_identity(**self.options)
+        selected = self.version(self.root)
+        self.assertEqual(keys.prepare_identity(**self.options).identity_path.parent, selected)
+        self.assertFalse((self.root / self.drill).exists())
+
+    def test_damaged_or_other_tool_versions_do_not_block_scoped_or_legacy_lookup(self):
+        self.version(self.root / self.drill.replace("1111", "2222"))
+        for parent in (self.root, self.root / self.drill):
+            with self.subTest(scoped=parent != self.root):
+                selected = self.version(parent)
+                old = self.version(parent, b"previous identity", index=2)
+                registry = old / "registry.json"
+                document = json.loads(registry.read_bytes())
+                document["tool_sha256"]["age"] = "0" * 64
+                registry.write_text(json.dumps(document), encoding="utf-8")
+                damaged = self.version(parent, b"damaged", index=3)
+                (damaged / "identity.agekey").unlink()
+                malformed = self.version(parent, b"malformed", index=4)
+                (malformed / "registry.json").write_bytes(b"{")
+                with mock.patch.object(keys, "_validate_existing", wraps=keys._validate_existing) as validate:
+                    self.assertEqual(keys.prepare_identity(**self.options).identity_path.parent, selected)
+                    self.assertEqual([call.args[0] for call in validate.call_args_list], [selected])
+
+    def test_selected_version_must_match_tool_and_identity_bytes(self):
+        self.version(self.root)
+        self.version(self.root / self.drill.replace("1111", "2222"))
+        selected = self.version(self.root / self.drill)
+        registry = selected / "registry.json"
+        document = json.loads(registry.read_bytes())
+        document["tool_sha256"]["age"] = "0" * 64
+        registry.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "tool bytes"):
+            keys.prepare_identity(**self.options)
+        (selected / "identity.agekey").write_bytes(b"changed")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "fingerprint differs"):
+            keys.prepare_identity(**self.options)
+
+    def test_legacy_recipient_only_lookup_skips_unrelated_versions(self):
+        selected = self.version(self.root)
+        unrelated = self.version(self.root, b"old", index=2)
+        registry = unrelated / "registry.json"
+        document = json.loads(registry.read_bytes())
+        document["recipient"] = "age1" + "c" * 58
+        document["recipient_sha256"] = keys.sha(document["recipient"].encode())
+        document["tool_sha256"]["age"] = "0" * 64
+        registry.write_text(json.dumps(document), encoding="utf-8")
+        with mock.patch.object(keys, "prepare_root"), mock.patch.object(keys, "exclusive_write", side_effect=Path.write_bytes):
+            result = keys.prepare_identity(root=self.root, tool_dir=self.tools,
+                                           expected_recipient_sha256=self.options["expected_recipient_sha256"])
+        self.assertEqual(result.identity_path.parent, selected)
+        self.assertFalse((self.root / ".preparation.lock").exists())
+
+    def test_failed_in_memory_selftest_does_not_release_identity(self):
+        directory = self.version(self.root / self.drill)
+        keys.tool_run.side_effect = lambda tool, args, **kwargs: (
+            b"incorrect" if args[0] == "--decrypt" else self.tool(tool, args, **kwargs)
+        )
+        with self.assertRaisesRegex(keys.KeyPreparationError, "selftest"):
+            keys.prepare_identity(**self.options)
+        self.assertEqual({path.name for path in directory.iterdir()}, {"registry.json", "identity.agekey"})
+
+    def test_existing_drill_never_falls_through_to_a_matching_legacy_identity(self):
+        self.version(self.root)
+        directory = self.version(self.root / self.drill, b"wrong")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "unavailable"):
+            keys.prepare_identity(**self.options)
+        (directory / "identity.agekey").write_bytes(b"approved")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "unavailable"):
+            keys.prepare_identity(**self.options)
+        keys.tool_run.assert_not_called()
+
+    def test_digest_mismatch_duplicate_or_incomplete_scope_blocks(self):
+        self.version(self.root / self.drill)
+        for invalid in ({"expected_recipient_sha256": "0" * 64}, {"expected_identity_sha256": "0" * 64},
+                        {"expected_identity_sha256": None}, {"expected_recipient_sha256": None},
+                        {"drill_id": None}, {"drill_id": "../" + self.drill}, {"drill_id": self.drill.upper()}):
+            with self.subTest(fields=list(invalid)), self.assertRaises(keys.KeyPreparationError):
+                keys.prepare_identity(**{**self.options, **invalid})
+        self.version(self.root / self.drill, index=2)
+        with self.assertRaisesRegex(keys.KeyPreparationError, "ambiguous"):
+            keys.prepare_identity(**self.options)
+
+    def test_busy_or_linked_drill_rejected_without_fallback(self):
+        self.version(self.root)
+        directory = self.version(self.root / self.drill)
+        lock = directory.parent / ".preparation.lock"
+        lock.write_bytes(b"busy")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "busy"):
+            keys.prepare_identity(**self.options)
+        lock.unlink()
+        os.link(directory / "registry.json", self.root / "hardlink")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "unavailable"):
+            keys.prepare_identity(**self.options)
+        keys.tool_run.assert_not_called()
+        (self.root / "hardlink").unlink()
+        os.link(directory / "identity.agekey", self.root / "hardlink")
+        with self.assertRaisesRegex(keys.KeyPreparationError, "hard-linked"):
+            keys.prepare_identity(**self.options)
+
+
 if __name__ == '__main__':
     unittest.main()

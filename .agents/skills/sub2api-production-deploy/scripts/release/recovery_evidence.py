@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import time
 from typing import Any
 
@@ -141,8 +142,13 @@ def original_report(report: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def git(workspace: Path, *args: str) -> bytes:
-    return check_output_hidden(["git", *args], cwd=workspace)
+def git(workspace: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    from .worker_errors import ReleaseChildFailure
+
+    try:
+        return check_output_hidden(["git", *args], cwd=workspace, input=stdin, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ReleaseChildFailure("full_dr_export", error) from None
 
 
 def tree(workspace: Path, commit: str, paths: tuple[str, ...] = ()) -> dict[str, tuple[str, str]]:
@@ -160,6 +166,28 @@ def tree(workspace: Path, commit: str, paths: tuple[str, ...] = ()) -> dict[str,
     return result
 
 
+def _blob_digests(workspace: Path, blobs: set[str]) -> dict[str, str]:
+    """Read the exact Git blobs in bounded batches, retaining only raw-byte digests."""
+    ordered = sorted(blobs)
+    digests = {}
+    for start in range(0, len(ordered), 32):
+        batch = ordered[start:start + 32]
+        require(all(COMMIT.fullmatch(blob) for blob in batch), "Git blob identity invalid")
+        raw = git(workspace, "cat-file", "--batch", stdin=("\n".join(batch) + "\n").encode("ascii"))
+        offset = 0
+        for blob in batch:
+            end = raw.find(b"\n", offset)
+            header = raw[offset:end]
+            require(end >= offset and re.fullmatch(blob.encode("ascii") + rb" blob [0-9]{1,20}", header), "Git batch blob header differs")
+            size = int(header.rsplit(b" ", 1)[1])
+            offset = end + 1
+            require(raw[offset + size:offset + size + 1] == b"\n", "Git batch blob truncated")
+            digests[blob] = hashlib.sha256(memoryview(raw)[offset:offset + size]).hexdigest()
+            offset += size + 1
+        require(offset == len(raw), "Git batch contains unexpected data")
+    return digests
+
+
 def derive_expected_scope(workspace: Path, report: dict[str, Any]) -> dict[str, Any]:
     """Read immutable Git objects and the complete target release-asset closure."""
     from .manifest import is_release_asset_relative_path, release_asset_pathspecs
@@ -171,22 +199,26 @@ def derive_expected_scope(workspace: Path, report: dict[str, Any]) -> dict[str, 
     paths = sorted(part.decode("utf-8") for part in git(workspace, "diff", "--no-renames", "--name-only", "-z", base, target, "--").split(b"\0") if part)
     require(changed_paths_sha256(paths) == original["changed_paths_sha256"], "changed path inventory differs from classification")
     before, after = tree(workspace, base), tree(workspace, target)
+    asset_tree = tree(workspace, target, release_asset_pathspecs(LAYOUT_SKILL_V1))
+    require(KEY_PATH in before, "existing trusted root absent at base commit")
+    blobs = {entries[path][1] for entries in (before, after) for path in paths if path in entries}
+    blobs.update(blob for mode, blob in asset_tree.values())
+    blobs.add(before[KEY_PATH][1])
+    digests = _blob_digests(workspace, blobs)
 
     def state(entries, path):
         if path not in entries:
             return None
         mode, blob = entries[path]
-        return {"mode": mode, "blob_sha1": blob, "raw_sha256": hashlib.sha256(git(workspace, "cat-file", "blob", blob)).hexdigest()}
+        return {"mode": mode, "blob_sha1": blob, "raw_sha256": digests[blob]}
 
     inventory = [{"path": path, "before": state(before, path), "after": state(after, path)} for path in paths]
-    asset_tree = tree(workspace, target, release_asset_pathspecs(LAYOUT_SKILL_V1))
     assets = {}
     for path, (mode, blob) in asset_tree.items():
         require(is_release_asset_relative_path(path, LAYOUT_SKILL_V1) and mode in {"100644", "100755"}, "release asset closure or mode")
-        assets[path] = hashlib.sha256(git(workspace, "cat-file", "blob", blob)).hexdigest()
+        assets[path] = digests[blob]
     bundle = recovery_bundle_document(target, assets)
-    require(KEY_PATH in before, "existing trusted root absent at base commit")
-    trusted_checksum = hashlib.sha256(git(workspace, "cat-file", "blob", before[KEY_PATH][1])).hexdigest()
+    trusted_checksum = digests[before[KEY_PATH][1]]
     return {"base_commit": base, "target_commit": target, "changed_paths_sha256": original["changed_paths_sha256"], "inventory": inventory, "inventory_sha256": checksum(inventory), "recovery_helper_bundle_sha256": recovery_bundle_sha256(bundle), "classification_sha256": checksum(original), "trusted_public_key_sha256": trusted_checksum}
 
 
@@ -337,12 +369,61 @@ def verify_full_recovery_evidence(envelope: dict[str, Any], *, workspace: Path, 
     return VerifiedEvidence(payload["drill_id"], checksum(envelope), payload["target_commit"], payload["completed_at"])
 
 
-def apply_review(report: dict[str, Any], envelope: dict[str, Any], *, workspace: Path, now: int | None = None) -> dict[str, Any]:
+def _verified_review(report: dict[str, Any], envelope: dict[str, Any], *, workspace: Path, now: int | None = None) -> tuple[dict[str, Any], VerifiedEvidence]:
     verified = verify_full_recovery_evidence(envelope, workspace=workspace, report=report, now=now)
     original = original_report(report)
     # Preserve the original classification and blocking reason. A production
     # entrance must reverify this complete envelope, never trust a bare flag.
-    return {**original, "schema": 2, "full_recovery_evidence": deepcopy(envelope), "evidence_sha256": verified.evidence_sha256}
+    return {**original, "schema": 2, "full_recovery_evidence": deepcopy(envelope), "evidence_sha256": verified.evidence_sha256}, verified
+
+
+def apply_review(report: dict[str, Any], envelope: dict[str, Any], *, workspace: Path, now: int | None = None) -> dict[str, Any]:
+    return _verified_review(report, envelope, workspace=workspace, now=now)[0]
+
+
+def select_release_review(report: dict[str, Any], *, workspace: Path, profile: str | None,
+                          image_id: str, explicit_path: str | None) -> tuple[dict[str, Any], VerifiedEvidence] | None:
+    from .worker_errors import ReleaseChildFailure
+
+    def verify(path: Path) -> tuple[dict[str, Any], VerifiedEvidence]:
+        reviewed, verified = _verified_review(report, load_signed_evidence(path), workspace=workspace)
+        source = reviewed["full_recovery_evidence"]["payload"]["source"]
+        require(source["pre_image_id"] == image_id, "signed full DR image differs from current production")
+        return reviewed, verified
+
+    if explicit_path is not None:
+        return verify(Path(explicit_path).absolute())
+    if profile is None or "recovery_change_requires_review" not in report["reason_codes"]:
+        return None
+    original = original_report(report)
+    require(isinstance(profile, str) and re.fullmatch(r"[0-9]{3}", profile), "invalid Full DR release profile")
+    prefix = f"full-dr-{profile}-{original['target_commit'][:12]}"
+    pattern = re.compile(re.escape(prefix) + r"(?:-r[1-9][0-9]*)?")
+    directory = workspace / ".tmp"
+    if not directory.exists():
+        return None
+    require(directory.is_dir() and directory.resolve() == directory.absolute() and
+            not getattr(directory.lstat(), "st_file_attributes", 0) & 0x400, "unsafe Full DR discovery directory")
+    selected = None
+    for session in directory.iterdir():
+        if not pattern.fullmatch(session.name):
+            continue
+        info = session.lstat()
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            continue
+        path = session / "full-recovery-evidence.json"
+        if not path.exists():
+            continue
+        try:
+            candidate = verify(path)
+        except ReleaseChildFailure:
+            raise
+        except RuntimeError:
+            continue
+        require(selected is None or selected[1] == candidate[1],
+                "multiple valid Full DR reviews, specify --full-recovery-evidence")
+        selected = candidate
+    return selected
 
 
 def verify_reviewed_report(report: dict[str, Any], *, workspace: Path, now: int | None = None, allow_expired: bool = False) -> VerifiedEvidence:

@@ -190,14 +190,16 @@ def verify_recovery_bundle(directory: Path, document: dict[str, Any]) -> None:
 
 def build_recovery_bundle(directory: Path, document: dict[str, Any], workspace: Path) -> None:
     """Materialize exact committed bytes; never substitute dirty workspace files."""
+    from .worker_errors import run_release_child
+
     validate_bundle(document)
     assert_canonical_path(directory)
     if directory.exists() or directory.is_symlink():
         raise RuntimeError('helper bundle output already exists')
     directory.mkdir(mode=0o700, parents=True)
     for source, checksum in sorted(document['files'].items()):
-        process = subprocess.run(['git', 'show', document['commit_sha'] + ':' + source], cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
-                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        process = run_release_child('full_dr_export', subprocess.run, ['git', 'show', document['commit_sha'] + ':' + source],
+                                    cwd=workspace, stdout=subprocess.PIPE, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if hashlib.sha256(process.stdout).hexdigest() != checksum:
             raise RuntimeError('committed helper asset differs from signed closure')
         target = directory / 'sources' / source

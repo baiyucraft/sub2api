@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import subprocess
 
 from .atomic import read_replaceable_text
-from .profiles import get_profile
+from .profiles import CURRENT_RELEASE_PROFILE, get_profile
 
 
 _COMMAND_FIELDS = {
@@ -111,6 +112,25 @@ def prepare_arguments(arguments: list[str], workspace: Path) -> list[str]:
     selected = config_path if config_path is not None else workspace / ".release" / "deploy.local.json"
     if config_path is not None or selected.exists() or selected.is_symlink():
         config = load_config(selected)
+        # A historical local default must not mix an old SHA with a new profile.
+        # Explicit config files and user-supplied targets remain pinned.
+        if (remaining[0] == "deploy-downtime" and config_path is None
+                and config["mode"] == "downtime" and config["profile"] != CURRENT_RELEASE_PROFILE
+                and not {"profile", "commit"}.intersection(explicit)):
+            from .manifest import _git_output, validate_commit
+
+            try:
+                head = validate_commit(_git_output(
+                    ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=workspace, text=True
+                ).strip())
+                ancestor = _git_output(
+                    ["git", "merge-base", config["commit"], head], cwd=workspace, text=True
+                ).strip()
+            except subprocess.CalledProcessError:
+                raise ValueError("cannot verify historical deploy config against HEAD") from None
+            if ancestor != config["commit"]:
+                raise ValueError("historical deploy config is not an ancestor of HEAD")
+            config.update(profile=CURRENT_RELEASE_PROFILE, commit=head)
         for field in fields:
             if field not in explicit:
                 remaining.extend(["--" + field, config[field]])
