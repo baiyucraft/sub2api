@@ -32,6 +32,35 @@ test "$observed" = "$root"
 free_bytes=$(df -PB1 "$root" | awk 'NR==2 {print $4}')
 printf 'backup_free_bytes=%s\\n' "$free_bytes"
 """
+# An uploaded bundle from a recovered release can outrank the serving one.
+# The backup host cannot infer the serving identity from its inventory.
+ACTIVE_RELEASE_PROBE = r"""set -Eeuo pipefail
+slot=/opt/sub2api/active-app
+trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
+[[ -f $slot && ! -L $slot && -f $trust && ! -L $trust ]]
+release=$(sed -n 's/^release_id=//p' "$slot")
+image=$(sed -n 's/^image_id=//p' "$slot")
+port=$(sed -n 's/^port=//p' "$slot")
+[[ $release =~ ^[1-9][0-9]*-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ && $image =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ $port == 18080 || $port == 18081 ]]
+parent=/opt/sub2api/releases/$release
+claim=$parent/.consumed
+[[ -d $parent && ! -L $parent && -d $claim && ! -L $claim && ! -e $parent/.recovered && ! -L $parent/.recovered ]]
+for file in marker gate.json gate.sig; do [[ -f $claim/$file && ! -L $claim/$file ]]; done
+grep -Fxq "release_id=$release" "$claim/marker"
+grep -Fxq "candidate_image_id=$image" "$claim/marker"
+openssl pkeyutl -verify -pubin -inkey "$trust" -rawin -in "$claim/gate.json" -sigfile "$claim/gate.sig" >/dev/null 2>&1
+jq -e --arg release "$release" --arg image "$image" '
+  .manifest.schema == 2 and .manifest.release_id == $release and
+  .manifest.profile == ($release | split("-")[0]) and .evidence.candidate_image_id == $image
+' "$claim/gate.json" >/dev/null
+runtime=$(docker inspect -f '{{.Image}} {{.State.Status}} {{.State.Health.Status}}' sub2api)
+[[ $runtime == "$image running healthy" ]]
+instance=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' sub2api | sed -n 's/^SUB2API_INSTANCE_ID=//p')
+[[ $instance == "$release-active" && -f $slot && ! -L $slot ]]
+printf 'container=sub2api\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' "$port" "$image" "$release" "$instance" | cmp -s - "$slot"
+printf 'active_release_id=%s\n' "$release"
+"""
 
 
 def _number(values: dict[str, str], field: str) -> int:
@@ -161,6 +190,15 @@ def ensure_backup_capacity(
         save("planned")
         if _number(plan, "free_before") + _number(plan, "candidate_bytes") < required:
             raise RuntimeError("eligible backup bundles cannot provide the required upload reserve")
+        current()
+        active = runner.run(environment.direct_route["target_node"], ACTIVE_RELEASE_PROBE,
+                            {"active_release_id"}, timeout=30).values
+        if (set(active) != {"active_release_id"} or not isinstance(active["active_release_id"], str)
+                or not RELEASE_ID.fullmatch(active["active_release_id"])):
+            raise RuntimeError("backup maintenance cannot prove the active release")
+        receipt["active_release_id"] = active["active_release_id"]
+        if receipt["active_release_id"] in ids:
+            raise RuntimeError("backup retention plan includes the active release")
         current()
         # Persist intent before any deletion; never re-plan after a partial or
         # uncertain result. The cleaner revalidates the same plan under locks.

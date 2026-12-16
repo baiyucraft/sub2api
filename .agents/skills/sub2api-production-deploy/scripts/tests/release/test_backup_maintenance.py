@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from release.backup_maintenance import APPLY_FIELDS, PLAN_FIELDS, UPLOAD_RESERVE_BYTES, ensure_backup_capacity
+from release.backup_maintenance import ACTIVE_RELEASE_PROBE, APPLY_FIELDS, PLAN_FIELDS, UPLOAD_RESERVE_BYTES, ensure_backup_capacity
 
 
 CURRENT = "283-aaaaaaaaaaaa-1000-aaaaaaaa"
 OLD = "282-bbbbbbbbbbbb-900-bbbbbbbb"
+ACTIVE = "294-cccccccccccc-1100-cccccccc"
 MINIMUM = 5 * 1024 ** 3
 REQUIRED = MINIMUM + UPLOAD_RESERVE_BYTES
 
@@ -39,9 +45,11 @@ def context(free=MINIMUM - 1):
     runner = mock.Mock()
     runner.assert_configuration_current = mock.Mock()
     runner.run.side_effect = [SimpleNamespace(values={"backup_free_bytes": str(free)}),
+                              SimpleNamespace(values={"active_release_id": ACTIVE}),
                               SimpleNamespace(values={"backup_free_bytes": str(REQUIRED + 50)})]
     runner.run_with_input.side_effect = [SimpleNamespace(values=plan()), SimpleNamespace(values=applied())]
-    environment = SimpleNamespace(assert_current=mock.Mock(), deployment={"backup_upload": {"node": "synthetic-backup"}})
+    environment = SimpleNamespace(assert_current=mock.Mock(), direct_route={"target_node": "synthetic-production"},
+                                  deployment={"backup_upload": {"node": "synthetic-backup"}})
     return runner, environment
 
 
@@ -57,6 +65,7 @@ def test_capacity_above_reserve_skips_all_cleanup(tmp_path):
     runner, environment = context(REQUIRED)
     result = call(tmp_path, runner, environment)
     assert result["status"] == "not_needed"
+    assert runner.run.call_count == 1
     runner.run_with_input.assert_not_called()
     assert receipt(tmp_path)["required_free_bytes"] == REQUIRED
 
@@ -76,10 +85,92 @@ def test_low_space_applies_exact_plan_and_checks_capacity(tmp_path):
     result = call(tmp_path, runner, environment)
     assert result["status"] == "verified"
     assert intents == ["none", "applying"]
-    assert runner.run.call_count == 2
-    assert environment.assert_current.call_count == 4
-    assert runner.assert_configuration_current.call_count == 4
+    assert runner.run.call_count == 3
+    assert runner.run.call_args_list[1] == mock.call("synthetic-production", ACTIVE_RELEASE_PROBE, {"active_release_id"}, timeout=30)
+    assert environment.assert_current.call_count == 5
+    assert runner.assert_configuration_current.call_count == 5
+    assert receipt(tmp_path)["active_release_id"] == ACTIVE
     assert receipt(tmp_path)["apply"]["deleted_count"] == "1"
+
+
+@pytest.mark.parametrize("candidates", [[ACTIVE], [OLD, ACTIVE], [ACTIVE, OLD]])
+def test_recovered_295_does_not_displace_serving_294(tmp_path, candidates):
+    runner, environment = context()
+    values = dict(plan(), latest_profile="295", candidate_release_ids=",".join(candidates),
+                  candidate_count=str(len(candidates)))
+    runner.run_with_input.side_effect = [SimpleNamespace(values=values)]
+    with pytest.raises(RuntimeError, match="includes the active release"):
+        ensure_backup_capacity(runner, environment, MINIMUM, tmp_path, "295-dddddddddddd-1200-dddddddd")
+    saved = receipt(tmp_path)
+    assert saved["status"] == "blocked" and saved["active_release_id"] == ACTIVE
+    assert saved["plan"] == values and "apply" not in saved
+    assert runner.run_with_input.call_count == 1
+
+
+def test_protects_exact_serving_release_not_an_entire_profile(tmp_path):
+    runner, environment = context()
+    prior = '294-bbbbbbbbbbbb-900-bbbbbbbb'
+    values = dict(plan(), latest_profile='295', candidate_release_ids=prior)
+    runner.run_with_input.side_effect = [SimpleNamespace(values=values), SimpleNamespace(values=applied())]
+    result = ensure_backup_capacity(runner, environment, MINIMUM, tmp_path, '295-dddddddddddd-1200-dddddddd')
+    assert result['status'] == 'verified' and result['active_release_id'] == ACTIVE
+    assert runner.run_with_input.call_args.args[1].endswith(' ' + prior)
+
+
+@pytest.mark.parametrize("result", [{}, {"active_release_id": "unknown"}, {"active_release_id": ACTIVE, "extra": ""}, None])
+def test_unproven_active_release_blocks_entire_plan(tmp_path, result):
+    runner, environment = context()
+    runner.run.side_effect = [SimpleNamespace(values={"backup_free_bytes": "1"}),
+                              SimpleNamespace(values=result) if result is not None else TimeoutError()]
+    with pytest.raises((RuntimeError, TimeoutError)):
+        call(tmp_path, runner, environment)
+    assert receipt(tmp_path)["status"] == "blocked"
+    assert runner.run_with_input.call_count == 1
+
+
+@pytest.mark.parametrize("fault", ["none", "signature", "recovered", "wrong_image", "wrong_id", "runtime", "changed_slot"])
+def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_path, fault):
+    git_bash = Path('C:/Program Files/Git/bin/bash.exe')
+    bash = str(git_bash) if git_bash.is_file() else shutil.which('bash')
+    openssl = shutil.which('openssl')
+    if not bash or not shutil.which('jq') or not openssl:
+        pytest.skip('Bash, jq and OpenSSL required')
+    if b'-rawin' not in subprocess.run([openssl, 'pkeyutl', '-help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout:
+        pytest.skip('OpenSSL with pkeyutl -rawin required')
+    claim = tmp_path / 'releases' / ACTIVE / '.consumed'
+    claim.mkdir(parents=True)
+    image = 'sha256:' + 'a' * 64
+    slot = f'container=sub2api\nport=18080\nimage_id={image}\nrelease_id={ACTIVE}\ninstance_id={ACTIVE}-active\n'
+    (tmp_path / 'active-app').write_bytes(slot.encode())
+    (claim / 'marker').write_bytes(f'release_id={ACTIVE}\ncandidate_image_id={image}\nconsumed_at=fixture\n'.encode())
+    if fault == 'recovered':
+        (claim.parent / '.recovered').mkdir()
+    key = Ed25519PrivateKey.generate()
+    (tmp_path / 'trust.pub').write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,
+                                                                    serialization.PublicFormat.SubjectPublicKeyInfo))
+    gate = json.dumps({'manifest': {'schema': 2, 'profile': '294', 'release_id': OLD if fault == 'wrong_id' else ACTIVE},
+                       'evidence': {'candidate_image_id': 'other' if fault == 'wrong_image' else image}}).encode()
+    (claim / 'gate.json').write_bytes(gate)
+    (claim / 'gate.sig').write_bytes(key.sign(gate + b'!' if fault == 'signature' else gate))
+    script = ACTIVE_RELEASE_PROBE.replace('/opt/sub2api-release-trust/vm-gate-ed25519.pub', 'trust.pub').replace('/opt/sub2api/', './')
+    stub = r'''
+openssl() { "$FIXTURE_OPENSSL" "$@"; }
+docker() {
+  case "$*" in
+    *Health.Status*) printf '%s running healthy\n' "$image"; [[ $fault != runtime ]] ;;
+    *Config.Env*)
+      if [[ $fault == changed_slot ]]; then echo 'release_id=other' >> active-app; fi
+      printf 'SUB2API_INSTANCE_ID=%s-active\n' "$release" ;;
+    *) return 81 ;;
+  esac
+}
+'''
+    env = {k: v for k, v in os.environ.items() if k not in {'BASH_ENV', 'ENV', 'SHELLOPTS'}}
+    env.update(fault=fault, FIXTURE_OPENSSL=Path(openssl).as_posix())
+    result = subprocess.run([bash, '--noprofile', '--norc', '-s'], input=stub + script, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=30, env=env)
+    assert (result.returncode == 0) == (fault == 'none'), result.stderr
+    assert result.stdout == (f'active_release_id={ACTIVE}\n' if fault == 'none' else '')
 
 
 @pytest.mark.parametrize("field,value", [
@@ -148,6 +239,7 @@ def test_environment_drift_stops_before_apply(tmp_path):
 def test_post_cleanup_drift_blocks_success(tmp_path):
     runner, environment = context()
     runner.run.side_effect = [SimpleNamespace(values={"backup_free_bytes": str(MINIMUM - 1)}),
+                              SimpleNamespace(values={"active_release_id": ACTIVE}),
                               SimpleNamespace(values={"backup_free_bytes": "1"})]
     with pytest.raises(RuntimeError, match="drifted"):
         call(tmp_path, runner, environment)
@@ -238,6 +330,7 @@ def test_uploaded_transport_requires_space_for_promotion_copy(tmp_path):
     result_values = applied(); result_values["free_after"] = str(required + 100)
     runner2.run.side_effect = [
         SimpleNamespace(values={"backup_free_bytes": str(MINIMUM - 1)}),
+        SimpleNamespace(values={"active_release_id": ACTIVE}),
         SimpleNamespace(values={"backup_free_bytes": str(required + 50)}),
     ]
     runner2.run_with_input.side_effect = [SimpleNamespace(values=plan()), SimpleNamespace(values=result_values)]

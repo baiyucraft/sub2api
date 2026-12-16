@@ -1,6 +1,6 @@
 # 生产部署一键入口
 
-发布入口在备份 doctor 前自动检查备份盘，`release/backup_maintenance.py` 仅在低于 profile 最小余量加 512 MiB 时，使用既有 `backup-release-retention-clean.sh` 执行一次 dry-run、同一计划摘要及确切候选集合 apply。当前 release、最新 profile 的最新包、保护指针和恢复标记继续保留；不自动清理 daily 或 journal。生产执行在上传/claim/停写前再次检查容量；每个 release 的 `backup-maintenance.json` 保留计划、执行意图、清理结果及容量验真，跨入口不覆盖成功清理证据，结果未知或容量仍不足时阻断。独立 doctor 保持只读，Gate/恢复分类与独立审阅规则不变。
+发布入口在备份 doctor 前自动检查备份盘，`release/backup_maintenance.py` 仅在低于 profile 最小余量加 512 MiB 时，使用既有 `backup-release-retention-clean.sh` 执行一次 dry-run、同一计划摘要及确切候选集合 apply。保留任务本身、最新 profile 的最新包、保护指针和恢复标记，不自动清理 daily 或 journal。apply 前额外核对生产槽位、运行实例与签名消费记录。无法确认在服 release 或候选包含其 ID 时整份计划阻断。生产执行在上传、claim 和停写前再次检查容量。每个 release 的 `backup-maintenance.json` 保留计划、在服 ID、执行意图、清理结果及容量验真，跨入口不覆盖成功清理证据，结果未知或容量仍不足时阻断。独立 doctor 保持只读，Gate、恢复分类与独立审阅规则不变。
 
 ## Fork 版本命名
 
