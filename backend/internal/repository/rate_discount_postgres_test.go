@@ -132,6 +132,15 @@ func TestRateDiscountPostgres(t *testing.T) {
 	// Simulate crossing midnight by moving yesterday's frozen rows and due
 	// configuration back a day. A late write behind the watermark stays frozen.
 	exec(`INSERT INTO usage_logs(user_id,group_id,billing_type,created_at,actual_cost) VALUES(1,1,0,$1,300)`, day.Add(-time.Hour))
+	exec(`UPDATE usage_dashboard_user_backfill_state SET status='building'`)
+	building := agg.(*dashboardAggregationRepository)
+	require.NoError(t, building.backfillUserUsageChunk(ctx, day.AddDate(0, 0, -1), day))
+	require.ErrorContains(t, building.backfillUserUsageChunk(ctx, day.Add(-time.Hour), day.Add(time.Hour)), "coverage watermark")
+	var separate bool
+	require.NoError(t, db.QueryRow(`SELECT user_spend=80 AND spend_usd=300 FROM usage_dashboard_user_daily
+JOIN user_rate_discount_late_usage USING (user_id,bucket_date) WHERE user_id=1 AND bucket_date=$1`, day.AddDate(0, 0, -1).Format(time.DateOnly)).Scan(&separate))
+	require.True(t, separate)
+	exec(`UPDATE usage_dashboard_user_backfill_state SET status='available'`)
 	require.Equal(t, 200., *read(1).SpendUSD)
 	exec(`UPDATE user_rate_discount_daily_snapshots SET qualification_date=qualification_date-1;
  UPDATE user_rate_discount_settings SET published_on=published_on-1,pending_effective_on=pending_effective_on-1;

@@ -982,8 +982,15 @@ func (r *dashboardAggregationRepository) backfillUserUsageChunkInTx(
 	start, end time.Time,
 ) error {
 	// Serialize the raw read with the late-usage trigger, just like incremental aggregation.
-	if _, err := r.getUserUsageBackfillStateForUpdate(ctx); err != nil {
+	state, err := r.getUserUsageBackfillStateForUpdate(ctx)
+	if err != nil {
 		return err
+	}
+	if state.coverageEnd.Valid && !state.coverageEnd.Time.Before(end) {
+		return nil
+	}
+	if state.status != userUsageBackfillBuilding || !state.coverageEnd.Valid || !state.coverageEnd.Time.Equal(start) {
+		return errors.New("user usage backfill chunk no longer starts at the coverage watermark")
 	}
 	if err := r.upsertUserDailyAggregates(ctx, start.UTC(), end.UTC()); err != nil {
 		return err
