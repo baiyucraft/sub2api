@@ -67,7 +67,7 @@ CREATE TABLE redeem_codes (used_by BIGINT, type TEXT, status TEXT, value NUMERIC
 CREATE TABLE usage_logs (user_id BIGINT, actual_cost NUMERIC(20,8), created_at TIMESTAMPTZ);
 CREATE TABLE user_affiliates (user_id BIGINT PRIMARY KEY, aff_rebate_rate_percent NUMERIC);`)
 	require.NoError(t, err)
-	for _, name := range []string{"209_user_usage_aggregation.sql", "260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "262_extra_cost_entries.sql", "289_activity_reward_costs.sql"} {
+	for _, name := range []string{"209_user_usage_aggregation.sql", "260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "262_extra_cost_entries.sql", "289_activity_reward_costs.sql", "318_activity_spend_floors.sql", "318_activity_spend_floors.sql"} {
 		migration, readErr := migrations.FS.ReadFile(name)
 		require.NoError(t, readErr)
 		_, err = db.Exec(string(migration))
@@ -204,6 +204,7 @@ func TestDailyActivitySpendDrawRetentionPostgres(t *testing.T) {
 		require.NoError(t, syncErr)
 	}
 	require.Equal(t, int64(5), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1`, userID))
+	require.Equal(t, int64(1), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=$1`, userID))
 	require.Equal(t, int64(3), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND consumed_at IS NULL AND credit_index BETWEEN 2 AND 4`, userID))
 	_, err = db.Exec(`INSERT INTO usage_logs(user_id,created_at,actual_cost) VALUES ($1,$2,50)`, userID, now)
 	require.NoError(t, err)
@@ -211,6 +212,127 @@ func TestDailyActivitySpendDrawRetentionPostgres(t *testing.T) {
 	require.Equal(t, int64(6), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1`, userID))
 	require.NoError(t, timezone.Init("UTC"))
 	check(2)
+}
+
+func TestDailyActivitySpendDrawFloorsPostgres(t *testing.T) {
+	db, svc := newActivityRewardCostFixture(t)
+	previous := timezone.Name()
+	require.NoError(t, timezone.Init("Asia/Shanghai"))
+	t.Cleanup(func() { require.NoError(t, timezone.Init(previous)) })
+	ctx := context.Background()
+	start := time.Date(2026, 9, 4, 0, 15, 47, 0, timezone.Location())
+	daySix := start.AddDate(0, 0, 2)
+	end := time.Date(2026, 9, 7, 0, 0, 0, 0, timezone.Location())
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := db.Exec(query, args...)
+		require.NoError(t, err)
+	}
+	exec(`UPDATE settings SET value=$1 WHERE key=$2`, strconv.FormatInt(start.Unix(), 10), SettingKeyDailyActivityStartedAt)
+	exec(`UPDATE settings SET updated_at='2026-09-01' WHERE key=$1`, SettingKeyDailyActivityConfig)
+	user := func() int64 {
+		userID := activityIntegrationUser(t, db, activitySpendDraw, 0)
+		exec(`INSERT INTO usage_dashboard_user_hourly(user_id,bucket_start,user_spend) VALUES ($1,'2026-09-04 00:00+08',500)`, userID)
+		exec(`INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES ($1,'2026-09-04',500)`, userID)
+		return userID
+	}
+	issued := func(userID int64) int64 {
+		return activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND activity_type='spend_draw'`, userID)
+	}
+	check := func(userID int64, threshold float64, want int64) {
+		t.Helper()
+		got, err := svc.cumulativeSpendDrawCredits(ctx, db, userID, start, end, threshold)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	t.Run("legacy_first_hour_consumed", func(t *testing.T) {
+		userID := user()
+		exec(`INSERT INTO activity_draw_credits(user_id,activity_type,credit_index,source,created_at,consumed_at)
+VALUES ($1,'spend_draw',0,'threshold','2026-09-04 00:20+08','2026-09-04 00:21+08')`, userID)
+		exec(`INSERT INTO usage_logs VALUES ($1,50,'2026-09-06 00:00+08')`, userID)
+		check(userID, 50, 2)
+		check(userID, 100, 0)
+		require.NoError(t, svc.SyncCredits(ctx, userID, daySix))
+		require.NoError(t, svc.SyncCredits(ctx, userID, daySix))
+		require.Equal(t, int64(2), issued(userID))
+		require.Equal(t, int64(1), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND credit_index=1 AND source='threshold' AND consumed_at IS NULL`, userID))
+		require.Equal(t, int64(2), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=$1 AND amount=50`, userID))
+		_, pending, err := svc.spendDrawSnapshot(ctx, db, userID, start, end, 50)
+		require.NoError(t, err)
+		require.Equal(t, "[]", pending)
+	})
+	t.Run("rollback_with_credit_failure", func(t *testing.T) {
+		userID := user()
+		exec(`INSERT INTO usage_logs VALUES ($1,50,'2026-09-04 00:20+08')`, userID)
+		exec(fmt.Sprintf(`ALTER TABLE activity_draw_credits ADD CONSTRAINT reject_test_credit CHECK (user_id <> %d)`, userID))
+		require.ErrorContains(t, svc.SyncCredits(ctx, userID, daySix), "reject_test_credit")
+		require.Zero(t, issued(userID))
+		require.Zero(t, activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=$1`, userID))
+	})
+	t.Run("unproven_sources_and_invalid_values", func(t *testing.T) {
+		userID := user()
+		exec(`INSERT INTO activity_draw_credits(user_id,activity_type,credit_index,source,created_at) VALUES
+($1,'spend_draw',0,'threshold','2026-09-04 00:15:46+08'),($1,'spend_draw',1,'threshold','2026-09-05 00:00+08'),
+($1,'spend_draw',2,'backfill:2026-09-04','2026-09-04 01:00+08'),($1,'spend_draw',3,'backfill:9999-99-99','2026-09-04 01:00+08'),
+($1,'recharge_draw',0,'threshold','2026-09-04 01:00+08'),($1,'spend_draw',4,'threshold:NaN','2026-09-04 01:00+08')`, userID)
+		exec(`INSERT INTO usage_logs VALUES ($1,'NaN','2026-09-04 00:20+08'),($1,100,'2026-09-04 00:15:46+08')`, userID)
+		exec(`INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES ($1,'2026-09-05','NaN')`, userID)
+		check(userID, 50, 0)
+	})
+	t.Run("late_spend_and_partial_cleanup", func(t *testing.T) {
+		userID := user()
+		exec(`INSERT INTO usage_logs VALUES ($1,500,'2026-09-04 00:15:46+08'),($1,50,'2026-09-04 00:20+08')`, userID)
+		require.NoError(t, svc.SyncCredits(ctx, userID, start.Add(time.Hour)))
+		require.Equal(t, int64(1), issued(userID))
+		exec(`DELETE FROM usage_logs WHERE user_id=$1`, userID)
+		exec(`INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES ($1,'2026-09-05',49)`, userID)
+		exec(`INSERT INTO usage_logs VALUES ($1,49,'2026-09-05 01:00+08'),($1,1,'2026-09-05 02:00+08')`, userID)
+		require.NoError(t, svc.SyncCredits(ctx, userID, daySix))
+		require.Equal(t, int64(2), issued(userID))
+		exec(`INSERT INTO usage_logs VALUES ($1,50,'2026-09-05 03:00+08')`, userID)
+		require.NoError(t, svc.SyncCredits(ctx, userID, daySix))
+		require.Equal(t, int64(3), issued(userID))
+		exec(`DELETE FROM usage_logs WHERE user_id=$1 AND actual_cost=49`, userID)
+		check(userID, 50, 3)
+		exec(`DELETE FROM usage_logs WHERE user_id=$1`, userID)
+		exec(`INSERT INTO usage_logs VALUES ($1,50,'2026-09-06 00:10+08')`, userID)
+		require.NoError(t, svc.SyncCredits(ctx, userID, daySix))
+		require.Equal(t, int64(4), issued(userID))
+		require.Equal(t, int64(3), activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=$1`, userID))
+		check(userID, 100, 1)
+		got, err := svc.cumulativeSpendDrawCredits(ctx, db, userID, start.Add(time.Hour), end, 50)
+		require.NoError(t, err)
+		require.Equal(t, int64(3), got)
+	})
+	t.Run("expired_before_sync_without_proof", func(t *testing.T) {
+		userID := user()
+		exec(`INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES ($1,'2026-09-05',49)`, userID)
+		exec(`INSERT INTO usage_logs VALUES ($1,50,'2026-09-04 00:20+08'),($1,50,'2026-09-05 03:00+08')`, userID)
+		check(userID, 50, 2)
+		exec(`DELETE FROM usage_logs WHERE user_id=$1`, userID)
+		require.NoError(t, svc.SyncCredits(ctx, userID, daySix))
+		require.Zero(t, issued(userID))
+		require.Zero(t, activityIntegrationCount(t, db, `SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=$1`, userID))
+	})
+	t.Run("threshold_changed_before_first_sync", func(t *testing.T) {
+		userID := user()
+		anchored := user()
+		exec(`INSERT INTO usage_logs VALUES ($1,50,'2026-09-04 00:20+08')`, anchored)
+		require.NoError(t, svc.SyncCredits(ctx, anchored, daySix))
+		require.Equal(t, int64(1), issued(anchored))
+		exec(`DELETE FROM usage_logs WHERE user_id=$1`, anchored)
+		exec(`INSERT INTO activity_draw_credits(user_id,activity_type,credit_index,source,created_at) VALUES ($1,'spend_draw',0,'threshold','2026-09-04 00:20+08')`, userID)
+		cfg := DefaultDailyActivityConfig()
+		cfg.ConsumptionDrawThreshold = 100
+		setActivityIntegrationConfig(t, db, cfg)
+		exec(`UPDATE settings SET updated_at='2026-09-05' WHERE key=$1`, SettingKeyDailyActivityConfig)
+		for _, id := range []int64{userID, anchored} {
+			exec(`INSERT INTO usage_logs VALUES ($1,100,'2026-09-06 00:10+08')`, id)
+			check(id, 100, 1)
+			require.NoError(t, svc.SyncCredits(ctx, id, daySix))
+			require.Equal(t, int64(1), issued(id))
+		}
+	})
 }
 
 func TestActivityRewardCostsPostgres(t *testing.T) {

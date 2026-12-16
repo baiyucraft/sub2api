@@ -48,6 +48,7 @@ type entitlementRow struct {
 	targetSpendAmount float64
 	targetSpendEarned int64
 	spendEntitled     int64
+	spendFloors       string
 	spend             creditState
 
 	targetInviteCrossings int64
@@ -89,6 +90,7 @@ type plan struct {
 	ConsumptionEntitledThroughTarget int64   `json:"consumption_entitled_through_target"`
 	ConsumptionAlreadyIssued         int64   `json:"consumption_already_issued"`
 	ConsumptionToGrant               int64   `json:"consumption_to_grant"`
+	ConsumptionFloorUsersToUpdate    int64   `json:"consumption_floor_users_to_update"`
 
 	InviteesCrossedThreshold     int64 `json:"invitees_crossed_threshold"`
 	InvitationMilestonesToInsert int64 `json:"invitation_milestones_to_insert"`
@@ -258,7 +260,8 @@ spend_totals AS (
   SELECT user_id,
          COALESCE(SUM(amount) FILTER (WHERE activity_date=($3 AT TIME ZONE 'Asia/Shanghai')::date),0) AS target_amount,
          COALESCE(SUM(FLOOR(amount/$5)) FILTER (WHERE activity_date=($3 AT TIME ZONE 'Asia/Shanghai')::date),0)::bigint AS target_earned,
-         COALESCE(SUM(FLOOR(amount/$5)),0)::bigint AS entitled
+         COALESCE(SUM(FLOOR(amount/$5)),0)::bigint AS entitled,
+         %s AS pending_floors
   FROM spend_daily GROUP BY user_id
 ),
 invitation_running AS (
@@ -307,7 +310,7 @@ affected_users AS (
 SELECT u.user_id,
        COALESCE(rt.target_amount,0), COALESCE(rt.target_earned,0), COALESCE(rt.entitled,0),
        COALESCE(cr.issued,0), COALESCE(cr.next_index,0), cr.min_index,
-       COALESCE(st.target_amount,0), COALESCE(st.target_earned,0), COALESCE(st.entitled,0),
+       COALESCE(st.target_amount,0), COALESCE(st.target_earned,0), COALESCE(st.entitled,0), COALESCE(st.pending_floors,'[]'),
        COALESCE(cs.issued,0), COALESCE(cs.next_index,0), cs.min_index,
        COALESCE(it.target_crossings,0), COALESCE(it.entitled,0),
        COALESCE(ci.issued,0), COALESCE(ci.next_index,0), ci.min_index,
@@ -320,7 +323,7 @@ LEFT JOIN credit_stats cr ON cr.user_id=u.user_id AND cr.activity_type='recharge
 LEFT JOIN credit_stats cs ON cs.user_id=u.user_id AND cs.activity_type='spend_draw'
 LEFT JOIN credit_stats ci ON ci.user_id=u.user_id AND ci.activity_type='invite_draw'
 LEFT JOIN gift_claims gc ON gc.user_id=u.user_id
-ORDER BY u.user_id`, rechargeEventsSQL(), dailyactivity.SpendByDaySQL(1, 2, 8, 9, 0))
+ORDER BY u.user_id`, rechargeEventsSQL(), dailyactivity.SpendByDaySQL(1, 2, 8, 9, 5, 0), dailyactivity.PendingSpendFloorsSQL)
 }
 
 func missingMilestonesSQL() string {
@@ -379,7 +382,7 @@ func buildPlan(ctx context.Context, q queryer, targetDay time.Time) (plan, []ent
 			&item.userID,
 			&item.targetRechargeAmount, &item.targetRechargeEarned, &item.rechargeEntitled,
 			&item.recharge.issued, &item.recharge.next, &item.recharge.min,
-			&item.targetSpendAmount, &item.targetSpendEarned, &item.spendEntitled,
+			&item.targetSpendAmount, &item.targetSpendEarned, &item.spendEntitled, &item.spendFloors,
 			&item.spend.issued, &item.spend.next, &item.spend.min,
 			&item.targetInviteCrossings, &item.inviteEntitled,
 			&item.invite.issued, &item.invite.next, &item.invite.min,
@@ -453,6 +456,9 @@ func summarize(targetDay, startedAt, configUpdatedAt time.Time, configHash strin
 		built.ConsumptionEntitledThroughTarget += item.spendEntitled
 		built.ConsumptionAlreadyIssued += item.spend.issued
 		built.ConsumptionToGrant += missing(item.spendEntitled, item.spend.issued)
+		if item.spendFloors != "" && item.spendFloors != "[]" {
+			built.ConsumptionFloorUsersToUpdate++
+		}
 		built.InviteesCrossedThreshold += item.targetInviteCrossings
 		built.InviteEntitledThroughTarget += item.inviteEntitled
 		built.InviteAlreadyIssued += item.invite.issued
@@ -502,11 +508,11 @@ func checksumPlan(built plan, rows []entitlementRow, milestones []milestoneRow) 
 	rowEvidence := make([]string, 0, len(rows))
 	for _, item := range rows {
 		rowEvidence = append(rowEvidence, fmt.Sprintf(
-			"%d|%.8f|%d|%d|%d|%d|%t|%d|%.8f|%d|%d|%d|%d|%t|%d|%d|%d|%d|%d|%t|%d|%t",
+			"%d|%.8f|%d|%d|%d|%d|%t|%d|%.8f|%d|%d|%d|%d|%t|%d|%d|%d|%d|%d|%t|%d|%t|%s",
 			item.userID,
 			item.targetRechargeAmount, item.targetRechargeEarned, item.rechargeEntitled, item.recharge.issued, item.recharge.next, item.recharge.min.Valid, item.recharge.min.Int64,
 			item.targetSpendAmount, item.targetSpendEarned, item.spendEntitled, item.spend.issued, item.spend.next, item.spend.min.Valid, item.spend.min.Int64,
-			item.targetInviteCrossings, item.inviteEntitled, item.invite.issued, item.invite.next, item.invite.min.Valid, item.invite.min.Int64, item.giftClaimed,
+			item.targetInviteCrossings, item.inviteEntitled, item.invite.issued, item.invite.next, item.invite.min.Valid, item.invite.min.Int64, item.giftClaimed, item.spendFloors,
 		))
 	}
 	sort.Strings(rowEvidence)
@@ -534,7 +540,7 @@ func applyPlan(ctx context.Context, db *sql.DB, targetDay time.Time, expectedPla
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE activity_draw_credits, activity_invitation_milestones IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE activity_spend_floors, activity_draw_credits, activity_invitation_milestones IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 		return nil, err
 	}
 	built, rows, milestones, err := buildPlan(ctx, tx, targetDay)
@@ -546,6 +552,10 @@ func applyPlan(ctx context.Context, db *sql.DB, targetDay time.Time, expectedPla
 	}
 	if built.PlanSHA256 != expectedPlan {
 		return nil, errors.New("plan checksum mismatch; run dry-run again")
+	}
+	startedAt, err := time.Parse(time.RFC3339Nano, built.ActivityStartedAtUTC)
+	if err != nil {
+		return nil, err
 	}
 
 	var milestonesInserted int64
@@ -570,6 +580,9 @@ ON CONFLICT (inviter_id,invitee_id) DO NOTHING`, item.inviterID, item.inviteeID,
 	source := "backfill:" + targetDay.Format("2006-01-02")
 	var rechargeGranted, spendGranted, inviteGranted int64
 	for _, item := range rows {
+		if err := dailyactivity.SaveSpendFloors(ctx, tx, item.userID, startedAt, item.spendFloors); err != nil {
+			return nil, err
+		}
 		for _, target := range []struct {
 			activityType string
 			count        int64
@@ -605,8 +618,8 @@ ON CONFLICT (user_id,activity_type,credit_index) DO NOTHING`, item.userID, targe
 		return nil, err
 	}
 	remaining := postcheck.RechargeToGrant + postcheck.ConsumptionToGrant + postcheck.InviteToGrant
-	if remaining != 0 || postcheck.UnexpectedCount != 0 {
-		return nil, fmt.Errorf("postcheck failed: remaining=%d unexpected=%d", remaining, postcheck.UnexpectedCount)
+	if remaining != 0 || postcheck.UnexpectedCount != 0 || postcheck.ConsumptionFloorUsersToUpdate != 0 {
+		return nil, fmt.Errorf("postcheck failed: remaining=%d unexpected=%d pending_floor_users=%d", remaining, postcheck.UnexpectedCount, postcheck.ConsumptionFloorUsersToUpdate)
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

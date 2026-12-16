@@ -200,16 +200,20 @@ FROM (
 }
 
 func (s *DailyActivityService) cumulativeSpendDrawCredits(ctx context.Context, q activityQueryRower, userID int64, start, end time.Time, threshold float64) (int64, error) {
+	credits, _, err := s.spendDrawSnapshot(ctx, q, userID, start, end, threshold)
+	return credits, err
+}
+
+func (s *DailyActivityService) spendDrawSnapshot(ctx context.Context, q activityQueryRower, userID int64, start, end time.Time, threshold float64) (int64, string, error) {
 	query := fmt.Sprintf(`
-SELECT COALESCE(SUM(FLOOR(daily.amount / $4)), 0)::bigint
-FROM (%s) daily`, dailyactivity.SpendByDaySQL(2, 3, 5, 6, 1))
+SELECT COALESCE(SUM(FLOOR(daily.amount / $4)), 0)::bigint, %s
+FROM (%s) daily`, dailyactivity.PendingSpendFloorsSQL, dailyactivity.SpendByDaySQL(2, 3, 5, 6, 4, 1))
 	currentDay := end.AddDate(0, 0, -1)
 	var credits int64
-	if err := q.QueryRowContext(ctx, query, userID, start, end, threshold,
-		dailyactivity.FirstFullDay(start), dailyactivity.AggregateEnd(currentDay)).Scan(&credits); err != nil {
-		return 0, err
-	}
-	return credits, nil
+	var floors string
+	err := q.QueryRowContext(ctx, query, userID, start, end, threshold,
+		dailyactivity.FirstFullDay(start), dailyactivity.AggregateEnd(currentDay)).Scan(&credits, &floors)
+	return credits, floors, err
 }
 
 // activityRechargeSourcesSQL returns the monetary events which have the same
@@ -508,11 +512,8 @@ func (s *DailyActivityService) SyncCredits(ctx context.Context, userID int64, no
 		return err
 	}
 	defer tx.Rollback()
-	var recharge, spend, invite int64
+	var recharge, invite int64
 	if recharge, err = s.cumulativeRechargeDrawCredits(ctx, tx, userID, start, end, cfg.RechargeDrawThreshold); err != nil {
-		return err
-	}
-	if spend, err = s.cumulativeSpendDrawCredits(ctx, tx, userID, start, end, cfg.ConsumptionDrawThreshold); err != nil {
 		return err
 	}
 	var exclusiveRebate bool
@@ -528,7 +529,14 @@ func (s *DailyActivityService) SyncCredits(ctx context.Context, userID int64, no
 		}
 	}
 	var lockedUserID int64
-	if err = tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR UPDATE`, userID).Scan(&lockedUserID); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE`, userID).Scan(&lockedUserID); err != nil {
+		return err
+	}
+	spend, floors, err := s.spendDrawSnapshot(ctx, tx, userID, start, end, cfg.ConsumptionDrawThreshold)
+	if err != nil {
+		return err
+	}
+	if err = dailyactivity.SaveSpendFloors(ctx, tx, userID, start, floors); err != nil {
 		return err
 	}
 	creditTargets := []struct {

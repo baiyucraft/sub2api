@@ -55,9 +55,9 @@ func rewardCostRows(id int64, typ string, createdAt time.Time) *sqlmock.Rows {
 func expectCostCreditSync(mock sqlmock.Sqlmock) {
 	mock.ExpectBegin()
 	mock.ExpectQuery("(?s)SELECT COALESCE\\(SUM\\(FLOOR\\(daily.amount / \\$4\\)\\)").WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(0))
-	mock.ExpectQuery("(?s)SUM\\(GREATEST\\(actual_cost, 0\\)\\)").WillReturnRows(sqlmock.NewRows([]string{"credits"}).AddRow(0))
 	mock.ExpectQuery("SELECT aff_rebate_rate_percent IS NOT NULL").WillReturnRows(sqlmock.NewRows([]string{"exclusive"}).AddRow(true))
-	mock.ExpectQuery("SELECT id FROM users WHERE id=\\$1 FOR UPDATE").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectQuery("SELECT id FROM users WHERE id=\\$1 FOR NO KEY UPDATE").WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectQuery("(?s)SUM\\(GREATEST\\(actual_cost, 0\\)\\)").WillReturnRows(sqlmock.NewRows([]string{"credits", "floors"}).AddRow(0, "[]"))
 	for _, typ := range []string{activityRechargeDraw, activitySpendDraw} {
 		mock.ExpectQuery("SELECT COUNT\\(\\*\\), COALESCE\\(MAX\\(credit_index\\)\\+1,0\\)").WithArgs(int64(7), typ).WillReturnRows(sqlmock.NewRows([]string{"count", "next"}).AddRow(0, 0))
 	}

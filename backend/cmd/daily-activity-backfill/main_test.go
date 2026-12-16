@@ -40,13 +40,14 @@ CREATE TEMP TABLE activity_recharge_events(id bigint, user_id bigint, amount num
 CREATE TEMP TABLE user_affiliates(user_id bigint, inviter_id bigint);
 CREATE TEMP TABLE activity_invitation_milestones(id bigint, inviter_id bigint, invitee_id bigint);
 CREATE TEMP TABLE activity_reward_records(user_id bigint, activity_type text, period_date date, status text);
-CREATE TEMP TABLE activity_draw_credits(user_id bigint, activity_type text, credit_index bigint, source text, UNIQUE(user_id,activity_type,credit_index));
+CREATE TEMP TABLE activity_draw_credits(user_id bigint, activity_type text, credit_index bigint, source varchar(64), created_at timestamptz DEFAULT NOW(), UNIQUE(user_id,activity_type,credit_index));
+CREATE TEMP TABLE activity_spend_floors(user_id bigint, activity_date date, covered_from timestamptz, amount numeric, PRIMARY KEY(user_id,activity_date,covered_from));
 CREATE TEMP TABLE usage_logs(user_id bigint, created_at timestamptz, actual_cost numeric);
 CREATE TEMP TABLE usage_dashboard_user_daily(user_id bigint, bucket_date date, user_spend numeric);
 CREATE TEMP TABLE usage_dashboard_user_hourly(user_id bigint, bucket_start timestamptz, user_spend numeric);
 INSERT INTO settings(key,value) VALUES ('daily_activity_config','{"enabled":true,"daily_gift_threshold":10,"recharge_draw_threshold":50,"consumption_draw_threshold":50,"invite_qualification_amount":10,"invite_draw_required_count":5}'),
 ('daily_activity_started_at',EXTRACT(EPOCH FROM TIMESTAMPTZ '2026-09-04 00:15:47.123456+08')::text);
-INSERT INTO activity_draw_credits VALUES (7,'spend_draw',0,'threshold');
+INSERT INTO activity_draw_credits(user_id,activity_type,credit_index,source) VALUES (7,'spend_draw',0,'threshold');
 INSERT INTO usage_logs VALUES (7,'2026-09-04 00:15:47.123455+08',500),(7,'2026-09-04 00:15:47.123456+08',50),
 (7,'2026-09-05 23:59+08',60),(7,'2026-09-05 23:59+08',-30),(7,'2026-09-06 00:00+08',500);
 INSERT INTO usage_dashboard_user_daily VALUES (7,'2026-09-04',500),(7,'2026-09-05',20),(8,'2026-09-05',100),(8,'2026-09-06',500);
@@ -62,15 +63,50 @@ INSERT INTO usage_dashboard_user_hourly VALUES (8,'2026-09-04 00:00+08',500),(8,
 	require.Equal(t, 160.0, built.ConsumptionAmountTotal)
 	require.Equal(t, int64(3), built.ConsumptionEarnedDraws)
 	require.Equal(t, int64(5), built.ConsumptionToGrant)
+	require.Equal(t, int64(1), built.ConsumptionFloorUsersToUpdate)
+	var count int64
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM activity_spend_floors`).Scan(&count))
+	require.Zero(t, count)
+	_, err = db.Exec(`UPDATE usage_logs SET actual_cost=50.0000000001 WHERE actual_cost=50`)
+	require.NoError(t, err)
+	_, err = applyPlan(ctx, db, target, built.PlanSHA256)
+	require.ErrorContains(t, err, "checksum mismatch")
+	built, _, _, err = buildPlan(ctx, db, target)
+	require.NoError(t, err)
 	result, err := applyPlan(ctx, db, target, built.PlanSHA256)
 	require.NoError(t, err)
 	require.Equal(t, int64(5), result.ConsumptionGranted)
 	require.Zero(t, result.PostcheckToGrant)
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM activity_spend_floors WHERE user_id=7 AND
+(activity_date='2026-09-04' AND amount=50.0000000001 AND covered_from='2026-09-04 00:15:47.123456+08'
+ OR activity_date='2026-09-05' AND amount=60 AND covered_from='2026-09-05 00:00+08')`).Scan(&count))
+	require.Equal(t, int64(2), count)
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM activity_draw_credits WHERE source='backfill:2026-09-05'`).Scan(&count))
+	require.Equal(t, int64(5), count)
 	_, err = applyPlan(ctx, db, target, built.PlanSHA256)
 	require.ErrorContains(t, err, "checksum mismatch")
 	repeated, err := applyPlan(ctx, db, target, result.PostcheckPlanSHA256)
 	require.NoError(t, err)
 	require.Zero(t, repeated.ConsumptionGranted)
+	require.Equal(t, result.PostcheckPlanSHA256, repeated.PostcheckPlanSHA256)
+	_, err = db.Exec(`DELETE FROM usage_logs WHERE created_at < '2026-09-06 00:00+08'; UPDATE usage_logs SET actual_cost=50`)
+	require.NoError(t, err)
+	next := target.AddDate(0, 0, 1)
+	built, rows, _, err = buildPlan(ctx, db, next)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), rows[0].spendEntitled)
+	require.Equal(t, int64(1), missing(rows[0].spendEntitled, rows[0].spend.issued))
+	require.Equal(t, int64(10), missing(rows[1].spendEntitled, rows[1].spend.issued))
+	require.Equal(t, int64(11), built.ConsumptionToGrant)
+	result, err = applyPlan(ctx, db, next, built.PlanSHA256)
+	require.NoError(t, err)
+	require.Equal(t, int64(11), result.ConsumptionGranted)
+	_, err = db.Exec(`UPDATE settings SET value=replace(value,'"consumption_draw_threshold":50','"consumption_draw_threshold":100'), updated_at='2026-09-06 01:00+08' WHERE key='daily_activity_config'; DELETE FROM usage_logs`)
+	require.NoError(t, err)
+	built, rows, _, err = buildPlan(ctx, db, next)
+	require.NoError(t, err)
+	require.Zero(t, rows[0].spendEntitled)
+	require.Zero(t, built.ConsumptionToGrant)
 }
 
 func TestMissingCreditsNeverNegative(t *testing.T) {
