@@ -6,6 +6,11 @@ source /opt/sub2api/releases/.active-release/assets/context.sh
 domain=${PUBLIC_DOMAIN:?PUBLIC_DOMAIN is required}
 direct_ip=${DIRECT_IP:?DIRECT_IP is required}
 managed_upstream=/etc/nginx/conf.d/sub2api-release-upstream.conf
+if [[ ${blue_green_v1:-false} == true ]]; then
+  bg_lock
+  bg_rollback
+  exit 0
+fi
 drain_timeout=${DRAIN_TIMEOUT_SECONDS:-3600}
 [[ -f $state_dir/nginx-upstream.conf && ! -L $state_dir/nginx-upstream.conf ]]
 old_state="$state_dir/pre-active-app"

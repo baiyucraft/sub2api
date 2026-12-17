@@ -54,6 +54,9 @@ func ProvideRouter(
 	}
 
 	r := gin.New()
+	if processMonitor != nil {
+		r.Use(processMonitor.observe)
+	}
 	r.Use(middleware2.Recovery())
 	configureTrustedProxies(r, cfg.Server)
 

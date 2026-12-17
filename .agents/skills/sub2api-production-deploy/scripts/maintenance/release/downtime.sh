@@ -2,7 +2,12 @@
 # Sourced by the signed production assets. No standalone maintenance entry point.
 assert_downtime_baseline() {
   local file image migrations
-  [[ $deployment_mode == downtime && $active_container == sub2api ]] || return 1
+  [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]] || return 1
+  if (( ${context_profile:-0} >= 297 )); then
+    bg_downtime_slot "$active_container" "$active_instance_id" || return 1
+  else
+    [[ $active_container == sub2api ]] || return 1
+  fi
   (cd "$state_dir" && sha256sum --strict -c SHA256SUMS >/dev/null) || return 1
   image=$(docker inspect -f '{{.Image}}' "$active_container") || return 1
   [[ $image == "$(<"$state_dir/pre-image-id")" ]] || return 1
@@ -14,6 +19,11 @@ assert_downtime_baseline() {
   local container_id
   container_id=$(docker inspect -f '{{.Id}}' "$active_container") || return 1
   [[ $container_id =~ ^[a-f0-9]{64}$ && $container_id == "$(<"$state_dir/old-container-id")" ]] || return 1
+  if (( ${context_profile:-0} >= 297 )); then
+    local status
+    status=$(docker inspect -f '{{.State.Status}}' "$active_container") || return 1
+    bg_assert_slot_runtime "$active_container" "$active_instance_id" "$container_id" "$image" "$status" || return 1
+  fi
   load_release_compose_files "$deploy_dir" || return 1
   for file in .env "${release_compose_files[@]}"; do
     [[ -f $state_dir/$file && ! -L $state_dir/$file ]] || return 1
@@ -55,7 +65,12 @@ assert_downtime_unmigrated() {
 # Recheck the entire live ledger and signed marker on each rollback attempt.
 assert_empty_plan_rollback() {
   local marker="$state_dir/migration-committed" image migrations expected containers file plan catalog snapshot
-  [[ $deployment_mode == downtime && $active_container == sub2api && $manifest_schema == 2 ]] || return 1
+  [[ $deployment_mode == downtime && $manifest_schema == 2 ]] || return 1
+  if (( ${context_profile:-0} >= 297 )); then
+    bg_downtime_slot "$active_container" "$active_instance_id" || return 1
+  else
+    [[ $active_container == sub2api ]] || return 1
+  fi
   [[ -f $marker && ! -L $marker && -f $state_dir/downtime-stopped && ! -L $state_dir/downtime-stopped ]] || return 1
   local metadata
   metadata=$(stat -c '%U:%G:%a:%h' "$marker") || return 1
@@ -103,7 +118,11 @@ assert_rollback_config() {
 }
 
 resume_empty_plan_application() {
-  local current names nginx_state file id running
+  local current names nginx_state file id running old_container=sub2api original
+  if (( ${context_profile:-0} >= 297 )); then
+    old_container=$(sed -n 's/^container=//p' "$state_dir/pre-active-app") || return 1
+    bg_downtime_slot "$old_container" "$old_instance_id" || return 1
+  fi
   assert_empty_plan_rollback || return 1
   assert_rollback_ingress || return 1
   nginx_state=$(sub2api_required_systemctl is-active nginx) || return 1
@@ -129,12 +148,23 @@ resume_empty_plan_application() {
   assert_rollback_config .env candidate-env.sha256 || return 1
   assert_rollback_config docker-compose.release-active.yml candidate-override.sha256 || return 1
   if [[ -e $state_dir/downtime-resume-intent || -L $state_dir/downtime-resume-intent ]]; then
-    [[ $current == "$old_image" && -f $state_dir/downtime-resume-intent && ! -L $state_dir/downtime-resume-intent ]] || return 1
+    [[ -f $state_dir/downtime-resume-intent && ! -L $state_dir/downtime-resume-intent && $active_container == "$old_container" ]] || return 1
+    if [[ $old_container != sub2api ]]; then
+      bg_assert_slot_runtime "$old_container" "$old_instance_id" "$(<"$state_dir/old-container-id")" "$old_image" running || return 1
+      cmp -s "$state_dir/old-slot" "$active_slot_file" || return 1
+    else
+      [[ $current == "$old_image" ]] || return 1
+    fi
     return 0
   fi
   [[ $nginx_state == inactive ]] || return 1
   if [[ $current == "$candidate_image_id" ]]; then
-    stop_downtime_application candidate "$candidate_image_id" || return $?
+    active_container=sub2api stop_downtime_application candidate "$candidate_image_id" || return $?
+  fi
+  if [[ $current != "$old_image" || $(docker inspect -f '{{.State.Status}}' sub2api) == exited ]]; then
+    assert_legacy_handoff managed-to-ordinary || return 1
+  elif [[ -e $state_dir/billing-ordinary-to-managed-intent ]]; then
+    cmp -s "$state_dir/billing-ordinary-to-managed-intent" "$state_dir/billing-managed-to-ordinary-done" || return 1
   fi
   for file in .env docker-compose.release-active.yml; do
     [[ ! -L $deploy_dir/$file && ! -L $state_dir/$file ]] || return 1
@@ -148,7 +178,16 @@ resume_empty_plan_application() {
   done
   assert_sub2api_compose_closure "$deploy_dir" "$old_port" "$old_image" "$old_instance_id" >/dev/null || return 1
   assert_empty_plan_rollback || return 1
-  if [[ $current != "$old_image" ]]; then
+  if [[ $old_container != sub2api ]]; then
+    original=$(<"$state_dir/old-container-id") || return 1
+    running=$(docker inspect -f '{{.State.Status}}' "$old_container") || return 1
+    bg_assert_slot_runtime "$old_container" "$old_instance_id" "$original" "$old_image" "$running" || return 1
+    if [[ $running == exited ]]; then
+      assert_no_application_writers || return 1
+      docker start "$original" >/dev/null || return 1
+    fi
+    bg_assert_slot_runtime "$old_container" "$old_instance_id" "$original" "$old_image" running || return 1
+  elif [[ $current != "$old_image" ]]; then
     assert_no_application_writers || return 1
     load_release_compose_files "$deploy_dir" || return 1
     docker compose "${release_compose_args[@]}" up -d --no-deps --pull never --force-recreate sub2api >/dev/null 2>&1 || return 1
@@ -161,10 +200,13 @@ resume_empty_plan_application() {
       [[ $running == running ]] || return 1
     fi
   fi
-  current=$(docker inspect -f '{{.Image}}' sub2api) || return 1
+  current=$(docker inspect -f '{{.Image}}' "$old_container") || return 1
   [[ $current == "$old_image" ]] || return 1
   install -m 600 "$state_dir/old-slot" "$active_slot_file.rollback.$$" || return 1
   mv -T -- "$active_slot_file.rollback.$$" "$active_slot_file" || return 1
+  active_container=$old_container
+  active_instance_id=$old_instance_id
+  active_release_id=${old_release_id:-}
 }
 
 assert_downtime_online() {
@@ -239,7 +281,7 @@ downtime_stop_identity() {
 }
 
 assert_downtime_frozen() {
-  local identity state sessions
+  local identity state
   assert_downtime_baseline || return 1
   [[ -f $state_dir/downtime-stopped && ! -L $state_dir/downtime-stopped ]] || return 1
   identity=$(downtime_stop_identity) || return 1
@@ -247,9 +289,13 @@ assert_downtime_frozen() {
   state=$(sub2api_required_systemctl is-active nginx) || return 1
   [[ $state == inactive ]] || return 1
   assert_no_application_writers || return 1
+  assert_downtime_storage_idle
+}
+
+assert_downtime_storage_idle() {
+  local sessions clients password
   sessions=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT count(*) + (SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend'") || return 1
   [[ $sessions == 0 ]] || return 1
-  local clients password
   password=$(release_redis_password) || return 1
   [[ -n $password ]] || return 1
   clients=$(printf '%s\n' "$password" | docker exec -i sub2api-redis sh -c '
@@ -284,7 +330,7 @@ downtime_probe() {
   # start or other service mutation. Docker exec here only reads TCP counters.
   case "$*" in
     'systemctl is-active nginx'|'ps -eo comm='|'ps -eo args='|'docker ps -q --no-trunc'|'docker inspect '*) ;;
-    'docker exec sub2api awk -v port='*' /proc/net/tcp /proc/net/tcp6') ;;
+    "docker exec ${active_container:-sub2api} awk -v port="*' /proc/net/tcp /proc/net/tcp6') ;;
     *) return 1 ;;
   esac
   if [[ -n ${downtime_deadline:-} ]]; then
@@ -456,6 +502,273 @@ drain_downtime_ingress() {
   wait_for_downtime_ingress drain
 }
 
+record_billing_state() {
+  local target="$state_dir/billing-$1" tmp
+  shift
+  [[ ! -L $target ]] || return 1
+  if [[ -e $target ]]; then
+    [[ -f $target && $(stat -c '%U:%G:%a:%h' "$target") == root:root:600:1 ]] || return 1
+    printf '%s\n' "$@" | cmp -s - "$target"
+    return $?
+  fi
+  tmp=$(mktemp "$target.XXXXXX") || return 1
+  printf '%s\n' "$@" > "$tmp" && chmod 600 "$tmp" && sync -f "$tmp" && mv -T -- "$tmp" "$target" && sync -f "$target"
+}
+
+billing_private_file() {
+  [[ -f $1 && ! -L $1 && -s $1 && $(stat -c '%U:%G:%a:%h' "$1") == root:root:600:1 ]]
+}
+
+billing_precheck_digest() {
+  local history="$state_dir/billing-history" precheck="$state_dir/billing-precheck.json" digest historical
+  billing_private_file "$history" && billing_private_file "$precheck" || return 1
+  digest=$(sha256sum "$precheck" | awk '{print $1}') || return 1
+  historical=$(sha256sum "$history" | awk '{print $1}') || return 1
+  [[ $digest =~ ^[0-9a-f]{64}$ && $historical =~ ^[0-9a-f]{64}$ ]] || return 1
+  jq -es --arg release "$release_id" --arg old "$(<"$state_dir/pre-image-id")" --arg historical "$historical" '
+    length == 1 and (.[0] | .schema == 1 and .release_id == $release and .old_image_id == $old and
+    .history_sha256 == $historical and .unresolved == 0 and .historical_quota == "verified" and
+    all(.source_id, .through, .reviewer; type == "string" and test("\\S")))' "$precheck" >/dev/null || return 1
+  [[ $(sha256sum "$precheck" | awk '{print $1}') == "$digest" ]] || return 1
+  printf '%s\n' "$digest"
+}
+
+prepare_billing_review() {
+  local digest
+  (( ${context_profile:-0} >= 297 )) || return 0
+  if [[ $active_release_id =~ ^([1-9][0-9]{2,8})- ]] && (( BASH_REMATCH[1] >= 297 )); then return 0; fi
+  digest=$(billing_precheck_digest) || return 1
+  record_billing_state baseline "$digest"
+}
+
+billing_writer_fence() {
+  local role=$1 identifier=$2 runtime=$3 mode=ordinary data policy previous sample
+  policy=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$identifier") || return 1
+  [[ $policy =~ ^(no|always|unless-stopped)$ ]] || return 1
+  if [[ $role == old ]]; then
+    if [[ $active_release_id =~ ^([1-9][0-9]{2,8})- ]] && (( BASH_REMATCH[1] >= 297 )); then
+      source "$assets_dir/blue-green.sh" || return 1
+      sample=$(bg_probe "$identifier" "$active_instance_id") || return 1
+      jq -e '.ready and .background_ready and .settlement_verified and .pending_settlements == 0 and (.draining or .background_failed | not)' <<<"$sample" >/dev/null || return 1
+      mode=managed
+    fi
+    if [[ $mode == ordinary ]]; then
+      local baseline
+      baseline=$(billing_precheck_digest) || return 1
+      billing_private_file "$state_dir/billing-baseline" && [[ $(<"$state_dir/billing-baseline") == "$baseline" ]] || return 1
+      record_billing_state review-required "$release_id" "${runtime% *}" "$candidate_image_id" "$baseline" || return 1
+    fi
+    data=$(docker inspect "$identifier" | jq -er '.[0].Mounts | map(select(.Destination == "/app/data" or (.Destination | startswith("/app/data/")))) |
+      select(length == 1 and .[0].Destination == "/app/data" and .[0].RW == true) | .[0].Source') || return 1
+    [[ $data =~ ^/[a-zA-Z0-9_./-]+$ && -d $data && ! -L $data && $(realpath -e "$data") == "$data" ]] || return 1
+    previous=$policy
+    if [[ -e $state_dir/billing-fence ]]; then
+      previous=$(sed -n '5p' "$state_dir/billing-fence") || return 1
+      [[ $previous =~ ^(no|always|unless-stopped)$ && ( $policy == no || $policy == "$previous" ) ]] || return 1
+    fi
+    record_billing_state fence "$release_id" "${runtime% *}" "$mode" "$data" "$previous" || return 1
+  fi
+  docker update --restart=no "$identifier" >/dev/null || return 1
+  [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$identifier") == no ]]
+}
+
+assert_billing_volume() {
+  local config=$1 expected=$2 source
+  source=$(jq -er '. as $compose | .services.sub2api |
+    select((.environment.DATA_DIR // "/app/data") == "/app/data") |
+    .volumes | map(select(.target == "/app/data" or (.target | startswith("/app/data/")))) |
+    select(length == 1) | .[0] | select(.target == "/app/data" and (.read_only // false) == false) |
+    if .type == "bind" then .source
+    elif .type == "volume" and (.volume.subpath // "") == "" then $compose.volumes[.source].name
+    else empty end' <<<"$config") || return 1
+  if [[ $source != /* ]]; then
+    [[ $source =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 1
+    source=$(docker volume inspect -f '{{.Mountpoint}}' "$source") || return 1
+  fi
+  [[ $source == "$expected" && $source == /* ]]
+}
+
+billing_handoff_command() {
+  local direction=$1 digest=$2 data=$3 override="$state_dir/billing-compose.yml" result image config
+  local -a flags=(-e SUB2API_BILLING_CANDIDATE_NEVER_STARTED=)
+  if [[ $direction == managed-to-ordinary && ! -e $state_dir/billing-start-intent && ! -L $state_dir/billing-start-intent ]]; then
+    local original candidates
+    original=$(<"$state_dir/old-container-id") || return 1
+    candidates=$(docker ps -aq --no-trunc --filter "ancestor=$candidate_image_id") || return 1
+    [[ -z $candidates && $(docker inspect -f '{{.Id}}' "$active_container") == "$original" &&
+       $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$original") == no &&
+       $(downtime_stop_identity) == "$(<"$state_dir/downtime-stopped")" ]] || return 1
+    assert_no_application_writers || return 1
+    flags=(-e SUB2API_BILLING_CANDIDATE_NEVER_STARTED=1)
+  fi
+  load_release_compose_files "$deploy_dir" || return 1
+  [[ $candidate_image_id =~ ^sha256:[0-9a-f]{64}$ && $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+  record_billing_state compose.yml 'services:' '  sub2api:' "    image: $candidate_image_id" || return 1
+  config=$(docker compose "${release_compose_args[@]}" -f "$override" config --format json) || return 1
+  assert_billing_volume "$config" "$data" || return 1
+  image=$(jq -er '.services.sub2api.image' <<<"$config") || return 1
+  [[ $image == "$candidate_image_id" && $(docker image inspect -f '{{.Id}}' "$image") == "$candidate_image_id" ]] || return 1
+  result=$(docker compose "${release_compose_args[@]}" -f "$override" run --rm -T --no-deps --pull never --entrypoint /app/sub2api \
+    -v "$data:/app/data:rw" -e DATA_DIR=/app/data -e "SUB2API_BILLING_CANDIDATE_INSTANCE=$release_id-active" \
+    "${flags[@]}" -e "SUB2API_BILLING_RECONCILIATION_SHA256=$digest" \
+    sub2api "-billing-handoff-json=$direction") || return 1
+  jq -es --arg direction "$direction" --arg digest "$digest" 'length == 1 and (.[0] | .schema == 1 and .direction == $direction and
+    .reconciliation_sha256 == $digest and .pending_quota == 0 and .cache_cleared == true)' <<<"$result" >/dev/null
+}
+
+billing_audit_digest() {
+  local runtime=$1 stopped=$2 request="$state_dir/billing-request" proof="$state_dir/billing-reconciliation"
+  local audit="$state_dir/billing-audit.json" ledger="$state_dir/billing-ledger" audit_sha path baseline
+  baseline=$(billing_precheck_digest) || return 1
+  billing_private_file "$state_dir/billing-baseline" && [[ $(<"$state_dir/billing-baseline") == "$baseline" ]] || return 1
+  billing_private_file "$state_dir/billing-review-required" || return 1
+  printf '%s\n' "$release_id" "$runtime" "$candidate_image_id" "$baseline" | cmp -s - "$state_dir/billing-review-required" || return 1
+  for path in "$request" "$proof" "$audit" "$ledger"; do
+    billing_private_file "$path" || return 1
+  done
+  [[ $proof -nt $request && $audit -nt $request ]] || return 1
+  printf '%s\n' "$release_id" "$runtime" "$stopped" "$candidate_image_id" | cmp -s - "$request" || return 1
+  audit_sha=$(sha256sum "$audit" | awk '{print $1}') || return 1
+  jq -es --arg release "$release_id" --arg stopped "$stopped" --arg baseline "$baseline" 'length == 1 and (.[0] | .schema == 1 and .release_id == $release and
+    .precheck_sha256 == $baseline and .final_delta == "verified" and
+    .stopped == $stopped and .historical_quota == "verified" and .deferred_writes == "settled" and .balance == "verified" and
+    .unresolved == 0 and (.ledger_sha256 | test("^[a-f0-9]{64}$")) and (.reviewer | type == "string" and test("\\S")))' "$audit" >/dev/null || return 1
+  { cat "$request"; printf '%s\n' "$audit_sha"; } | cmp -s - "$proof" || return 1
+  [[ $(sha256sum "$ledger" | awk '{print $1}') == $(jq -er .ledger_sha256 "$audit") &&
+     $(sha256sum "$audit" | awk '{print $1}') == "$audit_sha" ]] || return 1
+  sha256sum "$proof" | awk '{print $1}'
+}
+
+approve_billing_review() {
+  local runtime=$1 stopped=$2 proof="$state_dir/billing-reconciliation" started deadline elapsed=$SECONDS now digest
+  [[ ! -e $state_dir/billing-window && ! -L $state_dir/billing-window &&
+     ! -e $state_dir/billing-restore-approved && ! -L $state_dir/billing-restore-approved ]] || return 1
+  started=$(date +%s) || return 1
+  [[ $started =~ ^[1-9][0-9]{8,10}$ ]] || return 1
+  deadline=$((started + 120))
+  record_billing_state window "$release_id" "$runtime" "$stopped" "$started" "$deadline" || return 1
+  record_billing_state request "$release_id" "$runtime" "$stopped" "$candidate_image_id" || return 1
+  while [[ ! -e $proof && ! -L $proof ]]; do
+    (( SECONDS >= elapsed && SECONDS - elapsed < 120 )) || return 1
+    sleep 2 || return 1
+  done
+  digest=$(billing_audit_digest "$runtime" "$stopped") || return 1
+  now=$(date +%s) || return 1
+  [[ $digest =~ ^[0-9a-f]{64}$ && $now =~ ^[1-9][0-9]{8,10}$ ]] || return 1
+  (( now >= started && now < deadline && SECONDS >= elapsed && SECONDS - elapsed < 120 )) || return 1
+  record_billing_state approved "$digest"
+}
+
+assert_billing_restore_approval() {
+  local runtime=$1 stopped=$2 digest
+  digest=$(billing_audit_digest "$runtime" "$stopped") || return 1
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+  if [[ -e $state_dir/billing-ordinary-to-managed-intent || -L $state_dir/billing-ordinary-to-managed-intent ]]; then
+    local receipt
+    for receipt in approved ordinary-to-managed-intent managed-to-ordinary-intent managed-to-ordinary-done; do
+      billing_private_file "$state_dir/billing-$receipt" && [[ $(<"$state_dir/billing-$receipt") == "$digest" ]] || return 1
+    done
+  else
+    [[ ${billing_restore_sha256:-} == "$digest" ]] || return 1
+    billing_private_file "$state_dir/billing-restore-approved" &&
+      [[ $(<"$state_dir/billing-restore-approved") == "$digest" ]] || return 1
+  fi
+}
+
+assert_legacy_handoff() {
+  local direction=$1 phase=${2:-apply} stopped runtime mode data policy digest
+  (( ${context_profile:-0} >= 297 )) || return 0
+  [[ $direction == ordinary-to-managed || $direction == managed-to-ordinary ]] || return 1
+  [[ -f $state_dir/downtime-stop-intent && ! -L $state_dir/downtime-stop-intent ]] || return 1
+  billing_private_file "$state_dir/billing-fence" || return 1
+  runtime=$(<"$state_dir/downtime-stop-intent") || return 1
+  mode=$(sed -n '3p' "$state_dir/billing-fence") || return 1
+  data=$(sed -n '4p' "$state_dir/billing-fence") || return 1
+  policy=$(sed -n '5p' "$state_dir/billing-fence") || return 1
+  [[ $runtime == "$(<"$state_dir/old-container-id") $(<"$state_dir/pre-image-id") "* && $mode =~ ^(managed|ordinary)$ &&
+     $data =~ ^/[a-zA-Z0-9_./-]+$ && $(realpath -e "$data") == "$data" && $policy =~ ^(no|always|unless-stopped)$ ]] || return 1
+  record_billing_state fence "$release_id" "$runtime" "$mode" "$data" "$policy" || return 1
+  if [[ $direction == ordinary-to-managed ]]; then
+    [[ ! -e $state_dir/billing-restore-required && ! -L $state_dir/billing-restore-required ]] || return 1
+    [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "${runtime%% *}") == no ]] || return 1
+    if [[ $phase == check ]]; then assert_downtime_frozen || return 1; fi
+    [[ $(downtime_stop_identity) == "$(<"$state_dir/downtime-stopped")" ]] || return 1
+    [[ $mode != managed ]] || return 0
+    [[ ! -e $state_dir/billing-restore-approved && ! -L $state_dir/billing-restore-approved ]] || return 1
+    [[ ! -e $state_dir/billing-managed-to-ordinary-intent && ! -L $state_dir/billing-managed-to-ordinary-intent ]] || return 1
+  else
+    if [[ $mode == managed ]]; then
+      [[ -z ${billing_restore_sha256:-} && ! -e $state_dir/billing-review-required && ! -L $state_dir/billing-review-required &&
+         ! -e $state_dir/billing-ordinary-to-managed-intent && ! -L $state_dir/billing-ordinary-to-managed-intent ]]
+      return $?
+    fi
+  fi
+  [[ $(downtime_nginx_state) == inactive ]] && assert_no_application_writers || return 1
+  if [[ $direction == managed-to-ordinary && ! -e $state_dir/billing-ordinary-to-managed-intent && ! -L $state_dir/billing-ordinary-to-managed-intent ]]; then
+    local marker
+    for marker in ordinary-to-managed-done managed-to-ordinary-intent managed-to-ordinary-done start-intent; do
+      [[ ! -e $state_dir/billing-$marker && ! -L $state_dir/billing-$marker ]] || return 1
+    done
+    [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "${runtime%% *}") == no ]] || return 1
+    stopped=$(downtime_stop_identity) || return 1
+    if [[ -e $state_dir/downtime-stopped || -L $state_dir/downtime-stopped ]]; then
+      [[ -f $state_dir/downtime-stopped && ! -L $state_dir/downtime-stopped && $(<"$state_dir/downtime-stopped") == "$stopped" ]] || return 1
+    fi
+    record_billing_state restore-required "$release_id" "$runtime" "$stopped" "$candidate_image_id" || return 1
+    record_billing_state request "$release_id" "$runtime" "$stopped" "$candidate_image_id" || return 1
+    [[ ${billing_restore_sha256:-} =~ ^[a-f0-9]{64}$ ]] || return 1
+    digest=$(billing_audit_digest "$runtime" "$stopped") || return 1
+    [[ $digest == "$billing_restore_sha256" ]] || return 1
+    if [[ -e $state_dir/migration-committed || -L $state_dir/migration-committed ]]; then
+      billing_private_file "$state_dir/billing-approved" && [[ $(<"$state_dir/billing-approved") == "$digest" ]] || return 1
+    fi
+    assert_downtime_storage_idle || return 1
+    [[ ! -L $data/.sub2api-settlements ]] || return 1
+    for marker in "$data/.sub2api-ordinary-quota-active" "$data/.sub2api-settlements/.legacy-quota" "$data/.sub2api-settlements/".quota-*; do
+      [[ ! -e $marker && ! -L $marker ]] || return 1
+    done
+    record_billing_state restore-approved "$digest" || return 1
+    [[ $(downtime_stop_identity) == "$stopped" && $(downtime_nginx_state) == inactive ]] && assert_no_application_writers || return 1
+    assert_billing_restore_approval "$runtime" "$stopped"
+    return $?
+  fi
+  stopped=$(<"$state_dir/downtime-stopped") || return 1
+  if [[ $phase == check ]]; then
+    [[ $direction == ordinary-to-managed ]] && approve_billing_review "$runtime" "$stopped"
+    return $?
+  fi
+  digest=$(billing_audit_digest "$runtime" "$stopped") || return 1
+  billing_private_file "$state_dir/billing-approved" && [[ $digest =~ ^[0-9a-f]{64}$ && $(<"$state_dir/billing-approved") == "$digest" ]] || return 1
+  record_billing_state ordinary-to-managed-intent "$digest" || return 1
+  record_billing_state "$direction-intent" "$digest" || return 1
+  assert_no_application_writers || return 1
+  billing_handoff_command "$direction" "$digest" "$data" || return 1
+  [[ $(downtime_nginx_state) == inactive ]] || return 1
+  assert_no_application_writers || return 1
+  [[ $(billing_audit_digest "$runtime" "$stopped") == "$digest" ]] || return 1
+  record_billing_state "$direction-done" "$digest"
+}
+
+restore_billing_restart() {
+  local identifier=$1 previous
+  (( ${context_profile:-0} >= 297 )) || return 0
+  if [[ ! -e $state_dir/billing-fence && ! -L $state_dir/billing-fence ]]; then
+    [[ -z ${billing_restore_sha256:-} && ! -e $state_dir/downtime-stop-intent && ! -L $state_dir/downtime-stop-intent ]]
+    return $?
+  fi
+  billing_private_file "$state_dir/billing-fence" && [[ $(sed -n '1p' "$state_dir/billing-fence") == "$release_id" ]] || return 1
+  if [[ -e $state_dir/downtime-stop-intent && $(sed -n '3p' "$state_dir/billing-fence") == ordinary ]]; then
+    assert_billing_restore_approval "$(<"$state_dir/downtime-stop-intent")" "$(sed -n '3p' "$state_dir/billing-request")" || return 1
+  fi
+  if [[ -e $state_dir/billing-ordinary-to-managed-intent ]]; then
+    cmp -s "$state_dir/billing-ordinary-to-managed-intent" "$state_dir/billing-managed-to-ordinary-done" || return 1
+  fi
+  previous=$(sed -n '5p' "$state_dir/billing-fence") || return 1
+  [[ $previous =~ ^(no|always|unless-stopped)$ && $(docker inspect -f '{{.Image}}' "$identifier") == "$old_image" ]] || return 1
+  docker update --restart="$previous" "$identifier" >/dev/null || return 1
+  [[ $(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$identifier") == "$previous" ]]
+}
+
 stop_downtime_application() {
   local role=$1 expected_image=$2 runtime id state current
   runtime=$(downtime_runtime) || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
@@ -470,6 +783,7 @@ stop_downtime_application() {
   fi
   state=$(downtime_nginx_state) || { downtime_probe_failure "$?" 71 nginx_unknown; return $?; }
   [[ $state == inactive ]] || { downtime_failure 73 nginx_reactivated; return $?; }
+  if (( ${context_profile:-0} >= 297 )); then billing_writer_fence "$role" "$id" "$runtime" || return 1; fi
   if [[ $role == old ]]; then
     current=$(downtime_runtime) || { downtime_probe_failure "$?" 72 application_unknown; return $?; }
     [[ $current == "$runtime" ]] || { downtime_failure 73 generation_changed; return $?; }

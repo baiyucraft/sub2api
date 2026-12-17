@@ -136,7 +136,8 @@ def test_unproven_active_release_blocks_entire_plan(tmp_path, result):
     assert runner.run_with_input.call_count == 1
 
 
-@pytest.mark.parametrize("fault", ["none", "signature", "recovered", "wrong_image", "wrong_id", "runtime", "changed_slot"])
+@pytest.mark.parametrize("fault", ["none", "signature", "recovered", "wrong_image", "wrong_id", "runtime", "changed_slot",
+                                  "candidate", "wrong_mode", "wrong_instance", "wrong_container"])
 def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_path, fault):
     git_bash = Path('C:/Program Files/Git/bin/bash.exe')
     bash = str(git_bash) if git_bash.is_file() else shutil.which('bash')
@@ -145,18 +146,27 @@ def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_pat
         pytest.skip('Bash, jq and OpenSSL required')
     if b'-rawin' not in subprocess.run([openssl, 'pkeyutl', '-help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout:
         pytest.skip('OpenSSL with pkeyutl -rawin required')
-    claim = tmp_path / 'releases' / ACTIVE / '.consumed'
+    blue_green = fault in {'candidate', 'wrong_mode', 'wrong_instance', 'wrong_container'}
+    identifier = '297' + ACTIVE[3:] if blue_green else ACTIVE
+    claim = tmp_path / 'releases' / identifier / '.consumed'
     claim.mkdir(parents=True)
     image = 'sha256:' + 'a' * 64
-    slot = f'container=sub2api\nport=18080\nimage_id={image}\nrelease_id={ACTIVE}\ninstance_id={ACTIVE}-active\n'
+    container = 'sub2api-candidate-' + identifier if blue_green else 'sub2api'
+    instance = identifier + ('-candidate' if blue_green else '-active')
+    slot = f'container={container}\nport=18080\nimage_id={image}\nrelease_id={identifier}\ninstance_id={instance}\n'
+    if fault == 'wrong_container':
+        slot = slot.replace(container, 'sub2api-candidate-' + OLD)
     (tmp_path / 'active-app').write_bytes(slot.encode())
-    (claim / 'marker').write_bytes(f'release_id={ACTIVE}\ncandidate_image_id={image}\nconsumed_at=fixture\n'.encode())
+    (claim / 'marker').write_bytes(f'release_id={identifier}\ncandidate_image_id={image}\nconsumed_at=fixture\n'.encode())
     if fault == 'recovered':
         (claim.parent / '.recovered').mkdir()
     key = Ed25519PrivateKey.generate()
     (tmp_path / 'trust.pub').write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,
                                                                     serialization.PublicFormat.SubjectPublicKeyInfo))
-    gate = json.dumps({'manifest': {'schema': 2, 'profile': '294', 'release_id': OLD if fault == 'wrong_id' else ACTIVE},
+    manifest = {'schema': 2, 'profile': identifier[:3], 'release_id': OLD if fault == 'wrong_id' else identifier}
+    if blue_green:
+        manifest['deployment_mode'] = 'downtime' if fault == 'wrong_mode' else 'blue-green'
+    gate = json.dumps({'manifest': manifest,
                        'evidence': {'candidate_image_id': 'other' if fault == 'wrong_image' else image}}).encode()
     (claim / 'gate.json').write_bytes(gate)
     (claim / 'gate.sig').write_bytes(key.sign(gate + b'!' if fault == 'signature' else gate))
@@ -164,21 +174,24 @@ def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_pat
     stub = r'''
 openssl() { "$FIXTURE_OPENSSL" "$@"; }
 docker() {
+  [[ ${!#} == "$fixture_container" ]] || return 81
   case "$*" in
     *Health.Status*) printf '%s running healthy\n' "$image"; [[ $fault != runtime ]] ;;
     *Config.Env*)
       if [[ $fault == changed_slot ]]; then echo 'release_id=other' >> active-app; fi
-      printf 'SUB2API_INSTANCE_ID=%s-active\n' "$release" ;;
+      printf 'SUB2API_INSTANCE_ID=%s\n' "$fixture_instance" ;;
     *) return 81 ;;
   esac
 }
 '''
     env = {k: v for k, v in os.environ.items() if k not in {'BASH_ENV', 'ENV', 'SHELLOPTS'}}
-    env.update(fault=fault, FIXTURE_OPENSSL=Path(openssl).as_posix())
+    env.update(fault=fault, FIXTURE_OPENSSL=Path(openssl).as_posix(), fixture_container=container,
+               fixture_instance='wrong' if fault == 'wrong_instance' else instance)
     result = subprocess.run([bash, '--noprofile', '--norc', '-s'], input=stub + script, cwd=tmp_path,
                             capture_output=True, text=True, timeout=30, env=env)
-    assert (result.returncode == 0) == (fault == 'none'), result.stderr
-    assert result.stdout == (f'active_release_id={ACTIVE}\n' if fault == 'none' else '')
+    success = fault in {'none', 'candidate'}
+    assert (result.returncode == 0) == success, result.stderr
+    assert result.stdout == (f'active_release_id={identifier}\n' if success else '')
 
 
 @pytest.mark.parametrize("field,value", [

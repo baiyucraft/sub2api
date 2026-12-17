@@ -43,7 +43,10 @@ jq -e --arg filename "$filename" --arg checksum "$catalog_checksum" --arg profil
    ($m.profile == "284" and $m.parent_profile == "283" and $m.new_migrations == ["309_add_usage_logs_api_key_cost_index_notx.sql", "310_openai_cache_write_ttl.sql"]) or
    ($m.profile == "285" and $m.parent_profile == "284" and $m.new_migrations == ["311_group_force_openai_ultrafast.sql", "312_group_usage_rollup_nonblocking_build.sql"]) or
    ($m.profile == "286" and $m.parent_profile == "285" and $m.new_migrations == ["313_channel_pricing_ultrafast_multiplier.sql"])) and
-  ($m.deployment_mode == "downtime" or ($configured and $m.scope == "vm-only")) and
+  ($m.deployment_mode == "downtime" or ($configured and $m.scope == "vm-only") or
+   ($configured and ($m.profile | tonumber) >= 297 and $m.deployment_mode == "blue-green" and
+    ($m.online_migration.steps | type == "array" and all(.filename != $filename)) and
+    ((has("manifest") | not) or (.evidence.migration_evidence.pending | type == "array" and all(.filename != $filename))))) and
   ([$m.migration_catalog[] | select(.filename == $filename)] | length) == 1 and
   ([$m.migration_catalog[] | select(.filename == $filename)][0].checksum == $checksum)
 ' "$document" >/dev/null 2>&1 || fail manifest_contract

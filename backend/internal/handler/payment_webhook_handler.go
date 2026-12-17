@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -17,9 +18,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type webhookService interface {
+	GetWebhookProviders(context.Context, string, string) ([]payment.Provider, error)
+	ConfirmNotificationUpstream(context.Context, payment.Provider, *payment.PaymentNotification) error
+	HandlePaymentNotification(context.Context, *payment.PaymentNotification, string) error
+}
+
 // PaymentWebhookHandler handles payment provider webhook callbacks.
 type PaymentWebhookHandler struct {
-	paymentService *service.PaymentService
+	paymentService webhookService
 	registry       *payment.Registry
 }
 
@@ -90,11 +97,11 @@ func (h *PaymentWebhookHandler) handleNotify(c *gin.Context, providerKey string)
 	providers, err := h.paymentService.GetWebhookProviders(c.Request.Context(), providerKey, outTradeNo)
 	if err != nil {
 		slog.Warn("[Payment Webhook] provider not found", "provider", providerKey, "outTradeNo", outTradeNo, "error", err)
-		if providerKey == payment.TypeWxpay {
-			c.String(http.StatusBadRequest, "verify failed")
+		if errors.Is(err, service.ErrWebhookProviderBinding) {
+			c.String(http.StatusBadRequest, "invalid provider binding")
 			return
 		}
-		writeSuccessResponse(c, providerKey)
+		c.String(http.StatusServiceUnavailable, "provider unavailable")
 		return
 	}
 
@@ -123,13 +130,15 @@ func (h *PaymentWebhookHandler) handleNotify(c *gin.Context, providerKey string)
 		return
 	}
 
-	if err := h.paymentService.ConfirmNotificationUpstream(c.Request.Context(), verifiedProvider, notification); err != nil {
+	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 60*time.Second)
+	defer cancel()
+	if err := h.paymentService.ConfirmNotificationUpstream(settlementCtx, verifiedProvider, notification); err != nil {
 		slog.Error("[Payment Webhook] upstream confirmation failed", "provider", resolvedProviderKey, "outTradeNo", notification.OrderID, "tradeNo", notification.TradeNo, "error", err)
 		c.String(http.StatusBadGateway, "confirm failed")
 		return
 	}
 
-	if err := h.paymentService.HandlePaymentNotification(c.Request.Context(), notification, resolvedProviderKey); err != nil {
+	if err := h.paymentService.HandlePaymentNotification(settlementCtx, notification, resolvedProviderKey); err != nil {
 		// Unknown order: ack with 2xx so the provider stops retrying. This
 		// guards against foreign environments whose webhook endpoints are
 		// (mis)configured to point at us — without a 2xx, the provider will
@@ -145,6 +154,10 @@ func (h *PaymentWebhookHandler) handleNotify(c *gin.Context, providerKey string)
 			return
 		}
 		slog.Error("[Payment Webhook] handle notification failed", "provider", resolvedProviderKey, "error", err)
+		if errors.Is(err, service.ErrWebhookProviderBinding) {
+			c.String(http.StatusBadRequest, "invalid provider binding")
+			return
+		}
 		c.String(http.StatusInternalServerError, "handle failed")
 		return
 	}

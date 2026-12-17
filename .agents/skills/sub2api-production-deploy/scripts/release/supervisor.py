@@ -9,6 +9,7 @@ import shlex
 import sys
 import tempfile
 import time
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -183,16 +184,203 @@ def _update_runner(run_dir: Path, **changes: Any) -> dict[str, Any]:
     return value
 
 
+def _release_expired_claim(previous: Path, handoff: dict[str, Any]) -> None:
+    script = f'''set -Eeuo pipefail
+previous={shlex.quote(previous.name)}
+successor={shlex.quote(handoff['release_id'])}
+digest={handoff['gate_sha256']}
+signature={sha256_file(previous / 'gate' / 'gate.sig')}
+trusted={sha256_file(TRUSTED_VM_PUBLIC_KEY)}
+''' + r'''
+exec 8>/run/lock/sub2api-production-release.lock
+flock -n 8
+exec 9>/run/lock/sub2api-backup-global.lock
+flock -n 9
+export RELEASE_DIR=/opt/sub2api/releases/$previous
+[[ $(realpath -e "$RELEASE_DIR") == "$RELEASE_DIR" && ! -e $RELEASE_DIR/.consumed && ! -e $RELEASE_DIR/.recovered ]]
+claim=/opt/sub2api/releases/.active-release
+archived=$RELEASE_DIR/.expired
+[[ ! -L $claim && ! -L $archived ]]
+if [[ -d $archived ]]; then
+  [[ ! -e $claim ]]
+  claim=$archived
+fi
+trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
+[[ -d $claim && ! -L $claim/gate.json && ! -L $claim/gate.sig && ! -L $trust ]]
+printf '%s  %s\n' "$digest" "$claim/gate.json" "$signature" "$claim/gate.sig" "$trusted" "$trust" | sha256sum --status -c -
+openssl pkeyutl -verify -pubin -inkey "$trust" -rawin -in "$claim/gate.json" -sigfile "$claim/gate.sig" >/dev/null
+jq -e --arg previous "$previous" --argjson now "$(date +%s)" '.manifest | .release_id == $previous and .expires_at <= $now' "$claim/gate.json" >/dev/null
+if [[ $claim != "$archived" ]]; then
+  [[ -d $claim/assets && ! -L $claim/assets && -f $claim/assets/context.sh ]]
+  for path in "$claim"/assets/*; do
+    [[ -f $path && ! -L $path ]]
+    name=${path##*/}
+    case "$name" in
+      mask-backup-units.sh|restore-backup-units.sh) source_path=maintenance/181/$name ;;
+      backfill-activity-reward-costs.sh) source_path=release/$name ;;
+      *) source_path=maintenance/release/$name ;;
+    esac
+    expected=$(jq -er --arg key ".agents/skills/sub2api-production-deploy/scripts/$source_path" '.manifest.release_asset_sha256[$key]' "$claim/gate.json")
+    [[ $(sha256sum "$path" | awk '{print $1}') == "$expected" ]]
+  done
+  source "$claim/assets/context.sh"
+  bg_release_expired "$successor" "$digest"
+fi
+[[ -f $archived/successor && ! -L $archived/successor && $(stat -c '%u:%a:%h' "$archived/successor") == 0:444:1 ]]
+count=$(sed -n '4p' "$archived/successor")
+[[ $count =~ ^[1-9][0-9]{0,8}$ ]]
+printf '%s\n' "$previous" "$successor" "$digest" "$count" | cmp -s - "$archived/successor"
+printf 'expired_claim_released=true\n'
+'''
+    result = SSHRunner(require_environment=True).run("racknerd", script, {"expired_claim_released"}, timeout=300)
+    if result.values.get("expired_claim_released") != "true":
+        raise RuntimeError("expired blue-green claim release is unconfirmed")
+
+
+@contextmanager
+def _blue_green_owner(run_dir: Path, manifest: dict, runner: dict, purpose: str):
+    from . import vm_lifecycle as lifecycle
+
+    path = run_dir / 'vm-lifecycle.json'
+    if manifest.get('vm_lifecycle_mode') == 'unmanaged':
+        if manifest.get('launch_mode') not in ('worker', 'foreground') or os.path.lexists(path):
+            raise RuntimeError('unmanaged release conflicts with VM lease evidence')
+        with lifecycle.vm_guard():
+            yield lambda: None
+        return
+    settings = lifecycle.load_settings()
+    if not settings or manifest.get('vm_lifecycle_mode') != 'managed' or manifest.get('launch_mode') != 'worker':
+        raise RuntimeError('original managed VM settings missing')
+    shared = lifecycle._shared_dir(settings)
+    if shared.is_symlink():
+        raise RuntimeError('invalid shared VM directory')
+    with lifecycle.shared_lock(settings, shared):
+        lease, raw = lifecycle._state_snapshot(path)
+        owner, prior = lifecycle._state_snapshot(shared / 'owner.json')
+        if (lease.get('release_id') != run_dir.name or lease.get('schema') != 1 or lease.get('vm_identity') != settings.identity
+                or lease.get('source_commit') != manifest['commit_sha'] or lease.get('pid') != runner.get('pid')
+                or lease.get('process_token') != runner.get('process_token') or not _runner_exit_proven(runner)
+                or not re.fullmatch('[a-f0-9]{32}', lease.get('lease_token', '')) or not lease.get('vm_boot_id')
+                or type(lease.get('initially_running')) is not bool or lease.get('vm_started_by_release') is not (not lease['initially_running'])):
+            raise RuntimeError('original blue-green VM owner is unproven')
+        if purpose == 'finalize-released':
+            expected = ('running', 'preserved') if lease['initially_running'] else ('stopped', 'verified')
+            if (owner != lease or lease.get('lease_status') != 'released' or
+                    (lease.get('vm_power_status'), lease.get('vm_cleanup_status')) != expected or
+                    not re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', lease['vm_boot_id'])):
+                raise RuntimeError('released VM owner is unproven')
+            probe = lifecycle.VMLease(run_dir, run_dir.name)
+
+            def verify_released():
+                if (probe.settings != settings or lifecycle.load_settings() != settings or lifecycle._state_snapshot(path)[1] != raw or
+                        lifecycle._state_snapshot(shared / 'owner.json')[1] != prior or not _runner_exit_proven(runner)
+                        or _read_json(run_dir / 'manifest.json', required=True) != manifest
+                        or _read_json(run_dir / 'runner.json', required=True) != runner):
+                    raise RuntimeError('released VM owner changed')
+                if lease['initially_running']:
+                    lifecycle._preserve_running_probe(probe, lease['vm_boot_id'])
+                else:
+                    probe._assert_powered_off()
+                if lifecycle._state_snapshot(path)[1] != raw or lifecycle._state_snapshot(shared / 'owner.json')[1] != prior:
+                    raise RuntimeError('released VM owner changed during probe')
+
+            verify_released()
+            yield verify_released
+            return
+        released = {**lease, 'lease_status': 'released', 'vm_cleanup_status': 'preserved', 'blue_green_handoff': purpose}
+        if (owner not in (lease, released) or lease.get('vm_power_status') != 'running' or
+                (lease.get('lease_status'), lease.get('vm_cleanup_status')) not in (('active', 'pending'), ('retained', 'retained_failure'))):
+            raise RuntimeError('shared blue-green owner changed')
+        probe = lifecycle.VMLease(run_dir, run_dir.name)
+        if probe.settings != settings:
+            raise RuntimeError('VM configuration changed')
+        lifecycle._preserve_running_probe(probe, lease['vm_boot_id'])
+
+        def complete():
+            lifecycle._preserve_running_probe(probe, lease['vm_boot_id'])
+            if (lifecycle._state_snapshot(path)[1] != raw or lifecycle._state_snapshot(shared / 'owner.json')[1] != prior
+                    or not _runner_exit_proven(runner) or _read_json(run_dir / 'manifest.json', required=True) != manifest
+                    or _read_json(run_dir / 'runner.json', required=True) != runner):
+                raise RuntimeError('VM owner or original evidence changed during handoff')
+            if owner == lease:
+                atomic_write(shared / 'owner.json', canonical_json(released) + b'\n')
+
+        yield complete
+
+
+def _reissue_blue_green(previous_id: str, identifier: str, profile: str, commit: str) -> Path:
+    pattern = re.compile(rf"{re.escape(profile)}-{commit[:12]}-[0-9]+-[0-9a-f]{{8}}")
+    if not pattern.fullmatch(previous_id) or int(profile) < 297:
+        raise RuntimeError("expired release ID differs from target")
+    previous = _run_dir(previous_id)
+    runner = _read_json(previous / "runner.json", required=True) or {}
+    manifest = _read_json(previous / "manifest.json", required=True) or {}
+    state = _read_json(previous / "release-state.json", required=True) or {}
+    vm = _read_json(previous / "state.json", required=True) or {}
+    result = _read_json(previous / "gate" / "production-result.json", required=True) or {}
+    stages = {event["stage"] for event in result["history"]}
+    if (not _runner_exit_proven(runner) or runner.get("status") not in {"failed", "running", "blocked_reconciliation"}
+            or runner.get("runner_sha256") != runner_checksum() or runner.get("commit") != commit or runner.get("profile") != profile
+            or any(source.get("release_id") != previous_id for source in (runner, manifest, state, vm, result))
+            or any(source.get("deployment_mode") != "blue-green" for source in (runner, manifest, result))
+            or manifest.get("commit_sha") != commit or not manifest.get("online_migration", {}).get("steps")
+            or vm.get("stage") != "vm_validate" or vm.get("status") != "verified" or state.get("stage") != "production_release"
+            or any(source.get("status") not in {"running", "failed", "blocked_reconciliation"} for source in (state, result))
+            or not {"backup_verified", "blue_green_backup_verified", "nginx_ingress_applied", "migration_and_switch"} <= stages
+            or stages & {"candidate_started", "candidate_healthy", "blue_green_consume_ready", "production_verified"}
+            or any(os.path.lexists(previous / name) for name in ("before-claim-resume", "runner-terminal-receipt.json", "finalization-result.json", "reissue.json"))):
+        raise RuntimeError("expired blue-green release ownership or migration stage is unproven")
+    document = verify_gate(previous / "gate", TRUSTED_VM_PUBLIC_KEY, profile, allow_expired=True, accepted_schemas=frozenset({2}))
+    if document["manifest"] != manifest or manifest["expires_at"] > int(time.time()):
+        raise RuntimeError("reissue requires the original expired Gate")
+    receipt = previous / "successor.json"
+    saved, raw = _json_snapshot(receipt)
+    if saved is not None:
+        identifier = saved["release_id"]
+    if not pattern.fullmatch(identifier) or identifier == previous_id:
+        raise RuntimeError("invalid blue-green successor ID")
+    handoff = {"schema": 1, "previous_release_id": previous_id, "release_id": identifier,
+               "gate_sha256": sha256_file(previous / "gate" / "gate.json"),
+               "candidate_image_id": validate_image_id(document["evidence"]["candidate_image_id"])}
+    encoded = canonical_json(handoff) + b"\n"
+    run_dir = _run_dir(identifier)
+    if saved is not None and raw != encoded:
+        raise RuntimeError("expired release successor receipt changed")
+    if run_dir.exists():
+        raise RuntimeError(f"successor already exists, inspect release {identifier}")
+    if saved is None:
+        atomic_write(receipt, encoded, 0o400)
+    with _blue_green_owner(previous, manifest, runner, hashlib.sha256(encoded).hexdigest()) as complete:
+        _release_expired_claim(previous, handoff)
+        if read_replaceable_bytes(receipt) != encoded or sha256_file(previous / 'gate/gate.json') != handoff['gate_sha256']:
+            raise RuntimeError('successor handoff changed during claim release')
+        complete()
+    run_dir.mkdir(mode=0o700)
+    atomic_write(run_dir / "reissue.json", encoded, 0o400)
+    return run_dir
+
+
 def start(args: argparse.Namespace, *, announce: bool = True) -> str:
     from .cli import release_id, resolve_deployment_mode
 
     commit = validate_commit(args.commit)
     profile = get_profile(args.profile)
     identifier = release_id(args.profile, commit)
-    run_dir = _run_dir(identifier)
-    run_dir.mkdir(parents=True, mode=0o700)
     deployment_mode = resolve_deployment_mode(args, interactive=True)
+    if getattr(args, 'reissue_from', None) is not None:
+        if deployment_mode != 'blue-green' or args.command != 'deploy-blue-green':
+            raise RuntimeError('Gate reissue requires explicit deploy-blue-green')
+        with RunLock(RUN_ROOT / '.release.lock'):
+            ReleaseDoctor(args.profile, commit).run(('local',))
+            run_dir = _reissue_blue_green(args.reissue_from, identifier, args.profile, commit)
+            identifier = run_dir.name
+    else:
+        run_dir = _run_dir(identifier)
+        run_dir.mkdir(parents=True, mode=0o700)
     manifest = create_manifest(commit, profile, identifier, deployment_mode)
+    if int(args.profile) >= 297:
+        from .vm_lifecycle import load_settings
+        manifest.update(launch_mode='worker', vm_lifecycle_mode='managed' if load_settings() else 'unmanaged')
     write_manifest_once(run_dir / "manifest.json", manifest)
     RunState.create(run_dir / "state.json", identifier)
     now = int(time.time())
@@ -306,7 +494,11 @@ def worker(args: argparse.Namespace) -> None:
                 local_doctor = ReleaseDoctor(args.profile, args.commit)
                 local_doctor.run(("local",))
                 preflight_recovery(args, local_doctor, manifest, run_dir)
-            with VMLease(run_dir, args.release_id, process_token=runner["process_token"], commit=args.commit) as lease:
+            vm = VMLease(run_dir, args.release_id, process_token=runner["process_token"], commit=args.commit)
+            if int(args.profile) >= 297 and (manifest.get('launch_mode') != 'worker' or
+                    manifest.get('vm_lifecycle_mode') != ('managed' if vm.enabled else 'unmanaged')):
+                raise RuntimeError('worker VM lifecycle mode differs from manifest')
+            with vm as lease:
                 if lease.enabled:
                     if local_doctor is None:
                         local_doctor = ReleaseDoctor(args.profile, args.commit)
@@ -322,12 +514,16 @@ def worker(args: argparse.Namespace) -> None:
                     ),
                     acquire_lock=False, local_doctor=local_doctor,
                 )
-                if lease.enabled:
-                    # Share evidence checks, not the public terminal-runner precondition.
+                if lease.enabled or int(args.profile) >= 297:
                     _verified_evidence_view(args.release_id)
                     logger.emit(stage="postdoctor", script="release.supervisor", event="stage_started", message="Post-release checks started")
-                    ReleaseDoctor(args.profile, args.commit, runner=lease.ssh).run()
+                    post_runner = lease.ssh or SSHRunner(require_environment=True)
+                    if deployment_mode == 'downtime' and int(args.profile) >= 297:
+                        from .doctor import ensure_version_watchdog
+                        ensure_version_watchdog(post_runner, args.profile, deployment_mode)
+                    ReleaseDoctor(args.profile, args.commit, runner=post_runner).run()
                     logger.emit(stage="postdoctor", script="release.supervisor", event="stage_finished", message="Post-release checks verified", exit_code=0)
+                if lease.enabled:
                     logger.emit(stage="vm_shutdown", script="release.supervisor", event="stage_started", message="Owned VM cleanup started")
                     lease.complete()
                     logger.emit(stage="vm_shutdown", script="release.supervisor", event="stage_finished", message="Owned VM cleanup verified", exit_code=0)
@@ -953,7 +1149,7 @@ def wait(args: argparse.Namespace) -> None:
         time.sleep(2)
 
 
-def _final_evidence(production: dict[str, Any]) -> dict[str, Any]:
+def _history_evidence(production: dict[str, Any], *, pending: bool = False) -> dict[str, Any]:
     history = production.get("history")
     if not isinstance(history, list):
         raise RuntimeError("production history is missing")
@@ -967,9 +1163,44 @@ def _final_evidence(production: dict[str, Any]) -> dict[str, Any]:
             merged.update(evidence)
         if event.get("stage") in {"production_verified", "production_verified_after_reconciliation"}:
             verified = True
-    if not verified:
+    if verified == pending:
         raise RuntimeError("production verification stage is missing")
     return merged
+
+
+def _final_evidence(production: dict[str, Any]) -> dict[str, Any]:
+    return _history_evidence(production)
+
+
+def _pending_consumption(production: dict, manifest: dict) -> dict:
+    from .production import frozen_backup_contract, online_backup_contract
+
+    tail = production.get('stage')
+    allowed = {'downtime_consume_ready': 'running', 'consumed_cleanup_requires_reconciliation': 'blocked_reconciliation',
+               'gate_consumption_status_unknown': 'blocked_reconciliation'}
+    history = production.get('history')
+    if (int(manifest['profile']) < 297 or manifest.get('schema') != 2 or 'online_migration' in manifest
+            or not frozen_backup_contract(manifest) or not online_backup_contract(manifest)
+            or production.get('release_id') != manifest.get('release_id') or production.get('deployment_mode') != 'downtime'
+            or tail not in allowed or production.get('status') != allowed[tail] or not isinstance(history, list)
+            or any(not isinstance(event, dict) or type(event.get('at')) is not int for event in history)):
+        raise RuntimeError('interrupted Gate consumption is unproven')
+    stages = [event.get('stage') for event in history]
+    suffix = ['post_switch_services_restored', 'downtime_consume_ready']
+    if tail != suffix[-1]:
+        suffix.append(tail)
+    if (stages[-len(suffix):] != suffix or any(stages.count(key) != suffix.count(key) for key in allowed)
+            or stages.count('post_switch_services_restored') != 1):
+        raise RuntimeError('ambiguous Gate consumption history')
+    if tail != 'downtime_consume_ready':
+        expected = ({'gate_consumed': 'true'} if tail == 'consumed_cleanup_requires_reconciliation'
+                    else {'route_rollback': 'deferred_reconciliation'})
+        if history[-1].get('evidence') != expected:
+            raise RuntimeError('interrupted Gate consumption evidence differs')
+    ready = history[stages.index('downtime_consume_ready')].get('evidence')
+    if not isinstance(ready, dict) or {'gate_consumed', 'plaintext_state_removed'} & ready.keys():
+        raise RuntimeError('invalid pre-consumption evidence')
+    return ready
 
 
 def verified_result_view(identifier: str) -> dict[str, Any]:
@@ -1006,19 +1237,35 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
         raise RuntimeError("manifest and signed Gate identity differ")
     if vm.get("stage") != "vm_validate" or vm.get("status") != "verified":
         raise RuntimeError("VM Gate state is not verified")
-    if resumed and consumed_reconciliation and release_state.get("status") == "running":
+    if consumed_reconciliation and release_state.get('status') in ('running', 'blocked_reconciliation'):
         history = release_state.get("history", [])
+        statuses = ['running']
+        if release_state.get('status') == 'blocked_reconciliation':
+            if (resumed or int(manifest['profile']) < 297 or manifest.get('vm_lifecycle_mode') not in ('managed', 'unmanaged')
+                    or manifest.get('launch_mode') not in ('worker', 'foreground')):
+                raise RuntimeError('unproven blocked orchestration mode')
+            statuses.append('blocked_reconciliation')
         if (release_state.get("release_id") != identifier or release_state.get("schema") != 1
-                or release_state.get("stage") != "production_release" or len(history) != 1
-                or type(history[0].get("at")) is not int
-                or history[0] != dict(stage="production_release", status="running", at=history[0]["at"])):
+                or release_state.get('stage') != 'production_release' or len(history) != len(statuses)
+                or any(type(event.get('at')) is not int or event != dict(stage='production_release', status=status, at=event['at'])
+                       for event, status in zip(history, statuses))):
             raise RuntimeError("interrupted production orchestration state is unproven")
     elif release_state.get("stage") != "production_release" or release_state.get("status") != "verified":
         raise RuntimeError("production orchestration state is not verified")
-    if production.get("status") != "verified" or production.get("stage") not in {"production_verified", "production_verified_after_reconciliation"}:
+    pending = consumed_reconciliation and not resumed and production.get('status') in ('running', 'blocked_reconciliation')
+    if pending:
+        if release_state.get('status') not in ('running', 'blocked_reconciliation') or vm.get('release_id') != identifier:
+            raise RuntimeError('consumption conflicts with orchestration state')
+        evidence = _pending_consumption(production, manifest)
+        _history_evidence(production, pending=True)
+    elif production.get("status") != "verified" or production.get("stage") not in {"production_verified", "production_verified_after_reconciliation"}:
         raise RuntimeError("production result is not verified")
-    evidence = _final_evidence(production)
+    else:
+        evidence = _final_evidence(production)
     from .production import frozen_backup_contract, online_backup_contract, promoted_receipt_sha
+
+    if "online_migration" in manifest:
+        verify_blue_green_history(production, identifier, manifest, document['evidence'])
 
     if frozen_backup_contract(manifest):
         history = production["history"]
@@ -1045,6 +1292,8 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
         "dmit_final_health": "pass", "gate_consumed": "true", "plaintext_state_removed": "true",
         "backup_units_restored": "true", "nginx_ingress_policy": "pass",
     }
+    if pending:
+        del expected['gate_consumed'], expected['plaintext_state_removed']
     missing = [key for key, value in expected.items() if evidence.get(key) != value]
     candidate = document["evidence"]["candidate_image_id"]
     validate_image_id(candidate)
@@ -1053,7 +1302,99 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
         missing.append("running_image_id")
     if missing:
         raise RuntimeError(f"production evidence is incomplete: {','.join(sorted(set(missing)))}")
+    if pending:
+        return dict(release_id=identifier, status='awaiting_consumed_proof', candidate_image_id=candidate,
+                    running_image_id=running, claim_final_state='unknown')
     return {"release_id": identifier, "status": "verified", "candidate_image_id": candidate, "running_image_id": running, "claim_final_state": "consumed"}
+
+
+def verify_blue_green_history(production: dict, identifier: str, manifest: dict | None = None,
+                              signed: dict | None = None) -> None:
+    from .production import promoted_receipt_sha
+
+    required = ["blue_green_baseline_verified", "backup_verified", "blue_green_backup_verified", "candidate_healthy",
+                "blue_green_routed", "blue_green_observed", "blue_green_observation_verified", "old_slot_drained",
+                "blue_green_promoted", "blue_green_final_verified"]
+    entries = [event for event in production.get("history", []) if event.get("stage") in required]
+    if [event["stage"] for event in entries] != required:
+        raise RuntimeError("blue-green evidence sequence is incomplete")
+    values = {event["stage"]: event.get("evidence", {}) for event in entries}
+    if (not manifest or not signed or manifest.get('release_id') != identifier
+            or manifest.get('deployment_mode') != 'blue-green' or production.get('release_id') != identifier
+            or production.get('deployment_mode') != 'blue-green' or not all(isinstance(item, dict) for item in values.values())):
+        raise RuntimeError('blue-green signed identity is missing')
+    previous = signed.get('production_current_image_id', '')
+    target = signed.get('candidate_image_id', '')
+    baseline = values['blue_green_baseline_verified']
+    candidate = values['candidate_healthy']
+    final = values['old_slot_drained']
+    if (not all(re.fullmatch(r'sha256:[a-f0-9]{64}', image) for image in (previous, target))
+            or previous == target or manifest.get('production_current_image_id') != previous
+            or baseline.get('running_image_id') != previous or not baseline.get('instance_id')
+            or baseline['instance_id'] != baseline.get('active_instance') or baseline['instance_id'] == f'{identifier}-candidate'
+            or not baseline.get('old_boot') or baseline['old_boot'] != candidate.get('old_boot')
+            or not candidate.get('candidate_boot') or candidate['candidate_boot'] == candidate['old_boot']
+            or candidate.get('candidate_container') != f'sub2api-candidate-{identifier}'
+            or candidate.get('running_image_id') != target or final.get('running_image_id') != target
+            or candidate.get('internal_health') != 'pass' or candidate.get('background_activation') != 'pending'
+            or final.get('final_health') != 'pass' or final.get('compose_managed') != 'pass'):
+        raise RuntimeError('blue-green runtime identity differs from signed images')
+    digest = promoted_receipt_sha(identifier, values['backup_verified'])
+    if values['blue_green_backup_verified'].get('promoted_receipt_sha256') != digest:
+        raise RuntimeError('blue-green online backup receipt differs')
+    pending = signed.get('migration_evidence', {}).get('pending')
+    if (not isinstance(pending, list) or candidate.get('plan_sha256') != hashlib.sha256(canonical_json(pending)).hexdigest()
+            or not re.fullmatch('[0-9a-f]{64}', manifest.get('catalog_sha256', ''))
+            or candidate.get('catalog_sha256') != manifest['catalog_sha256']
+            or not re.fullmatch('[0-9a-f]{64}', signed.get('production_snapshot_sha256', ''))
+            or candidate.get('production_snapshot_sha256') != signed['production_snapshot_sha256']
+            or manifest.get('production_snapshot_sha256') != signed['production_snapshot_sha256']):
+        raise RuntimeError('blue-green migration receipt differs from signed plan')
+    for stage in ("blue_green_baseline_verified", "blue_green_routed", "blue_green_observation_verified", "blue_green_promoted"):
+        route = values[stage]
+        if (route.get("direct") != "pass" or route.get("relay") != "pass"
+                or route.get("background_ready") != ("true" if stage in ("blue_green_baseline_verified", "blue_green_promoted") else "false")
+                or (stage != "blue_green_baseline_verified" and route.get("instance_id") != f"{identifier}-candidate")):
+            raise RuntimeError("blue-green route identity is unconfirmed")
+    observed = values["blue_green_observed"]
+    proof = values['blue_green_final_verified']
+    if (proof.get('version_verified') != 'pass' or proof.get('old_port') != final.get('old_port')
+            or candidate.get('active_port') != final.get('old_port')
+            or candidate.get('active_container') != final.get('old_container') or not final.get('old_container')
+            or {candidate.get('candidate_port'), final.get('old_port')} != {'18080', '18081'}
+            or any(receipt.get(key) != candidate.get(key) for receipt in (observed, proof) for key in ('candidate_boot', 'candidate_port'))
+            or any(proof.get(key) != final.get(key) for key in ('drained_instance', 'drained_boot', 'drain_zero_samples', 'settlement_receipt_sha256'))):
+        raise RuntimeError('blue-green promotion and drain receipts disagree')
+    def sample_number(field: str) -> int:
+        value = observed.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,16}', value):
+            raise RuntimeError('blue-green observation sample is missing')
+        return int(value)
+
+    previous_count = sample_number('baseline_requests')
+    previous_errors = sample_number('baseline_errors')
+    comparable = sample_number('baseline_uptime') >= 600 and previous_count > 0
+    bad_windows = elapsed = 0
+    for index in range(1, 5):
+        count = sample_number(f'window_{index}_requests')
+        errors = sample_number(f'window_{index}_errors')
+        duration = sample_number(f'window_{index}_seconds')
+        elapsed += duration
+        if duration < 30 or errors > count or previous_errors > previous_count:
+            raise RuntimeError('blue-green observation sample is inconsistent')
+        bad = (comparable and count >= 50 and 100 * errors > 2 * count
+               and 100 * errors * previous_count > count * (previous_count + 100 * previous_errors))
+        bad_windows = bad_windows + 1 if bad else 0
+        if bad_windows >= 2:
+            raise RuntimeError('blue-green observation requires rollback')
+    if (values["blue_green_backup_verified"].get("online_backup") != "pass" or
+            values["candidate_healthy"].get("migration_verified") != "true" or
+            observed.get("observation") != "pass" or observed.get("observation_windows") != "4" or
+            sample_number("observation_seconds") < elapsed or final.get("drain_status") != "drained" or
+            final.get('drained_instance') != baseline['instance_id'] or final.get('drained_boot') != baseline['old_boot'] or
+            final.get('drain_zero_samples') != '3' or not re.fullmatch('[0-9a-f]{64}', final.get('settlement_receipt_sha256', '')) or
+            final.get("drain_connections") != "0" or final.get("background_activation") != "pass"):
+        raise RuntimeError("blue-green migration, observation or drain is unconfirmed")
 
 
 def verify_result(args: argparse.Namespace) -> None:
@@ -1938,7 +2279,7 @@ def _reconcile_pre_state_claim(identifier: str) -> dict:
         return result
 
 
-def _resume_interrupted_downtime(identifier: str, *, resumed: bool = False) -> dict[str, str]:
+def _resume_interrupted_downtime(identifier: str, *, resumed: bool = False, billing_sha256: str | None = None) -> dict[str, str]:
     from .production import (DOWNTIME_FAILURE_CODES, DOWNTIME_RECONCILE_TIMEOUT, RECOVERED_CLAIM_FIELDS,
                              downtime_claim_guard, freeze_recovery_contract,
                              frozen_backup_contract, quoted_env, recovered_claim_probe_script, validate_recovered_claim_evidence)
@@ -1961,6 +2302,17 @@ def _resume_interrupted_downtime(identifier: str, *, resumed: bool = False) -> d
             or vm.get("stage") != "vm_validate" or vm.get("status") != "verified"):
         raise RuntimeError("interrupted downtime Gate or runner identity differs")
     assert_release_allowed(manifest.get("recovery_gate"), allow_historical_evidence=True)
+    approval = ''
+    if billing_sha256 is not None:
+        assets = manifest.get('release_asset_sha256', {})
+        if (resumed or int(manifest['profile']) < 297 or manifest.get('schema') != 2
+                or not re.fullmatch('[0-9a-f]{64}', billing_sha256)
+                or inspection['decision'] != 'downtime_resume_old' or inspection['failure_code'] not in ('before_migration', 'verify_empty_plan')
+                or any(assets.get('.agents/skills/sub2api-production-deploy/scripts/maintenance/release/' + name)
+                       != sha256_file(SCRIPTS_ROOT / 'maintenance/release' / name)
+                       for name in ('downtime.sh', 'stop-downtime.sh', 'resume-old.sh'))):
+            raise RuntimeError('billing recovery requires the signed pre-migration downtime helpers')
+        approval = ' ' + billing_sha256
     gate_sha = sha256_file(gate_dir / "gate.json")
     signature_sha = sha256_file(gate_dir / "gate.sig")
     candidate = document["evidence"]["candidate_image_id"]
@@ -2002,7 +2354,7 @@ test -f plaintext-cleaned && test ! -L plaintext-cleaned || exit 1'''
         environment.assert_current()
         route = quoted_env({'PUBLIC_DOMAIN': environment.public_domain, 'DIRECT_IP': environment.direct_route['address']})
         resume = f'''{rollback_ingress}
-{route} assets/resume-old.sh >/dev/null
+{route} assets/resume-old.sh{approval} >/dev/null
 STATE_ROOT=/opt/sub2api/backups/release-state STATE_DIR=/opt/sub2api/backups/release-state/{identifier} assets/restore-backup-units.sh >/dev/null
 assets/cleanup-state.sh >/dev/null'''
     script = downtime_claim_guard(manifest, gate_sha, signature_sha) + f'''
@@ -2026,6 +2378,75 @@ assets/reconcile.sh
     return validate_recovered_claim_evidence(proof, candidate, baseline)
 
 
+def resume_blue_green(args: argparse.Namespace) -> None:
+    from .finalization import _independent_finalization, _released_lease
+    from .production import ProductionRelease
+
+    identifier = args.release_id
+    run_dir = _run_dir(identifier)
+    with RunLock(RUN_ROOT / ".release.lock"), ExitStack() as stack:
+        runner = _read_json(run_dir / "runner.json", required=True) or {}
+        manifest = _read_json(run_dir / "manifest.json", required=True) or {}
+        vm = _read_json(run_dir / "state.json", required=True) or {}
+        state = RunState.load(run_dir / "release-state.json")
+        result = _read_json(run_dir / "gate" / "production-result.json", required=True) or {}
+        completed = result.get('status') == 'verified' and result.get('stage') in {'production_verified', 'production_verified_after_reconciliation'}
+        if (not _runner_exit_proven(runner) or runner.get("status") not in {"failed", "blocked_reconciliation", "running", "verified"}
+                or runner.get('terminal_receipt_schema') != 1 or state.value.get('schema') != 1
+                or (runner.get('status') == 'verified' and (not completed or runner.get('exit_code') != 0))
+                or (state.value.get('status') == 'verified' and not completed)
+                or (completed and args.action != 'continue')
+                or any(os.path.lexists(run_dir / name) for name in ("before-claim-resume", "runner-terminal-receipt.json", "finalization-result.json", "successor.json"))
+                or any(source.get("release_id") != identifier for source in (runner, manifest, vm, state.value, result))
+                or runner.get("deployment_mode") != "blue-green" or runner.get("runner_sha256") != runner_checksum()
+                or runner.get("commit") != manifest.get("commit_sha") or runner.get("profile") != manifest.get("profile")
+                or "online_migration" not in manifest or vm.get("stage") != "vm_validate" or vm.get("status") != "verified"
+                or state.value.get("stage") != "production_release" or state.value.get("status") not in {"running", "failed", "blocked_reconciliation", "verified"}):
+            raise RuntimeError("interrupted blue-green runner identity is unproven")
+        if _released_lease(run_dir, manifest):
+            if not completed:
+                raise RuntimeError('released VM cannot resume production operations')
+            view = _independent_finalization(run_dir, manifest, write=True, check_live=True)
+            publish_report(run_dir, verify=verified_result_view)
+            print(canonical_json(view).decode('ascii'), flush=True)
+            return
+        release = ProductionRelease(run_dir / "gate", runner["profile"], resume_result=result)
+        if release.manifest != manifest:
+            raise RuntimeError("signed blue-green release differs from interrupted release")
+        complete = stack.enter_context(_blue_green_owner(run_dir, manifest, runner, args.action))
+        try:
+            if completed:
+                if release.remote_gate_consumed() is not True:
+                    raise RuntimeError('verified production has no confirmed consumed Gate')
+                release.verify_blue_green_routes(f'{identifier}-candidate', True, 'blue_green_promoted')
+            else:
+                release.resume_blue_green(args.action)
+            if args.action == "rollback":
+                values = release.finish_blue_green_rollback()
+                _record_reconciliation(identifier, "blue_green_rollback_completed", values)
+                complete()
+                return
+            verify_blue_green_history(release.result, identifier, manifest, release.evidence)
+            if state.value['status'] != 'verified':
+                state.transition("production_release", "verified")
+            view = _verified_evidence_view(identifier)
+            ReleaseDoctor(runner["profile"], runner["commit"], runner=release.runner).run()
+            complete()
+            if runner.get('status') != 'verified':
+                _update_runner(run_dir, status="verified", exit_code=0, exit_code_source="blue_green_resume",
+                               interrupted_runner=runner, finished_at=int(time.time()))
+            terminal, raw = _json_snapshot(run_dir / 'runner.json', required=True)
+            publish_terminal_receipt(run_dir, terminal, raw)
+            print(canonical_json(view).decode("ascii"), flush=True)
+        except BaseException:
+            if release.result["status"] != "verified":
+                release.result["status"] = "blocked_reconciliation"
+                release.stage("blue_green_resume_failed")
+            raise
+        finally:
+            publish_report(run_dir, verify=verified_result_view if args.action == "continue" else None, error=sys.exc_info()[1])
+
+
 def reconcile(args: argparse.Namespace) -> None:
     if getattr(args, "finish_only", False):
         with RunLock(RUN_ROOT / ".release.lock"):
@@ -2035,6 +2456,20 @@ def reconcile(args: argparse.Namespace) -> None:
 
 
 def _reconcile(args: argparse.Namespace) -> None:
+    target = _read_json(_run_dir(args.release_id) / "manifest.json") or {}
+    billing_sha256 = getattr(args, 'billing_reconciliation_sha256', None)
+    if billing_sha256 is not None:
+        if (not re.fullmatch('[a-f0-9]{64}', billing_sha256) or args.mode != 'recover'
+                or target.get('deployment_mode') != 'downtime' or int(target.get('profile', 0)) < 297
+                or getattr(args, 'finish_only', False) or getattr(args, 'recovery_helper_gate', None)
+                or getattr(args, 'unrecoverable_release', None) or os.path.lexists(_run_dir(args.release_id) / 'before-claim-resume')):
+            raise RuntimeError('invalid billing reconciliation request')
+        with RunLock(RUN_ROOT / '.release.lock'):
+            values = _resume_interrupted_downtime(args.release_id, billing_sha256=billing_sha256)
+            _record_reconciliation(args.release_id, 'recovered_after_interruption', values)
+        return
+    if "online_migration" in target and args.mode == "coordinated-recover" and getattr(args, "unrecoverable_release", None) != args.release_id:
+        raise RuntimeError("blue-green public writes require explicit disaster recovery confirmation")
     finish_only = getattr(args, "finish_only", False)
     if finish_only and (args.mode != "coordinated-recover" or not getattr(args, "recovery_helper_gate", None)):
         raise RuntimeError("finish-only requires coordinated recovery and a signed helper Gate")

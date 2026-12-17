@@ -109,11 +109,13 @@ func BuildMigrationCatalog(fsys fs.FS) (MigrationCatalog, error) {
 			NonTransactional: nonTx,
 		})
 	}
-	catalog := MigrationCatalog{Entries: entries}
-	catalog.SHA256 = digestJSON(struct {
+	return MigrationCatalog{Entries: entries, SHA256: migrationCatalogDigest(entries)}, nil
+}
+
+func migrationCatalogDigest(entries []MigrationCatalogEntry) string {
+	return digestJSON(struct {
 		Entries []MigrationCatalogEntry `json:"entries"`
 	}{Entries: entries})
-	return catalog, nil
 }
 
 // PlanMigrations reads schema_migrations and compares it with the candidate
@@ -123,6 +125,12 @@ func PlanMigrations(ctx context.Context, db *sql.DB, fsys fs.FS) (MigrationPlan,
 	if db == nil {
 		return MigrationPlan{}, errors.New("nil sql db")
 	}
+	return readMigrationPlan(ctx, db, fsys)
+}
+
+func readMigrationPlan(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, fsys fs.FS) (MigrationPlan, error) {
 	rows, err := db.QueryContext(ctx, "SELECT filename, checksum FROM schema_migrations ORDER BY filename")
 	if err != nil {
 		return MigrationPlan{}, fmt.Errorf("read schema_migrations: %w", err)

@@ -106,7 +106,7 @@ def verify_gate_v1(bundle_dir: Path, public_key: Path, expected_profile: str, al
         for field, path in current_units.items():
             if manifest.get(field) != sha256_file(path):
                 raise RuntimeError(f"gate was created by a different {path.name}")
-    if not allow_expired and int(manifest["expires_at"]) < int(time.time()):
+    if not allow_expired and int(manifest["expires_at"]) <= int(time.time()):
         raise RuntimeError("gate has expired")
     if evidence.get("vm_restore_verified") is not True or evidence.get("integration_verified") is not True:
         raise RuntimeError("gate lacks VM restore or integration evidence")
@@ -434,6 +434,8 @@ def verify_gate_v2(bundle_dir: Path, public_key: Path, expected_profile: str, al
         "migration_evidence",
         "release_policy",
     }
+    if manifest.get("deployment_mode") == "blue-green" and int(expected_profile) >= 297:
+        expected_evidence_fields.update({"online_migration", "bluegreen_drill", "dual_instance_peak"})
     if set(evidence) != expected_evidence_fields:
         raise RuntimeError("Gate v2 evidence contains missing or unknown fields")
     validate_image_id(evidence.get("candidate_image_id", ""))
@@ -457,7 +459,7 @@ def verify_gate_v2(bundle_dir: Path, public_key: Path, expected_profile: str, al
     }.items():
         if not allow_historical_runner and manifest.get(field) != sha256_file(path):
             raise RuntimeError(f"Gate v2 was created by a different {path.name}")
-    if not allow_expired and int(manifest.get("expires_at", 0)) < int(time.time()):
+    if not allow_expired and int(manifest.get("expires_at", 0)) <= int(time.time()):
         raise RuntimeError("gate has expired")
     if any(evidence.get(field) is not True for field in (
         "integration_verified", "vm_database_boundary", "vm_redis_boundary", "data_dev_boundary",
@@ -495,6 +497,14 @@ def verify_gate_v2(bundle_dir: Path, public_key: Path, expected_profile: str, al
     if evidence.get("checksum_policy_version") != CHECKSUM_POLICY_VERSION:
         raise RuntimeError("Gate v2 checksum policy version is invalid")
     _validate_v2_pending(manifest, evidence)
+    if manifest.get("deployment_mode") == "blue-green" and int(expected_profile) >= 297:
+        from .bluegreen_vm import verify_bluegreen_gate
+        from .online_migration import validate_online_migration
+
+        if recovery_mode not in {"specialized", "full"}:
+            raise RuntimeError("blue-green requires a signed old-image rehearsal")
+        validate_online_migration(manifest, evidence)
+        verify_bluegreen_gate(manifest, evidence)
     release_policy = evidence.get("release_policy")
     if not isinstance(release_policy, dict) or set(release_policy) != {"canary_verified", "restore_points_verified"}:
         raise RuntimeError("Gate v2 release policy evidence is invalid")
@@ -575,7 +585,7 @@ def verify_vm_only_gate(
     for field in ("vm_only_validator_sha256", "vm_only_switch_sha256"):
         if not re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(field, ""))):
             raise RuntimeError(f"VM-only {field} is invalid")
-    if not allow_expired and int(manifest.get("expires_at", 0)) < int(time.time()):
+    if not allow_expired and int(manifest.get("expires_at", 0)) <= int(time.time()):
         raise RuntimeError("VM-only Gate has expired")
     expected_evidence = {
         "candidate_image_id", "candidate_archive_sha256", "candidate_size", "candidate_identity_verified",

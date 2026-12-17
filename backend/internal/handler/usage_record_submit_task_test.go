@@ -2,6 +2,9 @@ package handler
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +25,28 @@ func newUsageRecordTestPool(t *testing.T) *service.UsageRecordWorkerPool {
 	})
 	t.Cleanup(pool.Stop)
 	return pool
+}
+
+func TestReleaseUsageAdmissionFailureNeverFallsBack(t *testing.T) {
+	directory := os.Getenv("SUB2API_TEST_USAGE_ADMISSION_DIR")
+	if directory == "" {
+		command := exec.Command(os.Args[0], "-test.run=^TestReleaseUsageAdmissionFailureNeverFallsBack$")
+		command.Env = append(os.Environ(), "SUB2API_TEST_USAGE_ADMISSION_DIR="+t.TempDir())
+		output, err := command.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	app := &service.GatewayService{}
+	require.NoError(t, app.StartReleaseSettlements(directory, "blue", "first"))
+	require.NoError(t, os.Remove(filepath.Join(directory, ".sub2api-settlements", "blue", "receipt.json")))
+	pool := newUsageRecordTestPool(t)
+	gateway := &GatewayHandler{usageRecordWorkerPool: pool}
+	openAI := &OpenAIGatewayHandler{usageRecordWorkerPool: pool}
+	for _, submit := range []func(context.Context, service.UsageRecordTask){gateway.submitUsageRecordTask, gateway.submitMandatoryUsageRecordTask, openAI.submitUsageRecordTask, openAI.submitMandatoryUsageRecordTask} {
+		submit(context.Background(), func(context.Context) { t.Error("unrecorded usage job executed") })
+	}
+	pool.Stop()
+	require.False(t, service.PendingReleaseSettlements().SettlementVerified)
 }
 
 func TestGatewayHandlerSubmitUsageRecordTask_WithPool(t *testing.T) {

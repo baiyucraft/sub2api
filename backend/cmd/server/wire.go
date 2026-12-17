@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"net/http"
 	"sync"
@@ -26,7 +27,10 @@ import (
 )
 
 type Application struct {
+	Gateway         *service.GatewayService
 	Server          *http.Server
+	DB              *sql.DB
+	Redis           *redis.Client
 	PrepareShutdown PrepareShutdownFunc
 	PromptAudit     *securityaudit.PromptService
 	PluginManager   *service.PluginManager
@@ -61,7 +65,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		providePrepareShutdown,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PrepareShutdown", "PromptAudit", "PluginManager", "Cleanup"),
+		wire.Struct(new(Application), "Gateway", "Server", "DB", "Redis", "PrepareShutdown", "PromptAudit", "PluginManager", "Cleanup"),
 	)
 	return nil, nil
 }
@@ -415,12 +419,6 @@ func provideCleanup(
 				}
 				return nil
 			}},
-			{"UserPlatformQuotaUsageFlusher", func() error {
-				if quotaFlusher != nil {
-					quotaFlusher.Stop()
-				}
-				return nil
-			}},
 			{"UpstreamBillingProbeService", func() error {
 				if upstreamBillingProbe != nil {
 					upstreamBillingProbe.Stop()
@@ -454,6 +452,12 @@ func provideCleanup(
 		}
 
 		infraSteps := []cleanupStep{
+			{"UserPlatformQuotaUsageFlusher", func() error {
+				if quotaFlusher != nil {
+					quotaFlusher.Stop()
+				}
+				return billingCache.FinishOrdinaryQuotaJournal(ctx)
+			}},
 			{"OperationalCostRecorder", func() error { return service.ShutdownOperationalCostRecorder(ctx) }},
 			{"Redis", func() error {
 				if rdb == nil {

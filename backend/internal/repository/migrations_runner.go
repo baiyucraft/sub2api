@@ -190,6 +190,9 @@ func ApplyMigrations(ctx context.Context, db *sql.DB) error {
 //   - db: 数据库连接
 //   - fsys: 包含迁移文件的文件系统（通常是 embed.FS）
 func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
+	if err := RequireAutoMigration(); err != nil {
+		return err
+	}
 	if db == nil {
 		return errors.New("nil sql db")
 	}

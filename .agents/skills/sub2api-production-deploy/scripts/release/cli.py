@@ -25,7 +25,7 @@ from .gate import verify_gate
 from .manifest import _git_output, bind_production_snapshot, create_manifest, sha256_file, validate_commit, write_manifest_once
 from .paths import RUN_ROOT, SCRIPTS_ROOT, SSH_CONFIG, TRUSTED_VM_PUBLIC_KEY, WORKSPACE
 from .profiles import CURRENT_RELEASE_PROFILE, get_profile, get_release_profile
-from .production_bootstrap import bootstrap_production
+from .production_bootstrap import blue_green_preflight_script, bootstrap_production
 from .migration_planner import plan_migrations
 from .production_snapshot import decode_snapshot, snapshot_sha256
 from .process import run_hidden
@@ -113,11 +113,14 @@ def _recovery_gate_report(
     requested_mode: str = "auto",
     full_recovery_evidence: str | None = None,
     *, profile: str | None = None, register: bool = True, expected_digest: str | None = None,
+    blue_green: bool = False,
 ) -> dict:
     from .backup_keys import reviewed_recipient
     from .recovery_evidence import EvidenceLedger, select_release_review
 
     report = _classify_recovery(commit, production_snapshot, migration_catalog, requested_mode)
+    if blue_green and report["mode"] == "fast":
+        report = require_specialized(report, "blue_green_old_image")
     selection = select_release_review(report, workspace=WORKSPACE, profile=profile,
                                       image_id=production_snapshot.get("current_image_id", ""),
                                       explicit_path=full_recovery_evidence)
@@ -146,12 +149,16 @@ def _recovery_gate_report(
 def preflight_recovery(args: argparse.Namespace, doctor: ReleaseDoctor, manifest: dict, run_dir: Path) -> None:
     from .production_snapshot import snapshot_script
 
+    if 'online_migration' in manifest and not getattr(args, 'recovery_release_id', None):
+        eligibility = doctor._run_racknerd_readonly(blue_green_preflight_script(run_dir.name), {'blue_green_ready'}, timeout=90)
+        if eligibility.get('blue_green_ready') != 'true':
+            raise RuntimeError('蓝绿暂停，活动槽身份、探针或旧镜像重启挂载未通过。请单独评估停机引导。')
     observed = doctor._run_racknerd_readonly(snapshot_script(), {"snapshot_b64"}, timeout=120)
     snapshot = decode_snapshot(observed["snapshot_b64"])
     explicit = getattr(args, "full_recovery_evidence", None)
     report = _recovery_gate_report(args.commit, snapshot, manifest["migration_catalog"],
                                    getattr(args, "recovery_gate_mode", "auto"), explicit,
-                                   profile=args.profile, register=False)
+                                   profile=args.profile, register=False, blue_green="online_migration" in manifest)
     if report.get("schema") == 2:
         if explicit is None:
             path = run_dir / "full-recovery-evidence.json"
@@ -489,7 +496,9 @@ def vm_validate(args: argparse.Namespace) -> None:
             ensure_backup_capacity(runner, doctor.environment, profile["minimum_backup_free_bytes"], run_dir, identifier)
             doctor.run(("vm", "dmit", "backup"))
             if recovery_release_id is None:
-                bootstrap_production(args.profile, runner)
+                bootstrap = bootstrap_production(args.profile, runner)
+                if 'online_migration' in initial_manifest and bootstrap.get('blue_green_ready') != 'true':
+                    raise RuntimeError('蓝绿暂停，旧槽签名、共享目录或探针未通过。296 缺探针时请单独授权 deploy-downtime 引导。')
             recovery = {}
             if recovery_release_id is not None and not boot_stopped_recovery_vm:
                 recovery["recovery_release_id"] = recovery_release_id
@@ -505,6 +514,7 @@ def vm_validate(args: argparse.Namespace) -> None:
                 getattr(args, "recovery_gate_mode", "auto"),
                 getattr(args, "full_recovery_evidence", None),
                 profile=args.profile, expected_digest=getattr(args, "recovery_evidence_sha256", None),
+                blue_green="online_migration" in current_manifest,
             )
             current_manifest, production_snapshot = _bind_preflight_snapshot(current_manifest, production_snapshot, production_image_id, recovery_gate, run_dir)
             doctor.check_peak_capacity(run_dir, identifier, recovery_gate["mode"])
@@ -549,12 +559,57 @@ def vm_validate(args: argparse.Namespace) -> None:
     print(f"gate={gate}")
 
 
-def release(args: argparse.Namespace, acquire_lock: bool = True) -> None:
+def _foreground_release(args, run_dir, manifest):
+    from . import supervisor
+    from .doctor import ensure_version_watchdog
+
+    identifier = manifest['release_id']
+    if (Path(args.gate).resolve() != run_dir / 'gate' or manifest.get('vm_lifecycle_mode') != 'unmanaged'
+            or manifest.get('launch_mode') != 'foreground' or supervisor._read_json(run_dir / 'manifest.json', required=True) != manifest
+            or any(os.path.lexists(run_dir / name) for name in ('runner.json', 'release-state.json', 'vm-lifecycle.json',
+                        'runner-terminal-receipt.json', 'gate/production-result.json', 'finalization-result.json'))):
+        raise RuntimeError('foreground release requires an unused standalone Gate and original run directory')
+    state = supervisor._read_json(run_dir / 'state.json', required=True) or {}
+    token = supervisor.process_identity(os.getpid())
+    if not token or state.get('release_id') != identifier or state.get('stage') != 'vm_validate' or state.get('status') != 'verified':
+        raise RuntimeError('foreground release VM validation or process identity is missing')
+    now = int(time.time())
+    supervisor._write_json(run_dir / 'runner.json', dict(schema=1, release_id=identifier, profile=args.profile,
+        commit=manifest['commit_sha'], pid=os.getpid(), process_token=token, status='running', exit_code=None,
+        started_at=now, updated_at=now, runner_sha256=manifest['runner_sha256'], deployment_mode=manifest['deployment_mode'],
+        terminal_receipt_schema=1))
+    try:
+        release(args, acquire_lock=False, foreground=True)
+        supervisor._verified_evidence_view(identifier)
+        ssh = supervisor.SSHRunner(require_environment=True)
+        ensure_version_watchdog(ssh, args.profile, manifest['deployment_mode'])
+        ReleaseDoctor(args.profile, manifest['commit_sha'], runner=ssh).run()
+    except BaseException:
+        supervisor._update_runner(run_dir, status='failed', exit_code=1)
+        raise
+    terminal = supervisor._update_runner(run_dir, status='verified', exit_code=0)
+    supervisor.publish_terminal_receipt(run_dir, terminal, canonical_json(terminal) + b'\n')
+
+
+def release(args: argparse.Namespace, acquire_lock: bool = True, *, foreground: bool = False) -> None:
     gate_dir = Path(args.gate).resolve()
     document = verify_gate(gate_dir, TRUSTED_VM_PUBLIC_KEY, args.profile, accepted_schemas=frozenset({2}))
     assert_release_allowed(document["manifest"].get("recovery_gate"))
     identifier = document["manifest"]["release_id"]
     run_dir = RUN_ROOT / identifier
+    if int(args.profile) >= 297 and not foreground:
+        manifest = document['manifest']
+        if acquire_lock:
+            with RunLock(RUN_ROOT / '.release.lock'), vm_guard():
+                try:
+                    return _foreground_release(args, run_dir, manifest)
+                finally:
+                    if (run_dir / 'runner.json').exists() and manifest.get('launch_mode') == 'foreground':
+                        publish_report(run_dir, error=sys.exc_info()[1], failed_stage='production_release')
+        if manifest.get('launch_mode') == 'foreground':
+            return _foreground_release(args, run_dir, manifest)
+        if manifest.get('launch_mode') != 'worker' or manifest.get('vm_lifecycle_mode') not in ('managed', 'unmanaged'):
+            raise RuntimeError('signed launch mode is missing')
     logger = _event_logger(run_dir, identifier, _deployment_mode(args, document.get("manifest")))
     state_path = run_dir / "release-state.json"
     state = RunState.load(state_path) if state_path.exists() else RunState.create(state_path, identifier)
@@ -597,15 +652,21 @@ def release(args: argparse.Namespace, acquire_lock: bool = True) -> None:
             lock.__exit__(None, None, None)
 
 
-def deploy_downtime(args: argparse.Namespace) -> int:
+def deploy_head(args: argparse.Namespace) -> int:
     from .observer import deploy_follow
 
     get_release_profile(args.profile)
     head = validate_commit(_git_output(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=WORKSPACE, text=True).strip())
     if args.commit is not None and validate_commit(args.commit) != head:
-        raise RuntimeError("downtime target must be the checked-out HEAD")
+        raise RuntimeError(f"{args.deployment_mode} target must be the checked-out HEAD")
     args.commit = head
-    return deploy_follow(args)
+    status = deploy_follow(args)
+    if status and getattr(args, "command", None) == "deploy-auto":
+        print("自动发布暂停。请核对发布状态与蓝绿门禁，未自动切换到停机模式。", flush=True)
+    return status
+
+
+deploy_downtime = deploy_head
 
 
 def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor: ReleaseDoctor | None = None) -> None:
@@ -651,7 +712,9 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
         doctor.run(("vm", "dmit", "backup"))
         if logger:
             logger.emit(stage="doctor", script="release.cli", event="nodes_verified", message="Local, VM, DMIT and backup checks verified")
-        bootstrap_production(args.profile, runner)
+        bootstrap = bootstrap_production(args.profile, runner)
+        if int(args.profile) >= 297 and deployment_mode == 'blue-green' and bootstrap.get('blue_green_ready') != 'true':
+            raise RuntimeError('蓝绿暂停，旧槽签名、共享目录或探针未通过。296 缺探针时请单独授权 deploy-downtime 引导。')
         if logger:
             logger.emit(stage="bootstrap_production", script="release.cli", event="stage_finished", message="Production bootstrap verified", exit_code=0)
         production_doctor = doctor.run(("racknerd",), require_ingress_policy=False)
@@ -669,6 +732,7 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
                 getattr(args, "recovery_gate_mode", "auto"),
                 getattr(args, "full_recovery_evidence", None),
                 profile=args.profile, expected_digest=getattr(args, "recovery_evidence_sha256", None),
+                blue_green="online_migration" in current_manifest,
             )
             current_manifest, production_snapshot = _bind_preflight_snapshot(current_manifest, production_snapshot, str(production_doctor.get("production_current_image_id", "")), recovery_gate, RUN_ROOT / identifier)
             doctor.check_peak_capacity(RUN_ROOT / identifier, identifier, recovery_gate["mode"])
@@ -966,18 +1030,19 @@ def main() -> None:
     start_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
     start_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["start"]).start(args))
     from .observer import deploy_follow
-    for command in ("deploy-follow", "deploy-downtime"):
-        downtime = command == "deploy-downtime"
+    for command in ("deploy-follow", "deploy-downtime", "deploy-blue-green", "deploy-auto"):
+        mode = {"deploy-downtime": "downtime", "deploy-blue-green": "blue-green", "deploy-auto": "blue-green"}.get(command)
         follow_start_parser = subparsers.add_parser(command, allow_abbrev=False)
+        if command == "deploy-blue-green":
+            follow_start_parser.add_argument("--reissue-from", metavar="EXPIRED_RELEASE_ID", help="resume a signed expansion prefix with a fresh Gate")
         follow_start_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
-        follow_start_parser.add_argument("--commit", required=not downtime, help="full commit SHA (defaults to HEAD for downtime)")
-        follow_start_parser.add_argument("--mode", dest="deployment_mode", choices=("downtime",) if downtime else DEPLOYMENT_MODES,
-                                         default="downtime" if downtime else None)
+        follow_start_parser.add_argument("--commit", required=mode is None, help="full commit SHA (defaults to HEAD for fixed modes)")
+        follow_start_parser.add_argument("--mode", dest="deployment_mode", choices=(mode,) if mode else DEPLOYMENT_MODES, default=mode)
         follow_start_parser.add_argument("--recovery-gate-mode", choices=("auto", "full"), default="auto")
         follow_start_parser.add_argument("--full-recovery-evidence", help="existing trusted signed full DR review JSON")
         follow_start_parser.add_argument("--lang", choices=("zh-CN",), default="zh-CN")
         follow_start_parser.add_argument("--heartbeat", type=int, default=60)
-        follow_start_parser.set_defaults(requires_deployment_environment=True, handler=deploy_downtime if downtime else deploy_follow)
+        follow_start_parser.set_defaults(command=command, requires_deployment_environment=True, handler=deploy_head if mode else deploy_follow)
     follow_parser = subparsers.add_parser("follow", aliases=["resume"], help="reattach to one release without starting a worker")
     follow_parser.add_argument("release_id")
     follow_parser.add_argument("--lang", choices=("zh-CN",), default="zh-CN")
@@ -1016,6 +1081,10 @@ def main() -> None:
     retention_parser.add_argument("--keep-recent", type=int, default=10)
     retention_parser.set_defaults(handler=retention)
     inspect_parser = subparsers.add_parser("reconcile-inspect")
+    resume_blue_green_parser = subparsers.add_parser("resume-blue-green", allow_abbrev=False)
+    resume_blue_green_parser.add_argument("release_id")
+    resume_blue_green_parser.add_argument("--action", choices=("continue", "rollback"), required=True)
+    resume_blue_green_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["resume_blue_green"]).resume_blue_green(args))
     inspect_parser.add_argument("release_id")
     inspect_parser.set_defaults(requires_deployment_environment=True, handler=lambda args: __import__("release.supervisor", fromlist=["reconcile_inspect"]).reconcile_inspect(args))
     for command, operation in (("reconcile-before-claim-preserve", "preserve"),
@@ -1065,6 +1134,7 @@ def main() -> None:
     reconcile_parser = subparsers.add_parser("reconcile", help="reconcile an exited release after inspection")
     reconcile_parser.add_argument("release_id")
     reconcile_parser.add_argument("--mode", choices=("recover", "coordinated-recover"), required=True)
+    reconcile_parser.add_argument('--billing-reconciliation-sha256', help='approve only an audited return to the original ordinary writer')
     reconcile_parser.add_argument('--unrecoverable-release', help='explicit disaster recovery only: confirm live data is irreparable for this exact release ID')
     reconcile_parser.add_argument("--recovery-helper-gate", help="signed current-helper Gate directory for recovery of an older release")
     reconcile_parser.add_argument("--finish-only", action="store_true", help="complete a verified coordinated restore without replaying restore stages")

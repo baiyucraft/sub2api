@@ -14,7 +14,15 @@ active_container=$(sed -n 's/^container=//p' /opt/sub2api/active-app)
 active_port=$(sed -n 's/^port=//p' /opt/sub2api/active-app)
 active_instance_id=$(sed -n 's/^instance_id=//p' /opt/sub2api/active-app)
 active_release_id=$(sed -n 's/^release_id=//p' /opt/sub2api/active-app)
-[[ $active_container == sub2api ]]
+if [[ ${blue_green_v1:-false} == true ]]; then
+  [[ $active_container == "$candidate_container" && $active_port == "$candidate_port" ]]
+  bg_same_record promoted "$release_id" "$(<"$state_dir/bg-candidate-boot")"
+  bg_same_record final-verified "$release_id"
+  bg_generation "$candidate_container" "$candidate_image_id" >/dev/null
+  bg_probe "$candidate_container" "$candidate_instance_id" "$(<"$state_dir/bg-candidate-boot")" | jq -e '.ready and .background_ready and (.draining or .background_failed | not)' >/dev/null
+else
+  [[ $active_container == sub2api ]]
+fi
 [[ $active_port == 18080 || $active_port == 18081 ]]
 [[ $active_instance_id == "$final_instance_id" ]]
 [[ $active_release_id == "$release_id" ]]

@@ -1,9 +1,39 @@
 from __future__ import annotations
 
 import shlex
+from pathlib import Path
 
 from .manifest import sha256_file
 from .ssh import SSHRunner
+
+
+def blue_green_preflight_script(identifier: str = '') -> str:
+    assets = Path(__file__).resolve().parents[1] / 'maintenance/release'
+    trust_sha = sha256_file(Path(__file__).resolve().parent / 'trust/vm-gate-ed25519.pub')
+    return ('set -Eeuo pipefail\n' + (assets / 'slot-identity.sh').read_text(encoding='utf-8') + '\n'
+            + (assets / 'rollback-input.sh').read_text(encoding='utf-8') + '\n'
+            + f'expected_sha={trust_sha}\nexpected_release={shlex.quote(identifier)}\n' + r'''
+trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
+slot=/opt/sub2api/active-app
+upstream=/etc/nginx/conf.d/sub2api-release-upstream.conf
+[[ -f $slot && ! -L $slot && -f $upstream && ! -L $upstream && $(sha256sum "$trust" | awk '{print $1}') == "$expected_sha" ]]
+container=$(sed -n 's/^container=//p' "$slot")
+port=$(sed -n 's/^port=//p' "$slot")
+image=$(sed -n 's/^image_id=//p' "$slot")
+[[ $container =~ ^sub2api(-candidate-[a-f0-9-]+)?$ && $port =~ ^1808[01]$ && $image =~ ^sha256:[0-9a-f]{64}$ ]]
+printf 'upstream sub2api_release_backend {\n    server 127.0.0.1:%s;\n    keepalive 128;\n}\n' "$port" | cmp -s - "$upstream"
+verified=$(bg_slot_identity "$container" "$port" "$image")
+if [[ $(wc -l < "$slot") == 3 ]]; then
+  diff -q <(sort "$slot") <(head -n 3 <<<"$verified" | sort) >/dev/null
+else
+  diff -q <(sort "$slot") <(sort <<<"$verified") >/dev/null
+fi
+owner=$(sed -n 's/^release_id=//p' <<<"$verified")
+instance=$(sed -n 's/^instance_id=//p' <<<"$verified")
+bg_restart_mount "$container" "/opt/sub2api/releases/$owner/restart-input" "$instance" "$image"
+bg_restart_target "/opt/sub2api/releases/$owner/restart-input" "$expected_release"
+printf 'blue_green_ready=true\n'
+''')
 
 
 def bootstrap_production(profile_name: str, runner: SSHRunner | None = None) -> dict[str, str]:
@@ -43,8 +73,56 @@ systemctl reload nginx >/dev/null 2>&1
 test ! -e "$active_slot"
 test ! -L "$active_slot"
 '''
+    slot_probe = ''
+    if int(profile_name) >= 297:
+        slot_probe = (Path(__file__).resolve().parents[1] / 'maintenance/release/slot-identity.sh').read_text(encoding='utf-8') + r'''
+blue_green_ready=false
+intent=/opt/sub2api/releases/.slot-bootstrap-intent
+receipt=/opt/sub2api/releases/.slot-bootstrap-verified
+[[ ! -L $intent && ! -L $receipt ]]
+slot_started=$SECONDS
+if verified=$(bg_slot_identity "$active_container" "$active_port" "$active_image"); then
+  if [[ $(wc -l < "$active_slot") == 3 || -e $intent ]]; then
+    if [[ -e $intent ]]; then
+      [[ -f $intent && $(stat -c '%u:%a:%h' "$intent") == 0:600:1 ]]
+      cmp -s "$intent" <(printf '%s\n' "$verified")
+    else
+      temporary=$(mktemp "$intent.XXXXXX")
+      printf '%s\n' "$verified" > "$temporary"
+      sync -f "$temporary"
+      mv -T -- "$temporary" "$intent"
+      sync -f "$intent"
+    fi
+    age=$(($(date +%s)-$(stat -c %Y "$intent")))
+    (( age >= 0 && age < 60 && SECONDS-slot_started < 60 ))
+    if [[ $(wc -l < "$active_slot") == 3 ]]; then
+      diff -q <(sort "$active_slot") <(head -n 3 <<<"$verified" | sort) >/dev/null
+    else
+      diff -q <(sort "$active_slot") <(sort <<<"$verified") >/dev/null
+    fi
+    temporary=$(mktemp "$active_slot.XXXXXX")
+    printf '%s\n' "$verified" > "$temporary"
+    chmod 600 "$temporary"
+    sync -f "$temporary"
+    mv -T -- "$temporary" "$active_slot"
+    sync -f "$active_slot"
+    confirmed=$(bg_slot_identity "$active_container" "$active_port" "$active_image")
+    [[ $verified == "$confirmed" ]]
+    age=$(($(date +%s)-$(stat -c %Y "$intent")))
+    (( age >= 0 && age < 60 && SECONDS-slot_started < 60 ))
+    mv -T -- "$intent" "$receipt"
+    sync -f "$receipt"
+  fi
+  diff -q <(sort "$active_slot") <(sort <<<"$verified") >/dev/null
+  blue_green_ready=true
+else
+  [[ ! -e $intent ]]
+fi
+'''
+    lock = 'exec 8>/run/lock/sub2api-production-release.lock\nflock -n 8' if slot_probe else ''
     script = f"""
 set -Eeuo pipefail
+{lock}
 trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
 test -f "$trust"
 test ! -L "$trust"
@@ -129,7 +207,9 @@ test -f "$dropin"
 test ! -L "$dropin"
 required_value=$(grep -Fxc 'ExecStart=/usr/local/libexec/sub2api-backup-global-lock' "$dropin")
 [[ $required_value == 1 ]]
-printf 'production_bootstrap=true\ntrust_ready=true\nbackup_lock_ready=true\nblue_green_ready=true\nactive_port=%s\nproduction_bootstrap_recovery=not_needed\n' "$active_port"
+blue_green_ready=true
+{slot_probe}
+printf 'production_bootstrap=true\ntrust_ready=true\nbackup_lock_ready=true\nblue_green_ready=%s\nactive_port=%s\nproduction_bootstrap_recovery=not_needed\n' "$blue_green_ready" "$active_port"
 """
     return runner.run(
         "racknerd",

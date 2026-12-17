@@ -1210,7 +1210,7 @@ def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict:
 
 
 def parse_profile_contract(raw: bytes) -> dict[str, dict]:
-    """Read only additive profiles that inherit the frozen downtime contract."""
+    """Read additive profiles while preserving every historical tuple."""
     if len(raw) > _MAX_CONTRACT_BYTES:
         raise ValueError("release profile contract is too large")
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_fields)

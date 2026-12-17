@@ -359,8 +359,13 @@ func TestGetWebhookProvidersRejectAmbiguousFallbackForNonWxpay(t *testing.T) {
 	}
 
 	_, err = svc.GetWebhookProviders(ctx, payment.TypeAlipay, "")
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrWebhookProviderBinding)
 	require.Contains(t, err.Error(), "ambiguous")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = svc.GetWebhookProviders(canceled, payment.TypeAlipay, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrWebhookProviderBinding)
 }
 
 func TestGetWebhookProviderAllowsSingleInstanceRegistryFallback(t *testing.T) {

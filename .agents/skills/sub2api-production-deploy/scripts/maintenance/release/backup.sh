@@ -71,7 +71,7 @@ backup_stage=preflight
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
 traffic_field=traffic_preserved
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   source "$assets_dir/downtime.sh"
   assert_downtime_online
 else
@@ -102,7 +102,7 @@ if [[ ${RELEASE_LOCK_HELD:-false} != true ]]; then
 fi
 rm -f "$result_file" "$result_checksum" "$failure_file" "$failure_file.tmp"
 install -d -m 700 "$work/database" "$work/redis" "$work/config/app" "$work/config/nginx" "$work/config/certbot" "$work/metadata"
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   assert_downtime_online
   # Match schedulerOutboxRepository.TryAcquireCleanupLock. Polling and writes
   # continue, but events after the RDB watermark must survive until export.
@@ -142,7 +142,7 @@ docker exec sub2api-redis rm -f /tmp/sub2api-release.rdb
 [[ -s $work/redis/dump.rdb ]]
 _required_12=$(docker inspect -f '{{.State.Health.Status}}' sub2api-redis)
 [[ ${_required_12} == healthy ]]
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   backup_stage=database
   # Bracket the RDB before exporting the database so replay can only lag.
   watermark_after=$(outbox_watermark)
@@ -256,7 +256,7 @@ cp -aL /etc/letsencrypt/live "$work/config/certbot/"
 cp -a /etc/letsencrypt/archive /etc/letsencrypt/renewal "$work/config/certbot/"
 docker inspect "$active_container" sub2api-postgres sub2api-redis --format '{{.Name}} {{.Config.Image}} {{.Image}}' > "$work/metadata/images.txt"
 backup_stage=metadata
-if [[ $deployment_mode != downtime ]]; then
+if [[ $deployment_mode != downtime && ${blue_green_v1:-false} != true ]]; then
   docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT version(); SELECT datcollate||'|'||datctype FROM pg_database WHERE datname=current_database(); SELECT extname||'|'||extversion FROM pg_extension ORDER BY 1; SELECT filename||'|'||checksum FROM schema_migrations ORDER BY filename" > "$work/metadata/postgres.txt"
   docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT 'accounts='||count(*) FROM accounts UNION ALL SELECT 'users='||count(*) FROM users UNION ALL SELECT 'api_keys='||count(*) FROM api_keys UNION ALL SELECT 'upstream_configs='||count(*) FROM upstream_configs UNION ALL SELECT 'upstream_keys='||count(*) FROM upstream_keys" > "$work/metadata/core-counts.txt"
   docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT 'accounts='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM accounts t UNION ALL SELECT 'users='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM users t UNION ALL SELECT 'api_keys='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM api_keys t UNION ALL SELECT 'upstream_configs='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM upstream_configs t UNION ALL SELECT 'upstream_keys='||md5(COALESCE(string_agg(md5(row_to_json(t)::text),'' ORDER BY id),'')) FROM upstream_keys t" > "$work/metadata/core-content-digests.txt"
@@ -266,7 +266,7 @@ redis_command DBSIZE | tr -d '\r' > "$work/metadata/redis-dbsize.txt"
 redis_command --raw SCAN 0 COUNT 1 >/dev/null
 (cd "$work/redis" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$work/metadata/redis-files.sha256")
 printf 'release_id=%s\ncandidate_image_id=%s\npre_switch_image_id=%s\n%s=true\nredis_backup_mode=rdb\n' "$release_id" "$candidate_image_id" "$(<"$state_dir/pre-image-id")" "$traffic_field" > "$work/metadata/manifest.txt"
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   files_copied_at=$(date -u +%Y%m%dT%H%M%SZ)
   online_snapshot_metadata >> "$work/metadata/manifest.txt"
   assert_downtime_online
@@ -282,7 +282,7 @@ upload_backup() {
   remote_result=$(backup_upload_send "$transport" "$artifact_sha" < "$encrypted")
   grep -Fq "OK $transport $artifact_sha" <<<"$remote_result"
 }
-if [[ $deployment_mode != downtime ]]; then upload_backup; fi
+if [[ $deployment_mode != downtime && ${blue_green_v1:-false} != true ]]; then upload_backup; fi
 backup_stage=local_restore_point
 install -m 600 "$encrypted" "$state_dir/recovery-point.age.tmp"
 printf '%s  recovery-point.age\n' "$artifact_sha" > "$state_dir/recovery-point.age.sha256.tmp"
@@ -294,9 +294,9 @@ plain_sha=$(sha256sum "$plain" | awk '{print $1}')
 printf '%s  recovery-point.tar\n' "$plain_sha" > "$state_dir/recovery-point.tar.sha256"
 (cd "$state_dir" && sha256sum -c recovery-point.tar.sha256 >/dev/null)
 tar -tf "$state_dir/recovery-point.tar" >/dev/null
-if [[ $deployment_mode == downtime ]]; then upload_backup; fi
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then upload_backup; fi
 backup_stage=commit_result
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   assert_downtime_online
 else
   _required_23=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
@@ -307,7 +307,7 @@ _required_arg_4=$(basename "$encrypted")
 _required_arg_3=$(stat -c %s "$encrypted")
 printf 'artifact=%s\ntransport_artifact=%s\nartifact_size=%s\nartifact_sha256=%s\n%s=true\nredis_backup_mode=rdb\nno_restart_path_proven=true\nlocal_restore_point_ready=true\n' \
   "${_required_arg_4}" "$transport" "${_required_arg_3}" "$artifact_sha" "$traffic_field" > "$result_tmp"
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   online_snapshot_metadata >> "$result_tmp"
   backup_completed_at=$(date -u +%Y%m%dT%H%M%SZ)
   printf 'backup_completed_at=%s\nbackup_attempt_id=%s\n' "$backup_completed_at" "$backup_attempt_id" >> "$result_tmp"

@@ -139,7 +139,8 @@ deployment_mode=$(jq -er '.manifest.deployment_mode' "$active_claim/gate.json") 
 [[ $deployment_mode == blue-green || $deployment_mode == downtime ]] || return 1
 manifest_schema=$(jq -er '.manifest.schema' "$active_claim/gate.json") || return 1
 if (( context_profile > 286 )); then
-  [[ $profile == "$context_profile" && $commit == "$context_commit_prefix"* && $deployment_mode == downtime ]] || return 1
+  [[ $profile == "$context_profile" && $commit == "$context_commit_prefix"* ]] || return 1
+  [[ $deployment_mode == downtime || ( $context_profile -ge 297 && $deployment_mode == blue-green ) ]] || return 1
   jq -e --arg id "$release_id" '.manifest.release_id == $id' "$active_claim/gate.json" >/dev/null || return 1
   source "$active_claim/assets/profile-contract.sh" || return 1
   validate_release_profile_contract "$active_claim/gate.json" "$active_claim/profile-contract.json" "$profile" || return 1
@@ -174,6 +175,7 @@ active_slot_file=${ACTIVE_SLOT_FILE:-/opt/sub2api/active-app}
 active_container=sub2api
 active_port=18080
 active_instance_id=
+active_release_id=
 if [[ -f $active_slot_file && ! -L $active_slot_file ]]; then
   _required_1009=$(grep -c '^container=' "$active_slot_file") || return 1
   [[ ${_required_1009} == 1 ]] || return 1
@@ -186,9 +188,16 @@ if [[ -f $active_slot_file && ! -L $active_slot_file ]]; then
       container) [[ $value =~ ^[a-zA-Z0-9_.-]{1,80}$ ]] || return 1; parsed_container=$value ;;
       port) [[ $value == 18080 || $value == 18081 ]] || return 1; parsed_port=$value ;;
       instance_id) [[ -z $value || $value =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1; active_instance_id=$value ;;
+      release_id) [[ -z $value || $value =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1; active_release_id=$value ;;
     esac
   done < "$active_slot_file"
   [[ -n $parsed_container && -n $parsed_port ]] || return 1
+  if (( ${context_profile:-0} >= 297 )); then
+    [[ $(grep -c '^release_id=' "$active_slot_file") -le 1 && $(grep -c '^instance_id=' "$active_slot_file") -le 1 ]] || return 1
+    if [[ -n $active_release_id || -n $active_instance_id ]]; then
+      [[ -n $active_release_id && ( $active_instance_id == "$active_release_id-active" || $active_instance_id == "$active_release_id-candidate" ) ]] || return 1
+    fi
+  fi
   active_container=$parsed_container
   active_port=$parsed_port
 elif [[ -e $active_slot_file || -L $active_slot_file ]]; then
@@ -217,6 +226,23 @@ fi
 [[ $candidate_container =~ ^[a-zA-Z0-9_.-]{1,100}$ ]] || return 1
 [[ $candidate_instance_id =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1
 [[ $final_instance_id =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || return 1
+blue_green_v1=false
+if (( context_profile >= 297 )); then
+  source "$assets_dir/slot-identity.sh" || return 1
+  source "$assets_dir/rollback-input.sh" || return 1
+  bg_downtime_slot "$active_container" "$active_instance_id" || return 1
+fi
+if [[ $deployment_mode == blue-green && $context_profile -ge 297 ]]; then
+  [[ $candidate_container == "sub2api-candidate-$release_id" && $candidate_instance_id == "$release_id-candidate" ]] || return 1
+  [[ -n $active_instance_id && -f $active_slot_file && ! -L $active_slot_file ]] || return 1
+  [[ -f $assets_dir/blue-green.sh && ! -L $assets_dir/blue-green.sh ]] || return 1
+  source "$assets_dir/blue-green.sh" || return 1
+  blue_green_v1=true
+  final_instance_id=$candidate_instance_id
+  if [[ -d $release_dir/.consumed && $active_claim == "$release_dir/.consumed" && $active_container == "$candidate_container" ]]; then
+    candidate_port=$active_port
+  fi
+fi
 
 release_redis_password() {
   release_redis_argument requirepass
@@ -359,8 +385,14 @@ assert_sub2api_compose_closure() {
   network_mode=$(sub2api_compose_network_mode "$compose_json" "$expected_port") || return 1
   assert_sub2api_healthcheck_contract "$compose_json" "$network_mode" "$expected_port" || return 1
   assert_sub2api_observer_storage_contract "$compose_json" || return 1
-  jq -e --arg instance "$expected_instance" '
-    .services.sub2api.container_name == "sub2api" and
+  local expected_container=sub2api
+  if [[ ${context_profile:-0} -ge 297 && $expected_instance == *-candidate ]]; then
+    expected_container="sub2api-candidate-${expected_instance%-candidate}"
+    bg_downtime_slot "$expected_container" "$expected_instance" || return 1
+  fi
+  if [[ ${blue_green_v1:-false} == true && $expected_instance == "$candidate_instance_id" ]]; then expected_container=$candidate_container; fi
+  jq -e --arg instance "$expected_instance" --arg container "$expected_container" '
+    .services.sub2api.container_name == $container and
     (
       $instance == "" or
       (

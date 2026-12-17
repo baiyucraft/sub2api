@@ -17,6 +17,7 @@ type mockQuotaDirtyCache struct {
 	// popSequence: 第 0 次 Pop 返回 popSequence[0]，之后返回 nil（空集）
 	popSequence [][]UserPlatformQuotaKey
 	popCallIdx  int
+	claimed     int
 
 	// getEntries: BatchGetUserPlatformQuotaCache 返回的 entries（与 keys 对齐）
 	getEntries []*UserPlatformQuotaCacheEntry
@@ -27,19 +28,26 @@ type mockQuotaDirtyCache struct {
 	readdErr    error
 }
 
-func (m *mockQuotaDirtyCache) PopDirtyUserPlatformQuotaKeys(_ context.Context, _ int) ([]UserPlatformQuotaKey, error) {
+func (m *mockQuotaDirtyCache) ClaimPlatformQuotaWrites(_ context.Context, _ string, _ int) ([]UserPlatformQuotaKey, error) {
 	if m.popCallIdx < len(m.popSequence) {
 		keys := m.popSequence[m.popCallIdx]
 		m.popCallIdx++
+		m.claimed += len(keys)
 		return keys, nil
 	}
 	// 超出序列 → 空集（模拟脏集已清空）
 	return nil, nil
 }
 
-func (m *mockQuotaDirtyCache) ReaddDirtyUserPlatformQuotaKeys(_ context.Context, keys []UserPlatformQuotaKey) error {
-	m.readdCalled = append(m.readdCalled, keys)
-	return m.readdErr
+func (m *mockQuotaDirtyCache) FinishPlatformQuotaWrites(_ context.Context, _ string, keys []UserPlatformQuotaKey, requeue bool) error {
+	if requeue {
+		m.readdCalled = append(m.readdCalled, keys)
+		if m.readdErr != nil {
+			return m.readdErr
+		}
+	}
+	m.claimed -= len(keys)
+	return nil
 }
 
 func (m *mockQuotaDirtyCache) BatchGetUserPlatformQuotaCache(_ context.Context, _ []UserPlatformQuotaKey) ([]*UserPlatformQuotaCacheEntry, error) {
@@ -159,6 +167,9 @@ func TestFlusher_MissKeySkipped(t *testing.T) {
 	if writer.receivedSnaps[0].UserID != 1 {
 		t.Errorf("expected snap for UserID=1, got %d", writer.receivedSnaps[0].UserID)
 	}
+	if cache.claimed != 1 {
+		t.Fatal("missing quota snapshot was acknowledged")
+	}
 	if len(cache.readdCalled) != 0 {
 		t.Errorf("Readd should NOT be called on MISS, got %d calls", len(cache.readdCalled))
 	}
@@ -167,11 +178,7 @@ func TestFlusher_MissKeySkipped(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 场景 3: UpsertFailReadds — writer 返普通 error → keys 被 Readd，FlushErrorTotal=1，DirtyReaddTotal=len
-// ---------------------------------------------------------------------------
-
-func TestFlusher_UpsertFailReadds(t *testing.T) {
+func TestFlusher_WriteTimeoutRemainsClaimed(t *testing.T) {
 	keys := []UserPlatformQuotaKey{
 		{UserID: 1, Platform: "anthropic"},
 		{UserID: 2, Platform: "openai"},
@@ -183,8 +190,7 @@ func TestFlusher_UpsertFailReadds(t *testing.T) {
 			makeEntry(4.0, 5.0, 6.0),
 		},
 	}
-	writeErr := errors.New("db connection timeout")
-	writer := &mockQuotaSnapshotWriter{returnErr: writeErr}
+	writer := &mockQuotaSnapshotWriter{returnErr: context.DeadlineExceeded}
 	f := newTestFlusher(cache, writer)
 
 	f.flush()
@@ -192,29 +198,18 @@ func TestFlusher_UpsertFailReadds(t *testing.T) {
 	if f.metrics.FlushErrorTotal.Load() != 1 {
 		t.Errorf("FlushErrorTotal = %d, want 1", f.metrics.FlushErrorTotal.Load())
 	}
-	if len(cache.readdCalled) == 0 {
-		t.Fatal("Readd should be called after write error")
+	if len(cache.readdCalled) != 0 || cache.claimed != len(keys) {
+		t.Fatal("unconfirmed database write released the claim")
 	}
-	totalReadd := 0
-	for _, rk := range cache.readdCalled {
-		totalReadd += len(rk)
-	}
-	if totalReadd != len(keys) {
-		t.Errorf("DirtyReaddTotal (from Readd calls) = %d, want %d", totalReadd, len(keys))
-	}
-	if f.metrics.DirtyReaddTotal.Load() != int64(len(keys)) {
-		t.Errorf("DirtyReaddTotal metric = %d, want %d", f.metrics.DirtyReaddTotal.Load(), len(keys))
+	if f.metrics.UnconfirmedTotal.Load() != int64(len(keys)) || f.metrics.DirtyReaddTotal.Load() != 0 {
+		t.Fatal("unexpected database timeout metrics")
 	}
 	if f.metrics.FlushSuccessTotal.Load() != 0 {
 		t.Errorf("FlushSuccessTotal = %d, want 0", f.metrics.FlushSuccessTotal.Load())
 	}
 }
 
-// ---------------------------------------------------------------------------
-// 场景 4: FKViolationDropsNoReadd — writer 返 ErrUserPlatformQuotaFKViolation → 不 Readd，FlushFKViolationTotal=1
-// ---------------------------------------------------------------------------
-
-func TestFlusher_FKViolationDropsNoReadd(t *testing.T) {
+func TestFlusher_FKViolationRequeues(t *testing.T) {
 	keys := []UserPlatformQuotaKey{
 		{UserID: 999, Platform: "anthropic"},
 	}
@@ -235,11 +230,8 @@ func TestFlusher_FKViolationDropsNoReadd(t *testing.T) {
 	if f.metrics.FlushErrorTotal.Load() != 1 {
 		t.Errorf("FlushErrorTotal = %d, want 1", f.metrics.FlushErrorTotal.Load())
 	}
-	if len(cache.readdCalled) != 0 {
-		t.Errorf("Readd should NOT be called for FK violation (drop), got %d calls", len(cache.readdCalled))
-	}
-	if f.metrics.DirtyReaddTotal.Load() != 0 {
-		t.Errorf("DirtyReaddTotal = %d, want 0 (FK violation drops)", f.metrics.DirtyReaddTotal.Load())
+	if len(cache.readdCalled) != 1 || f.metrics.DirtyReaddTotal.Load() != 1 {
+		t.Fatal("FK failure must preserve the entire batch")
 	}
 }
 
@@ -257,6 +249,70 @@ func TestFlusher_NilSafe(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 场景 6: StopPreventsFlush — stopped=true 后 tick() 不调 flush（writer 没收到 snaps）
 // ---------------------------------------------------------------------------
+
+func TestFlusher_DormantCandidateDoesNotTouchSharedDirtySetOnStop(t *testing.T) {
+	cache := &mockQuotaDirtyCache{}
+	flusher := newTestFlusher(cache, &mockQuotaSnapshotWriter{})
+	flusher.Stop()
+	flusher.Stop()
+	if cache.popCallIdx != 0 || !flusher.stopped.Load() {
+		t.Fatal("inactive flusher must stop without consuming shared keys")
+	}
+}
+
+type blockedQuotaWriter struct {
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (writer *blockedQuotaWriter) BatchSnapshotUsage(ctx context.Context, _ []UserPlatformQuotaSnapshot, _ time.Time) error {
+	close(writer.started)
+	select {
+	case <-writer.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestFlusher_StopWaitsForActiveTick(t *testing.T) {
+	wheel, err := NewTimingWheelService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wheel.Stop()
+	cache := &mockQuotaDirtyCache{popSequence: [][]UserPlatformQuotaKey{{{UserID: 9, Platform: PlatformOpenAI}}}, getEntries: []*UserPlatformQuotaCacheEntry{makeEntry(6, 6, 6)}}
+	writer := &blockedQuotaWriter{started: make(chan struct{}), resume: make(chan struct{})}
+	flusher := newTestFlusher(cache, writer)
+	flusher.timingWheel = wheel
+	flusher.enabled = true
+	flusher.Start()
+	go flusher.tick()
+	select {
+	case <-writer.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("snapshot did not start")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		flusher.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("flusher stopped before snapshot confirmation")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(writer.resume)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("flusher did not stop")
+	}
+	if cache.claimed != 0 || flusher.metrics.FlushSuccessTotal.Load() != 1 {
+		t.Fatal("shutdown left an unconfirmed snapshot")
+	}
+}
 
 func TestFlusher_StopPreventsFlush(t *testing.T) {
 	keys := []UserPlatformQuotaKey{
@@ -362,18 +418,13 @@ func TestNewUserPlatformQuotaUsageFlusher_EnabledField(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// P2: ReaddFailCounts — BatchGet 失败 + Readd 失败 → DirtyLostTotal 增、DirtyReaddTotal 不变
-//                       BatchGet 失败 + Readd 成功 → DirtyReaddTotal 增、DirtyLostTotal 不变
-// ---------------------------------------------------------------------------
-
 func TestFlusher_ReaddFailCounts(t *testing.T) {
 	keys := []UserPlatformQuotaKey{
 		{UserID: 10, Platform: "anthropic"},
 		{UserID: 11, Platform: "openai"},
 	}
 
-	t.Run("Readd 失败计 DirtyLostTotal", func(t *testing.T) {
+	t.Run("Readd 失败保留未确认批次", func(t *testing.T) {
 		cache := &mockQuotaDirtyCache{
 			popSequence: [][]UserPlatformQuotaKey{keys},
 			getErr:      errors.New("redis timeout"),            // 触发 BatchGet 失败路径
@@ -383,8 +434,8 @@ func TestFlusher_ReaddFailCounts(t *testing.T) {
 
 		f.flush()
 
-		if f.metrics.DirtyLostTotal.Load() != int64(len(keys)) {
-			t.Errorf("DirtyLostTotal = %d, want %d", f.metrics.DirtyLostTotal.Load(), len(keys))
+		if f.metrics.UnconfirmedTotal.Load() != int64(len(keys)) || cache.claimed != len(keys) {
+			t.Fatal("lost unconfirmed claim")
 		}
 		if f.metrics.DirtyReaddTotal.Load() != 0 {
 			t.Errorf("DirtyReaddTotal = %d, want 0 (Readd 失败不应计入)", f.metrics.DirtyReaddTotal.Load())
@@ -404,8 +455,8 @@ func TestFlusher_ReaddFailCounts(t *testing.T) {
 		if f.metrics.DirtyReaddTotal.Load() != int64(len(keys)) {
 			t.Errorf("DirtyReaddTotal = %d, want %d", f.metrics.DirtyReaddTotal.Load(), len(keys))
 		}
-		if f.metrics.DirtyLostTotal.Load() != 0 {
-			t.Errorf("DirtyLostTotal = %d, want 0 (Readd 成功不应计 lost)", f.metrics.DirtyLostTotal.Load())
+		if f.metrics.UnconfirmedTotal.Load() != 0 || cache.claimed != 0 {
+			t.Fatal("requeued claim still pending")
 		}
 	})
 }

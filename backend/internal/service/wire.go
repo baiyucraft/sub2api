@@ -30,6 +30,7 @@ type releaseActivationController struct {
 	activated      bool
 	activationFile string
 	instanceID     string
+	lockFile       *os.File
 	ready          atomic.Bool
 	failed         atomic.Bool
 	failureReason  atomic.Value // string; fixed, non-sensitive diagnostic category
@@ -52,6 +53,10 @@ func newReleaseActivationControllerFromEnv() *releaseActivationController {
 
 func (c *releaseActivationController) gated() bool {
 	return c.activationFile != "" && c.instanceID != ""
+}
+
+func (c *releaseActivationController) permitsMaintenance() bool {
+	return !c.gated() || (c.ready.Load() && !c.failed.Load())
 }
 
 func (c *releaseActivationController) register(start func() error) {
@@ -117,8 +122,10 @@ func (c *releaseActivationController) watch() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		value, err := os.ReadFile(c.activationFile)
-		if err == nil && strings.TrimSpace(string(value)) == c.instanceID {
+		if c.failed.Load() {
+			return
+		}
+		if c.ownsMarker() {
 			c.mu.Lock()
 			if !c.registrationOK {
 				c.mu.Unlock()
@@ -129,6 +136,21 @@ func (c *releaseActivationController) watch() {
 				c.mu.Unlock()
 				return
 			}
+			lock, err := acquireReleaseLock(c.activationFile + ".lock")
+			if err != nil {
+				c.mu.Unlock()
+				c.markFailure("activation_lock_failed")
+				return
+			}
+			if lock == nil || !c.ownsMarker() {
+				if lock != nil {
+					_ = lock.Close()
+				}
+				c.mu.Unlock()
+				<-ticker.C
+				continue
+			}
+			c.lockFile = lock
 			c.activated = true
 			tasks := append([]releaseActivationTask{}, c.tasks...)
 			c.mu.Unlock()
@@ -158,6 +180,15 @@ func (c *releaseActivationController) watch() {
 		}
 		<-ticker.C
 	}
+}
+
+func (c *releaseActivationController) ownsMarker() bool {
+	value, err := os.ReadFile(c.activationFile)
+	return err == nil && strings.TrimSpace(string(value)) == c.instanceID
+}
+
+func ReleaseBackgroundActivationFailed() bool {
+	return backgroundReleaseActivation.failed.Load()
 }
 
 func runReleaseActivationTask(start func() error) (err error) {
@@ -419,7 +450,7 @@ func ProvideOpenAIQuotaAutoResetService(
 		settingService,
 		leaderLock,
 	)
-	service.Start()
+	startReleaseActivatedTask(service.Start)
 	return service
 }
 
@@ -582,7 +613,7 @@ func ProvideCNProviderBalanceCheckService(
 		minutes = cfg.Gateway.CNProviders.BalanceCheckIntervalMinutes
 	}
 	svc := NewCNProviderBalanceCheckService(accountRepo, balanceService, quotaService, cfg, time.Duration(minutes)*time.Minute)
-	svc.Start()
+	startReleaseActivatedTask(svc.Start)
 	return svc
 }
 
@@ -692,7 +723,7 @@ func ProvideClaudeCodeVersionSyncService(
 	githubClient GitHubReleaseClient,
 ) *ClaudeCodeVersionSyncService {
 	svc := NewClaudeCodeVersionSyncService(settingRepo, settingService, githubClient, claudeCodeVersionSyncInterval)
-	svc.Start()
+	startReleaseActivatedTask(svc.Start)
 	return svc
 }
 
@@ -996,7 +1027,7 @@ func ProvideIdempotencyCleanupService(repo IdempotencyRepository, cfg *config.Co
 // ProvideGeminiCachedContentService creates GeminiCachedContentService and starts its mutation recovery loop.
 func ProvideGeminiCachedContentService(repo GeminiCachedContentRepository, compat *GeminiMessagesCompatService, cfg *config.Config) *GeminiCachedContentService {
 	svc := NewGeminiCachedContentService(repo, compat, cfg)
-	svc.Start()
+	startReleaseActivatedTask(svc.Start)
 	return svc
 }
 
@@ -1389,8 +1420,9 @@ func ProvideUsageBillingRepository(lanes *UsageBillingLaneCombiner) UsageBilling
 }
 
 // ProvideUserPlatformQuotaUsageFlusher 创建并启动 UserPlatformQuotaUsageFlusher。
-func ProvideUserPlatformQuotaUsageFlusher(cfg *config.Config, cache BillingCache, quotaRepo UserPlatformQuotaRepository, tw *TimingWheelService) *UserPlatformQuotaUsageFlusher {
+func ProvideUserPlatformQuotaUsageFlusher(cfg *config.Config, cache BillingCache, quotaRepo UserPlatformQuotaRepository, tw *TimingWheelService, billing *BillingCacheService) *UserPlatformQuotaUsageFlusher {
 	svc := NewUserPlatformQuotaUsageFlusher(cfg, cache, quotaRepo, tw)
+	svc.billing = billing
 	startReleaseActivatedTask(svc.Start)
 	return svc
 }

@@ -266,7 +266,11 @@ def test_default_scan_retains_hardlinked_images_and_ignores_symlinks(staging):
 def test_default_candidate_rechecks_identity_discovered_by_scan(staging):
     _, mirror = staging
     candidates, _ = cleaner.scan_capture_files()
+    assert set(candidates) == {mirror.as_posix()}
+    scanned_mtime_ns = candidates[mirror.as_posix()]["mtime_ns"]
     mirror.write_bytes(b"wrong bytes")
+    os.utime(mirror, ns=(mirror.stat().st_atime_ns, scanned_mtime_ns - 10_000_000_000))
+    assert mirror.stat().st_mtime_ns != scanned_mtime_ns
     with pytest.raises(cleaner.CaptureError, match="capture_identity_changed"):
         cleaner.execute(list(candidates.values()), "plan")
     assert mirror.is_file()

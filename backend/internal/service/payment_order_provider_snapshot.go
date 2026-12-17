@@ -87,27 +87,27 @@ func (s *PaymentService) resolveSnapshotOrderProviderInstance(ctx context.Contex
 		snapshotInstanceID = columnInstanceID
 	}
 	if snapshotInstanceID == "" {
-		return nil, fmt.Errorf("order %d provider snapshot is missing provider_instance_id", order.ID)
+		return nil, fmt.Errorf("%w: order %d provider snapshot is missing provider_instance_id", ErrWebhookProviderBinding, order.ID)
 	}
 	if columnInstanceID != "" && snapshot.ProviderInstanceID != "" && !strings.EqualFold(columnInstanceID, snapshot.ProviderInstanceID) {
-		return nil, fmt.Errorf("order %d provider snapshot instance mismatch: snapshot=%s order=%s", order.ID, snapshot.ProviderInstanceID, columnInstanceID)
+		return nil, fmt.Errorf("%w: order %d provider snapshot instance mismatch: snapshot=%s order=%s", ErrWebhookProviderBinding, order.ID, snapshot.ProviderInstanceID, columnInstanceID)
 	}
 
 	instID, err := strconv.ParseInt(snapshotInstanceID, 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("order %d provider snapshot instance id is invalid: %s", order.ID, snapshotInstanceID)
+		return nil, fmt.Errorf("%w: order %d provider snapshot instance id is invalid: %s", ErrWebhookProviderBinding, order.ID, snapshotInstanceID)
 	}
 
 	inst, err := s.entClient.PaymentProviderInstance.Get(ctx, instID)
 	if err != nil {
 		if dbent.IsNotFound(err) {
-			return nil, fmt.Errorf("order %d provider snapshot instance %s is missing", order.ID, snapshotInstanceID)
+			return nil, fmt.Errorf("%w: order %d provider snapshot instance %s is missing", ErrWebhookProviderBinding, order.ID, snapshotInstanceID)
 		}
 		return nil, err
 	}
 
 	if snapshot.ProviderKey != "" && !strings.EqualFold(strings.TrimSpace(inst.ProviderKey), snapshot.ProviderKey) {
-		return nil, fmt.Errorf("order %d provider snapshot key mismatch: snapshot=%s instance=%s", order.ID, snapshot.ProviderKey, inst.ProviderKey)
+		return nil, fmt.Errorf("%w: order %d provider snapshot key mismatch: snapshot=%s instance=%s", ErrWebhookProviderBinding, order.ID, snapshot.ProviderKey, inst.ProviderKey)
 	}
 
 	return inst, nil

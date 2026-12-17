@@ -168,6 +168,7 @@ func GatewayUserPlatformQuotaFlusherStats(f *UserPlatformQuotaUsageFlusher) map[
 		"flush_latency_ms_max": m.FlushLatencyMsMax.Load(),
 		"dirty_readd":          m.DirtyReaddTotal.Load(),
 		"dirty_lost":           m.DirtyLostTotal.Load(),
+		"dirty_unconfirmed":    m.UnconfirmedTotal.Load(),
 		"flush_fk_violation":   m.FlushFKViolationTotal.Load(),
 	}
 }

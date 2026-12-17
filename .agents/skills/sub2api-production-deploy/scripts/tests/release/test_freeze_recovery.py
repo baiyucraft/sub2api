@@ -80,7 +80,7 @@ def fixture_assets(root):
     assets = claim / 'assets'
     assets.mkdir(parents=True)
     files = [ASSETS / name for name in ('context.sh', 'profile-contract.sh', 'compose-contract.sh', 'runtime-identity.sh',
-                                       'downtime.sh', 'freeze-recovery.sh', 'freeze-backup.sh', 'freeze.sh',
+                                       'slot-identity.sh', 'rollback-input.sh', 'downtime.sh', 'freeze-recovery.sh', 'freeze-backup.sh', 'freeze.sh',
                                        'cleanup-state.sh', 'resume-old.sh', 'reconcile.sh')]
     files.extend(ASSETS.parent / '181' / name for name in ('mask-backup-units.sh', 'restore-backup-units.sh'))
     checksums = {}
@@ -115,7 +115,8 @@ def fixture_assets(root):
                    environment=dict(SERVER_HOST='127.0.0.1', SERVER_PORT='18080', SUB2API_INSTANCE_ID='old-active',
                                     SUB2API_BACKGROUND_ACTIVATION_FILE='/app/data/.sub2api-active-instance'),
                    volumes=[dict(type='volume', source='sub2api_observer', target='/app/.tmp/maibon-probe-observation')])
-    runtime = dict(Image=old, Config=dict(Env=['SERVER_HOST=127.0.0.1', 'SERVER_PORT=18080'], Healthcheck=dict(Test=health)),
+    runtime = dict(Id='1'.zfill(64), Image=old, State=dict(Status='running'),
+                   Config=dict(Env=['SERVER_HOST=127.0.0.1', 'SERVER_PORT=18080', 'SUB2API_INSTANCE_ID=old-active'], Healthcheck=dict(Test=health)),
                    HostConfig=dict(NetworkMode='host'))
     return dict(ID=identifier, OLD=old, CANDIDATE=candidate, ROWS=json.dumps(ledger),
                 COMPOSE=json.dumps(dict(services=dict(sub2api=service))), RUNTIME=json.dumps([runtime])), isolate(guard), isolate(proof)

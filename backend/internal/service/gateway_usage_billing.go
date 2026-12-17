@@ -110,6 +110,7 @@ type postUsageBillingParams struct {
 	// same deduction keep one notification key, while a later deduction that
 	// crosses the threshold again gets its own key.
 	DeductionKey string
+	quotaTracked bool
 }
 
 var ErrSimpleModeKeyRateLimitBillingUnavailable = errors.New("simple mode api key rate-limit billing unavailable")
@@ -228,7 +229,7 @@ func postUsageBilling(ctx context.Context, p *postUsageBillingParams, deps *bill
 	//   - flusher_enabled=false（降级）:保留原有同步直写 DB
 	//   - flusher_enabled=true:跳过直写 DB，由 flusher 异步批量刷（markDirty 在 IncrementUserPlatformQuotaUsage 内部完成）
 	//   - 失败仅记 ALERT log + counter，不阻断主扣费流程
-	if !p.IsSubscriptionBill && p.Platform != "" && p.quotaMeterCost() > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil {
+	if !p.quotaTracked && !p.IsSubscriptionBill && p.Platform != "" && p.quotaMeterCost() > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil {
 		if deps.billingCacheService.HasUserPlatformQuotaLimit(billingCtx, p.User.ID, p.Platform) {
 			deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.quotaMeterCost())
 			if deps.cfg == nil || !deps.cfg.Database.UserPlatformQuotaFlusherEnabled {
@@ -388,10 +389,39 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 }
 
 func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (bool, error) {
+	if releaseLedger.Load() != nil {
+		return settleReleaseUsage(ctx, buildUsageBillingCommand(requestID, usageLog, p), usageLog, p, deps, repo)
+	}
 	if p == nil || deps == nil {
 		return false, nil
 	}
 
+	if billing := deps.billingCacheService; billing != nil && !p.SimpleModeKeyRateLimitOnly && !p.IsSubscriptionBill && p.Platform != "" && p.quotaMeterCost() > 0 {
+		if journal := billing.ordinaryQuota.Load(); journal != nil {
+			if p.User == nil || p.APIKey == nil || p.Account == nil || deps.userPlatformQuotaRepo == nil || repo == nil || strings.TrimSpace(requestID) == "" {
+				journal.failed.Store(true)
+				return false, ErrBillingServiceUnavailable
+			}
+			return journal.track(requestID, p.APIKey.ID, p.User.ID, p.Platform, p.quotaMeterCost(), func() (bool, error) {
+				params := *p
+				params.quotaTracked = true
+				applied, err := applyOrdinaryUsageBilling(ctx, requestID, usageLog, &params, deps, repo)
+				if err != nil || !applied {
+					return applied, err
+				}
+				quotaCtx, cancel := detachedBillingContext(ctx)
+				defer cancel()
+				if billing.HasUserPlatformQuotaLimit(quotaCtx, p.User.ID, p.Platform) {
+					return true, billing.incrementPlatformQuota(p.User.ID, p.Platform, p.quotaMeterCost())
+				}
+				return true, nil
+			})
+		}
+	}
+	return applyOrdinaryUsageBilling(ctx, requestID, usageLog, p, deps, repo)
+}
+
+func applyOrdinaryUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog, p *postUsageBillingParams, deps *billingDeps, repo UsageBillingRepository) (bool, error) {
 	cmd := buildUsageBillingCommand(requestID, usageLog, p)
 	if cmd != nil {
 		p.DeductionKey = balanceNotifyDeductionKey(cmd.APIKeyID, cmd.RequestID)
@@ -416,6 +446,9 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	}
 	slog.Debug("billing.settlement_completed", "request_id", requestID, "elapsed_ms", time.Since(start).Milliseconds())
 
+	if result == nil && p.quotaTracked {
+		return false, errors.New("unknown ordinary billing outcome")
+	}
 	if result == nil || !result.Applied {
 		deps.deferredService.ScheduleLastUsedUpdate(p.Account.ID)
 		return false, nil
@@ -475,7 +508,7 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 	//     限制在并发 in-flight 请求数量内（旧实现的异步入队会让超支无限累积直到 worker 处理）
 	//   - 关闭 flusher 时在当前 worker 或同步溢出调用内写 DB，不派生后台 goroutine
 	//   - flusher_enabled=true:不直写 DB,由 flusher 异步批量刷（markDirty 已在 IncrementUserPlatformQuotaUsage 内部完成）
-	if !p.IsSubscriptionBill && p.Platform != "" && p.quotaMeterCost() > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil && deps.billingCacheService != nil {
+	if !p.quotaTracked && !p.IsSubscriptionBill && p.Platform != "" && p.quotaMeterCost() > 0 && p.User != nil && deps.userPlatformQuotaRepo != nil && deps.billingCacheService != nil {
 		if deps.billingCacheService.HasUserPlatformQuotaLimit(ctx, p.User.ID, p.Platform) {
 			deps.billingCacheService.IncrementUserPlatformQuotaUsage(p.User.ID, p.Platform, p.quotaMeterCost())
 			if deps.cfg == nil || !deps.cfg.Database.UserPlatformQuotaFlusherEnabled {
@@ -492,7 +525,7 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 // A committed charge must still attempt quota persistence if the request/worker
 // context expired. Bound that independent attempt, and keep failures observable;
 // this path has no durable retry queue.
-func persistPostUsagePlatformQuota(ctx context.Context, repo UserPlatformQuotaRepository, userID int64, platform string, cost float64) {
+func persistPostUsagePlatformQuota(ctx context.Context, repo UserPlatformQuotaRepository, userID int64, platform string, cost float64) (failure error) {
 	base := context.Background()
 	if ctx != nil {
 		base = context.WithoutCancel(ctx)
@@ -502,13 +535,16 @@ func persistPostUsagePlatformQuota(ctx context.Context, repo UserPlatformQuotaRe
 	defer func() {
 		if r := recover(); r != nil {
 			userPlatformQuotaDBIncrErrorTotal.Add(1)
+			failure = errors.New("platform quota persistence panic")
 			logger.LegacyPrintf("service.gateway", "ALERT: panic persisting user platform quota user=%d platform=%s: %v", userID, platform, r)
 		}
 	}()
 	if err := repo.IncrementUsageWithReset(dbCtx, userID, platform, cost, time.Now().UTC()); err != nil {
 		userPlatformQuotaDBIncrErrorTotal.Add(1)
 		logger.LegacyPrintf("service.gateway", "ALERT: incr user platform quota DB failed user=%d platform=%s cost=%f: %v", userID, platform, cost, err)
+		return err
 	}
+	return nil
 }
 
 func syncBalanceCacheAfterDeduction(ctx context.Context, p *postUsageBillingParams, deps *billingDeps, result *UsageBillingApplyResult) {
@@ -643,6 +679,7 @@ func detachUpstreamContext(ctx context.Context, drainTimeout ...time.Duration) (
 
 // billingDeps 扣费逻辑依赖的服务（由各 gateway service 提供）
 type billingDeps struct {
+	usageLogRepo          UsageLogRepository
 	accountRepo           AccountRepository
 	userRepo              UserRepository
 	userSubRepo           UserSubscriptionRepository
@@ -655,6 +692,7 @@ type billingDeps struct {
 
 func (s *GatewayService) billingDeps() *billingDeps {
 	return &billingDeps{
+		usageLogRepo:          s.usageLogRepo,
 		accountRepo:           s.accountRepo,
 		userRepo:              s.userRepo,
 		userSubRepo:           s.userSubRepo,
@@ -667,6 +705,12 @@ func (s *GatewayService) billingDeps() *billingDeps {
 }
 
 func writeUsageLogBestEffort(ctx context.Context, repo UsageLogRepository, usageLog *UsageLog, logKey string) {
+	if releaseLedger.Load() != nil {
+		if _, err := settleReleaseUsage(ctx, nil, usageLog, nil, &billingDeps{usageLogRepo: repo}, nil); err != nil {
+			logger.LegacyPrintf(logKey, "Durable usage log pending: %v", err)
+		}
+		return
+	}
 	if repo == nil || usageLog == nil {
 		return
 	}
@@ -964,7 +1008,7 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	}
 
 	requestID := usageLog.RequestID
-	_, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
+	applied, billingErr := applyUsageBilling(ctx, requestID, usageLog, &postUsageBillingParams{
 		Cost:                       cost,
 		User:                       user,
 		APIKey:                     apiKey,
@@ -977,15 +1021,16 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		Platform:                   quotaPlatform,
 		SimpleModeKeyRateLimitOnly: simpleModeKeyRateLimitOnly,
 	}, s.billingDeps(), s.usageBillingRepo)
-
-	if billingErr != nil {
-		usageLog.ActualCost = 0
-		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
+	if releaseLedger.Load() != nil {
 		return billingErr
+	}
+
+	if billingErr != nil && !applied {
+		usageLog.ActualCost = 0
 	}
 	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
 
-	return nil
+	return billingErr
 }
 
 // recordUsageMultipliers 返回 token / 图片售价倍率（用户专属 > 分组默认 > 系统默认，token 倍率叠加高峰因子）

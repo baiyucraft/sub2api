@@ -79,13 +79,18 @@ class SupervisorTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "malformed"):
             supervisor.status_view(run_dir.name)
 
-    @unittest.skipIf(os.name == "nt", "creating symlinks normally requires Windows developer mode")
     def test_symlinked_parent_is_rejected(self) -> None:
         run_dir = self.minimum_release()
-        outside = Path(self.temporary.name) / "outside"
-        outside.mkdir()
+        gate = run_dir / "gate"
+        outside = gate.rename(Path(self.temporary.name) / "outside")
         (outside / "production-result.json").write_text("{}", encoding="utf-8")
-        (run_dir / "gate").symlink_to(outside, target_is_directory=True)
+        try:
+            gate.symlink_to(outside, target_is_directory=True)
+        except OSError as error:
+            if isinstance(error, PermissionError) or getattr(error, 'winerror', None) == 1314:
+                self.skipTest(f"symlink permission denied: {error.strerror}")
+            raise
+        self.assertTrue(gate.is_symlink())
         with self.assertRaisesRegex(RuntimeError, "unsafe state"):
             supervisor.status_view(run_dir.name)
 

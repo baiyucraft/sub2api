@@ -43,6 +43,7 @@ type UsageRecordSubmitMode string
 const (
 	UsageRecordSubmitModeEnqueued UsageRecordSubmitMode = "enqueued"
 	UsageRecordSubmitModeDropped  UsageRecordSubmitMode = "dropped"
+	UsageRecordSubmitModeRejected UsageRecordSubmitMode = "settlement_rejected"
 	// UsageRecordSubmitModeDroppedStopped 表示任务因池已停止（进程关停窗口）被丢弃。
 	// 与显式 drop/sample 溢出策略的丢弃区分开：溢出丢弃是运维显式配置的取舍，
 	// 而关停窗口丢弃不是，计费关键任务应在调用侧降级为同步执行兜底。
@@ -52,7 +53,7 @@ const (
 
 // Dropped 报告任务是否未被执行（入队失败且未同步执行）。
 func (m UsageRecordSubmitMode) Dropped() bool {
-	return m == UsageRecordSubmitModeDropped || m == UsageRecordSubmitModeDroppedStopped
+	return m == UsageRecordSubmitModeDropped || m == UsageRecordSubmitModeDroppedStopped || m == UsageRecordSubmitModeRejected
 }
 
 // UsageRecordWorkerPoolOptions 使用量记录池配置。
@@ -156,18 +157,43 @@ func (p *UsageRecordWorkerPool) Submit(task UsageRecordTask) UsageRecordSubmitMo
 	if p == nil || task == nil {
 		return UsageRecordSubmitModeDropped
 	}
+	ticket, err := beginSettlement("usage")
+	if err != nil {
+		return UsageRecordSubmitModeRejected
+	}
+	if ticket != nil {
+		pendingUsageTasks.Add(1)
+		run := func() {
+			defer pendingUsageTasks.Add(-1)
+			p.execute(func(ctx context.Context) {
+				state := &usageTaskState{ticket: ticket}
+				task(context.WithValue(ctx, usageTaskKey{}, state))
+			})
+		}
+		if p.pool != nil && !p.pool.Stopped() {
+			if _, ok := p.pool.TrySubmit(run); ok {
+				return UsageRecordSubmitModeEnqueued
+			}
+		}
+		p.syncFallback.Add(1)
+		run()
+		return UsageRecordSubmitModeSync
+	}
 	if p.pool == nil || p.pool.Stopped() {
 		p.droppedPoolStopped.Add(1)
 		p.logDrop("stopped")
 		return UsageRecordSubmitModeDroppedStopped
 	}
 
+	pendingUsageTasks.Add(1)
 	_, ok := p.pool.TrySubmit(func() {
+		defer pendingUsageTasks.Add(-1)
 		p.execute(task)
 	})
 	if ok {
 		return UsageRecordSubmitModeEnqueued
 	}
+	defer pendingUsageTasks.Add(-1)
 
 	if p.pool.Stopped() {
 		p.droppedPoolStopped.Add(1)

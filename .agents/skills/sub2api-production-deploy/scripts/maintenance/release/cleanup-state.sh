@@ -146,6 +146,23 @@ assert_cleanup_state() {
 }
 state_cleanup=removed
 published_cleanup=false
+if [[ $active_claim == "$release_dir/.consumed" && ${context_profile:-0} -ge 297 &&
+      ( -e $active_claim/plaintext-cleaned || -L $active_claim/plaintext-cleaned ) ]]; then
+  [[ -f $active_claim/plaintext-cleaned && ! -L $active_claim/plaintext-cleaned &&
+     $(stat -c '%U:%G:%a:%h' "$active_claim/plaintext-cleaned") == root:root:400:1 &&
+     $(<"$active_claim/plaintext-cleaned") =~ ^cleaned_at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+  [[ -d $state_dir && ! -L $state_dir && $(realpath -e "$state_dir") == "$state_dir" ]]
+  for file in recovery-point.age recovery-point.age.sha256 pre-image-id backup-result backup-result.sha256; do
+    [[ -f $state_dir/$file && ! -L $state_dir/$file && $(stat -c '%h' "$state_dir/$file") == 1 ]]
+  done
+  unexpected=$(find "$state_dir" -mindepth 1 -maxdepth 1 \( ! -type f -o \( ! -name recovery-point.age ! -name recovery-point.age.sha256 \
+    ! -name pre-image-id ! -name backup-result ! -name backup-result.sha256 ! -name backup-failure \) \) -print -quit)
+  [[ -z $unexpected ]]
+  (cd "$state_dir" && sha256sum --strict -c recovery-point.age.sha256 backup-result.sha256 >/dev/null)
+  assert_cleanup_application_state
+  printf 'plaintext_state_removed=true\nstate_cleanup=recovery_point_preserved\n'
+  exit 0
+fi
 if [[ ${deployment_mode:-} == downtime && -z ${RECOVERY_ASSETS_DIR:-} &&
       $active_claim == /opt/sub2api/releases/.active-release && ${FREEZE_RECOVERY_ONLY:-false} != true ]]; then
   for path in "$active_claim/freeze-capturing" "$active_claim/freeze-restored"; do
@@ -179,7 +196,12 @@ elif [[ -d $state_dir && ! -L $state_dir ]]; then
         -e $state_dir/recovery-point.age.sha256 || -L $state_dir/recovery-point.age.sha256 ]]; then
     [[ -f $state_dir/recovery-point.age && ! -L $state_dir/recovery-point.age ]]
     [[ -f $state_dir/recovery-point.age.sha256 && ! -L $state_dir/recovery-point.age.sha256 ]]
-    find "$state_dir" -mindepth 1 -maxdepth 1 \
+    retained=()
+    if [[ ${blue_green_v1:-false} == true && $active_claim != "$release_dir/.consumed" && -f $state_dir/bg-reverse-drained ]]; then
+      bg_same_record reverse-drained "$release_id"
+      retained=(! -name bg-rollback-intent ! -name route-switched ! -name old-container-id ! -name bg-reverse-drained)
+    fi
+    find "$state_dir" -mindepth 1 -maxdepth 1 "${retained[@]}" \
       ! -name recovery-point.age ! -name recovery-point.age.sha256 ! -name pre-image-id \
       ! -name backup-result ! -name backup-result.sha256 ! -name backup-failure \
       -exec rm -rf -- {} +

@@ -1,10 +1,48 @@
 package service
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReleaseMidnightCatchupAndReplay(t *testing.T) {
+	cut := time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+	oldDay, previous := activityDay(cut.Add(-time.Nanosecond))
+	newDay, today := activityDay(cut)
+	_, end := activityPeriod(oldDay)
+	start, _ := activityPeriod(newDay)
+	require.Equal(t, end, start)
+	require.Equal(t, "2026-12-16", previous)
+	require.Equal(t, "2026-12-17", today)
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	service := &RateDiscountService{db: db, aggregateTimezone: rateDiscountTimezone}
+	columns := []string{"tiers", "version", "pending", "next", "effective", "updated", "published", "reason"}
+	for _, published := range []string{previous, today} {
+		mock.ExpectBegin()
+		mock.ExpectQuery("FROM user_rate_discount_settings WHERE id=1 FOR UPDATE").WillReturnRows(
+			sqlmock.NewRows(columns).AddRow([]byte("[]"), 12, nil, nil, "", cut, published, ""))
+		mock.ExpectQuery("clock_timestamp.*Asia/Shanghai").WillReturnRows(
+			sqlmock.NewRows([]string{"today", "tomorrow"}).AddRow(today, "2026-12-18"))
+		if published == previous {
+			mock.ExpectQuery("SELECT EXISTS.*usage_dashboard_user_backfill_state").WithArgs(today).
+				WillReturnRows(sqlmock.NewRows([]string{"covered"}).AddRow(true))
+			mock.ExpectExec("INSERT INTO user_rate_discount_daily_snapshots.*ON CONFLICT").WithArgs(today, "[]", int64(12)).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("DELETE FROM user_rate_discount_late_usage").WithArgs(today).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec("UPDATE user_rate_discount_settings SET published_on").WithArgs(today, "").WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		mock.ExpectCommit()
+		_, err := service.GetSettings(context.Background())
+		require.NoError(t, err)
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func TestRateDiscountValidationAndManualRatePrecedence(t *testing.T) {
 	require.NoError(t, ValidateRateDiscountTiers(DefaultRateDiscountTiers()))

@@ -407,6 +407,9 @@ func (r *UpstreamCacheGuardRunner) run() {
 			case <-r.stop:
 				return
 			case <-ticker.C:
+				if !backgroundReleaseActivation.permitsMaintenance() {
+					continue
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = r.engine.Cleanup(ctx)
 				cancel()
@@ -468,7 +471,7 @@ func (r *UpstreamCacheGuardRunner) retryEnqueue(v upstreamcacheguard.Evidence) b
 	return true
 }
 func (r *UpstreamCacheGuardRunner) processPending() {
-	if r.store == nil {
+	if r.store == nil || !backgroundReleaseActivation.permitsMaintenance() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)

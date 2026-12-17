@@ -106,7 +106,7 @@ jq -e '
 ' "$gate" >/dev/null
 _required_8=$(jq -er '.manifest.expires_at' "$gate")
 _required_7=$(date +%s)
-[[ ${_required_8} -ge ${_required_7} ]]
+[[ ${_required_8} -gt ${_required_7} ]]
 layout_field=$(jq -er 'if (.manifest | has("release_asset_layout")) then .manifest.release_asset_layout else "__missing__" end' "$gate")
 case "$layout_field" in
   __missing__)
@@ -177,6 +177,12 @@ candidate_tag="sub2api:baiyu-$version-$commit"
 [[ $candidate_sha =~ ^[0-9a-f]{64}$ ]]
 [[ $commit =~ ^[0-9a-f]{40}$ && $commit == "$release_commit_prefix"* ]]
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-baiyu$ ]]
+if jq -e '.manifest | has("online_migration")' "$gate" >/dev/null; then
+  source "$active_claim/assets/rollback-input.sh"
+  slot_owner=$(sed -n 's/^release_id=//p' /opt/sub2api/active-app)
+  [[ $slot_owner =~ ^[1-9][0-9]{2,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
+  bg_restart_target "/opt/sub2api/releases/$slot_owner/restart-input" "$release_id"
+fi
 [[ ! -e $release_dir/.prepared && ! -L $release_dir/.prepared ]]
 [[ ! -e $release_dir/.consumed && ! -L $release_dir/.consumed ]]
 [[ ! -e $release_dir/.recovered && ! -L $release_dir/.recovered ]]

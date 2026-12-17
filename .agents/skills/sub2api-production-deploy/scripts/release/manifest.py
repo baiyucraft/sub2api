@@ -341,8 +341,17 @@ def validate_manifest_profile_contract(manifest: dict[str, Any], profile: dict[s
         raise RuntimeError("manifest schema does not match")
     layout = manifest_release_asset_layout(manifest)
     deployment_mode = manifest.get("deployment_mode")
-    if requires_profile(profile["name"], 274) and deployment_mode != "downtime":
+    if requires_profile(profile["name"], 274) and not requires_profile(profile["name"], 297) and deployment_mode != "downtime":
         raise RuntimeError(f"profile {profile['name']} admission migration requires downtime")
+    if requires_profile(profile["name"], 297) and deployment_mode == "blue-green":
+        for name in ('blue-green.sh', 'slot-identity.sh'):
+            helper = skill_asset_path('maintenance/release/' + name)
+            if not re.fullmatch(r"[0-9a-f]{64}", str(manifest.get("release_asset_sha256", {}).get(helper, ""))):
+                raise RuntimeError("missing signed blue-green helper")
+        from .online_migration import validate_online_contract
+        validate_online_contract(manifest)
+    elif "online_migration" in manifest:
+        raise RuntimeError("online migration policy outside blue-green contract")
     if layout == LAYOUT_SKILL_V1 and deployment_mode not in {"blue-green", "downtime"}:
         raise RuntimeError("manifest deployment mode is invalid")
     if layout == LAYOUT_DEPLOY_V1 and deployment_mode is not None and deployment_mode not in {"blue-green", "downtime"}:
@@ -453,7 +462,7 @@ def create_manifest(commit: str, profile: dict[str, Any], release_id: str, deplo
     commit = validate_commit(commit)
     if deployment_mode not in {"blue-green", "downtime"}:
         raise ValueError("deployment mode must be blue-green or downtime")
-    if requires_profile(profile["name"], 274) and deployment_mode != "downtime":
+    if requires_profile(profile["name"], 274) and not requires_profile(profile["name"], 297) and deployment_mode != "downtime":
         raise ValueError(f"profile {profile['name']} admission migration requires downtime")
     root = workspace_root()
     origin = check_output_hidden(["git", "remote", "get-url", "origin"], cwd=root, text=True).strip()
@@ -485,6 +494,9 @@ def create_manifest(commit: str, profile: dict[str, Any], release_id: str, deplo
         "release_asset_sha256": asset_checksums,
         "vm_identity": profile["vm_identity"],
     }
+    if requires_profile(profile['name'], 297):
+        manifest['vm_lifecycle_mode'] = 'unmanaged'
+        manifest['launch_mode'] = 'foreground'
     if (contract_digest := _new_profile_contract_digest(commit, profile)) is not None:
         manifest["profile_contract_sha256"] = contract_digest
     if RECOVERY_BUNDLE_PREFIX + "release/recovery_bundle.py" in asset_checksums:
@@ -495,6 +507,9 @@ def create_manifest(commit: str, profile: dict[str, Any], release_id: str, deplo
         if production_snapshot_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", production_snapshot_sha256):
             raise ValueError("production snapshot checksum is invalid")
         catalog = discover_migration_catalog(root, commit)
+        if deployment_mode == "blue-green" and requires_profile(profile["name"], 297):
+            from .online_migration import build_online_migration
+            manifest["online_migration"] = build_online_migration(root, commit, catalog)
         manifest.update({
             "parent_profile": profile.get("parent"),
             "new_migrations": list(profile.get("new_migrations", [])),

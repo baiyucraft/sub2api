@@ -19,6 +19,32 @@ def fingerprint_functions() -> str:
     return source[source.index("postgres_metadata() {"):source.index("assert_recovery_container_absent() {")]
 
 
+def old_sort_hit_temp_limit(result: subprocess.CompletedProcess) -> bool:
+    return result.returncode == 3 and result.stderr.splitlines() in (
+        ["temporary file size exceeds temp_file_limit (8192kB)"],
+        ['temporary file size exceeds "temp_file_limit" (8192kB)'],
+    )
+
+
+class TempFileLimitMessageTest(unittest.TestCase):
+    def test_only_accepts_the_configured_limit_and_paired_quotes(self) -> None:
+        message = "temporary file size exceeds temp_file_limit (8192kB)"
+        for code, stderr, expected in (
+            (3, message, True),
+            (3, 'temporary file size exceeds "temp_file_limit" (8192kB)\n', True),
+            (0, message, False),
+            (1, message, False),
+            (3, 'temporary file size exceeds "temp_file_limit (8192kB)', False),
+            (3, 'temporary file size exceeds temp_file_limit" (8192kB)', False),
+            (3, message.replace("8192", "81920"), False),
+            (3, "permission denied for parameter temp_file_limit (8192kB)", False),
+            (3, message + "\nconnection closed", False),
+        ):
+            with self.subTest(code=code, stderr=stderr):
+                result = subprocess.CompletedProcess([], code, stderr=stderr)
+                self.assertEqual(old_sort_hit_temp_limit(result), expected)
+
+
 class RecoveryPostgresFingerprintTest(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = checkpoint_module.RecoveryCheckpointTest()
@@ -252,7 +278,7 @@ INSERT INTO rows_fixture VALUES (2, E'Unicode 中文 \\nline\\ttab\\\\slash'),
         old = self.sql('COPY (SELECT row_to_json(t)::text FROM "public"."wide_fixture" t '
                        'ORDER BY row_to_json(t)::text COLLATE "C") TO STDOUT', check=False)
         self.assertNotEqual(old.returncode, 0, "fixture must reproduce the old external-sort failure")
-        self.assertIn("temporary file size exceeds temp_file_limit", old.stderr)
+        self.assertTrue(old_sort_hit_temp_limit(old), old.stderr)
         query = ('SELECT encode(sha256(convert_to(row_to_json(t)::text,\'UTF8\')),\'hex\') '
                  'COLLATE "C" AS row_sha256 FROM "public"."wide_fixture" t ORDER BY row_sha256')
         plan = json.loads(self.sql("EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) " + query).stdout)[0]["Plan"]

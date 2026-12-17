@@ -30,6 +30,11 @@ class DoctorFailure(RuntimeError):
 
 
 _STAGES = frozenset("""
+    blue_green_baseline_verified blue_green_backup_verified blue_green_routed blue_green_observing
+    blue_green_observed blue_green_observation_verified blue_green_promoted blue_green_rollback_intent
+    blue_green_rollback_verified blue_green_reverse_draining blue_green_reverse_drained blue_green_preserved
+    blue_green_resuming blue_green_promotion_ready blue_green_consume_ready blue_green_resume_failed
+    blue_green_start_capacity blue_green_migration_checked
     runner lock_wait doctor build_dependencies vm_validate vm_shutdown postdoctor terminal_receipt
     full_dr_export production_release init stage_assets stage_assets_verified production_preflight
     production_preflight_v2 production_preflight_verified production_preflight_v2_verified

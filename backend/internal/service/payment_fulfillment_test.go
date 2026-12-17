@@ -850,6 +850,10 @@ func TestExecuteBalanceFulfillmentBypassesUserRedeemRateLimit(t *testing.T) {
 	svc := &PaymentService{entClient: client, redeemService: redeemService, userRepo: userRepo}
 
 	require.NoError(t, svc.ExecuteBalanceFulfillment(ctx, order.ID))
+	callback := &payment.PaymentNotification{OrderID: order.OutTradeNo, TradeNo: order.PaymentTradeNo, Amount: order.PayAmount, Status: payment.NotificationStatusSuccess}
+	for range 2 {
+		require.NoError(t, svc.HandlePaymentNotification(ctx, callback, payment.TypeAlipay))
+	}
 	require.InDelta(t, order.Amount, credited, 1e-8)
 	require.Zero(t, cache.getCalls, "trusted payment fulfillment must not read the public failure counter")
 	require.Zero(t, cache.incrementCalls, "trusted payment fulfillment must not mutate the public failure counter")

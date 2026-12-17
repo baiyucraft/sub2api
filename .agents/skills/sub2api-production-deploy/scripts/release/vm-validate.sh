@@ -224,6 +224,9 @@ production_snapshot=${3:-}
 pre_gate_descriptor=${4:-}
 space_cleaner=${5:-}
 prebuild_cleanup_applied=${6:-false}
+reuse_image=${7:-}
+reuse_sha=${8:-}
+reuse_archive="${manifest%/*}/reissue.tar.gz"
 source_dir=/opt/sub2api-src
 deploy_dir=/opt/sub2api-deploy
 data_dir="$deploy_dir/data-dev"
@@ -252,6 +255,12 @@ test_tag="sub2api:vm-test-$commit"
 [[ $commit =~ ^[0-9a-f]{40}$ ]]
 profile=$(jq -er '.profile' "$manifest")
 manifest_schema=$(jq -er '.schema' "$manifest")
+if [[ -n $reuse_image || -n $reuse_sha || -e $reuse_archive || -L $reuse_archive ]]; then
+  [[ $manifest_schema == 2 && $profile =~ ^[1-9][0-9]{2,8}$ && $profile -ge 297 &&
+     $reuse_image =~ ^sha256:[0-9a-f]{64}$ && $reuse_sha =~ ^[0-9a-f]{64}$ &&
+     -f $reuse_archive && ! -L $reuse_archive && $(stat -c '%u:%a:%h' "$reuse_archive") == 0:400:1 ]]
+  jq -e '.deployment_mode == "blue-green" and (.online_migration.steps | length > 0)' "$manifest" >/dev/null
+fi
 if [[ "$manifest_schema" == 2 ]]; then
   configured_profile=false
   if [[ "$profile" =~ ^[1-9][0-9]{2,8}$ ]] && (( profile > 286 )); then
@@ -496,6 +505,17 @@ if [[ "$manifest_schema" == 2 ]]; then
   fi
   recovery_gate_mode=$(jq -er '.recovery_gate.mode' "$manifest")
   [[ "$recovery_gate_mode" == fast || "$recovery_gate_mode" == specialized || "$recovery_gate_mode" == full ]]
+  bluegreen_drill=false
+  if (( profile >= 297 )); then
+    release_mode=$(jq -er '.deployment_mode' "$manifest")
+    if [[ $release_mode == blue-green ]]; then
+      [[ $recovery_gate_mode != fast ]]
+      bluegreen_drill=true
+    else
+      [[ $release_mode == downtime ]]
+      jq -e 'has("online_migration") | not' "$manifest" >/dev/null
+    fi
+  fi
   [[ -n "$production_snapshot" && -f "$production_snapshot" && ! -L "$production_snapshot" ]]
   [[ -n "$space_cleaner" && -f "$space_cleaner" && ! -L "$space_cleaner" && -x "$space_cleaner" ]]
   [[ "$prebuild_cleanup_applied" == true || "$prebuild_cleanup_applied" == false ]]
@@ -692,11 +712,19 @@ if [[ "$manifest_schema" == 2 ]]; then
   prepare_vm_build_proof "$state_dir/build-dependencies"
   mark_v2_stage candidate_build
   build_log="$state_dir/build.log"
-  required_query_43=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  vm_build_candidate "$build_log" \
-    --build-arg COMMIT="$commit" --build-arg VERSION="$version" \
-    --build-arg DATE="${required_query_43}" -t "$tag" .
+  if [[ -n $reuse_image ]]; then
+    [[ $(sha256sum "$reuse_archive" | awk '{print $1}') == "$reuse_sha" ]]
+    loaded_candidate=$(gzip -dc "$reuse_archive" | docker load)
+    [[ $loaded_candidate == "Loaded image ID: $reuse_image" ]]
+    docker tag "$reuse_image" "$tag"
+  else
+    required_query_43=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    vm_build_candidate "$build_log" \
+      --build-arg COMMIT="$commit" --build-arg VERSION="$version" \
+      --build-arg DATE="${required_query_43}" -t "$tag" .
+  fi
   candidate_image_id=$(docker image inspect -f '{{.Id}}' "$tag")
+  [[ -z $reuse_image || $candidate_image_id == "$reuse_image" ]]
   candidate_image_size=$(docker image inspect -f '{{.Size}}' "$tag")
   [[ "$candidate_image_id" =~ ^sha256:[0-9a-f]{64}$ && "$candidate_image_size" =~ ^[0-9]+$ ]]
   candidate_version=$(docker run --rm --entrypoint /app/sub2api "$candidate_image_id" --version 2>&1)
@@ -766,6 +794,7 @@ if [[ "$manifest_schema" == 2 ]]; then
       docker exec sub2api-postgres sh -lc "dropdb --if-exists -U \"\${POSTGRES_USER:-postgres}\" $probe_db" >/dev/null 2>&1 || true
     fi
     rm -rf "$probe_dir" "$recovery_dir" "$probe_redis_data" "$state_dir/probe-connection" "$state_dir/probe-vm-environment.json"
+    if [[ ${bluegreen_drill:-false} == true ]]; then rm -rf "$state_dir/probe-online"; fi
   }
   trap cleanup_v2 EXIT
   if [[ "$recovery_gate_mode" == fast ]]; then
@@ -1067,7 +1096,71 @@ if [[ "$manifest_schema" == 2 ]]; then
     [[ -f "$plan_apply" && ! -L "$plan_apply" && ${required_query_52} == 0:0:444:1 ]]
   }
   mark_v2_stage migration_apply
-  docker run --rm --network="$probe_network" --env-file "$probe_connection_env" -v "$probe_dir:/app/data" -v "$plan_apply:/input/migration-plan.json:ro" "$candidate_image_id" /app/sub2api --migration-apply-plan-json /input/migration-plan.json >"$state_dir/migrate-candidate.log" 2>&1
+  old_probe_options=()
+  candidate_probe_options=()
+  if (( profile >= 297 )) && [[ $release_mode == downtime && ( -e $probe_dir/.sub2api-billing-mode || -L $probe_dir/.sub2api-billing-mode ) ]]; then
+    [[ -f $probe_dir/.sub2api-billing-mode && ! -L $probe_dir/.sub2api-billing-mode ]]
+    writer_mode=$(<"$probe_dir/.sub2api-billing-mode")
+    [[ $writer_mode =~ ^(ordinary-to-managed|managed-to-ordinary):[0-9a-f]{64}$ ]]
+    if [[ $writer_mode == ordinary-to-managed:* ]]; then
+      health_options=(-e SUB2API_RELEASE_MODE=downtime -e SUB2API_BACKGROUND_ACTIVATION_FILE=/app/data/.sub2api-active-instance)
+      old_probe_options=("${health_options[@]}" -e "SUB2API_INSTANCE_ID=$release_id-probe-old")
+      candidate_probe_options=("${health_options[@]}" -e "SUB2API_INSTANCE_ID=$release_id-probe-new")
+    fi
+  fi
+  if [[ $bluegreen_drill == true ]]; then
+    assert_old_image_protected
+    drill_relative=.agents/skills/sub2api-production-deploy/scripts/release/bluegreen_vm.py
+    drill_digest=$(sha256sum "$source_dir/$drill_relative")
+    drill_expected=$(jq -er --arg path "$drill_relative" '.release_asset_sha256[$path]' "$manifest")
+    [[ ${drill_digest%% *} == "$drill_expected" ]]
+    python3 -ISB "$source_dir/$drill_relative" --recovery-probe "$manifest" "$candidate_image_id"
+    probe_options=(-v "$state_dir/probe-online:/input:ro" -e "SUB2API_RELEASE_ID=$release_id"
+      -e "SUB2API_OLD_IMAGE_ID=$old_image_id" -e "SUB2API_CANDIDATE_IMAGE_ID=$candidate_image_id"
+      -e SUB2API_MIGRATION_MODE=verify-only)
+    health_options=(-e SUB2API_RELEASE_MODE=blue_green -e SUB2API_BACKGROUND_ACTIVATION_FILE=/app/data/.sub2api-active-instance)
+    old_probe_options=("${probe_options[@]}" "${health_options[@]}" -e "SUB2API_INSTANCE_ID=$release_id-probe-old" -e SUB2API_ROLLBACK_GATE=/input/gate.json)
+    candidate_probe_options=("${health_options[@]}" -e "SUB2API_INSTANCE_ID=$release_id-probe-new" -e SUB2API_MIGRATION_MODE=verify-only)
+    mark_v2_stage bluegreen_old_protocol
+    old_probe_app_id=$(docker create --pull=never --name "$old_probe_app" --network="$probe_network" --env-file "$probe_connection_env" \
+      "${probe_options[@]}" "${health_options[@]}" -e "SUB2API_INSTANCE_ID=$release_id-probe-before" \
+      -v "$state_dir/probe-online:/run/sub2api-rollback/active:ro" -e SUB2API_ROLLBACK_GATE=/run/sub2api-rollback/active/gate.json \
+      -e SERVER_HOST=0.0.0.0 -e SERVER_PORT=8080 -e UPSTREAM_SYNC_AUTO_ENABLED=false -v "$probe_dir:/app/data" "$old_image_id")
+    [[ $old_probe_app_id =~ ^[0-9a-f]{64}$ ]]
+    old_probe_app_created=true
+    docker start "$old_probe_app_id" >/dev/null
+    old_protocol=false
+    for _ in $(seq 1 90); do
+      [[ $(docker inspect -f '{{.State.Running}}' "$old_probe_app_id") == true ]] || break
+      if docker exec "$old_probe_app_id" wget -q -T 3 -O /dev/null http://127.0.0.1:8080/health; then
+        if docker exec "$old_probe_app_id" wget -q -T 3 -O - http://127.0.0.1:18081/internal/release |
+            jq -es --arg id "$release_id-probe-before" 'length==1 and (.[0] | .schema==1 and .instance_id==$id and
+              .ready==true and .billing_managed==true and .background_ready==false and .background_failed==false and .draining==false and
+              .settlement_verified==true and .pending_durable==0)' >/dev/null; then
+          old_protocol=true
+          break
+        fi
+      fi
+      sleep 2
+    done
+    if [[ $old_protocol != true ]]; then
+      printf 'blue-green paused: old application needs explicit downtime bootstrap or protocol repair\n' >&2
+      exit 1
+    fi
+    docker stop --time 45 "$old_probe_app_id" >/dev/null
+    [[ $(docker inspect -f '{{.State.ExitCode}}' "$old_probe_app_id") == 0 ]]
+    docker rm -v "$old_probe_app_id" >/dev/null
+    old_probe_app_created=false
+    mark_v2_stage bluegreen_online_apply
+    docker run --rm --network="$probe_network" --env-file "$probe_connection_env" -v "$probe_dir:/app/data" \
+      "${probe_options[@]}" "$candidate_image_id" /app/sub2api --migration-online-json /input/gate.json \
+      >"$state_dir/migrate-candidate.log" 2>"$state_dir/migrate-online.stderr"
+    jq -es --arg id "$release_id" --arg catalog "$expected_catalog_sha256" 'length==1 and (.[0] |
+      .online_migration_verified==true and .release_id==$id and .catalog_sha256==$catalog and .pending==[])' \
+      "$state_dir/migrate-candidate.log" >/dev/null
+  else
+    docker run --rm --network="$probe_network" --env-file "$probe_connection_env" -v "$probe_dir:/app/data" -v "$plan_apply:/input/migration-plan.json:ro" "$candidate_image_id" /app/sub2api --migration-apply-plan-json /input/migration-plan.json >"$state_dir/migrate-candidate.log" 2>&1
+  fi
   mark_v2_stage migration_plan_after
   plan_after=$(docker run --rm --network="$probe_network" --env-file "$probe_connection_env" -v "$probe_dir:/app/data" "$candidate_image_id" /app/sub2api --migration-plan-json 2>"$state_dir/plan-after.log")
   printf '%s' "$plan_after" | jq -e 'type == "object" and (.pending|type)=="array" and (.pending|length)==0 and (.conflicts|type)=="array" and (.conflicts|length)==0 and (.unknown|type)=="array" and (.unknown|length)==0 and .existing_checksums_verified==true' >/dev/null
@@ -1150,7 +1243,7 @@ if [[ "$manifest_schema" == 2 ]]; then
     mark_v2_stage old_image_health
     assert_old_image_protected
     docker image inspect "$old_image_id" >/dev/null
-    old_probe_app_id=$(docker create --name "$old_probe_app" --network="$probe_network" --env-file "$probe_connection_env" -e SERVER_HOST=0.0.0.0 -e SERVER_PORT=8080 -e UPSTREAM_SYNC_AUTO_ENABLED=false -v "$probe_dir:/app/data" --health-cmd 'wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health || exit 1' --health-interval 5s --health-timeout 5s --health-start-period 5s --health-retries 12 "$old_image_id")
+    old_probe_app_id=$(docker create --name "$old_probe_app" --network="$probe_network" --env-file "$probe_connection_env" "${old_probe_options[@]}" -e SERVER_HOST=0.0.0.0 -e SERVER_PORT=8080 -e UPSTREAM_SYNC_AUTO_ENABLED=false -v "$probe_dir:/app/data" --health-cmd 'wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health || exit 1' --health-interval 5s --health-timeout 5s --health-start-period 5s --health-retries 12 "$old_image_id")
     [[ $old_probe_app_id =~ ^[0-9a-f]{64}$ ]]
     old_probe_app_created=true
     docker start "$old_probe_app_id" >/dev/null
@@ -1199,7 +1292,7 @@ if [[ "$manifest_schema" == 2 ]]; then
     done
     docker exec "$probe_redis" redis-cli DEL "$sentinel" >/dev/null
   fi
-  probe_app_id=$(docker create --name "$probe_app" --network="$probe_network" --env-file "$probe_connection_env" -e SERVER_HOST=0.0.0.0 -e SERVER_PORT=8080 -e UPSTREAM_SYNC_AUTO_ENABLED=false -p 127.0.0.1::8080 -v "$probe_dir:/app/data" --health-cmd 'wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health || exit 1' --health-interval 5s --health-timeout 5s --health-start-period 5s --health-retries 12 "$candidate_image_id")
+  probe_app_id=$(docker create --name "$probe_app" --network="$probe_network" --env-file "$probe_connection_env" "${candidate_probe_options[@]}" -e SERVER_HOST=0.0.0.0 -e SERVER_PORT=8080 -e UPSTREAM_SYNC_AUTO_ENABLED=false -p 127.0.0.1::8080 -v "$probe_dir:/app/data" --health-cmd 'wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health || exit 1' --health-interval 5s --health-timeout 5s --health-start-period 5s --health-retries 12 "$candidate_image_id")
   [[ $probe_app_id =~ ^[0-9a-f]{64}$ ]]
   probe_app_created=true
   docker start "$probe_app_id" >/dev/null
@@ -1242,8 +1335,13 @@ if [[ "$manifest_schema" == 2 ]]; then
     assert_old_image_protected
   fi
   candidate_archive="$state_dir/candidate.tar.gz"
-  docker save "$candidate_image_id" | gzip -1 > "$candidate_archive"
+  if [[ -n $reuse_image ]]; then
+    install -m 400 "$reuse_archive" "$candidate_archive"
+  else
+    docker save "$candidate_image_id" | gzip -1 > "$candidate_archive"
+  fi
   candidate_archive_sha=$(sha256sum "$candidate_archive" | awk '{print $1}')
+  [[ -z $reuse_sha || $candidate_archive_sha == "$reuse_sha" ]]
   candidate_size=$(stat -c '%s' "$candidate_archive")
   [[ "$candidate_size" =~ ^[1-9][0-9]*$ ]]
   pending_json=$(printf '%s' "$plan_before" | jq --slurpfile hooks "$hook_results_file" '[.pending[] | . as $item | ($hooks[0][.filename] // null) as $result | if $result == null then {filename,checksum} else {filename,checksum,preflight:true,postflight:true,hook_results:$result,rollback_policy:"coordinated_restore"} end]')
@@ -1268,6 +1366,21 @@ if [[ "$manifest_schema" == 2 ]]; then
     | if $admissions == null then . else .evidence.migration_evidence.migration_301 =
         ($hooks[0][$admissions.filename] + {checksum:$admissions.checksum}) end'
   } > "$output_dir/gate.json"
+  if [[ $bluegreen_drill == true ]]; then
+    mark_v2_stage bluegreen_drill
+    assert_old_image_protected
+    drill_relative=.agents/skills/sub2api-production-deploy/scripts/release/bluegreen_vm.py
+    drill_digest=$(sha256sum "$source_dir/$drill_relative")
+    drill_expected=$(jq -er --arg path "$drill_relative" '.release_asset_sha256[$path]' "$manifest")
+    [[ ${drill_digest%% *} == "$drill_expected" ]]
+    drill_python=python3
+    if [[ -x /opt/sub2api-deploy/bluegreen-venv/bin/python3 ]]; then
+      drill_python=/opt/sub2api-deploy/bluegreen-venv/bin/python3
+    fi
+    "$drill_python" -IB "$source_dir/$drill_relative" "$output_dir/gate.json"
+    assert_old_image_protected
+    mark_v2_stage bluegreen_verified
+  fi
   chmod 400 "$output_dir/gate.json"
   install -m 400 "$candidate_archive" "$output_dir/candidate.tar.gz"
   if [[ "$configured_profile" == true ]]; then

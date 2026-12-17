@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -443,6 +444,9 @@ func (c *billingCache) GetUserPlatformQuotaCache(ctx context.Context, userID int
 	if err != nil {
 		return nil, false, err
 	}
+	if m["invalidate_after_flush"] != "" || m["quota_write_pending"] != "" {
+		return nil, false, errors.New("unconfirmed quota snapshot")
+	}
 	entry := parseUserPlatformQuotaHash(m)
 	if entry == nil {
 		// 空 map → key 不存在 → MISS
@@ -456,7 +460,6 @@ func (c *billingCache) SetUserPlatformQuotaCache(ctx context.Context, userID int
 		return nil
 	}
 	key := userPlatformQuotaCacheKey(userID, platform)
-	pipe := c.rdb.TxPipeline()
 
 	// 浮点可空字段：nil → 空字符串（读取时 parseFloatPtr 返回 nil，表示无限额）
 	fmtFloatPtr := func(p *float64) string {
@@ -473,7 +476,16 @@ func (c *billingCache) SetUserPlatformQuotaCache(ctx context.Context, userID int
 		return strconv.FormatInt(p.Unix(), 10)
 	}
 
-	pipe.HSet(ctx, key,
+	return c.rdb.Eval(ctx, `
+if redis.call("SISMEMBER", KEYS[2], ARGV[1]) ~= 0 or redis.call("HEXISTS", KEYS[3], ARGV[1]) ~= 0 then
+    return redis.error_reply("pending quota snapshot")
+end
+if redis.call("HGET", KEYS[1], "schema_version") == ARGV[4] and redis.call("HGET", KEYS[1], "version") ~= ARGV[3] then
+    return redis.error_reply("stale quota refill")
+end
+redis.call("HSET", KEYS[1], unpack(ARGV, 5))
+return redis.call("PEXPIRE", KEYS[1], ARGV[2])`, []string{key, userPlatformQuotaDirtySetKey(), quotaFlushingKey},
+		userPlatformQuotaDirtyMember(userID, platform), ttl.Milliseconds(), entry.Version, entry.SchemaVersion,
 		"daily_usage", entry.DailyUsageUSD,
 		"weekly_usage", entry.WeeklyUsageUSD,
 		"monthly_usage", entry.MonthlyUsageUSD,
@@ -485,14 +497,16 @@ func (c *billingCache) SetUserPlatformQuotaCache(ctx context.Context, userID int
 		"daily_window_start", fmtTimePtr(entry.DailyWindowStart),
 		"weekly_window_start", fmtTimePtr(entry.WeeklyWindowStart),
 		"monthly_window_start", fmtTimePtr(entry.MonthlyWindowStart),
-	)
-	pipe.Expire(ctx, key, ttl)
-	_, err := pipe.Exec(ctx)
-	return err
+	).Err()
 }
 
 func (c *billingCache) DeleteUserPlatformQuotaCache(ctx context.Context, userID int64, platform string) error {
-	return c.rdb.Del(ctx, userPlatformQuotaCacheKey(userID, platform)).Err()
+	return c.rdb.Eval(ctx, `
+if redis.call("SISMEMBER", KEYS[2], ARGV[1]) ~= 0 or redis.call("HEXISTS", KEYS[3], ARGV[1]) ~= 0 then
+    if redis.call("EXISTS", KEYS[1]) ~= 0 then redis.call("HSET", KEYS[1], "invalidate_after_flush", "1") end
+    return redis.error_reply("pending quota invalidation")
+end
+return redis.call("DEL", KEYS[1])`, []string{userPlatformQuotaCacheKey(userID, platform), userPlatformQuotaDirtySetKey(), quotaFlushingKey}, userPlatformQuotaDirtyMember(userID, platform)).Err()
 }
 
 // updateUserPlatformQuotaUsageScript 缓存累加：EXISTS + schema_version 双重守卫。
@@ -505,8 +519,11 @@ func (c *billingCache) DeleteUserPlatformQuotaCache(ctx context.Context, userID 
 // ARGV[2] = ttl seconds
 // ARGV[3] = expected schema_version (Go 侧 UserPlatformQuotaCacheSchemaV1)
 // ARGV[4] = dirty set member（空串则不 SADD）
-// ARGV[5] = 脏集兜底 TTL 秒
 const updateUserPlatformQuotaUsageScript = `
+if ARGV[4] ~= "" then
+    redis.call("SADD", KEYS[2], ARGV[4])
+    redis.call("PERSIST", KEYS[2])
+end
 if redis.call("EXISTS", KEYS[1]) == 0 then
     return 0
 end
@@ -514,14 +531,19 @@ local ver = redis.call("HGET", KEYS[1], "schema_version")
 if ver == false or tonumber(ver) ~= tonumber(ARGV[3]) then
     return 0
 end
+if redis.call("HEXISTS", KEYS[1], "quota_write_pending") ~= 0 then return redis.error_reply("unconfirmed quota increment") end
+if ARGV[4] ~= "" then
+    redis.call("PERSIST", KEYS[1])
+    redis.call("HSET", KEYS[1], "quota_write_pending", "1", "flush_ttl", ARGV[2])
+end
 redis.call("HINCRBYFLOAT", KEYS[1], "daily_usage", ARGV[1])
 redis.call("HINCRBYFLOAT", KEYS[1], "weekly_usage", ARGV[1])
 redis.call("HINCRBYFLOAT", KEYS[1], "monthly_usage", ARGV[1])
 redis.call("HINCRBY", KEYS[1], "version", 1)
-redis.call("EXPIRE", KEYS[1], ARGV[2])
 if ARGV[4] ~= "" then
-    redis.call("SADD", KEYS[2], ARGV[4])
-    redis.call("EXPIRE", KEYS[2], ARGV[5])
+    redis.call("HDEL", KEYS[1], "quota_write_pending")
+else
+    redis.call("EXPIRE", KEYS[1], ARGV[2])
 end
 return 1
 `
@@ -530,9 +552,12 @@ return 1
 // 使用与 userPlatformQuotaCacheKey 相同的前缀 "billing:"。
 func userPlatformQuotaDirtySetKey() string { return "billing:" + "upq:dirty" }
 
-// userPlatformQuotaDirtyTTLSeconds 脏集兜底 TTL（秒）：初始 SADD（Lua）与 Readd 共用，
-// 确保 flusher 长期停摆时脏集最终过期；正常运行因持续 SADD 不断续期。
-const userPlatformQuotaDirtyTTLSeconds = 86400
+const quotaFlushingKey = "billing:upq:flushing"
+
+func (c *billingCache) PendingPlatformQuotaWrites(ctx context.Context) (int64, error) {
+	return c.rdb.Eval(ctx, `return redis.call("SCARD", KEYS[1]) + redis.call("HLEN", KEYS[2])`,
+		[]string{userPlatformQuotaDirtySetKey(), quotaFlushingKey}).Int64()
+}
 
 // userPlatformQuotaDirtyMember 构造脏集成员字符串 "userID:platform"。
 func userPlatformQuotaDirtyMember(userID int64, platform string) string {
@@ -540,22 +565,29 @@ func userPlatformQuotaDirtyMember(userID int64, platform string) string {
 }
 
 func (c *billingCache) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error {
+	updated, err := c.IncrUserPlatformQuotaUsageChecked(ctx, userID, platform, cost, ttl, markDirty)
+	if err == nil && markDirty && !updated {
+		return errors.New("missing quota snapshot requires reconciliation")
+	}
+	return err
+}
+
+func (c *billingCache) IncrUserPlatformQuotaUsageChecked(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) (bool, error) {
 	member := ""
 	if markDirty {
 		member = userPlatformQuotaDirtyMember(userID, platform)
 	}
-	_, err := c.rdb.Eval(ctx, updateUserPlatformQuotaUsageScript,
+	updated, err := c.rdb.Eval(ctx, updateUserPlatformQuotaUsageScript,
 		[]string{userPlatformQuotaCacheKey(userID, platform), userPlatformQuotaDirtySetKey()},
 		strconv.FormatFloat(cost, 'f', -1, 64),
 		int(ttl.Seconds()),
 		service.UserPlatformQuotaCacheSchemaV1,
 		member,
-		userPlatformQuotaDirtyTTLSeconds,
-	).Result()
+	).Int64()
 	if err != nil && !errors.Is(err, redis.Nil) {
-		return err
+		return false, err
 	}
-	return nil
+	return updated == 1, nil
 }
 
 // parseUserPlatformQuotaDirtyMember 将脏集成员字符串 "userID:platform" 解析为
@@ -572,45 +604,62 @@ func parseUserPlatformQuotaDirtyMember(m string) (service.UserPlatformQuotaKey, 
 	return service.UserPlatformQuotaKey{UserID: uid, Platform: parts[1]}, true
 }
 
-// PopDirtyUserPlatformQuotaKeys 从脏集随机弹出最多 n 个 key。
-// 脏集为空时返回 (nil, nil)。
-func (c *billingCache) PopDirtyUserPlatformQuotaKeys(ctx context.Context, n int) ([]service.UserPlatformQuotaKey, error) {
-	members, err := c.rdb.SPopN(ctx, userPlatformQuotaDirtySetKey(), int64(n)).Result()
+func (c *billingCache) ClaimPlatformQuotaWrites(ctx context.Context, token string, limit int) ([]service.UserPlatformQuotaKey, error) {
+	if token == "" || limit <= 0 {
+		return nil, errors.New("invalid quota claim")
+	}
+	members, err := c.rdb.Eval(ctx, `
+if redis.call("HLEN", KEYS[2]) ~= 0 then return redis.error_reply("unconfirmed quota claim") end
+redis.call("PERSIST", KEYS[1])
+local members = redis.call("SRANDMEMBER", KEYS[1], ARGV[2])
+for _, member in ipairs(members) do
+    redis.call("HSET", KEYS[2], member, ARGV[1])
+    redis.call("SREM", KEYS[1], member)
+end
+return members`, []string{userPlatformQuotaDirtySetKey(), quotaFlushingKey}, token, limit).StringSlice()
 	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	keys := make([]service.UserPlatformQuotaKey, 0, len(members))
-	for _, m := range members {
-		k, ok := parseUserPlatformQuotaDirtyMember(m)
-		if !ok {
-			log.Printf("billing_cache: skipping invalid dirty member %q", m)
-			continue
+	for _, member := range members {
+		key, ok := parseUserPlatformQuotaDirtyMember(member)
+		if !ok || key.UserID <= 0 || key.Platform == "" || member != userPlatformQuotaDirtyMember(key.UserID, key.Platform) {
+			return nil, errors.New("invalid claimed quota member")
 		}
-		keys = append(keys, k)
+		keys = append(keys, key)
 	}
 	return keys, nil
 }
 
-// ReaddDirtyUserPlatformQuotaKeys 将 keys 重新加入脏集（flush 失败时回填）。
-// 通过 pipeline 同时执行 SAdd + Expire，确保 Readd 后脏集具有兜底 TTL。
-// 空切片时直接返回 nil。
-func (c *billingCache) ReaddDirtyUserPlatformQuotaKeys(ctx context.Context, keys []service.UserPlatformQuotaKey) error {
-	if len(keys) == 0 {
-		return nil
+func (c *billingCache) FinishPlatformQuotaWrites(ctx context.Context, token string, keys []service.UserPlatformQuotaKey, requeue bool) error {
+	if token == "" || len(keys) == 0 {
+		return errors.New("invalid quota confirmation")
 	}
-	dirtyKey := userPlatformQuotaDirtySetKey()
-	members := make([]any, len(keys))
-	for i, k := range keys {
-		members[i] = userPlatformQuotaDirtyMember(k.UserID, k.Platform)
+	args := []any{token, requeue}
+	redisKeys := []string{userPlatformQuotaDirtySetKey(), quotaFlushingKey}
+	for _, key := range keys {
+		args = append(args, userPlatformQuotaDirtyMember(key.UserID, key.Platform))
+		redisKeys = append(redisKeys, userPlatformQuotaCacheKey(key.UserID, key.Platform))
 	}
-	pipe := c.rdb.Pipeline()
-	pipe.SAdd(ctx, dirtyKey, members...)
-	pipe.Expire(ctx, dirtyKey, userPlatformQuotaDirtyTTLSeconds*time.Second)
-	_, err := pipe.Exec(ctx)
-	return err
+	return c.rdb.Eval(ctx, `
+for idx = 3, #ARGV do
+    if redis.call("HGET", KEYS[2], ARGV[idx]) ~= ARGV[1] then return redis.error_reply("stale quota claim") end
+end
+for idx = 3, #ARGV do
+    if ARGV[2] == "1" then redis.call("SADD", KEYS[1], ARGV[idx]) end
+    if redis.call("SISMEMBER", KEYS[1], ARGV[idx]) == 0 then
+        local ttl = redis.call("HGET", KEYS[idx], "flush_ttl")
+        if redis.call("HEXISTS", KEYS[idx], "invalidate_after_flush") ~= 0 then
+            redis.call("DEL", KEYS[idx])
+        elseif ttl then
+            redis.call("EXPIRE", KEYS[idx], ttl)
+            redis.call("HDEL", KEYS[idx], "flush_ttl")
+        end
+    end
+    redis.call("HDEL", KEYS[2], ARGV[idx])
+end
+redis.call("PERSIST", KEYS[1])
+return 1`, redisKeys, args...).Err()
 }
 
 // BatchGetUserPlatformQuotaCache 通过 Pipeline 批量 HGETALL 获取多个 user×platform 的
@@ -637,7 +686,18 @@ func (c *billingCache) BatchGetUserPlatformQuotaCache(ctx context.Context, keys 
 			// 单个命令失败 → 对应位置 nil，继续
 			continue
 		}
-		results[i] = parseUserPlatformQuotaHash(m)
+		entry := parseUserPlatformQuotaHash(m)
+		if entry == nil || entry.SchemaVersion != service.UserPlatformQuotaCacheSchemaV1 || m["quota_write_pending"] != "" {
+			continue
+		}
+		for _, field := range []string{"daily_usage", "weekly_usage", "monthly_usage"} {
+			amount, parseErr := strconv.ParseFloat(m[field], 64)
+			if parseErr != nil || math.IsNaN(amount) || math.IsInf(amount, 0) || amount < 0 {
+				entry = nil
+				break
+			}
+		}
+		results[i] = entry
 	}
 	return results, nil
 }

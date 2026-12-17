@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the active Sub2API release every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=1s
+Persistent=yes
+Unit=sub2api-version-watchdog.service
+
+[Install]
+WantedBy=timers.target

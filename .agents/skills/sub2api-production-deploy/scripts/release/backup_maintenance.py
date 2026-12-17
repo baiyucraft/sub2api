@@ -52,6 +52,7 @@ trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
 release=$(sed -n 's/^release_id=//p' "$slot")
 image=$(sed -n 's/^image_id=//p' "$slot")
 port=$(sed -n 's/^port=//p' "$slot")
+container=$(sed -n 's/^container=//p' "$slot")
 [[ $release =~ ^[1-9][0-9]*-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ && $image =~ ^sha256:[0-9a-f]{64}$ ]]
 [[ $port == 18080 || $port == 18081 ]]
 parent=/opt/sub2api/releases/$release
@@ -61,15 +62,21 @@ for file in marker gate.json gate.sig; do [[ -f $claim/$file && ! -L $claim/$fil
 grep -Fxq "release_id=$release" "$claim/marker"
 grep -Fxq "candidate_image_id=$image" "$claim/marker"
 openssl pkeyutl -verify -pubin -inkey "$trust" -rawin -in "$claim/gate.json" -sigfile "$claim/gate.sig" >/dev/null 2>&1
-jq -e --arg release "$release" --arg image "$image" '
+jq -e --arg release "$release" --arg image "$image" --arg container "$container" '
   .manifest.schema == 2 and .manifest.release_id == $release and
-  .manifest.profile == ($release | split("-")[0]) and .evidence.candidate_image_id == $image
+  .manifest.profile == ($release | split("-")[0]) and .evidence.candidate_image_id == $image and
+  (if .manifest.deployment_mode == "blue-green" then
+     (.manifest.profile | tonumber) >= 297 and $container == ("sub2api-candidate-" + $release)
+   else $container == "sub2api" and (.manifest.deployment_mode == "downtime" or
+     ((.manifest.profile | tonumber) < 297 and (.manifest | has("deployment_mode") | not))) end)
 ' "$claim/gate.json" >/dev/null
-runtime=$(docker inspect -f '{{.Image}} {{.State.Status}} {{.State.Health.Status}}' sub2api)
+expected=$release-active
+if [[ $container != sub2api ]]; then expected=$release-candidate; fi
+runtime=$(docker inspect -f '{{.Image}} {{.State.Status}} {{.State.Health.Status}}' "$container")
 [[ $runtime == "$image running healthy" ]]
-instance=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' sub2api | sed -n 's/^SUB2API_INSTANCE_ID=//p')
-[[ $instance == "$release-active" && -f $slot && ! -L $slot ]]
-printf 'container=sub2api\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' "$port" "$image" "$release" "$instance" | cmp -s - "$slot"
+instance=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" | sed -n 's/^SUB2API_INSTANCE_ID=//p')
+[[ $instance == "$expected" && -f $slot && ! -L $slot ]]
+printf 'container=%s\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' "$container" "$port" "$image" "$release" "$instance" | cmp -s - "$slot"
 printf 'active_release_id=%s\n' "$release"
 """
 

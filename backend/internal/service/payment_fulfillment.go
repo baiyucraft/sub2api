@@ -106,11 +106,23 @@ func parseLegacyPaymentOrderID(orderID string, lookupErr error) (int64, bool) {
 func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo string, paid float64, pk string, metadata map[string]string) error {
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
-		slog.Error("order not found", "orderID", oid)
-		return nil
+		if dbent.IsNotFound(err) {
+			return fmt.Errorf("%w: order %d", ErrOrderNotFound, oid)
+		}
+		return fmt.Errorf("confirm payment order %d: %w", oid, err)
 	}
 	instanceProviderKey := ""
-	if inst, instErr := s.getOrderProviderInstance(ctx, o); instErr == nil && inst != nil {
+	inst, instErr := s.getOrderProviderInstance(ctx, o)
+	if instErr != nil {
+		if dbent.IsNotFound(instErr) {
+			return ErrWebhookProviderBinding
+		}
+		return fmt.Errorf("resolve confirmation provider: %w", instErr)
+	}
+	if inst == nil && psHasPinnedProviderInstance(o) {
+		return ErrWebhookProviderBinding
+	}
+	if inst != nil {
 		instanceProviderKey = inst.ProviderKey
 	}
 	expectedProviderKey := expectedNotificationProviderKeyForOrder(s.registry, o, instanceProviderKey)
@@ -213,7 +225,7 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 func (s *PaymentService) alreadyProcessed(ctx context.Context, o *dbent.PaymentOrder) error {
 	cur, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
 	if err != nil {
-		return nil
+		return fmt.Errorf("check payment fulfillment %d: %w", o.ID, err)
 	}
 	switch cur.Status {
 	case OrderStatusCompleted, OrderStatusRefunded:

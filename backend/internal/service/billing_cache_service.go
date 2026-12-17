@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -115,6 +116,7 @@ type BillingCacheService struct {
 	cfg                   *config.Config
 	circuitBreaker        *billingCircuitBreaker
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	ordinaryQuota         atomic.Pointer[ordinaryQuotaJournal]
 
 	cacheWriteChan     chan cacheWriteTask
 	cacheWriteWg       sync.WaitGroup
@@ -206,10 +208,12 @@ func (s *BillingCacheService) enqueueCacheWrite(task cacheWriteTask) (enqueued b
 		return false
 	}
 
+	pendingCacheWrites.Add(1)
 	select {
 	case s.cacheWriteChan <- task:
 		return true
 	default:
+		pendingCacheWrites.Add(-1)
 		// 队列满时不阻塞主流程，交由调用方决定是否同步回退。
 		s.logCacheWriteDrop(task, "full")
 		return false
@@ -245,6 +249,7 @@ func (s *BillingCacheService) cacheWriteWorker(ch <-chan cacheWriteTask) {
 			}
 		}
 		cancel()
+		pendingCacheWrites.Add(-1)
 	}
 }
 
@@ -312,6 +317,12 @@ func (s *BillingCacheService) logCacheWriteDrop(task cacheWriteTask, reason stri
 
 // GetUserBalance 获取用户余额（优先从缓存读取）
 func (s *BillingCacheService) GetUserBalance(ctx context.Context, userID int64) (float64, error) {
+	if releaseLedger.Load() != nil {
+		if s.userRepo == nil {
+			return 0, ErrBillingServiceUnavailable
+		}
+		return s.getUserBalanceFromDB(ctx, userID)
+	}
 	if s.cache == nil {
 		// Redis不可用，直接查询数据库
 		return s.getUserBalanceFromDB(ctx, userID)
@@ -362,7 +373,7 @@ func (s *BillingCacheService) getUserBalanceFromDB(ctx context.Context, userID i
 
 // setBalanceCache 设置余额缓存
 func (s *BillingCacheService) setBalanceCache(ctx context.Context, userID int64, balance float64) {
-	if s.cache == nil {
+	if s.cache == nil || releaseLedger.Load() != nil {
 		return
 	}
 	if err := s.cache.SetUserBalance(ctx, userID, balance); err != nil {
@@ -416,6 +427,12 @@ func (s *BillingCacheService) InvalidateUserBalance(ctx context.Context, userID 
 
 // GetSubscriptionStatus 获取订阅状态（优先从缓存读取）
 func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID, groupID int64) (*subscriptionCacheData, error) {
+	if releaseLedger.Load() != nil {
+		if s.subRepo == nil {
+			return nil, ErrBillingServiceUnavailable
+		}
+		return s.getSubscriptionFromDB(ctx, userID, groupID)
+	}
 	if s.cache == nil {
 		return s.getSubscriptionFromDB(ctx, userID, groupID)
 	}
@@ -484,7 +501,7 @@ func (s *BillingCacheService) getSubscriptionFromDB(ctx context.Context, userID,
 
 // setSubscriptionCache 设置订阅缓存
 func (s *BillingCacheService) setSubscriptionCache(ctx context.Context, userID, groupID int64, data *subscriptionCacheData) {
-	if s.cache == nil || data == nil {
+	if s.cache == nil || data == nil || releaseLedger.Load() != nil {
 		return
 	}
 	if err := s.cache.SetSubscriptionCache(ctx, userID, groupID, s.convertToPortsData(data)); err != nil {
@@ -581,6 +598,17 @@ func (s *BillingCacheService) checkAPIKeyRateLimits(ctx context.Context, apiKey 
 
 // checkAPIKeyRateLimitsWithPending 在窗口用量上叠加 pending（即将扣除的金额）后检查限速窗口。
 func (s *BillingCacheService) checkAPIKeyRateLimitsWithPending(ctx context.Context, apiKey *APIKey, pending float64) error {
+	if releaseLedger.Load() != nil {
+		if s.apiKeyRateLimitLoader == nil {
+			return ErrBillingServiceUnavailable
+		}
+		data, err := s.apiKeyRateLimitLoader.GetRateLimitData(ctx, apiKey.ID)
+		if err != nil || data == nil {
+			return ErrBillingServiceUnavailable
+		}
+		return s.evaluateRateLimits(ctx, apiKey, data.Usage5h, data.Usage1d, data.Usage7d,
+			data.Window5hStart, data.Window1dStart, data.Window7dStart, pending)
+	}
 	if s.cache == nil {
 		// No cache: fall back to reading from DB directly
 		if s.apiKeyRateLimitLoader == nil {
@@ -658,7 +686,7 @@ func (s *BillingCacheService) evaluateRateLimits(ctx context.Context, apiKey *AP
 	}
 
 	// Trigger async DB reset if any window expired
-	if needsReset {
+	if needsReset && releaseLedger.Load() == nil {
 		keyID := apiKey.ID
 		go func() {
 			resetCtx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
@@ -718,21 +746,39 @@ func (s *BillingCacheService) QueueUpdateAPIKeyRateLimitUsage(apiKeyID int64, co
 //
 // Redis 写失败用 ALERT 级 log；DB 持久化由计费 worker 内同步执行或批量 flusher 处理。
 func (s *BillingCacheService) IncrementUserPlatformQuotaUsage(userID int64, platform string, cost float64) {
-	if s.cache == nil {
+	if journal := s.ordinaryQuota.Load(); journal != nil {
+		_, err := journal.track("", 0, userID, platform, cost, func() (bool, error) {
+			return true, s.incrementPlatformQuota(userID, platform, cost)
+		})
+		if err != nil {
+			logger.LegacyPrintf("service.billing_cache", "ALERT: unconfirmed quota write requires reconciliation: %v", err)
+		}
 		return
 	}
+	_ = s.incrementPlatformQuota(userID, platform, cost)
+}
+
+func (s *BillingCacheService) incrementPlatformQuota(userID int64, platform string, cost float64) error {
+	if s.cache == nil {
+		return errors.New("platform quota cache unavailable")
+	}
 	if platform == "" || cost <= 0 {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cacheWriteTimeout)
 	defer cancel()
 	ttl := time.Duration(s.cfg.Billing.UserPlatformQuotaCacheTTLSeconds) * time.Second
 	markDirty := s.cfg.Database.UserPlatformQuotaFlusherEnabled
+	if releaseLedger.Load() != nil {
+		return errors.New("release platform quota must be persisted by the billing worker")
+	}
 	if err := s.cache.IncrUserPlatformQuotaUsageCache(ctx, userID, platform, cost, ttl, markDirty); err != nil {
 		logger.LegacyPrintf("service.billing_cache",
 			"ALERT: incr user platform quota cache failed user=%d platform=%s cost=%f: %v",
 			userID, platform, cost, err)
+		return err
 	}
+	return nil
 }
 
 // ============================================
@@ -867,14 +913,17 @@ func (s *BillingCacheService) ReserveFixedChargeCosts(ctx context.Context, user 
 	}
 	var subscriptionPending, apiKeyPending, platformPending float64
 	if subscriptionBill && amount > 0 && (group.HasDailyLimit() || group.HasWeeklyLimit() || group.HasMonthlyLimit()) {
-		res, subscriptionPending = s.reserveInflightScope(ctx, res, user.ID, inflightSubscriptionScope(subscription.ID), amount)
+		res, subscriptionPending, err = s.reserveInflightScope(ctx, res, user.ID, inflightSubscriptionScope(subscription.ID), amount)
 	}
-	if apiKey != nil && quotaMeterAmount > 0 && (apiKey.Quota > 0 || apiKey.HasRateLimits()) {
-		res, apiKeyPending = s.reserveInflightScope(ctx, res, user.ID, inflightAPIKeyScope(apiKey.ID), quotaMeterAmount)
+	if err == nil && apiKey != nil && quotaMeterAmount > 0 && (apiKey.Quota > 0 || apiKey.HasRateLimits()) {
+		res, apiKeyPending, err = s.reserveInflightScope(ctx, res, user.ID, inflightAPIKeyScope(apiKey.ID), quotaMeterAmount)
 	}
-	if !subscriptionBill && quotaMeterAmount > 0 && platform != "" && s.HasUserPlatformQuotaLimit(ctx, user.ID, platform) {
+	if err == nil && !subscriptionBill && quotaMeterAmount > 0 && platform != "" && s.HasUserPlatformQuotaLimit(ctx, user.ID, platform) {
 		scope := "platform:" + strconv.FormatInt(user.ID, 10) + ":" + platform
-		res, platformPending = s.reserveInflightScope(ctx, res, user.ID, scope, quotaMeterAmount)
+		res, platformPending, err = s.reserveInflightScope(ctx, res, user.ID, scope, quotaMeterAmount)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if subscriptionBill && amount > 0 {
 		err = s.checkFixedChargeSubscription(ctx, user.ID, group, amount+subscriptionPending)
@@ -1286,6 +1335,9 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 	platform string,
 	pendingAmount ...float64,
 ) error {
+	if journal := s.ordinaryQuota.Load(); journal != nil && journal.failed.Load() {
+		return ErrBillingServiceUnavailable
+	}
 	if platform == "" || s.userPlatformQuotaRepo == nil {
 		return nil
 	}
@@ -1307,11 +1359,22 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		ok       bool
 		cacheErr error
 	)
+	if releaseLedger.Load() != nil {
+		record, err := s.userPlatformQuotaRepo.GetByUserPlatform(ctx, userID, platform)
+		if err != nil {
+			return ErrBillingServiceUnavailable.WithCause(err)
+		}
+		return checkPlatformQuotaRecord(record, exhausted)
+	}
 	if s.cache != nil {
 		entry, ok, cacheErr = s.cache.GetUserPlatformQuotaCache(ctx, userID, platform)
 	} else {
 		// 标记为"cache 故障"分支：跳过 HIT 路径、不回填、走 DB 一次性检查
 		cacheErr = errBillingCacheUnavailable
+	}
+	flusherEnabled := s.cfg != nil && s.cfg.Database.UserPlatformQuotaFlusherEnabled
+	if flusherEnabled && cacheErr != nil {
+		return ErrBillingServiceUnavailable.WithCause(cacheErr)
 	}
 
 	// --- cache HIT with current schema → 直接用 entry，不查 DB ---
@@ -1359,6 +1422,7 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		isSentinel := entry.DailyLimitUSD == nil && entry.WeeklyLimitUSD == nil && entry.MonthlyLimitUSD == nil
 		if windowExpired && s.cache != nil && !isSentinel {
 			refreshed := &UserPlatformQuotaCacheEntry{
+				Version:            entry.Version,
 				DailyUsageUSD:      dailyUsage,
 				WeeklyUsageUSD:     weeklyUsage,
 				MonthlyUsageUSD:    monthlyUsage,
@@ -1373,6 +1437,10 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 			ttl := time.Duration(s.cfg.Billing.UserPlatformQuotaCacheTTLSeconds) * time.Second
 			setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			if setErr := s.cache.SetUserPlatformQuotaCache(setCtx, userID, platform, refreshed, ttl); setErr != nil {
+				if flusherEnabled {
+					setCancel()
+					return ErrBillingServiceUnavailable.WithCause(setErr)
+				}
 				logger.LegacyPrintf("service.billing_cache",
 					"Warning: refresh expired user platform quota cache failed user=%d platform=%s: %v",
 					userID, platform, setErr)
@@ -1410,11 +1478,17 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 	case res := <-ch:
 		v, dbErr = res.Val, res.Err
 	case <-ctx.Done():
+		if flusherEnabled {
+			return ErrBillingServiceUnavailable.WithCause(ctx.Err())
+		}
 		// 当前 caller 的 ctx 被取消：fail-open，不阻断 (此请求已无意义)。
 		logger.LegacyPrintf("service.billing_cache", "Warning: user platform quota check ctx cancelled user=%d platform=%s: %v (fail-open)", userID, platform, ctx.Err())
 		return nil
 	}
 	if dbErr != nil {
+		if flusherEnabled {
+			return ErrBillingServiceUnavailable.WithCause(dbErr)
+		}
 		logger.LegacyPrintf("service.billing_cache", "Warning: load user platform quota failed user=%d platform=%s: %v (fail-open)", userID, platform, dbErr)
 		return nil
 	}
@@ -1443,6 +1517,10 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 			setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			if setErr := s.cache.SetUserPlatformQuotaCache(setCtx, userID, platform, sentinel, sentinelTTL); setErr != nil {
 				userPlatformQuotaSentinelSetCacheErrorTotal.Add(1)
+				if flusherEnabled {
+					setCancel()
+					return ErrBillingServiceUnavailable.WithCause(setErr)
+				}
 				logger.LegacyPrintf("service.billing_cache", "Warning: set sentinel quota cache failed user=%d platform=%s: %v", userID, platform, setErr)
 			}
 			setCancel()
@@ -1450,33 +1528,10 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		return nil
 	}
 
-	now := time.Now()
-	dailyUsage := rec.DailyUsageUSD
-	weeklyUsage := rec.WeeklyUsageUSD
-	monthlyUsage := rec.MonthlyUsageUSD
-	if quotaWindowExpired(rec.DailyWindowStart, timezone.StartOfDay(now)) {
-		dailyUsage = 0
-	}
-	if quotaWindowExpired(rec.WeeklyWindowStart, timezone.StartOfWeek(now)) {
-		weeklyUsage = 0
-	}
-	if monthlyQuotaWindowExpired(rec.MonthlyWindowStart, now) {
-		monthlyUsage = 0
-	}
-
-	// Redis 故障时 fail-open：不回填，直接用 DB 数据做一次性检查
 	if cacheErr != nil {
-		if rec.DailyLimitUSD != nil && exhausted(dailyUsage, *rec.DailyLimitUSD) {
-			return withWindowResetsMetadata(ErrUserPlatformDailyQuotaExhausted, nextDailyReset(now))
-		}
-		if rec.WeeklyLimitUSD != nil && exhausted(weeklyUsage, *rec.WeeklyLimitUSD) {
-			return withWindowResetsMetadata(ErrUserPlatformWeeklyQuotaExhausted, nextWeeklyReset(now))
-		}
-		if rec.MonthlyLimitUSD != nil && exhausted(monthlyUsage, *rec.MonthlyLimitUSD) {
-			return withWindowResetsMetadata(ErrUserPlatformMonthlyQuotaExhausted, nextMonthlyResetFrom(rec.MonthlyWindowStart, now))
-		}
-		return nil
+		return checkPlatformQuotaRecord(rec, exhausted)
 	}
+	dailyUsage, weeklyUsage, monthlyUsage := platformUsageAt(rec, time.Now())
 
 	// cache MISS 或旧版 entry → 回填完整 entry（含 limits 和 window_start）
 	newEntry := &UserPlatformQuotaCacheEntry{
@@ -1498,11 +1553,38 @@ func (s *BillingCacheService) checkUserPlatformQuotaEligibility(
 		// 让下一次 preflight 仍然 MISS 并击穿到 DB（高并发下增大 DB 压力）。
 		setCtx, setCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		if setErr := s.cache.SetUserPlatformQuotaCache(setCtx, userID, platform, newEntry, ttl); setErr != nil {
+			if flusherEnabled {
+				setCancel()
+				return ErrBillingServiceUnavailable.WithCause(setErr)
+			}
 			logger.LegacyPrintf("service.billing_cache", "Warning: set user platform quota cache failed user=%d platform=%s: %v", userID, platform, setErr)
 		}
 		setCancel()
 	}
 
+	return checkPlatformQuotaRecord(rec, exhausted)
+}
+
+func platformUsageAt(rec *UserPlatformQuotaRecord, now time.Time) (float64, float64, float64) {
+	daily, weekly, monthly := rec.DailyUsageUSD, rec.WeeklyUsageUSD, rec.MonthlyUsageUSD
+	if quotaWindowExpired(rec.DailyWindowStart, timezone.StartOfDay(now)) {
+		daily = 0
+	}
+	if quotaWindowExpired(rec.WeeklyWindowStart, timezone.StartOfWeek(now)) {
+		weekly = 0
+	}
+	if monthlyQuotaWindowExpired(rec.MonthlyWindowStart, now) {
+		monthly = 0
+	}
+	return daily, weekly, monthly
+}
+
+func checkPlatformQuotaRecord(rec *UserPlatformQuotaRecord, exhausted func(float64, float64) bool) error {
+	if rec == nil {
+		return nil
+	}
+	now := time.Now()
+	dailyUsage, weeklyUsage, monthlyUsage := platformUsageAt(rec, now)
 	if rec.DailyLimitUSD != nil && exhausted(dailyUsage, *rec.DailyLimitUSD) {
 		return withWindowResetsMetadata(ErrUserPlatformDailyQuotaExhausted, nextDailyReset(now))
 	}
@@ -1574,7 +1656,7 @@ func (s *BillingCacheService) HasUserPlatformQuotaLimit(ctx context.Context, use
 	if s.cfg.RunMode == config.RunModeSimple {
 		return false
 	}
-	if s.cache == nil {
+	if releaseLedger.Load() != nil || s.cache == nil {
 		return true
 	}
 	entry, ok, err := s.cache.GetUserPlatformQuotaCache(ctx, userID, platform)

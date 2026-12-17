@@ -15,6 +15,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestReleaseRejectsAmbiguousReservationReply(t *testing.T) {
+	for _, reply := range [][]any{{}, {int64(1), "0"}, {nil, "1", int64(1)}, {int64(1), "NaN", int64(1)}, {int64(1), "Inf", int64(1)}, {int64(0), "0", nil}} {
+		allowed, _, err := parseInflightBalanceReply(reply)
+		require.Error(t, err)
+		require.False(t, allowed)
+	}
+}
+
 func newInflightTestEnv(t *testing.T, enabled bool, ttlSeconds int) (*miniredis.Miniredis, *billingCache, *service.BillingCacheService) {
 	t.Helper()
 	mr := miniredis.RunT(t)

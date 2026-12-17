@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 )
+
+var ErrWebhookProviderBinding = errors.New("invalid webhook provider binding")
 
 // GetWebhookProvider returns the provider instance that should verify a webhook.
 // It resolves the original provider instance from the order whenever possible and
@@ -32,6 +35,9 @@ func (s *PaymentService) GetWebhookProvider(ctx context.Context, providerKey, ou
 func (s *PaymentService) GetWebhookProviders(ctx context.Context, providerKey, outTradeNo string) ([]payment.Provider, error) {
 	if outTradeNo != "" {
 		order, err := s.entClient.PaymentOrder.Query().Where(paymentorder.OutTradeNo(outTradeNo)).Only(ctx)
+		if err != nil && !dbent.IsNotFound(err) {
+			return nil, fmt.Errorf("resolve webhook order: %w", err)
+		}
 		if err == nil {
 			if psHasPinnedProviderInstance(order) {
 				prov, err := s.getPinnedOrderProvider(ctx, order)
@@ -54,8 +60,8 @@ func (s *PaymentService) GetWebhookProviders(ctx context.Context, providerKey, o
 			if strings.TrimSpace(providerKey) == payment.TypeWxpay {
 				return s.getEnabledWebhookProvidersByKey(ctx, providerKey)
 			}
-			if !s.webhookRegistryFallbackAllowed(ctx, providerKey) {
-				return nil, fmt.Errorf("webhook provider fallback is ambiguous for %s", providerKey)
+			if err := s.checkWebhookRegistryFallback(ctx, providerKey); err != nil {
+				return nil, err
 			}
 			s.EnsureProviders(ctx)
 			prov, err := s.registry.GetProviderByKey(providerKey)
@@ -70,8 +76,8 @@ func (s *PaymentService) GetWebhookProviders(ctx context.Context, providerKey, o
 		return s.getEnabledWebhookProvidersByKey(ctx, providerKey)
 	}
 
-	if !s.webhookRegistryFallbackAllowed(ctx, providerKey) {
-		return nil, fmt.Errorf("webhook provider fallback is ambiguous for %s", providerKey)
+	if err := s.checkWebhookRegistryFallback(ctx, providerKey); err != nil {
+		return nil, err
 	}
 
 	s.EnsureProviders(ctx)
@@ -85,18 +91,21 @@ func (s *PaymentService) GetWebhookProviders(ctx context.Context, providerKey, o
 func (s *PaymentService) getPinnedOrderProvider(ctx context.Context, o *dbent.PaymentOrder) (payment.Provider, error) {
 	inst, err := s.getOrderProviderInstance(ctx, o)
 	if err != nil {
+		if dbent.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: order %d provider instance is missing", ErrWebhookProviderBinding, o.ID)
+		}
 		return nil, fmt.Errorf("load order provider instance: %w", err)
 	}
 	if inst == nil {
-		return nil, fmt.Errorf("order %d provider instance is missing", o.ID)
+		return nil, fmt.Errorf("%w: order %d provider instance is missing", ErrWebhookProviderBinding, o.ID)
 	}
 	return s.createProviderFromInstance(ctx, inst)
 }
 
-func (s *PaymentService) webhookRegistryFallbackAllowed(ctx context.Context, providerKey string) bool {
+func (s *PaymentService) checkWebhookRegistryFallback(ctx context.Context, providerKey string) error {
 	providerKey = strings.TrimSpace(providerKey)
 	if providerKey == "" || s == nil || s.entClient == nil {
-		return false
+		return ErrWebhookProviderBinding
 	}
 
 	count, err := s.entClient.PaymentProviderInstance.Query().
@@ -106,10 +115,12 @@ func (s *PaymentService) webhookRegistryFallbackAllowed(ctx context.Context, pro
 		).
 		Count(ctx)
 	if err != nil {
-		slog.Warn("payment webhook fallback instance count failed", "provider", providerKey, "error", err)
-		return false
+		return fmt.Errorf("payment webhook fallback instance count: %w", err)
 	}
-	return count <= 1
+	if count > 1 {
+		return fmt.Errorf("%w: webhook provider fallback is ambiguous for %s", ErrWebhookProviderBinding, providerKey)
+	}
+	return nil
 }
 
 func psHasPinnedProviderInstance(order *dbent.PaymentOrder) bool {

@@ -40,7 +40,10 @@ validate_release_profile_contract() {
       (.[0] | if has("manifest") then .manifest else . end) as $m |
       $contract[0] as $c |
       $m.schema == 2 and
-      (if $scope == "production" then $m.deployment_mode == "downtime"
+      (if $scope == "production" then ($m.deployment_mode == "downtime" or
+        (($profile | tonumber) >= 297 and $m.deployment_mode == "blue-green" and
+         ($m.online_migration | type) == "object" and
+         ($m.release_asset_sha256[".agents/skills/sub2api-production-deploy/scripts/maintenance/release/blue-green.sh"] | test("^[0-9a-f]{64}$"))))
        elif $scope == "vm-only" then $m.scope == "vm-only" and $m.vm_only_schema == 1 and ($m | has("deployment_mode") | not)
        else false end) and
       $m.profile == $profile and $m.profile_contract_sha256 == $digest and

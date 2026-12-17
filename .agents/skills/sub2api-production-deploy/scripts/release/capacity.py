@@ -8,20 +8,23 @@ from pathlib import Path
 
 from .atomic import atomic_write, canonical_json, read_replaceable_text
 from .backup_maintenance import RELEASE_ID, UPLOAD_RESERVE_BYTES
+from .bluegreen_peak import validate_peak
 from .environment import DeploymentEnvironment
 from .migration_planner import plan_migrations
 from .production_snapshot import snapshot_sha256
+from .profiles import requires_profile
 from .ssh import SSHRunner
 
 
 GIB = 1024 ** 3
 ARCHIVE_MARGIN = 64 * 1024 ** 2
+INODE_MARGIN = 1024
 EMPTY_TABLE_MIGRATIONS = {
     '318_activity_spend_floors.sql': '0d35b795601f4734926b236dd6691b541cd8257613fa83215abe72bf23cd07b3',
 }
 FILESYSTEMS = {
     'vm': ('docker', 'containerd', 'temporary', 'source', 'input', 'gates', 'database'),
-    'racknerd': ('docker', 'containerd', 'temporary', 'release', 'automated', 'state', 'database'),
+    'racknerd': ('docker', 'containerd', 'temporary', 'release', 'automated', 'state', 'database', 'data'),
     'backup': ('root', 'daily', 'releases'),
 }
 INVENTORIES = {'vm': (), 'racknerd': ('archives', 'automated'), 'backup': ('daily', 'releases')}
@@ -98,6 +101,7 @@ printf 'redis_bytes=%s\ndata_bytes=%s\n' "$redis" "$data"
 storage release /opt/sub2api/releases
 storage automated /opt/sub2api/backups/automated
 storage state /opt/sub2api/backups/release-state
+storage data /opt/sub2api/data
 inventory archives /opt/sub2api/releases 2 candidate.tar.gz 1
 inventory automated /opt/sub2api/backups/automated 1 'sub2api-*.tar.age' 2
 find /opt/sub2api/backups/automated -xdev -maxdepth 1 -type f -links 1 -mmin -2880 ! -newermt now \
@@ -142,7 +146,8 @@ def measure(runner: SSHRunner, node: str, role: str) -> dict[str, int]:
     return result
 
 
-def filesystem_peaks(role: str, observed: dict, phases: dict, reserve: int, vm_floor: int = 0) -> list[dict]:
+def filesystem_peaks(role: str, observed: dict, phases: dict, reserve: int, vm_floor: int = 0,
+                     inode_costs: dict | None = None) -> list[dict]:
     devices = {}
     for name in FILESYSTEMS[role]:
         devices.setdefault(observed[f'{name}_device'], []).append(name)
@@ -150,6 +155,7 @@ def filesystem_peaks(role: str, observed: dict, phases: dict, reserve: int, vm_f
     for names in devices.values():
         free = min(observed[f'{name}_free_bytes'] for name in names)
         inodes = min(observed[f'{name}_free_inodes'] for name in names)
+        required_inodes = max(1, sum((inode_costs or {}).get(name, 0) for name in names))
         writes = {phase: sum(costs.get(name, 0) for name in names) for phase, costs in phases.items()}
         peak = max(writes.values())
         required = peak + reserve
@@ -157,7 +163,9 @@ def filesystem_peaks(role: str, observed: dict, phases: dict, reserve: int, vm_f
             required = max(required, vm_floor + max(writes['pre_build'], writes['post_build']))
         results.append({'paths': names, 'free_bytes': free, 'free_inodes': inodes, 'phase_bytes': writes,
                         'peak_write_bytes': peak, 'reserve_bytes': reserve, 'required_bytes': required,
-                        'shortfall_bytes': max(0, required - free), 'sufficient': free >= required and inodes > 0})
+                        'required_inodes': required_inodes, 'shortfall_inodes': max(0, required_inodes - inodes),
+                        'shortfall_bytes': max(0, required - free),
+                        'sufficient': free >= required and inodes >= required_inodes})
     return results
 
 
@@ -209,8 +217,55 @@ def backup_estimates(rack: dict, backup: dict) -> dict:
             'next_daily_bytes': max(base + growth, daily + 2 * growth)}
 
 
+LIVE_FIELDS = {'cpu_limit', 'cpu_available', 'cpu_millicores', 'memory_bytes', 'memory_available_bytes',
+               'pg_connections', 'pg_limit', 'redis_connections', 'redis_limit', 'file_descriptors',
+               'fd_limit', 'fd_available', 'candidate_port', 'port_available'}
+
+
+def measure_live_capacity(runner: SSHRunner, node: str, *, candidate_port: int | None = None) -> dict:
+    if candidate_port is not None and (type(candidate_port) is not int or candidate_port not in (18080, 18081)):
+        raise RuntimeError('invalid live capacity port')
+    source = Path(__file__).with_name('bluegreen_peak.py').read_text(encoding='utf-8')
+    script = "set -Eeuo pipefail\npython3 -I -B - <<'SUB2API_CAPACITY'\n" + source + '''
+try:
+    for key, value in live_capacity().items():
+        print(f'{key}={value}')
+except Exception:
+    raise SystemExit(1) from None
+SUB2API_CAPACITY'''
+    if candidate_port is not None:
+        script = script.replace('live_capacity().items()', f'live_capacity({candidate_port}).items()')
+    values = runner.run(node, script, LIVE_FIELDS, timeout=120).values
+    if set(values) != LIVE_FIELDS or any(not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]{0,18}', value)
+                                       for value in values.values()):
+        raise RuntimeError('invalid dual instance live measurement')
+    return {name: int(value) for name, value in values.items()}
+
+
+def dual_instance_budget(peak: dict, live: dict) -> dict:
+    validate_peak(peak)
+    zero_allowed = {'port_available', 'cpu_available', 'cpu_millicores', 'memory_available_bytes', 'fd_available'}
+    if (set(live) != LIVE_FIELDS or any(type(value) is not int or not 0 <= value < 2 ** 63
+                                      or (value == 0 and name not in zero_allowed) for name, value in live.items())
+            or live['cpu_available'] > live['cpu_limit'] or live['candidate_port'] not in {18080, 18081}
+            or live['port_available'] not in {0, 1}):
+        raise RuntimeError('unproven dual instance live capacity')
+    available = {'cpu_millicores': live['cpu_available'], 'memory_bytes': live['memory_available_bytes'],
+                 'pg_connections': live['pg_limit'] - live['pg_connections'],
+                 'redis_connections': live['redis_limit'] - live['redis_connections'],
+                 'file_descriptors': min(live['fd_available'], live['fd_limit']), 'port': live['port_available']}
+    required = {field: (5 * max(peak[field], live[field]) + 3) // 4 for field in available if field != 'port'}
+    required['port'] = 1
+    shortfall = {field: max(0, required[field] - free) for field, free in available.items()}
+    storage = {'docker': 'docker', 'containerd': 'docker', 'data': 'data', 'database': 'database'}
+    disk = {path: peak[source + '_bytes'] + ARCHIVE_MARGIN for path, source in storage.items()}
+    inodes = {path: peak[source + '_inodes'] + INODE_MARGIN for path, source in storage.items()}
+    return {'vm_peak': peak, 'live': live, 'available': available, 'required': required, 'shortfall': shortfall,
+            'additional_disk_bytes': disk, 'additional_disk_inodes': inodes, 'sufficient': not any(shortfall.values())}
+
+
 def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict | None = None,
-                  migration: str = 'unknown') -> dict:
+                  migration: str = 'unknown', dual_instance: dict | None = None) -> dict:
     rack = observations['racknerd']
     estimates = backup_estimates(rack, observations['backup'])
     encrypted, daily = estimates['encrypted_bytes'], estimates['next_daily_bytes']
@@ -233,6 +288,10 @@ def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict 
         'daily_redis': {**retained, 'docker': image + rack['redis_bytes'], 'automated': encrypted + daily},
         'next_daily': {**retained, 'automated': encrypted + 2 * daily},
     }
+    if dual_instance is not None:
+        for costs in rack_phases.values():
+            for path, growth in dual_instance['additional_disk_bytes'].items():
+                costs[path] = costs.get(path, 0) + growth
     phases = {'racknerd': rack_phases, 'backup': {
         'promotion': {'daily': encrypted, 'releases': encrypted},
         'next_daily': {'daily': encrypted + daily, 'releases': encrypted},
@@ -270,7 +329,8 @@ def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict 
     nodes = {}
     for role, costs in phases.items():
         observed = observations[role]
-        filesystems = filesystem_peaks(role, observed, costs, reserves[role], vm_floor)
+        inodes = dual_instance['additional_disk_inodes'] if role == 'racknerd' and dual_instance else None
+        filesystems = filesystem_peaks(role, observed, costs, reserves[role], vm_floor, inode_costs=inodes)
         review = {'eligible_bytes': None, 'credited_bytes': 0,
                   'older_bytes': {name: observed[f'{name}_older_bytes'] for name in INVENTORIES[role]},
                   'retained_bytes': {name: observed[f'{name}_bytes'] - observed[f'{name}_older_bytes']
@@ -279,18 +339,44 @@ def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict 
             review['exited_containers'] = observed['exited_containers']
         nodes[role] = {'measurements': observed, 'filesystems': filesystems, 'cleanup_review': review,
                        'sufficient': all(item['sufficient'] for item in filesystems)}
+    if dual_instance is not None:
+        dual_instance['resources_sufficient'] = dual_instance['sufficient']
+        dual_instance['disk_sufficient'] = nodes['racknerd']['sufficient']
+        dual_instance['sufficient'] &= dual_instance['disk_sufficient']
+        nodes['racknerd']['sufficient'] = dual_instance['sufficient']
     return {'nodes': nodes, 'estimates': estimates,
             'status': 'verified' if all(node['sufficient'] for node in nodes.values()) else 'insufficient'}
 
 
 def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, profile: dict, run_dir: Path,
-                        release_id: str, mode: str, candidate_size: int | None = None) -> dict:
+                        release_id: str, mode: str, candidate_size: int | None = None, *,
+                        gate_manifest: dict | None = None, gate_evidence: dict | None = None) -> dict:
     if not RELEASE_ID.fullmatch(release_id) or run_dir.is_symlink() or mode not in {'fast', 'specialized', 'full'}:
         raise RuntimeError('invalid peak capacity context')
     path = run_dir / ('capacity-preflight.json' if candidate_size is None else 'capacity-production.json')
     report = {'schema': 1, 'release_id': release_id, 'mode': mode, 'checked_at': int(time.time()), 'status': 'unproven'}
     try:
         candidate = None
+        peak = None
+        if requires_profile(release_id.split('-')[0], 297):
+            manifest = gate_manifest if candidate_size is not None else json.loads(read_replaceable_text(run_dir / 'manifest.json'))
+            if (not isinstance(manifest, dict) or manifest.get('release_id') != release_id
+                    or manifest.get('profile') != release_id.split('-')[0]
+                    or manifest.get('deployment_mode') not in ('blue-green', 'downtime')):
+                raise RuntimeError('unproven capacity deployment identity')
+            if manifest['deployment_mode'] == 'blue-green':
+                if candidate_size is None:
+                    report['dual_instance'] = {'status': 'pending_vm_peak'}
+                else:
+                    peak = (gate_evidence or {}).get('dual_instance_peak')
+                    validate_peak(peak)
+                    drill = gate_evidence.get('bluegreen_drill')
+                    if not isinstance(drill, dict) or not isinstance(drill.get('measurements'), dict) or not isinstance(
+                            drill.get('lifecycle'), dict) or not gate_evidence.get('candidate_image_id'):
+                        raise RuntimeError('unproven dual instance VM binding')
+                    validate_peak(peak, gate_evidence['candidate_image_id'], drill.get('images'),
+                                  drill['measurements'].get('launch_ms'), drill['measurements'].get('activated_ms'),
+                                  drill['lifecycle'].get('candidate_container_id'))
         nodes = {'racknerd': environment.direct_route['target_node'], 'backup': environment.deployment['backup_upload']['node']}
         if candidate_size is None:
             nodes['vm'] = 'local_vm'
@@ -309,7 +395,13 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
             environment.assert_current()
             runner.assert_configuration_current()
             observed[role] = measure(runner, node, role)
-        report.update(plan_capacity(profile, observed, mode, candidate, migration_kind(run_dir, release_id)))
+        dual = None
+        if peak is not None:
+            environment.assert_current()
+            runner.assert_configuration_current()
+            dual = dual_instance_budget(peak, measure_live_capacity(runner, nodes['racknerd']))
+            report['dual_instance'] = dual
+        report.update(plan_capacity(profile, observed, mode, candidate, migration_kind(run_dir, release_id), dual))
     except Exception as error:
         report['error_type'] = type(error).__name__
         atomic_write(path, canonical_json(report) + b'\n', 0o600)

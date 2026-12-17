@@ -102,6 +102,10 @@ func isTransientDatabaseInitializationError(err error) bool {
 //   - *sql.DB: 底层的 SQL 数据库连接，可用于直接执行原生 SQL
 //   - error: 初始化过程中的错误
 func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
+	verifyOnly, err := MigrationVerifyOnly()
+	if err != nil {
+		return nil, nil, err
+	}
 	// 优先初始化时区设置，确保所有时间操作使用统一的时区。
 	// 这对于跨时区部署和日志时间戳的一致性至关重要。
 	if err := timezone.Init(cfg.Timezone); err != nil {
@@ -136,21 +140,31 @@ func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
 	migrationCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	if err := initializeDatabaseWithRetry(migrationCtx, func(ctx context.Context) error {
+		if verifyOnly {
+			return verifyMigrationSchema(ctx, drv.DB(), migrations.FS)
+		}
 		return applyMigrationsFS(ctx, drv.DB(), migrations.FS)
 	}); err != nil {
 		_ = drv.Close() // 迁移失败时关闭驱动，避免资源泄露
 		return nil, nil, err
 	}
-	if err := ensureGroupRateTimezoneSnapshots(migrationCtx, drv.DB(), timezone.Name()); err != nil {
-		_ = drv.Close()
-		return nil, nil, err
+	if !verifyOnly {
+		if err := ensureGroupRateTimezoneSnapshots(migrationCtx, drv.DB(), timezone.Name()); err != nil {
+			_ = drv.Close()
+			return nil, nil, err
+		}
 	}
 
 	// 创建 Ent 客户端，绑定到已配置的数据库驱动。
 	client := ent.NewClient(ent.Driver(drv))
 
 	// 启动阶段：从配置或数据库中确保系统密钥可用。
-	if err := ensureBootstrapSecrets(migrationCtx, client, cfg); err != nil {
+	if verifyOnly {
+		if err := verifyBootstrapSecret(migrationCtx, client, cfg); err != nil {
+			_ = client.Close()
+			return nil, nil, err
+		}
+	} else if err := ensureBootstrapSecrets(migrationCtx, client, cfg); err != nil {
 		_ = client.Close()
 		return nil, nil, err
 	}
@@ -161,6 +175,9 @@ func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
 		return nil, nil, fmt.Errorf("validate config after secret bootstrap: %w", err)
 	}
 
+	if verifyOnly {
+		return client, drv.DB(), nil
+	}
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer seedCancel()
 	if err := ensureSimpleModeStartup(seedCtx, client, cfg); err != nil {
@@ -169,6 +186,20 @@ func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
 	}
 
 	return client, drv.DB(), nil
+}
+
+func verifyBootstrapSecret(ctx context.Context, client *ent.Client, cfg *config.Config) error {
+	stored, err := querySecuritySecretWithRetry(ctx, client, securitySecretKeyJWT)
+	if err == nil {
+		cfg.JWT.Secret = stored.Value
+	} else if !isSecretNotFoundError(err) {
+		return fmt.Errorf("read existing JWT configuration: %w", err)
+	}
+	cfg.JWT.Secret = strings.TrimSpace(cfg.JWT.Secret)
+	if len(cfg.JWT.Secret) < 32 {
+		return errors.New("verify-only startup requires an existing JWT configuration")
+	}
+	return nil
 }
 
 // RunMigrations applies the embedded SQL migrations without initializing Ent,

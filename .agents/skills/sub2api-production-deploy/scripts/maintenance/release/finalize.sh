@@ -38,6 +38,13 @@ trap 'failure_line=$LINENO' ERR
 trap finalize_cleanup EXIT
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
+if [[ ${blue_green_v1:-false} == true ]]; then
+  bg_lock
+  finalize_phase=old_slot_drain
+  bg_promote
+  finalize_phase=completed
+  exit 0
+fi
 if [[ $deployment_mode == downtime ]]; then
   finalize_phase=downtime_preflight
   [[ $candidate_container == sub2api ]]

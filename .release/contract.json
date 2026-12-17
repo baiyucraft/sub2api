@@ -64,6 +64,12 @@
       "new_migrations": [
         "318_activity_spend_floors.sql"
       ]
+    },
+    {
+      "profile": "297",
+      "parent": "296",
+      "version": "0.2.29-baiyu",
+      "new_migrations": []
     }
   ]
 }

@@ -15,8 +15,13 @@ freeze_runtime_identity() {
   local gate="$active_claim/gate.json" old image_ref runtime nginx slot_image slot_release hosts health file rows snapshot digest
   [[ $manifest_schema == 2 && $deployment_mode == downtime && -z ${RECOVERY_ASSETS_DIR:-} &&
      $active_claim == /opt/sub2api/releases/.active-release && $active_slot_file == /opt/sub2api/active-app &&
-     $active_container == sub2api && $release_dir == "/opt/sub2api/releases/$release_id" &&
+     $release_dir == "/opt/sub2api/releases/$release_id" &&
      $state_dir == "/opt/sub2api/backups/release-state/$release_id" ]] || return 1
+  if (( ${context_profile:-0} >= 297 )); then
+    bg_downtime_slot "$active_container" "$active_instance_id" || return 1
+  else
+    [[ $active_container == sub2api ]] || return 1
+  fi
   if [[ ${1:-} != cleanup ]]; then
     for file in "$active_claim/freeze-published" "$active_claim/freeze-cleanup"; do
       [[ ! -e $file && ! -L $file ]] || return 1
@@ -43,12 +48,15 @@ freeze_runtime_identity() {
   printf 'upstream sub2api_release_backend {\n    server 127.0.0.1:%s;\n    keepalive 128;\n}\n' "$active_port" | cmp -s - "$freeze_upstream" || return 1
   hosts=$(docker ps -a --format '{{.Names}}') || return 1
   hosts=$'\n'$hosts$'\n'
-  [[ $hosts == *$'\nsub2api\n'* && $hosts != *$'\n'"sub2api-candidate-$release_id"$'\n'* &&
+  [[ $hosts == *$'\n'"$active_container"$'\n'* && $hosts != *$'\n'"sub2api-candidate-$release_id"$'\n'* &&
      $hosts != *$'\n'"sub2api-migrate-$release_id"$'\n'* ]] || return 1
   hosts=$(find "$release_dir" -maxdepth 2 \( -name '*migration*committed*' -o -name 'route-switch*' -o -name 'nginx-ingress-transaction' -o -name 'downtime-drain-intent' \) -print -quit) || return 1
   [[ -z $hosts ]] || return 1
-  runtime=$(docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.Image}} {{.State.Status}} {{.State.Health.Status}}' sub2api) || return 1
+  runtime=$(docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.Image}} {{.State.Status}} {{.State.Health.Status}}' "$active_container") || return 1
   [[ $runtime =~ ^[0-9a-f]{64}\ [^[:space:]]+\ $old\ running\ healthy$ ]] || return 1
+  if (( ${context_profile:-0} >= 297 )); then
+    bg_assert_slot_runtime "$active_container" "$active_instance_id" "${runtime%% *}" "$old" running || return 1
+  fi
   for file in sub2api-postgres sub2api-redis; do
     health=$(docker inspect -f '{{.State.Health.Status}}' "$file") || return 1
     [[ $health == healthy ]] || return 1
@@ -58,7 +66,7 @@ freeze_runtime_identity() {
   [[ $health == active && $nginx =~ ^[0-9a-f]{32}$ ]] || return 1
   curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$active_port/health" || return 1
   source "$assets_dir/runtime-identity.sh" || return 1
-  image_ref=$(docker inspect -f '{{.Config.Image}}' sub2api) || return 1
+  image_ref=$(docker inspect -f '{{.Config.Image}}' "$active_container") || return 1
   resolve_production_commit "$old" "$image_ref" || return 1
   rows=$(docker exec sub2api-postgres psql -X -A -t -U sub2api -d sub2api -c "SELECT COALESCE(json_agg(json_build_object('filename',filename,'checksum',checksum) ORDER BY filename),'[]'::json) FROM schema_migrations" | tr -d '\r\n') || return 1
   snapshot=$(jq -acSn --arg image "$old" --arg commit "$production_current_commit_sha" --argjson rows "$rows" \

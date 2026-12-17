@@ -30,6 +30,8 @@ if [[ $profile == 238 || $profile == 239 || $profile == 240 || $profile == 241 ]
 fi
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
+bg_retry=false
+bg_start=false
 if [[ $deployment_mode == downtime ]]; then
   source "$assets_dir/downtime.sh"
   exec 9>/run/lock/sub2api-backup-global.lock
@@ -40,6 +42,31 @@ else
   [[ ${_required_1} == healthy ]]
   _required_2=$(systemctl is-active nginx)
   [[ ${_required_2} == active ]]
+  if [[ ${blue_green_v1:-false} == true ]]; then
+    exec 8>/run/lock/sub2api-production-release.lock
+    flock -n 8
+    exec 9>/run/lock/sub2api-backup-global.lock
+    flock -n 9
+    (cd "$state_dir" && sha256sum --status -c SHA256SUMS)
+    [[ ${BG_PHASE:-} == migrate || ${BG_PHASE:-} == start ]]
+    if [[ $BG_PHASE == start ]]; then
+      bg_start=true
+      bg_same_record backup-verified "$release_id" "$(sha256sum "$state_dir/backup-result" | awk '{print $1}')"
+    else
+      bg_verify_backup
+    fi
+    old_image=$(<"$state_dir/pre-image-id")
+    [[ $(jq -er '.manifest.expires_at' "$active_claim/gate.json") -gt $(date +%s) ]]
+    gate_digest=$(sha256sum "$active_claim/gate.json" | awk '{print $1}')
+    if [[ $bg_start == true || ( ${BG_RESUME:-false} == true && -e $state_dir/bg-migration-intent ) ]]; then
+      bg_same_record migration-intent "$release_id" "$old_image" "$candidate_image_id" "$gate_digest"
+      [[ ! -e $state_dir/bg-candidate-intent && ! -e $state_dir/bg-rollback-intent ]]
+      bg_retry=true
+    else
+      [[ ! -e $state_dir/bg-migration-intent && ! -L $state_dir/bg-migration-intent ]]
+    fi
+    bg_baseline
+  fi
 fi
 _required_3=$(docker image inspect -f '{{.Id}}' "$candidate_image_id")
 [[ ${_required_3} == "$candidate_image_id" ]]
@@ -183,19 +210,42 @@ else
   migrations=()
   if [[ -n $migration_inventory ]]; then mapfile -t migrations <<<"$migration_inventory"; fi
 fi
+if [[ $bg_start == true ]]; then
+  [[ $manifest_schema == 2 && -f $state_dir/migration-committed && ! -L $state_dir/migration-committed ]]
+  _required_arg_4=$(jq -er '.manifest.catalog_sha256' "$active_claim/gate.json")
+  bg_same_record migration-verified "$release_id" "$_required_arg_4" "$gate_digest"
+  bg_same_record migration-checked "$release_id" "$gate_digest" "$(sha256sum "$state_dir/migration-committed" | awk '{print $1}')"
+  bg_restart_proof check "$active_container" "$active_instance_id" "$active_release_id" "$old_image"
+  trap - ERR
+else
 migration_container="sub2api-migrate-$release_id"
+if [[ $bg_retry == true ]]; then
+  prior_migration=$(<"$state_dir/bg-migration-container")
+  [[ $prior_migration == "$migration_container" || $prior_migration == "$migration_container-retry-"* ]]
+  if [[ -n $(docker ps -aq -f "name=^${prior_migration}$") ]]; then
+    prior_identity=$(docker inspect -f '{{.Image}} {{.State.Status}}' "$prior_migration")
+    [[ $prior_identity == "$candidate_image_id exited" ]]
+  fi
+  migration_container="$migration_container-retry-$$"
+fi
 _required_6=$(docker ps -aq -f "name=^${migration_container}$")
 [[ -z ${_required_6} ]]
 if [[ $deployment_mode == downtime ]]; then
   mark_switch_stage downtime_stopped
 fi
 begin_migration() {
-  if [[ $deployment_mode == downtime ]]; then assert_downtime_point; fi
+  if [[ $deployment_mode == downtime ]]; then
+    assert_downtime_point
+    if (( context_profile >= 297 )); then assert_billing_volume "$candidate_compose_json" "$(sed -n '4p' "$state_dir/billing-fence")"; fi
+    assert_legacy_handoff ordinary-to-managed check
+    assert_downtime_point
+  fi
   mark_switch_stage migration_started
 }
 if [[ $manifest_schema == 2 ]]; then
   execution_plan="$state_dir/migration-plan.json"
   migration_plan_stderr="$state_dir/migration-plan.stderr"
+  if [[ $bg_retry == true ]]; then migration_plan_stderr="$state_dir/migration-plan-retry.$$.stderr"; fi
   migration_plan_stderr_tmp="$migration_plan_stderr.tmp.$$"
   [[ ! -e $migration_plan_stderr && ! -L $migration_plan_stderr ]]
   : > "$migration_plan_stderr_tmp"
@@ -228,7 +278,9 @@ if [[ $manifest_schema == 2 ]]; then
       actual_catalog=$(jq -er '.catalog_sha256' "$execution_plan_tmp")
       actual_policy=$(jq -er '.checksum_policy_sha256' "$execution_plan_tmp")
     fi
-    if [[ $plan_valid == true && $actual_pending == "$expected_pending" && $actual_catalog == "$expected_catalog" && $actual_policy == "$expected_policy" ]]; then
+    pending_matches=false
+    if [[ $actual_pending == "$expected_pending" ]] || { [[ $bg_retry == true ]] && bg_pending_matches "$expected_pending" "$actual_pending"; }; then pending_matches=true; fi
+    if [[ $plan_valid == true && $pending_matches == true && $actual_catalog == "$expected_catalog" && $actual_policy == "$expected_policy" ]]; then
       # The migration runner drops privileges to the application user. Keep
       # the verified plan root-owned and read-only, but readable by that user.
       chmod 444 "$execution_plan_tmp"
@@ -269,7 +321,24 @@ if [[ $manifest_schema == 2 ]]; then
   done
   [[ $plan_verified == true ]]
   begin_migration
-  run_release_logged_command docker compose "${candidate_compose_args[@]}" run -v "$execution_plan:/input/migration-plan.json:ro" --name "$migration_container" --no-deps sub2api /app/sub2api --migration-apply-plan-json /input/migration-plan.json
+  if [[ ${blue_green_v1:-false} == true ]]; then
+    input_dir="$state_dir/online-input-$$"
+    bg_signed_inputs "$input_dir"
+    bg_restart_proof arm "$active_container" "$active_instance_id" "$active_release_id" "$old_image"
+    bg_record migration-container "$migration_container"
+    bg_record migration-intent "$release_id" "$old_image" "$candidate_image_id" "$gate_digest"
+    online_result=$(docker compose "${candidate_compose_args[@]}" run -T \
+      -v "$input_dir/gate.json:/input/gate.json:ro" -v "$input_dir/gate.sig:/input/gate.sig:ro" \
+      -v "$input_dir/gate.pub:/input/gate.pub:ro" \
+      -e "SUB2API_RELEASE_ID=$release_id" -e "SUB2API_OLD_IMAGE_ID=$old_image" -e "SUB2API_CANDIDATE_IMAGE_ID=$candidate_image_id" \
+      --name "$migration_container" --no-deps sub2api /app/sub2api --migration-online-json /input/gate.json)
+    jq -es --arg id "$release_id" --arg catalog "$expected_catalog" \
+      '. == [{online_migration_verified:true,release_id:$id,catalog_sha256:$catalog,pending:[]}]' <<<"$online_result" >/dev/null
+    bg_restart_proof confirm "$active_container" "$active_instance_id" "$active_release_id" "$old_image"
+    bg_record migration-verified "$release_id" "$expected_catalog" "$gate_digest"
+  else
+    run_release_logged_command docker compose "${candidate_compose_args[@]}" run -v "$execution_plan:/input/migration-plan.json:ro" --name "$migration_container" --no-deps sub2api /app/sub2api --migration-apply-plan-json /input/migration-plan.json
+  fi
 else
   begin_migration
   run_release_logged_command docker compose "${candidate_compose_args[@]}" run --name "$migration_container" --no-deps sub2api /app/sub2api --migrate-only
@@ -465,8 +534,13 @@ if [[ $manifest_schema == 2 ]]; then
   done <<<"$_required_inventory_2"
   chmod 600 "$marker_tmp"
   mark_migration_failure_context migration_marker_publish migration_marker
-  [[ ! -e $state_dir/migration-committed && ! -L $state_dir/migration-committed ]]
-  mv -T -- "$marker_tmp" "$state_dir/migration-committed"
+  if [[ $bg_retry == true && -f $state_dir/migration-committed && ! -L $state_dir/migration-committed ]]; then
+    cmp -s "$marker_tmp" "$state_dir/migration-committed"
+    rm -f -- "$marker_tmp"
+  else
+    [[ ! -e $state_dir/migration-committed && ! -L $state_dir/migration-committed ]]
+    mv -T -- "$marker_tmp" "$state_dir/migration-committed"
+  fi
 elif [[ $profile == 195 || $profile == 197 || $profile == 198 || $profile == 199 || $profile == 202 || $profile == 206 || $profile == 207 || $profile == 208 || $profile == 209 || $profile == 210 || $profile == 212 || $profile == 213 || $profile == 215 || $profile == 232 || $profile == 233 || $profile == 234 || $profile == 235 || $profile == 236 || $profile == 237 || $profile == 238 || $profile == 239 ]]; then
   mark_migration_failure_context migration_marker_prepare migration_marker
   migration_checksum=$(jq -er '.manifest.migration_sha256["195_upstream_scheduling_monitor_rates.sql"]' "$active_claim/gate.json")
@@ -489,11 +563,27 @@ fi
 trap - ERR
 mark_switch_stage migration_committed
 docker rm "$migration_container" >/dev/null 2>&1
+if [[ ${blue_green_v1:-false} == true ]]; then
+  bg_record migration-checked "$release_id" "$gate_digest" "$(sha256sum "$state_dir/migration-committed" | awk '{print $1}')"
+  printf 'migration_checked=true\n'
+  exit 0
+fi
+fi
 candidate_start_exit=0
 candidate_original_exit_code=unknown
 candidate_start_failure_line=0
+candidate_command=()
+if (( context_profile >= 297 )); then
+  bg_prepare_restart_dir "$release_dir/restart-input" "$candidate_instance_id" "$candidate_image_id"
+  [[ ! -e $release_dir/restart-input/active && ! -L $release_dir/restart-input/active ]]
+fi
 if [[ $deployment_mode == downtime ]]; then
-  [[ $active_container == sub2api ]]
+  if (( context_profile >= 297 )); then
+    bg_assert_slot_runtime "$active_container" "$active_instance_id" "$(<"$state_dir/old-container-id")" "$(<"$state_dir/pre-image-id")" exited
+    assert_legacy_handoff ordinary-to-managed
+  else
+    [[ $active_container == sub2api ]]
+  fi
   candidate_container=sub2api
   candidate_port=$active_port
   candidate_instance_id=$final_instance_id
@@ -519,6 +609,10 @@ if [[ $deployment_mode == downtime ]]; then
   _required_15=$(assert_sub2api_compose_closure "$deploy_dir" "$candidate_port" "$candidate_image_id" "$candidate_instance_id")
   [[ ${_required_15} == "$candidate_network_mode" ]]
   mark_switch_stage downtime_compose_prepared
+  if (( context_profile >= 297 )); then
+    assert_billing_volume "$candidate_compose_json" "$(sed -n '4p' "$state_dir/billing-fence")"
+    record_billing_state start-intent "$release_id" "$candidate_image_id" "$candidate_instance_id"
+  fi
   candidate_start_failure_line=$((LINENO + 1))
   run_release_logged_command docker compose "${candidate_compose_args[@]}" up -d --no-deps --force-recreate sub2api || {
     candidate_start_exit=$?
@@ -526,17 +620,46 @@ if [[ $deployment_mode == downtime ]]; then
   }
 else
   _required_16=$(docker ps -aq -f "name=^${candidate_container}$")
+  if [[ $bg_start == true ]]; then
+    [[ ${BG_CAPACITY_AT:-} =~ ^[0-9]{10}$ ]]
+    capacity_now=$(date +%s)
+    (( capacity_now >= BG_CAPACITY_AT && capacity_now-BG_CAPACITY_AT < 60 ))
+    bg_record capacity-verified "$release_id" "$gate_digest" "$BG_CAPACITY_AT"
+    if [[ -n $_required_16 ]]; then
+      [[ ${BG_RESUME:-false} == true ]]
+      bg_attest_launch "$(docker inspect -f '{{.Id}}' "$candidate_container")"
+    else
+      [[ ! -e $state_dir/bg-started && ! -e $state_dir/bg-candidate-boot ]]
+    fi
+  fi
+  if [[ $bg_retry == true && -n ${_required_16} ]]; then
+    bg_same_record start-intent "$release_id" "$candidate_image_id" "$candidate_container" "$candidate_port"
+    candidate_identity=$(docker inspect -f '{{.Image}} {{.State.Status}}' "$candidate_container")
+    [[ $candidate_identity == "$candidate_image_id running" ]]
+  else
   [[ -z ${_required_16} ]]
   candidate_run_args=(run -d --name "$candidate_container" --no-deps)
+  if [[ ${blue_green_v1:-false} == true ]]; then
+    if [[ -e $state_dir/bg-start-intent || -L $state_dir/bg-start-intent ]]; then
+      bg_same_record start-intent "$release_id" "$candidate_image_id" "$candidate_container" "$candidate_port"
+    else
+      bg_record start-intent "$release_id" "$candidate_image_id" "$candidate_container" "$candidate_port"
+    fi
+    bg_launch_intent create
+    candidate_run_args+=(--label "sub2api.launch=$bg_launch_nonce")
+    candidate_run_args+=(-e SUB2API_RELEASE_MODE=blue_green -v "$release_dir/restart-input:/run/sub2api-rollback:ro")
+    candidate_command=(/bin/sh /run/sub2api-rollback/start.sh)
+  fi
   [[ $candidate_network_mode == host ]] || candidate_run_args+=(--service-ports)
   candidate_start_failure_line=$((LINENO + 1))
   run_release_logged_command docker compose "${candidate_compose_args[@]}" "${candidate_run_args[@]}" \
     -e "SUB2API_INSTANCE_ID=$candidate_instance_id" \
     -e SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE= \
-    -e SUB2API_BACKGROUND_ACTIVATION_FILE=/app/data/.sub2api-active-instance sub2api || {
+    -e SUB2API_BACKGROUND_ACTIVATION_FILE=/app/data/.sub2api-active-instance sub2api "${candidate_command[@]}" || {
       candidate_start_exit=$?
       candidate_original_exit_code=$candidate_start_exit
     }
+  fi
 fi
 candidate_failure_file="$state_dir/candidate-failure"
 capture_candidate_failure() {
@@ -708,6 +831,21 @@ if ! assert_sub2api_runtime_contract "$candidate_container" "$candidate_image_id
   exit 1
 fi
 candidate_ready=false
+if [[ ${blue_green_v1:-false} == true ]]; then
+  started_id=$(docker inspect -f '{{.Id}}' "$candidate_container")
+  bg_attest_launch "$started_id"
+  if [[ -e $state_dir/bg-started ]]; then
+    bg_same_record started "$release_id" "$candidate_container" "$started_id"
+  else
+    bg_record started "$release_id" "$candidate_container" "$started_id"
+  fi
+  last_boot=
+  if [[ -e $state_dir/bg-candidate-boot ]]; then last_boot=$(<"$state_dir/bg-candidate-boot"); fi
+  candidate_boot=$(bg_ready "$candidate_container" "$candidate_instance_id" "$candidate_port" "$candidate_image_id" "$bg_launch_time" "$last_boot")
+  bg_attest_launch "$started_id"
+  if [[ -n $last_boot ]]; then bg_same_record candidate-boot "$candidate_boot"; else bg_record candidate-boot "$candidate_boot"; fi
+  candidate_ready=true
+else
 for _ in {1..90}; do
   candidate_state_now=$(docker inspect -f '{{.State.Status}}' "$candidate_container" 2>/dev/null)
   candidate_health_now=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$candidate_container" 2>/dev/null)
@@ -719,6 +857,7 @@ for _ in {1..90}; do
   [[ $candidate_state_now != exited && $candidate_state_now != dead ]] || break
   sleep 2
 done
+fi
 if [[ $candidate_ready != true ]]; then
   capture_candidate_failure_once "$LINENO"
   exit 1
@@ -730,6 +869,9 @@ if [[ $candidate_runtime_image != "$candidate_image_id" || $candidate_runtime_he
   exit 1
 fi
 mark_switch_stage candidate_healthy
+if (( context_profile >= 297 )); then
+  bg_restart_mount "$candidate_container" "$release_dir/restart-input" "$candidate_instance_id" "$candidate_image_id"
+fi
 assert_sub2api_runtime_contract "$candidate_container" "$candidate_image_id" "$candidate_network_mode" "$candidate_port"
 mark_switch_stage candidate_network_verified
 mark_switch_stage candidate_port_verified
@@ -760,6 +902,12 @@ if [[ $deployment_mode == blue-green ]]; then
   _required_24=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
   [[ ${_required_24} == healthy ]]
 else
+  if (( context_profile >= 297 )); then
+    source "$assets_dir/blue-green.sh"
+    billing_sample=$(bg_probe "$candidate_container" "$candidate_instance_id")
+    jq -e '.billing_managed and .ready and (.draining or .background_failed | not)' <<<"$billing_sample" >/dev/null
+    [[ $(bg_data_dir "$candidate_container") == "$(sed -n '4p' "$state_dir/billing-fence")" ]]
+  fi
   if ! write_release_activation_marker "$candidate_container" "$candidate_instance_id"; then
     capture_candidate_failure_once "$LINENO" activation_marker_write_failed
     exit 1
@@ -797,6 +945,11 @@ trap - ERR EXIT
 rm -f "$candidate_headers"
 candidate_headers=
 printf 'migration_verified=true\n'
+if [[ ${blue_green_v1:-false} == true ]]; then
+  bg_same_record migration-verified "$release_id" "$_required_arg_4" "$gate_digest"
+  head -n 3 "$state_dir/migration-committed"
+  printf 'old_boot=%s\ncandidate_boot=%s\n' "$(jq -er '.boot_id' "$state_dir/bg-baseline")" "$candidate_boot"
+fi
 printf 'running_image_id=%s\n' "$candidate_image_id"
 printf 'internal_health=pass\n'
 printf 'public_traffic_enabled=false\n'

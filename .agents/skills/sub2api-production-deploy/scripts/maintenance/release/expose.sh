@@ -6,6 +6,30 @@ source /opt/sub2api/releases/.active-release/assets/context.sh
 domain=${PUBLIC_DOMAIN:?PUBLIC_DOMAIN is required}
 direct_ip=${DIRECT_IP:?DIRECT_IP is required}
 managed_upstream=/etc/nginx/conf.d/sub2api-release-upstream.conf
+if [[ ${blue_green_v1:-false} == true ]]; then
+  bg_lock
+  bg_shared_directory "$old_container" "$candidate_container" "$old_instance_id"
+  [[ ! -e $state_dir/bg-rollback-intent && ! -e $state_dir/bg-promote-intent ]]
+  if [[ ${BG_RESUME:-false} == true && -e $state_dir/bg-candidate-intent ]]; then
+    bg_same_record candidate-intent "$release_id" "$candidate_container" "$candidate_port" "$candidate_image_id"
+    [[ ! -e $state_dir/bg-candidate-routed ]]
+    [[ ( $active_container == "$old_container" && $active_port == "$old_port" && $active_instance_id == "$old_instance_id" ) ||
+       ( $active_container == "$candidate_container" && $active_port == "$candidate_port" && $active_instance_id == "$candidate_instance_id" ) ]]
+  else
+    [[ ! -e $state_dir/bg-candidate-intent && ! -L $state_dir/bg-candidate-intent ]]
+    [[ $active_container == "$old_container" && $active_port == "$old_port" && $active_instance_id == "$old_instance_id" ]]
+    cmp -s "$managed_upstream" "$state_dir/nginx-upstream.conf"
+    bg_baseline
+  fi
+  bg_probe "$candidate_container" "$candidate_instance_id" "$candidate_boot" | jq -e '.ready and (.background_ready or .background_failed or .draining | not)' >/dev/null
+  bg_probe "$old_container" "$old_instance_id" "$old_boot" | jq -e '.ready and .background_ready and (.background_failed or .draining | not)' >/dev/null
+  bg_generation "$old_container" "$old_image" >/dev/null
+  bg_generation "$candidate_container" "$candidate_image_id" >/dev/null
+  bg_route candidate
+  printf 'public_traffic_enabled=true\nnginx_reload=pass\nnew_active_container=%s\nnew_active_port=%s\nprevious_container=%s\nprevious_port=%s\n' \
+    "$candidate_container" "$candidate_port" "$old_container" "$old_port"
+  exit 0
+fi
 _required_1=$(docker inspect -f '{{.Image}}' "$candidate_container")
 [[ ${_required_1} == "$candidate_image_id" ]]
 _required_2=$(docker inspect -f '{{.State.Health.Status}}' "$candidate_container")

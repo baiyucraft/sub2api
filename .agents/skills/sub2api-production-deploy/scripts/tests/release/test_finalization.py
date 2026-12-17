@@ -21,6 +21,7 @@ from release.doctor import ReleaseDoctor
 
 REMOTE_CONSUMED = finalization._remote_consumed
 DOCTOR_CHECKS = finalization._doctor_checks
+EVIDENCE_VIEW = supervisor._verified_evidence_view
 
 
 class FinalizationTest(unittest.TestCase):
@@ -96,6 +97,286 @@ class FinalizationTest(unittest.TestCase):
 
     def finalize(self, *, preserve=False):
         finalization.finalize_consumed(argparse.Namespace(release_id=self.identifier, preserve_running_vm=preserve))
+
+    def run_cli(self, command, *flags):
+        from release import cli
+
+        with mock.patch.object(sys, 'argv', ['release.py', command, self.identifier, *flags]), mock.patch.object(cli, 'pin_deployment_environment'):
+            cli.main()
+
+    def bootstrap_unmanaged(self, launch='worker', status='failed', exit_code=1):
+        self.identifier = '297-aaaaaaaaaaaa-1-deadbeef'
+        self.run = self.run.rename(self.root / self.identifier)
+        self.manifest.update(profile='297', schema=2, release_id=self.identifier, vm_lifecycle_mode='unmanaged',
+                             launch_mode=launch, deployment_mode='downtime')
+        self.runner.update(profile='297', release_id=self.identifier, status=status, exit_code=exit_code,
+                           terminal_receipt_schema=1, deployment_mode='downtime')
+        self.doctor['migration_catalog_verified'] = 'true'
+        self.write('runner.json', self.runner)
+        self.write('manifest.json', self.manifest)
+        self.write('gate/gate.json', {'manifest': self.manifest, 'evidence': {'candidate_image_id': self.candidate}})
+        (self.run / 'vm-lifecycle.json').unlink()
+        settings = mock.patch('release.vm_lifecycle.load_settings', return_value=None)
+        settings.start()
+        self.addCleanup(settings.stop)
+
+    def test_unmanaged_timer_postdoctor_retry_and_receipt(self):
+        self.bootstrap_unmanaged()
+        originals = finalization._unmanaged_originals(self.run)
+        with mock.patch('release.doctor.ensure_version_watchdog', side_effect=[RuntimeError('timer'), None, None]) as timer:
+            finalization._doctor_checks.side_effect = [RuntimeError('postdoctor'), self.doctor, self.doctor]
+            for reason in ('timer', 'postdoctor'):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.finalize()
+                self.assertFalse((self.run / 'finalization-result.json').exists())
+            self.finalize()
+            self.finalize()
+            self.assertEqual(timer.call_count, 3)
+        self.assertEqual(finalization._unmanaged_originals(self.run), originals)
+        self.assertEqual(finalization.finalized_result_view(self.identifier, check_live=False)['vm_power_status'], 'unmanaged')
+        finalization.RetainedVMFinalization.assert_not_called()
+        finalization._cleanup_vm_tasks.assert_not_called()
+
+    def test_unmanaged_dead_foreground_interruption(self):
+        self.bootstrap_unmanaged('foreground', 'running', None)
+        with mock.patch('release.doctor.ensure_version_watchdog'), mock.patch('release.cli.run_release_child') as child:
+            self.finalize()
+            child.assert_not_called()
+        self.assertEqual(json.loads((self.run / 'runner.json').read_bytes()), self.runner)
+
+    def test_cli_interrupted_cleanup_requires_signed_history_and_remote_proof(self):
+        self.interrupted_cleanup('consumed_cleanup_requires_reconciliation')
+
+    def test_cli_blocked_worker_cleanup_shutdown(self):
+        self.interrupted_cleanup('consumed_cleanup_requires_reconciliation', preserve=False)
+
+    def test_cli_blocked_worker_cleanup_preserve(self):
+        self.interrupted_cleanup('consumed_cleanup_requires_reconciliation', preserve=True)
+
+    def test_cli_blocked_worker_unknown_shutdown(self):
+        self.interrupted_cleanup('gate_consumption_status_unknown', preserve=False)
+
+    def test_cli_blocked_worker_unknown_preserve(self):
+        self.interrupted_cleanup('gate_consumption_status_unknown', preserve=True)
+
+    def interrupted_cleanup(self, tail, preserve=None):
+        from release import production
+
+        flags = ('--preserve-running-vm',) if preserve else ()
+        if preserve is None:
+            self.bootstrap_unmanaged('foreground', 'running', None)
+            snapshot = finalization._unmanaged_originals
+        else:
+            self.bootstrap_unmanaged(status='blocked_reconciliation', exit_code=1)
+            self.manifest['vm_lifecycle_mode'] = 'managed'
+            self.write('vm-lifecycle.json', dict(lease_status='retained', initially_running=preserve))
+            snapshot = finalization._original_hashes
+        base = '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/'
+        assets = {base + name: 'f' * 64 for name in ('context.sh', 'downtime.sh', 'stop-downtime.sh', 'cleanup-state.sh', 'cleanup-slots.sh')}
+        old = 'sha256:' + 'd' * 64
+        self.manifest.update(release_asset_sha256=assets, production_current_image_id=old)
+        self.write('manifest.json', self.manifest)
+        document = dict(manifest=self.manifest, evidence=dict(candidate_image_id=self.candidate, production_current_image_id=old))
+        self.write('gate/gate.json', document)
+        self.write('state.json', dict(schema=1, release_id=self.identifier, stage='vm_validate', status='verified'))
+        stages = [dict(at=1, stage='production_release', status=status) for status in ('running', 'blocked_reconciliation')]
+        self.write('release-state.json', dict(schema=1, release_id=self.identifier, history=stages, stage='production_release', status='blocked_reconciliation'))
+        stamp = '20261217T000000Z'
+        backup = dict(production.ONLINE_METADATA, **dict.fromkeys(production.ONLINE_TIMES, stamp),
+                      backup_attempt_id=self.identifier+'-1', traffic_preserved='true', artifact='one.tar.age', transport_artifact='two.tar.age',
+                      artifact_size='12', artifact_sha256='d'*64, redis_backup_mode='rdb', no_restart_path_proven='true',
+                      local_restore_point_ready='true', backup_promotion='verified', release_artifact=self.identifier, release_sha256='d'*64)
+        captured = dict(pre_switch_image_id=old, backup_units_masked='true', release_state_captured='true', traffic_preserved='true')
+        stopped = dict(writes_frozen='true', outbox_checkpoint='true', drain_started_at=stamp, stopped_at=stamp,
+                       promoted_receipt_sha256=production.promoted_receipt_sha(self.identifier, backup))
+        ready = dict(direct_health='pass', direct_route_health='pass', direct_streaming='not_checked', dmit_route_health='pass',
+                     dmit_streaming='not_checked', canary_usage_recorded='not_checked', real_client_ip='not_checked', final_health='pass',
+                     dmit_final_health='pass', backup_units_restored='true', nginx_ingress_policy='pass', running_image_id=self.candidate)
+        history = [dict(at=1, stage=stage, evidence=evidence) for stage, evidence in (
+            ('freeze', {}), ('release_state_captured', captured), ('backup', {}), ('backup_verified', backup), ('downtime_draining', {}),
+            ('downtime_stopped', stopped), ('migration_and_switch', {}), ('public_route_verification', {}), ('post_switch_services_restored', {}),
+            ('downtime_consume_ready', ready), (tail, {'gate_consumed': 'true'} if tail.startswith('consumed_')
+                                                else {'route_rollback': 'deferred_reconciliation'}))]
+        result = dict(release_id=self.identifier, deployment_mode='downtime', history=history,
+                      status='blocked_reconciliation', stage=tail)
+        self.write('gate/production-result.json', result)
+        originals = snapshot(self.run)
+        ssh = finalization.SSHRunner.return_value
+        ssh.deployment_environment = SimpleNamespace(public_domain='service.example.test', assert_current=mock.Mock(),
+            direct_route=dict(address='198.51.100.10', observer='direct', target_node='app'),
+            relay_route=dict(address='198.51.100.20', observer='relay', target_node='app'))
+        supervisor._verified_evidence_view.side_effect = EVIDENCE_VIEW
+        finalization._remote_consumed.side_effect = REMOTE_CONSUMED
+        proof = SimpleNamespace(values=self.production)
+        ssh.run.side_effect = [proof, proof, RuntimeError('connection lost')]
+        with mock.patch.object(supervisor, 'verify_gate', return_value=document), mock.patch('release.doctor.ensure_version_watchdog') as timer:
+            with self.assertRaisesRegex(RuntimeError, 'production orchestration state is not verified'):
+                EVIDENCE_VIEW(self.identifier)
+            if preserve is not None:
+                self.write('runner.json', dict(self.runner, exit_code=2))
+                with self.assertRaisesRegex(RuntimeError, 'identified failed terminal worker'):
+                    self.run_cli('finalize-consumed', *flags)
+                self.write('runner.json', self.runner)
+                self.write('gate/production-result.json', dict(result, stage='migration_started'))
+                with self.assertRaisesRegex(RuntimeError, 'consumption is unproven'):
+                    self.run_cli('finalize-consumed', *flags)
+                self.write('gate/production-result.json', result)
+                ssh.run.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, 'connection lost'):
+                self.run_cli('finalize-consumed', *flags)
+            self.lease.complete.assert_not_called()
+            timer.assert_not_called()
+            self.assertFalse((self.run / 'finalization-result.json').exists())
+            script = ssh.run.call_args_list[2].args[1]
+            self.assertLess(script.index('openssl pkeyutl'), script.index('"$claim/assets/cleanup-state.sh"'))
+            self.assertLess(script.index('test "$required_capture_37" = healthy'), script.index('"$claim/assets/cleanup-state.sh"'))
+            self.assertNotIn('/consume.sh', script)
+            ssh.run.side_effect = [proof, proof, SimpleNamespace(values=dict(self.production, active_claim='matching'))]
+            with self.assertRaisesRegex(RuntimeError, 'remote evidence is incomplete'):
+                self.run_cli('finalize-consumed', *flags)
+            self.lease.complete.assert_not_called()
+            timer.assert_not_called()
+            self.assertFalse((self.run / 'finalization-result.json').exists())
+            ssh.run.side_effect = None
+            ssh.run.return_value = proof
+            self.run_cli('finalize-consumed', *flags)
+            self.run_cli('finalize-consumed', *flags)
+            timer.assert_called_once()
+            if preserve is not None:
+                self.lease.complete.assert_called_once()
+                self.assertTrue(finalization.RetainedVMFinalization.call_args.kwargs['consumed_reconciliation'])
+            self.assertEqual(snapshot(self.run), originals)
+            self.assertEqual(finalization.finalized_result_view(self.identifier, check_live=False)['status'], 'verified')
+            self.assertNotIn('"$claim/assets/cleanup-state.sh"', ssh.run.call_args_list[-3].args[1])
+            history.insert(-1, history[-2])
+            self.write('gate/production-result.json', result)
+            with self.assertRaisesRegex(RuntimeError, 'ambiguous'):
+                EVIDENCE_VIEW(self.identifier, consumed_reconciliation=True)
+
+    def test_managed_missing_lease_cannot_fall_back(self):
+        self.bootstrap_unmanaged()
+        self.manifest['vm_lifecycle_mode'] = 'managed'
+        self.write('manifest.json', self.manifest)
+        with self.assertRaises((RuntimeError, FileNotFoundError)):
+            self.finalize()
+        finalization.SSHRunner.assert_not_called()
+
+    def test_cli_dead_managed_worker_keeps_original_status(self):
+        self.bootstrap_unmanaged(status='running', exit_code=None)
+        self.manifest['vm_lifecycle_mode'] = 'managed'
+        self.write('manifest.json', self.manifest)
+        self.write('vm-lifecycle.json', dict(schema=1, lease_status='active', vm_cleanup_status='pending'))
+        self.write('gate/gate.json', dict(manifest=self.manifest, evidence=dict(candidate_image_id=self.candidate)))
+        with mock.patch('release.doctor.ensure_version_watchdog'):
+            self.run_cli('finalize-consumed')
+            self.run_cli('finalize-consumed')
+        self.assertEqual(json.loads((self.run / 'runner.json').read_bytes()), self.runner)
+        self.assertEqual(finalization.RetainedVMFinalization.call_args.kwargs['expected_runner_status'], 'running')
+        self.assertEqual(finalization.verify_retained_finalization.call_args.kwargs['expected_runner_status'], 'running')
+        self.lease.complete.assert_called_once()
+
+    def test_cli_released_blue_green_cannot_resume_production_or_change_owner(self):
+        from contextlib import nullcontext
+        from release import vm_lifecycle
+
+        self.bootstrap_unmanaged(status='verified', exit_code=0)
+        self.manifest.update(vm_lifecycle_mode='managed', deployment_mode='blue-green', online_migration={})
+        self.runner['deployment_mode'] = 'blue-green'
+        self.write('manifest.json', self.manifest)
+        self.write('runner.json', self.runner)
+        self.write('gate/gate.json', dict(manifest=self.manifest, evidence=dict(candidate_image_id=self.candidate)))
+        state = dict(schema=1, release_id=self.identifier, stage='vm_validate', status='verified')
+        self.write('state.json', state)
+        lease = dict(schema=1, release_id=self.identifier, source_commit=self.manifest['commit_sha'], vm_identity='vm',
+                     lease_status='released', vm_cleanup_status='preserved', vm_power_status='running', initially_running=True,
+                     vm_started_by_release=False, vm_boot_id='00000000-0000-0000-0000-000000000001', lease_token='f' * 32,
+                     pid=self.runner['pid'], process_token=self.runner['process_token'])
+        owner = self.root / 'owner.json'
+        settings = mock.Mock(identity='vm')
+        command = ('resume-blue-green', '--action', 'continue')
+        with mock.patch.object(vm_lifecycle, 'load_settings', return_value=settings), \
+                mock.patch.object(vm_lifecycle, '_shared_dir', return_value=self.root), \
+                mock.patch.object(vm_lifecycle, 'shared_lock', side_effect=lambda *_: nullcontext()), \
+                mock.patch.object(vm_lifecycle, '_preserve_running_probe'), mock.patch.object(vm_lifecycle, 'VMLease') as probe, \
+                mock.patch.object(supervisor, 'runner_checksum', return_value=self.runner['runner_sha256']), \
+                mock.patch.object(supervisor, '_runner_exit_proven', return_value=True), mock.patch.object(supervisor, 'publish_report'), \
+                mock.patch('release.production.ProductionRelease') as deploy, mock.patch('release.doctor.ensure_version_watchdog'):
+            probe.return_value.settings = settings
+            self.write('vm-lifecycle.json', lease)
+            supervisor._write_json(owner, lease)
+            self.write('runner.json', dict(self.runner, status='failed', exit_code=1))
+            self.write('release-state.json', dict(state, stage='production_release', status='running'))
+            self.write('gate/production-result.json', dict(state, stage='old_slot_drained', status='running'))
+            with self.assertRaisesRegex(RuntimeError, 'cannot resume production'):
+                self.run_cli(*command)
+            self.write('runner.json', self.runner)
+            self.write('release-state.json', dict(state, stage='production_release'))
+            self.write('gate/production-result.json', dict(state, stage='production_verified'))
+            for bad in (dict(lease, vm_boot_id='bad'), dict(lease, vm_power_status='stopped')):
+                self.write('vm-lifecycle.json', bad)
+                supervisor._write_json(owner, bad)
+                with self.assertRaisesRegex(RuntimeError, 'released VM'):
+                    self.run_cli(*command)
+            finalization.SSHRunner.assert_not_called()
+            self.write('vm-lifecycle.json', lease)
+            supervisor._write_json(owner, lease)
+
+            def replace_owner(*args, **kwargs):
+                supervisor._write_json(owner, dict(lease, lease_token='a' * 32))
+                return self.doctor
+
+            finalization._doctor_checks.side_effect = replace_owner
+            with self.assertRaisesRegex(RuntimeError, 'owner changed'):
+                self.run_cli(*command)
+            self.assertFalse(any((self.run / name).exists() for name in ('finalization-result.json', 'finalization-checks.json', 'runner-terminal-receipt.json')))
+            self.assertEqual(json.loads(owner.read_bytes())['lease_token'], 'a' * 32)
+            supervisor._write_json(owner, lease)
+            finalization._doctor_checks.side_effect = None
+            self.run_cli(*command)
+            self.assertTrue((self.run / 'finalization-result.json').is_file())
+            deploy.assert_not_called()
+            finalization._cleanup_vm_tasks.assert_not_called()
+
+    def test_managed_terminal_receipt_interruption_verifies_released_owner_without_vm_actions(self):
+        from contextlib import nullcontext
+        from release import vm_lifecycle
+
+        self.bootstrap_unmanaged(status='verified', exit_code=0)
+        self.manifest['vm_lifecycle_mode'] = 'managed'
+        self.write('manifest.json', self.manifest)
+        self.write('gate/gate.json', {'manifest': self.manifest, 'evidence': {'candidate_image_id': self.candidate}})
+        lease = dict(schema=1, release_id=self.identifier, source_commit=self.manifest['commit_sha'], vm_identity='vm',
+                     lease_status='released', vm_cleanup_status='verified', vm_power_status='stopped',
+                     initially_running=False, vm_started_by_release=True, vm_boot_id='00000000-0000-0000-0000-000000000001',
+                     lease_token='f' * 32, pid=self.runner['pid'], process_token=self.runner['process_token'])
+        self.write('vm-lifecycle.json', lease)
+        owner = self.root / 'owner.json'
+        settings = mock.Mock(identity='vm')
+        self.doctor.pop('vm_ready')
+        self.doctor.pop('vm_release_unit_status')
+        with mock.patch.object(vm_lifecycle, 'load_settings', return_value=settings), \
+                mock.patch.object(vm_lifecycle, '_shared_dir', return_value=self.root), \
+                mock.patch.object(vm_lifecycle, 'shared_lock', return_value=nullcontext()), \
+                mock.patch.object(vm_lifecycle, 'VMLease') as probe, \
+                mock.patch.object(supervisor, '_runner_exit_proven', return_value=True), \
+                mock.patch('release.doctor.ensure_version_watchdog'):
+            probe.return_value.settings = settings
+            supervisor._write_json(owner, {**lease, 'pid': 999991})
+            with self.assertRaisesRegex(RuntimeError, 'released VM owner'):
+                self.finalize()
+            finalization.SSHRunner.assert_not_called()
+            supervisor._write_json(owner, lease)
+            self.finalize()
+            result = finalization.finalized_result_view(self.identifier)
+            self.assertEqual((result['vm_power_status'], result['original_runner_status']), ('stopped', 'verified'))
+            self.assertFalse((self.run / 'runner-terminal-receipt.json').exists())
+            self.assertEqual(json.loads(owner.read_bytes()), lease)
+            self.assertEqual(json.loads((self.run / 'runner.json').read_bytes()), self.runner)
+            probe.return_value._assert_powered_off.assert_called()
+            probe.return_value.complete.assert_not_called()
+            probe.return_value.ensure_ready.assert_not_called()
+            finalization.RetainedVMFinalization.assert_not_called()
+            finalization._cleanup_vm_tasks.assert_not_called()
 
     def test_success_preserves_original_worker_and_application_evidence(self):
         before = {name: (self.run / name).read_bytes() for name in finalization.ORIGINAL_FILES}

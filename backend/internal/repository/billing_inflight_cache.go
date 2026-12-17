@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -142,15 +143,29 @@ func (c *billingCache) ReserveInflightBalance(ctx context.Context, userID int64,
 	if err != nil {
 		return false, 0, err
 	}
-	if len(res) < 2 {
-		return false, 0, fmt.Errorf("unexpected inflight reservation reply: %v", res)
+	return parseInflightBalanceReply(res)
+}
+
+func parseInflightBalanceReply(res []any) (bool, float64, error) {
+	if len(res) != 3 {
+		return false, 0, fmt.Errorf("unexpected inflight reservation reply length %d", len(res))
 	}
-	allowed, _ := res[0].(int64)
-	var sum float64
-	if s, ok := res[1].(string); ok {
-		sum, _ = strconv.ParseFloat(s, 64)
+	allowed, valid := res[0].(int64)
+	count, counted := res[2].(int64)
+	if !valid || (allowed != 0 && allowed != 1) || !counted || count < 0 {
+		return false, 0, fmt.Errorf("invalid inflight reservation result")
 	}
-	return allowed == 1, sum, nil
+	value, _ := res[1].(string)
+	sum, err := parseInflightSum(value)
+	return allowed == 1 && err == nil, sum, err
+}
+
+func parseInflightSum(value string) (float64, error) {
+	sum, err := strconv.ParseFloat(value, 64)
+	if err != nil || sum < 0 || math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, fmt.Errorf("invalid inflight amount")
+	}
+	return sum, nil
 }
 
 // ReleaseInflightBalance 实现 service.InflightBalanceReservationCache。
@@ -192,7 +207,7 @@ func (c *billingCache) ReserveInflightScope(ctx context.Context, scope, requestI
 	if err != nil {
 		return 0, err
 	}
-	return strconv.ParseFloat(res, 64)
+	return parseInflightSum(res)
 }
 
 // ReleaseInflightScope 实现 service.InflightScopeReservationCache。

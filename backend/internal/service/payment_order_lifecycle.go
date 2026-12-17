@@ -433,8 +433,8 @@ func (s *PaymentService) getOrderProvider(ctx context.Context, o *dbent.PaymentO
 	if providerKey == "" {
 		return nil, fmt.Errorf("order %d provider fallback key is missing", o.ID)
 	}
-	if !s.webhookRegistryFallbackAllowed(ctx, providerKey) {
-		return nil, fmt.Errorf("order %d provider fallback is ambiguous for %s", o.ID, providerKey)
+	if err := s.checkWebhookRegistryFallback(ctx, providerKey); err != nil {
+		return nil, fmt.Errorf("order %d: %w", o.ID, err)
 	}
 	s.EnsureProviders(ctx)
 	return s.registry.GetProvider(o.PaymentType)

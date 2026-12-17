@@ -424,7 +424,8 @@ backup-host-space-clean.sh dry-run
 
 固定规则：
 
-- 当前策略只保留最高版本 profile 的最新 1 个恢复包；不再保留历史版本或同一版本的旧恢复包。脚本默认以 `KEEP_LATEST_PROFILE_ONLY=true`、`KEEP_RECENT_RELEASES=1` 执行，历史包不受 30 天窗口限制而直接进入候选；如需临时恢复按 profile 保留策略，必须显式设置 `KEEP_LATEST_PROFILE_ONLY=false`，且不得低于每个 profile 1 个包；
+- 在通过完整校验的包中，默认只保留最高版本 profile 的最新 1 个恢复包。只有密文非空、目录和 release ID 对应、四个文件的结构、清单及校验和全部核对通过，新包才可替代旧包。不完整或损坏的新包原地保留，不占保留名额。
+- 默认 `KEEP_LATEST_PROFILE_ONLY=true`、`KEEP_RECENT_RELEASES=1`，符合条件的历史包不受 30 天窗口限制。显式设置 `KEEP_LATEST_PROFILE_ONLY=false` 时，每个 profile 至少保留 1 个通过校验的包。
 - 该策略只作用于可验证且未被指针/恢复标记保护的 release bundle；`candidate`、`verified`、`current`、`previous`、`recovery`、`baseline` 等指针仍优先保护；
 - 每次清理前仍须 dry-run、核对候选集合并使用同一 `plan_sha256` apply；
 - 明确失败且超过 7 天的 release，在没有任何保护标记时可进入候选；
@@ -434,7 +435,7 @@ backup-host-space-clean.sh dry-run
 - 含 `.prepared`、`.consumed`、`.recovered`、`.reconciliation`、`recovery-point.*` 或 `production-result.json` 的 bundle 永不进入候选；
 - 只接受结构完整、manifest 与 bundle checksum 一致、非 symlink、单硬链接的 bundle；
 - dry-run 输出候选 release ID、容量和 `plan_sha256`；apply 必须同时提供同一 checksum 和逐个明确批准的 release ID；
-- apply 使用独立 retention 锁和 release promotion 锁，逐个复核 mtime、大小、checksum 后只删除 bundle 内四个文件，再删除空目录；
+- 计划摘要绑定已验证清单、包的文件身份和摘要、保留名单、保护指针及其目标、候选列表。apply 持有独立 retention 锁和 release promotion 锁重新计算计划，删除前再次核对保留包和文件身份。证据漂移时停止。逐个复核获批候选的 mtime、大小、checksum 后只删除 bundle 内四个具名文件，再删除空目录。
 - 脚本不得遍历或删除 `${BACKUP_ROOT}` 的其他目录，不触碰 daily、release-logs、candidate、verified、恢复包或项目外文件。
 
 如果 dry-run 没有候选，或候选不足以满足发布上传余量，应扩容备份机或进行人工审核，不得扩大自动删除范围。

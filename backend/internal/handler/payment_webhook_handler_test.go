@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -17,6 +18,63 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type webhookRetryService struct {
+	resolveErr, confirmErr, handleErr error
+	confirmations, handled            int
+	cancel                            context.CancelFunc
+}
+
+func (stub *webhookRetryService) GetWebhookProviders(context.Context, string, string) ([]payment.Provider, error) {
+	return []payment.Provider{webhookHandlerProviderStub{key: payment.TypeAlipay, notification: &payment.PaymentNotification{Status: payment.NotificationStatusSuccess, OrderID: "one"}}}, stub.resolveErr
+}
+
+func (stub *webhookRetryService) ConfirmNotificationUpstream(ctx context.Context, _ payment.Provider, _ *payment.PaymentNotification) error {
+	stub.confirmations++
+	stub.cancel()
+	return errors.Join(ctx.Err(), stub.confirmErr)
+}
+
+func (stub *webhookRetryService) HandlePaymentNotification(ctx context.Context, _ *payment.PaymentNotification, _ string) error {
+	stub.handled++
+	return errors.Join(ctx.Err(), stub.handleErr)
+}
+
+func TestPaymentWebhookHTTPRetry(t *testing.T) {
+	stub := &webhookRetryService{}
+	handler := &PaymentWebhookHandler{paymentService: stub}
+	router := gin.New()
+	router.POST("/notify", handler.AlipayNotify)
+	request := func(expected int) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stub.cancel = cancel
+		writer := httptest.NewRecorder()
+		router.ServeHTTP(writer, httptest.NewRequestWithContext(ctx, http.MethodPost, "/notify", strings.NewReader("out_trade_no=one")))
+		require.Equal(t, expected, writer.Code)
+		if expected == http.StatusOK {
+			require.Equal(t, "success", writer.Body.String())
+		}
+	}
+	stub.resolveErr = fmt.Errorf("ambiguous: %w", service.ErrWebhookProviderBinding)
+	request(http.StatusBadRequest)
+	stub.resolveErr = context.DeadlineExceeded
+	request(http.StatusServiceUnavailable)
+	require.Zero(t, stub.confirmations)
+	stub.resolveErr = nil
+	stub.confirmErr = context.DeadlineExceeded
+	request(http.StatusBadGateway)
+	require.Zero(t, stub.handled)
+	stub.confirmErr = nil
+	stub.handleErr = context.DeadlineExceeded
+	request(http.StatusInternalServerError)
+	stub.handleErr = nil
+	request(http.StatusOK)
+	stub.handleErr = service.ErrOrderNotFound
+	request(http.StatusOK)
+	require.Equal(t, 3, stub.handled)
+}
 
 func TestWriteSuccessResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)

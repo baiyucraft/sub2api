@@ -1,6 +1,7 @@
 """Offline controls for the single-worker downtime entry and signed assets."""
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -275,10 +276,11 @@ def test_interrupted_downtime_rechecks_exit_before_any_mutation():
 @pytest.mark.parametrize('case', ['ok', 'wrong_runner', 'wrong_image', 'stderr', 'drain_timeout', 'applied', 'unproven_exit',
                                   'cleaned', 'archived', 'unproven_before_migration', 'checkpoint', 'recreated', 'partial', 'uncommitted', 'public',
                                   'capturing', 'no_state', 'late', 'unsafe', 'unhealthy', 'missing_preflight', 'repeated_freeze',
-                                  'cleaning', 'cleaning_retained', 'cleaning_partial', 'cleaning_public'])
+                                  'cleaning', 'cleaning_retained', 'cleaning_partial', 'cleaning_public', 'billing', 'wrong_billing_asset'])
 def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp_path, monkeypatch, case):
     monkeypatch.setattr(supervisor, 'RUN_ROOT', tmp_path)
-    identifier = '294-aaaaaaaaaaaa-1-deadbeef'
+    billing = case in {'billing', 'wrong_billing_asset'}
+    identifier = '297-aaaaaaaaaaaa-1-deadbeef' if billing else '294-aaaaaaaaaaaa-1-deadbeef'
     run = tmp_path / identifier
     gate = run / 'gate'
     gate.mkdir(parents=True)
@@ -291,6 +293,14 @@ def test_interrupted_downtime_requires_signed_identity_and_independent_proof(tmp
     runner = dict(release_id=identifier, profile='294', deployment_mode='downtime', status='running', exit_code=None,
                   process_token='original', pid=123, terminal_receipt_schema=1, runner_sha256=manifest['runner_sha256'],
                   commit='f' * 40 if case == 'wrong_runner' else manifest['commit_sha'])
+    if billing:
+        manifest.update(profile='297', schema=2)
+        runner.update(profile='297', status='blocked_reconciliation', exit_code=1)
+        for name in ('downtime.sh', 'stop-downtime.sh', 'resume-old.sh'):
+            path = ASSETS / name
+            manifest['release_asset_sha256'][path.relative_to(supervisor.WORKSPACE).as_posix()] = supervisor.sha256_file(path)
+        if case == 'wrong_billing_asset':
+            manifest['release_asset_sha256'][path.relative_to(supervisor.WORKSPACE).as_posix()] = '0' * 64
     supervisor._write_json(run / 'manifest.json', manifest)
     supervisor._write_json(run / 'runner.json', runner)
     supervisor._write_json(run / 'state.json', dict(release_id=identifier, status='verified', stage='vm_validate'))
@@ -395,6 +405,23 @@ docker() {
     else:
         ssh.run.side_effect = [*responses, mock.Mock(values=proof)]
     args = argparse.Namespace(release_id=identifier, mode='recover')
+    if billing:
+        monkeypatch.setattr(cli, 'pin_deployment_environment', mock.Mock())
+        monkeypatch.setattr(sys, 'argv', ['release.py', 'reconcile', identifier, '--mode', 'recover',
+                                          '--billing-reconciliation-sha256', 'a' * 64])
+        if case == 'wrong_billing_asset':
+            with pytest.raises(RuntimeError, match='signed pre-migration'):
+                cli.main()
+            assert ssh.run.call_count == 1
+            return
+        ssh.run.side_effect = [responses[0], result, mock.Mock(values=proof)]
+        cli.main()
+        script = ssh.run.call_args_list[1].args[1]
+        assert 'assets/resume-old.sh ' + 'a' * 64 + ' >/dev/null' in script
+        assert 'assets/switch.sh ' not in script and 'assets/consume.sh ' not in script
+        assert ssh.run.call_count == 3
+        assert supervisor._read_json(run / 'runner.json')['status'] == 'recovered'
+        return
     if case == 'drain_timeout':
         with pytest.raises(RuntimeError, match='ingress_timeout'):
             supervisor.reconcile(args)
@@ -814,6 +841,7 @@ def ingress_fixture():
             + r'''
 unset SECONDS
 SECONDS=0 fixture=$1 deployment_mode=downtime release_id=fixture active_container=sub2api
+shift
 state_dir=state deploy_dir=. active_claim=claim assets_dir=assets PROMOTED_RECEIPT_SHA256=receipt
 PUBLIC_DOMAIN=fixture.test DIRECT_IP=192.0.2.1 active_port=18080
 fixture_id=$(printf '%064d' 1) image=sha256:$(printf '%064d' 2) candidate_image_id=sha256:$(printf '%064d' 3)
@@ -1007,6 +1035,67 @@ def test_downtime_stop_under_lock(tmp_path, case, code):
 def resume_body():
     resume = (ASSETS / 'resume-old.sh').read_text()
     return resume[resume.index('[[ -d $state_dir'):resume.index('load_release_compose_files "$state_dir"')]
+
+
+def test_ordinary_stop_requires_review_on_every_recovery(tmp_path):
+    if not shutil.which('jq'):
+        pytest.skip('jq required')
+    fixture = ingress_fixture().replace('mkdir state claim', 'mkdir -p state claim').replace(
+        "    'inspect sub2api')", r'''    *'{{.HostConfig.RestartPolicy.Name}} '*) if [[ -e restored ]]; then echo always; else echo no; fi ;;
+    'exec sub2api-postgres psql '*) if [[ -e pg_busy ]]; then echo 1; else echo 0; fi ;;
+    'exec -i sub2api-redis '*) cat >/dev/null; echo id=1; if [[ -e redis_busy ]]; then echo id=2; fi ;;
+    'inspect -f {{.Image}} '*) echo "$image" ;;
+    'update --restart=always '*) touch restored ;;
+    'inspect sub2api')''') + r'''
+context_profile=297 active_release_id=296-ordinary
+release_redis_password() { echo fixture; }
+stat() { echo root:root:600:1; }
+realpath() { echo "$PWD/data"; }
+sync() { :; }
+if [[ ! -e state/billing-fence ]]; then
+  mkdir data
+  touch stopped actions
+  echo fixture > state/downtime-drain-intent
+  echo "$fixture_id $image original" > state/downtime-stop-intent
+  echo history > state/billing-history
+  history=$(sha256sum state/billing-history | awk '{print $1}')
+  printf '{"schema":1,"release_id":"fixture","old_image_id":"%s","history_sha256":"%s","historical_quota":"verified","source_id":"journal","through":"first","unresolved":0,"reviewer":"operator"}\n' "$image" "$history" > state/billing-precheck.json
+  prepare_billing_review
+  record_billing_state review-required fixture "$fixture_id $image original" "$candidate_image_id" "$(<state/billing-baseline)"
+  record_billing_state fence fixture "$fixture_id $image original" ordinary "$PWD/data" always
+fi
+'''
+    state = tmp_path / 'state'
+    for step in ('lost', 'unresolved', 'late', 'wrong', 'pg_busy', 'redis_busy', 'quota', 'approved'):
+        if step in ('unresolved', 'late'):
+            request = (state / 'billing-request').read_bytes()
+            (state / 'billing-ledger').write_bytes(b'original settlement\n')
+            audit = dict(schema=1, release_id='fixture', stopped=request.decode().splitlines()[2],
+                         precheck_sha256=(state / 'billing-baseline').read_text().strip(), final_delta='verified',
+                         historical_quota='verified', deferred_writes='settled', balance='verified',
+                         unresolved=int(step == 'unresolved'), reviewer='operator',
+                         ledger_sha256=hashlib.sha256((state / 'billing-ledger').read_bytes()).hexdigest())
+            raw = json.dumps(audit).encode()
+            (state / 'billing-audit.json').write_bytes(raw)
+            proof = request + hashlib.sha256(raw).hexdigest().encode() + b'\n'
+            (state / 'billing-reconciliation').write_bytes(proof)
+            digest = hashlib.sha256(proof).hexdigest()
+        args = [digest] if step in ('unresolved', 'pg_busy', 'redis_busy', 'quota', 'approved') else ['0' * 64] if step == 'wrong' else []
+        marker = tmp_path / ('data/.sub2api-ordinary-quota-active' if step == 'quota' else step)
+        if step in ('pg_busy', 'redis_busy', 'quota'):
+            marker.touch()
+        result = run_shell(tmp_path, fixture + resume_body(), 'ordinary', *args)
+        if step in ('pg_busy', 'redis_busy', 'quota'):
+            marker.unlink()
+        if step != 'approved':
+            assert result.returncode == 76, (step, result.stderr)
+            assert (tmp_path / 'stopped').exists() and not (tmp_path / 'opened').exists()
+            assert not (tmp_path / 'restored').exists() and not (state / 'downtime-restart-intent').exists()
+        else:
+            assert result.returncode == 0, result.stderr
+            assert (tmp_path / 'opened').exists() and (tmp_path / 'restored').exists()
+            assert (state / 'billing-restore-approved').read_text().strip() == digest
+            assert (tmp_path / 'actions').read_text().splitlines().count('start:0') == 1
 
 
 @pytest.mark.parametrize('case,success', [('long', True), ('exit_during_wait', True), ('reenter', True), ('reopen', True), ('sidecar', True),

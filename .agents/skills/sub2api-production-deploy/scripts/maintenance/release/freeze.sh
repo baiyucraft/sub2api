@@ -50,7 +50,7 @@ managed_upstream=/etc/nginx/conf.d/sub2api-release-upstream.conf
 [[ -f $managed_upstream && ! -L $managed_upstream ]]
 install -m 600 "$managed_upstream" "$state_dir/nginx-upstream.conf"
 state_files+=(nginx-upstream.conf)
-if [[ $deployment_mode == downtime ]]; then
+if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   source "$assets_dir/downtime.sh"
   install -m 600 "$active_slot_file" "$state_dir/old-slot"
   docker inspect -f '{{.Id}}' "$active_container" > "$state_dir/old-container-id"

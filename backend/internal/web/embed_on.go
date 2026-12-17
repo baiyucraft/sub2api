@@ -29,6 +29,109 @@ const (
 //go:embed all:dist
 var frontendFS embed.FS
 
+var releaseAssetsDirectory string
+
+func PrepareReleaseAssets(dataDir string) error {
+	directory := filepath.Join(dataDir, ".sub2api-assets")
+	assets, err := fs.Sub(frontendFS, "dist/assets")
+	if err != nil {
+		return err
+	}
+	if err := retainReleaseAssets(assets, directory, strings.TrimSpace(os.Getenv("SUB2API_INSTANCE_ID")), strings.TrimSpace(os.Getenv("SUB2API_BACKGROUND_ACTIVATION_FILE"))); err != nil {
+		return err
+	}
+	releaseAssetsDirectory = directory
+	return nil
+}
+
+func publishReleaseAssets(assets fs.FS, directory string) error {
+	entries, err := fs.ReadDir(assets, ".")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !isFingerprintedEmbeddedAssetPath("assets/"+name) {
+			continue
+		}
+		data, err := fs.ReadFile(assets, name)
+		if err != nil {
+			return err
+		}
+		if err := publishReleaseAsset(directory, name, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func publishReleaseAsset(directory, name string, data []byte) error {
+	target := filepath.Join(directory, name)
+	if _, err := os.Lstat(target); os.IsNotExist(err) {
+		temp, err := os.CreateTemp(directory, ".publish-")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(temp.Name())
+		_, writeErr := temp.Write(data)
+		if writeErr == nil {
+			writeErr = temp.Sync()
+		}
+		closeErr := temp.Close()
+		if writeErr != nil {
+			return writeErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if err := os.Link(temp.Name(), target); !os.IsExist(err) {
+			return err
+		}
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != int64(len(data)) {
+		return &os.PathError{Op: "verify", Path: name, Err: os.ErrInvalid}
+	}
+	prior, err := os.ReadFile(target)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(prior, data) {
+		return &os.PathError{Op: "verify", Path: name, Err: os.ErrInvalid}
+	}
+	return nil
+}
+
+func servePriorReleaseAsset(ctx *gin.Context, cleanPath string) {
+	ctx.Abort()
+	name := strings.TrimPrefix(cleanPath, "assets/")
+	if releaseAssetsDirectory == "" || !isFingerprintedEmbeddedAssetPath(cleanPath) ||
+		!fs.ValidPath(name) || strings.ContainsAny(name, `/\:`) || !filepath.IsLocal(name) ||
+		(ctx.Request.Method != http.MethodGet && ctx.Request.Method != http.MethodHead) {
+		ctx.Status(http.StatusNotFound)
+		return
+	}
+	asset, err := os.OpenInRoot(releaseAssetsDirectory, name)
+	if err != nil {
+		ctx.Status(http.StatusNotFound)
+		return
+	}
+	defer asset.Close()
+	info, err := asset.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		ctx.Status(http.StatusNotFound)
+		return
+	}
+	applyStaticAssetCacheHeaders(ctx.Writer.Header(), cleanPath)
+	http.ServeContent(ctx.Writer, ctx.Request, name, info.ModTime(), asset)
+}
+
 // PublicSettingsProvider is an interface to fetch public settings
 type PublicSettingsProvider interface {
 	GetPublicSettingsForInjection(ctx context.Context) (any, error)
@@ -102,8 +205,7 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 		// Missing assets must remain a real 404; returning index.html here makes a
 		// broken lazy import look like a successful HTML response to the browser.
 		if strings.HasPrefix(cleanPath, "assets/") && !s.fileExists(cleanPath) {
-			c.Status(http.StatusNotFound)
-			c.Abort()
+			servePriorReleaseAsset(c, cleanPath)
 			return
 		}
 
@@ -348,6 +450,10 @@ func ServeEmbeddedFrontend() gin.HandlerFunc {
 			return
 		}
 
+		if strings.HasPrefix(cleanPath, "assets/") {
+			servePriorReleaseAsset(c, cleanPath)
+			return
+		}
 		serveIndexHTML(c, distFS)
 	}
 }

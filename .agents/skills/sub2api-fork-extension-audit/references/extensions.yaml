@@ -179,17 +179,16 @@
     "293": {"version": "0.2.28-baiyu", "parent": "292", "gate_schema": 2, "new_migrations": ["316_ollama_cloud_channel_monitor_provider.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "294": {"version": "0.2.29-baiyu", "parent": "293", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "295": {"version": "0.2.29-baiyu", "parent": "294", "gate_schema": 2, "new_migrations": ["317_user_rate_discount_activity.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "296": {"version": "0.2.29-baiyu", "parent": "295", "gate_schema": 2, "new_migrations": ["318_activity_spend_floors.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "296": {"version": "0.2.29-baiyu", "parent": "295", "gate_schema": 2, "new_migrations": ["318_activity_spend_floors.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "297": {"version": "0.2.29-baiyu", "parent": "296", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
   },
   "current_profile": {
-    "id": "296",
+    "id": "297",
     "status": "pending",
     "version": "0.2.29-baiyu",
-    "parent": "295",
+    "parent": "296",
     "gate_schema": 2,
-    "new_migrations": [
-      "318_activity_spend_floors.sql"
-    ],
+    "new_migrations": [],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"

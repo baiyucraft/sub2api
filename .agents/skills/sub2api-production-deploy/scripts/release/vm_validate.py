@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
+import re
 import shlex
 import time
 from pathlib import Path
@@ -96,6 +98,8 @@ def _remote_vm_worker_script(
     prebuild_cleanup_applied: bool,
     validator: str,
     release_id: str,
+    reuse_image: str = "",
+    reuse_sha: str = "",
 ) -> str:
     """Create a detached VM validator wrapper.
 
@@ -181,7 +185,7 @@ state_write start_token "$start_token"
 state_write pid "$$"
 state_write status running
 set +e
-"$validator" "$manifest" "$output" "$snapshot" "$pre_gate_descriptor" "$space_cleaner" "$prebuild_cleanup_applied" >>"$raw_log" 2>&1
+"$validator" "$manifest" "$output" "$snapshot" "$pre_gate_descriptor" "$space_cleaner" "$prebuild_cleanup_applied" {shlex.quote(reuse_image)} {shlex.quote(reuse_sha)} >>"$raw_log" 2>&1
 exit_code=$?
 set -e
 gate_root=${{output%/output}}
@@ -495,6 +499,47 @@ def _ensure_build_dependencies(runner: SSHRunner, manifest: dict, manifest_path:
     return bound
 
 
+def reissue_candidate(run_dir: Path, manifest: dict) -> tuple[Path, str, str] | None:
+    receipt = run_dir / "reissue.json"
+    if not receipt.exists() and not receipt.is_symlink():
+        return None
+    if receipt.is_symlink() or not receipt.is_file() or run_dir.resolve(strict=True) != run_dir.absolute():
+        raise RuntimeError("unsafe VM reissue directory")
+    raw = read_replaceable_bytes(receipt)
+    claim = json.loads(raw)
+    if (not isinstance(claim, dict) or set(claim) != {"schema", "release_id", "previous_release_id", "gate_sha256", "candidate_image_id"}
+            or type(claim["schema"]) is not int or claim["schema"] != 1 or manifest.get("schema") != 2
+            or raw != canonical_json(claim) + b"\n" or not manifest.get("online_migration", {}).get("steps")
+            or manifest.get("deployment_mode") != "blue-green" or int(manifest["profile"]) < 297):
+        raise RuntimeError("invalid VM reissue contract")
+    previous = claim["previous_release_id"]
+    prefix = f'{manifest["profile"]}-{manifest["commit_sha"][:12]}-'
+    if (claim["release_id"] != run_dir.name or run_dir.name != manifest["release_id"] or previous == run_dir.name
+            or not all(isinstance(value, str) and re.fullmatch(re.escape(prefix) + r"[0-9]+-[0-9a-f]{8}", value)
+                       for value in (previous, run_dir.name))):
+        raise RuntimeError("invalid VM reissue identity")
+    original = run_dir.parent / previous
+    bundle = original / "gate"
+    successor = original / "successor.json"
+    archive = bundle / "candidate.tar.gz"
+    if (not bundle.is_dir() or bundle.resolve(strict=True) != bundle.absolute()
+            or any(path.is_symlink() or not path.is_file() for path in (successor, bundle / "gate.json", bundle / "gate.sig", archive))
+            or read_replaceable_bytes(successor) != raw):
+        raise RuntimeError("invalid VM reissue receipts")
+    gate_path = bundle / "gate.json"
+    signed = read_replaceable_bytes(gate_path)
+    gate = verify_gate(bundle, TRUSTED_KEY, manifest["profile"], allow_expired=True, accepted_schemas=frozenset({2}))
+    prior, proof = gate["manifest"], gate["evidence"]
+    if (hashlib.sha256(signed).hexdigest() != claim["gate_sha256"] or read_replaceable_bytes(gate_path) != signed
+            or json.loads(signed) != gate or prior["release_id"] != previous
+            or prior["expires_at"] > min(int(time.time()), manifest["created_at"])
+            or any(prior[key] != manifest[key] for key in ("profile", "commit_sha", "deployment_mode", "production_current_image_id",
+                    "online_migration", "catalog_sha256", "checksum_policy_sha256", "runner_sha256", "release_asset_sha256"))
+            or proof["candidate_image_id"] != claim["candidate_image_id"]):
+        raise RuntimeError("VM reissue signed baseline mismatch")
+    return archive, proof["candidate_image_id"], proof["candidate_archive_sha256"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
@@ -507,6 +552,10 @@ def main() -> None:
     manifest = json.loads(read_replaceable_text(manifest_path))
     validate_manifest_profile_contract(manifest, get_profile(str(manifest.get("profile", ""))))
     space_cleaner_checksum(manifest)
+    bluegreen = int(manifest["profile"]) >= 297 and manifest.get("deployment_mode") == "blue-green"
+    if bluegreen and (manifest.get("recovery_gate") or {}).get("mode") not in {"specialized", "full"}:
+        raise RuntimeError("blue-green requires old-image recovery input before VM validation")
+    reuse = reissue_candidate(manifest_path.parent, manifest)
     runner = SSHRunner()
     install_vm_validator(runner)
     manifest = _ensure_build_dependencies(runner, manifest, manifest_path)
@@ -551,6 +600,8 @@ def main() -> None:
             {"space_cleaner_verified"},
         )
         space_report = ensure_vm_space(runner, remote_cleaner, manifest)
+        if reuse:
+            runner.upload_file("local_vm", reuse[0], f"{remote_root}/reissue.tar.gz", 0o400)
         # From this point onward a transport error cannot prove whether the
         # remote launcher ran. Preserve the input until repeated polls prove
         # that no handshake exists, and never launch a second worker.
@@ -575,6 +626,8 @@ def main() -> None:
                     prebuild_cleanup_applied=space_report["cleanup_applied"] == "true",
                     validator="/usr/local/libexec/sub2api-vm-validate",
                     release_id=str(manifest["release_id"]),
+                    reuse_image=reuse[1] if reuse else "",
+                    reuse_sha=reuse[2] if reuse else "",
                 ),
                 {"worker_started", "launcher_pid", "raw_log_ready"},
                 timeout=120,
@@ -593,6 +646,7 @@ def main() -> None:
                 remote_root=remote_root,
                 remote_output=remote_output,
                 release_id=str(manifest["release_id"]),
+                timeout_seconds=14400 if bluegreen else 7200,
             )
         except VMWorkerNotStartedError as error:
             cleanup_remote_root = True
@@ -614,7 +668,10 @@ def main() -> None:
     finally:
         if cleanup_remote_root:
             runner.run("local_vm", f"rm -rf {remote_root} && printf 'input_removed=true\\n'", {"input_removed"})
-    verify_gate(output, TRUSTED_KEY, manifest["profile"], accepted_schemas=frozenset({2}))
+    gate = verify_gate(output, TRUSTED_KEY, manifest["profile"], accepted_schemas=frozenset({2}))
+    if reuse and (gate["manifest"] != manifest or gate["evidence"]["candidate_image_id"] != reuse[1]
+                  or gate["evidence"]["candidate_archive_sha256"] != reuse[2]):
+        raise RuntimeError("VM reissue changed signed candidate")
 
 
 if __name__ == "__main__":

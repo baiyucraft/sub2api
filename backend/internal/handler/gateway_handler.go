@@ -2911,9 +2911,14 @@ func (h *GatewayHandler) submitMandatoryUsageRecordTask(parent context.Context, 
 	if task == nil {
 		return
 	}
-	task, _ = wrapUsageRecordTaskContext(parent, task)
+	task, abandon := wrapUsageRecordTaskContext(parent, task)
 	if h.usageRecordWorkerPool != nil {
-		if mode := h.usageRecordWorkerPool.Submit(task); !mode.Dropped() {
+		mode := h.usageRecordWorkerPool.Submit(task)
+		if mode == service.UsageRecordSubmitModeRejected {
+			abandon()
+			return
+		}
+		if !mode.Dropped() {
 			return
 		}
 		logger.L().With(

@@ -12,6 +12,7 @@ cd "$deploy_dir"
 verify_published_freeze
 assert_downtime_online
 assert_online_backup_receipt "${PROMOTED_RECEIPT_SHA256:?verified receipt required}"
+prepare_billing_review || downtime_failure 76 application_writers_unproven
 drain_started_at=$(date -u +%Y%m%dT%H%M%SZ)
 drain_downtime_ingress
 wait_for_outbox_checkpoint || downtime_failure 81 outbox_unconfirmed

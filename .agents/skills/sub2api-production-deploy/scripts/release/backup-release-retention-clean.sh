@@ -37,8 +37,8 @@ observed=$(stat -c '%h' "$promotion_lock")
 # that became protected between the scan and the deletion.
 if [[ $mode == apply ]]; then
   retention_lock="$backup_root/.backup-release-retention.lock"
-  [[ ! -e $retention_lock || ! -L $retention_lock ]]
-  exec 9>"$retention_lock"
+  [[ ! -L $retention_lock && ( ! -e $retention_lock || -f $retention_lock ) ]]
+  exec 9>>"$retention_lock"
   observed=$(stat -c '%h' "$retention_lock")
   [[ $observed == 1 ]]
   flock -n 9
@@ -70,7 +70,7 @@ verify_bundle() {
   entry_count=$(find "$bundle" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d '[:space:]') || return 1
   [[ $entry_count == 4 ]] || return 1
   for name in artifact.tar.age artifact.tar.age.sha256 manifest bundle.sha256; do
-    [[ -f "$bundle/$name" && ! -L "$bundle/$name" ]] || return 1
+    [[ -f "$bundle/$name" && -s "$bundle/$name" && ! -L "$bundle/$name" ]] || return 1
     observed=$(stat -c '%h' "$bundle/$name") || return 1
     [[ $observed == 1 ]] || return 1
   done
@@ -84,12 +84,17 @@ verify_bundle() {
     observed=$(grep -c "^$name=" "$bundle/manifest") || return 1
     [[ $observed == 1 ]] || return 1
   done
-  [[ $(<"$bundle/artifact.tar.age.sha256") == "$sha  artifact.tar.age" ]] || return 1
-  observed=$(sha256sum "$bundle/artifact.tar.age" | awk '{print $1}') || return 1
-  [[ $observed == "$sha" ]] || return 1
+  printf 'release_id=%s\ntransport_artifact=%s\nsha256=%s\n' "$release_id" "$transport" "$sha" | cmp -s - "$bundle/manifest" || return 1
+  printf '%s  artifact.tar.age\n' "$sha" | cmp -s - "$bundle/artifact.tar.age.sha256" || return 1
   expected_bundle_checksum=$(cd "$bundle" && sha256sum artifact.tar.age artifact.tar.age.sha256 manifest) || return 1
-  [[ $(<"$bundle/bundle.sha256") == "$expected_bundle_checksum" ]] || return 1
-  (cd "$bundle" && sha256sum -c bundle.sha256 >/dev/null) || return 1
+  [[ ${expected_bundle_checksum%% *} == "$sha" ]] || return 1
+  printf '%s\n' "$expected_bundle_checksum" | cmp -s - "$bundle/bundle.sha256" || return 1
+}
+
+bundle_identity() {
+  local directory=$1
+  (cd "$directory" && stat -c '%d:%i:%h:%s:%y:%z' . artifact.tar.age artifact.tar.age.sha256 manifest bundle.sha256 &&
+    sha256sum bundle.sha256) | sha256sum | awk '{print $1}'
 }
 
 release_is_explicitly_failed() {
@@ -108,13 +113,16 @@ for bundle in "${release_dirs[@]}"; do
   esac
   [[ $profile =~ ^[0-9]+$ ]]
   [[ $release_id =~ ^[0-9]+-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ ]]
+  [[ ${release_id%%-*} == "$profile" ]]
   observed=$(realpath -e -- "$bundle")
   [[ $observed == "$release_root/$profile/$release_id" ]]
   observed=$(stat -c '%d' "$bundle")
   [[ $observed == "$release_device" ]]
   IFS=- read -r _ _ release_epoch _ <<< "$release_id"
   [[ $release_epoch =~ ^[0-9]+$ ]]
-  printf '%s\t%s\t%s\t%s\n' "$profile" "$release_epoch" "$release_id" "$bundle" >> "$all"
+  verify_bundle "$bundle" "$release_id" || continue
+  identity=$(bundle_identity "$bundle")
+  printf '%s\t%s\t%s\t%s\t%s\n' "$profile" "$release_epoch" "$release_id" "$bundle" "$identity" >> "$all"
 done
 
 latest_profile=$(cut -f1 "$all" | LC_ALL=C sort -n | tail -n 1)
@@ -125,16 +133,18 @@ else
   LC_ALL=C sort -t $'\t' -k1,1 -k2,2nr -k3,3 "$all" \
     | awk -F '\t' -v keep="$keep_recent_per_profile" 'count[$1]++ < keep {print $4}' > "$recent"
 fi
-find "$release_root" -mindepth 1 -maxdepth 2 -type l \( -name candidate -o -name verified -o -name current -o -name previous -o -name recovery -o -name baseline \) -print0 > "$work/protected-links"
+: > "$work/pointers"
+find "$release_root" -mindepth 1 -maxdepth 2 -type l \( -name candidate -o -name verified -o -name current -o -name previous -o -name recovery -o -name baseline \) -print0 | LC_ALL=C sort -z > "$work/protected-links"
 while IFS= read -r -d '' link; do
   target=$(realpath -e -- "$link" 2>/dev/null)
   [[ -n $target && $target == "$release_root/"* && -d $target && ! -L $target ]]
+  printf '%s\0%s\0' "$link" "$target" >> "$work/pointers"
   printf '%s\n' "$target" >> "$protected"
 done < "$work/protected-links"
 LC_ALL=C sort -u "$protected" -o "$protected"
 
 LC_ALL=C sort -nr -k1,1 -k2,2 "$all" > "$work/sorted-all"
-while IFS=$'\t' read -r profile release_epoch release_id bundle; do
+while IFS=$'\t' read -r profile release_epoch release_id bundle identity; do
   [[ -n $bundle ]] || continue
   protected_match=0
   grep -Fxq "$bundle" "$recent" || protected_match=$?
@@ -157,14 +167,15 @@ while IFS=$'\t' read -r profile release_epoch release_id bundle; do
   fi
   protection_markers=$(find "$bundle" -mindepth 1 -maxdepth 1 \( -name '.active' -o -name '.prepared' -o -name '.consumed' -o -name '.recovered' -o -name '.reconciliation' -o -name 'recovery-point.*' -o -name 'production-result.json' \) -print -quit)
   [[ -z $protection_markers ]] || continue
-  verify_bundle "$bundle" "$release_id" || continue
+  observed=$(bundle_identity "$bundle")
+  [[ $observed == "$identity" ]]
   bundle_bytes=$(find "$bundle" -mindepth 1 -maxdepth 1 -type f -printf '%s\n' | awk '{s += $1} END {printf "%.0f\n", s+0}')
   bundle_digest=$(cd "$bundle" && sha256sum artifact.tar.age artifact.tar.age.sha256 manifest bundle.sha256 | sha256sum | awk '{print $1}')
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$release_id" "$bundle" "$bundle_mtime" "$bundle_bytes" "$bundle_digest" "$release_epoch" >> "$plan"
   printf '%s\n' "$release_id" >> "$candidate_ids"
 done < "$work/sorted-all"
 
-plan_sha=$(sha256sum "$plan" | awk '{print $1}')
+plan_sha=$(cd "$work" && sha256sum all recent pointers protected plan | sha256sum | awk '{print $1}')
 candidate_count=$(wc -l < "$plan" | tr -d '[:space:]')
 candidate_bytes=$(awk -F '\t' '{s += $4} END {printf "%.0f\n", s+0}' "$plan")
 candidate_release_ids=$(paste -sd, "$candidate_ids")
@@ -184,6 +195,15 @@ for release_id in "$@"; do
   approved[$release_id]=1
   grep -Fxq "$release_id" "$candidate_ids"
 done
+while IFS=$'\t' read -r profile release_epoch release_id bundle identity; do
+  if grep -Fxq "$bundle" "$recent"; then
+    verify_bundle "$bundle" "$release_id"
+  else
+    [[ $? == 1 ]]
+  fi
+  observed=$(bundle_identity "$bundle")
+  [[ $observed == "$identity" ]]
+done < "$all"
 deleted=0
 deleted_bytes=0
 while IFS=$'\t' read -r release_id bundle bundle_mtime bundle_bytes bundle_digest release_epoch; do
@@ -196,13 +216,13 @@ while IFS=$'\t' read -r release_id bundle bundle_mtime bundle_bytes bundle_diges
   observed=$(cd "$bundle" && sha256sum artifact.tar.age artifact.tar.age.sha256 manifest bundle.sha256 | sha256sum | awk '{print $1}')
   [[ $observed == "$bundle_digest" ]]
   verify_bundle "$bundle" "$release_id"
-  find "$bundle" -mindepth 1 -maxdepth 1 -type f -print | LC_ALL=C sort > "$work/delete-files"
-  while IFS= read -r file; do
+  for name in artifact.tar.age artifact.tar.age.sha256 manifest bundle.sha256; do
+    file="$bundle/$name"
     [[ -f "$file" && ! -L "$file" ]]
     observed=$(stat -c '%h' "$file")
     [[ $observed == 1 ]]
     rm -- "$file"
-  done < "$work/delete-files"
+  done
   rmdir -- "$bundle"
   deleted=$((deleted + 1))
   deleted_bytes=$((deleted_bytes + bundle_bytes))

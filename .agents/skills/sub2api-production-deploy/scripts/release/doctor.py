@@ -17,7 +17,7 @@ from .manifest import RELEASE_ID, _git_output, migration_checksums, sha256_file,
 from .migration_planner import discover_migration_catalog
 from .environment import DeploymentEnvironment, load_deployment_environment
 from .paths import RELEASE_PACKAGE_ROOT, SSH_CONFIG, TRUSTED_VM_PUBLIC_KEY, WORKSPACE
-from .profiles import get_profile
+from .profiles import get_profile, requires_profile
 from .production_snapshot import runtime_commit_script
 from .ssh import KNOWN_HOSTS, SSHRunner
 from .worker_errors import DoctorFailure
@@ -30,6 +30,69 @@ GATE_SIGNER = RELEASE_PACKAGE_ROOT / "sign-gate.sh"
 DR_SIGNER = RELEASE_PACKAGE_ROOT / "sign-dr-evidence.sh"
 NODES = ("local", "vm", "racknerd", "dmit", "backup")
 RACKNERD_READONLY_RETRY_DELAYS = (0, 2, 5)
+
+
+def ensure_version_watchdog(runner: SSHRunner, profile: str | dict, deployment_mode: str) -> None:
+    name = profile.get('name') if isinstance(profile, dict) else profile
+    if deployment_mode != 'downtime' or not requires_profile(name, 297):
+        return
+    script = '''set -Eeuo pipefail
+timer=sub2api-version-watchdog.timer
+enabled=$(systemctl is-enabled "$timer") || [[ $? == 1 && $enabled == disabled ]]
+active=$(systemctl is-active "$timer") || [[ $? == 3 && $active == inactive ]]
+[[ $enabled == enabled || $enabled == disabled ]]
+[[ $active == active || $active == inactive ]]
+if [[ $enabled != enabled || $active != active ]]; then
+  systemctl start sub2api-version-watchdog.service
+  systemctl --quiet enable --now "$timer"
+  enabled=$(systemctl is-enabled "$timer")
+  active=$(systemctl is-active "$timer")
+  [[ $enabled == enabled && $active == active ]]
+fi
+printf 'version_watchdog_timer=active\\n'
+'''
+    try:
+        target = runner.deployment_environment.direct_route['target_node']
+        result = runner.run(target, script, {'version_watchdog_timer'}, timeout=210)
+        if result.values != {'version_watchdog_timer': 'active'}:
+            raise DoctorFailure('doctor_racknerd_failed')
+    except Exception as error:
+        raise DoctorFailure('doctor_racknerd_failed', 'version watchdog activation failed') from error
+
+
+def version_probe_script(profile: dict, trust_sha: str) -> str:
+    if not requires_profile(profile.get('name'), 297):
+        return ''
+    planner = (RELEASE_PACKAGE_ROOT / 'migration_planner.py').read_text(encoding='utf-8')
+    watchdog = (RELEASE_PACKAGE_ROOT / 'version_watchdog.py').read_text(encoding='utf-8')
+    routes = (profile['public_domain'], profile['direct_public_ip'], profile['relay_public_ip'], trust_sha)
+    return f'''for unit in sub2api-version-watchdog.service sub2api-version-watchdog.timer; do
+  load_state=$(systemctl show -p LoadState --value "$unit")
+  [[ $load_state == loaded ]]
+done
+slot_release=$(sed -n 's/^release_id=//p' "$active_slot")
+if [[ -z $slot_release ]]; then
+  [[ $active_container == sub2api && $active_port == 18080 ]]
+  printf 'container=sub2api\\nport=18080\\nimage_id=%s\\n' "$active_image" | cmp -s - "$active_slot"
+  legacy_mode=$(docker inspect -f '{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' "$active_container" | sed -n 's/^SUB2API_RELEASE_MODE=//p')
+  [[ -z $legacy_mode ]]
+else
+  [[ $slot_release =~ ^([1-9][0-9]*)-[0-9a-f]{{12}}-[0-9]+-[0-9a-f]{{8}}$ ]]
+  if (( 10#${{BASH_REMATCH[1]}} >= 297 )) || [[ $active_container != sub2api ]]; then
+    timer_enabled=$(systemctl is-enabled sub2api-version-watchdog.timer)
+    timer_active=$(systemctl is-active sub2api-version-watchdog.timer)
+    [[ $timer_enabled == enabled && $timer_active == active ]]
+python3 -I -B - <<'SUB2API_VERSION_PROBE'
+{planner}
+__name__ = 'release_doctor'
+{watchdog}
+try:
+    require(verify(*{routes!r}, plan_migrations) == 'verified', 'release_in_progress')
+except Exception:
+    raise SystemExit(1) from None
+SUB2API_VERSION_PROBE
+  fi
+fi'''
 
 
 def import_trusted_host_keys(servers: dict | None = None) -> None:
@@ -270,6 +333,7 @@ openssl pkeyutl -verify -pubin -inkey /opt/sub2api-release-trust/vm-gate-ed25519
         trust_sha = sha256_file(TRUSTED_KEY)
         claim_checks = "test ! -e /opt/sub2api/releases/.active-release\ntest ! -L /opt/sub2api/releases/.active-release"
         image_check = ""
+        version_check = version_probe_script(profile, trust_sha) if recovery_release_id is None else ''
         if recovery_release_id is not None:
             claim_checks, original_image = self._recovery_claim_checks(recovery_release_id)
             image_check = f'test "$active_image" = {shlex.quote(original_image)}'
@@ -325,6 +389,7 @@ active_image_ref=$(docker inspect -f '{{{{.Config.Image}}}}' "$active_container"
 {runtime_commit_script()}
 resolve_production_commit "$active_image" "$active_image_ref"
 grep -Fq "server 127.0.0.1:$active_port;" /etc/nginx/conf.d/sub2api-release-upstream.conf
+{version_check}
 require_ingress_policy={str(require_ingress_policy).lower()}
 assert_ingress_policy() {{
   local candidate site dump field previous current inventory observed grep_code

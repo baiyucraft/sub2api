@@ -1,0 +1,15 @@
+[Unit]
+Description=Verify the signed Sub2API release and both ingress paths
+Wants=network-online.target
+After=docker.service network-online.target nginx.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/sub2api-version-watchdog.env
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/sub2api-version-watchdog/version_watchdog.py
+TimeoutStartSec=150
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

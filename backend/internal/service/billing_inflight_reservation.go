@@ -76,6 +76,9 @@ type InflightReservation struct {
 	scopes     []string
 
 	refs        atomic.Int64
+	tracked     bool
+	uncertain   bool
+	settlement  *settlementTicket
 	releaseOnce sync.Once
 	stopOnce    sync.Once
 	closeOnce   sync.Once
@@ -128,18 +131,27 @@ func (r *InflightReservation) Release() {
 	}
 	r.stopRenewal()
 	r.releaseOnce.Do(func() {
+		failed := false
+		if r.tracked {
+			defer pendingReservations.Add(-1)
+		}
 		r.refs.Store(0)
 		relCtx, relCancel := context.WithTimeout(context.Background(), inflightReservationReleaseTimeout)
 		defer relCancel()
 		if r.cache != nil {
 			if err := r.cache.ReleaseInflightBalance(relCtx, r.userID, r.requestID); err != nil {
+				failed = true
 				logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation release failed for user %d (expires by ttl): %v", r.userID, err)
 			}
 		}
 		for _, scope := range r.scopes {
 			if err := r.scopeCache.ReleaseInflightScope(relCtx, scope, r.requestID); err != nil {
+				failed = true
 				logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation release failed for %s (expires by ttl): %v", scope, err)
 			}
+		}
+		if !failed && !r.uncertain {
+			_ = r.settlement.finish()
 		}
 	})
 }
@@ -254,8 +266,6 @@ func (s *BillingCacheService) ReserveInflightBalance(ctx context.Context, user *
 // 必须在 CheckBillingEligibility 通过后调用。返回的句柄可能为 nil（未预留）；
 // 调用方须在 handler 结束时调用 HandlerDone（nil 安全）。
 //
-// 以下情况直接放行且不登记预留（fail-open，保持旧行为）：
-// 开关关闭 / 简易模式 / 订阅模式 / estimate <= 0 / 缓存不支持 / 余额读取失败 / Redis 执行失败。
 // 仅当 Redis 明确判定 缓存余额 - 在途合计 < estimate（且已有在途请求）时返回 ErrInsufficientBalance。
 func (s *BillingCacheService) ReserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64) (*InflightReservation, error) {
 	return s.reserveInflight(ctx, user, group, subscription, estimate, true, true)
@@ -270,16 +280,38 @@ func inflightAPIKeyScope(apiKeyID int64) string {
 	return "apikey:" + strconv.FormatInt(apiKeyID, 10)
 }
 
-// reserveInflightScope 在 scope 维度为 amount 登记在途预留并挂到 res 上（res 为 nil 时新建句柄），
-// 返回句柄与登记前该 scope 下其他在途预留的合计。开关关闭 / 缓存不支持 / Redis 执行失败时不登记（fail-open），合计按 0。
-func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *InflightReservation, userID int64, scope string, amount float64) (*InflightReservation, float64) {
+func (res *InflightReservation) track(scope string) error {
+	marker := "reservation:" + res.requestID + ":" + strconv.FormatInt(res.userID, 10) + ":" + scope
+	if res.tracked {
+		if res.settlement != nil {
+			if res.cache != nil {
+				marker += ",balance"
+			}
+			if len(res.scopes) > 0 {
+				marker += "," + strings.Join(res.scopes, ",")
+			}
+			return res.settlement.stage(marker)
+		}
+		return nil
+	}
+	ticket, err := beginSettlement(marker)
+	if err != nil {
+		return err
+	}
+	res.settlement = ticket
+	pendingReservations.Add(1)
+	res.tracked = true
+	return nil
+}
+
+func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *InflightReservation, userID int64, scope string, amount float64) (*InflightReservation, float64, error) {
 	cfg, ok := s.inflightReservationConfig()
 	if !ok {
-		return res, 0
+		return res, 0, nil
 	}
 	sc, ok := s.cache.(InflightScopeReservationCache)
 	if !ok || sc == nil {
-		return res, 0
+		return res, 0, nil
 	}
 	if res == nil {
 		ttl := defaultInflightReservationTTL
@@ -289,16 +321,27 @@ func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *Inf
 		res = &InflightReservation{userID: userID, requestID: uuid.NewString(), amount: amount, ttl: ttl}
 		res.refs.Store(1)
 	}
+	if err := res.track(scope); err != nil {
+		res.Release()
+		return nil, 0, ErrBillingServiceUnavailable.WithCause(err)
+	}
 	reserveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inflightReservationReserveTimeout)
 	pending, err := sc.ReserveInflightScope(reserveCtx, scope, res.requestID, amount, res.ttl)
 	cancel()
 	if err != nil {
+		if res.settlement != nil {
+			res.uncertain = true
+			res.scopeCache = sc
+			res.scopes = append(res.scopes, scope)
+			res.Release()
+			return nil, 0, ErrBillingServiceUnavailable.WithCause(err)
+		}
 		logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation failed for %s (fail-open): %v", scope, err)
-		return res, 0
+		return res, 0, nil
 	}
 	res.scopeCache = sc
 	res.scopes = append(res.scopes, scope)
-	return res, pending
+	return res, pending, nil
 }
 
 func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64, renew, capped bool) (*InflightReservation, error) {
@@ -322,6 +365,9 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 
 	balance, err := s.GetUserBalance(ctx, user.ID)
 	if err != nil {
+		if releaseLedger.Load() != nil {
+			return nil, ErrBillingServiceUnavailable.WithCause(err)
+		}
 		logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation balance read failed for user %d (fail-open): %v", user.ID, err)
 		return nil, nil
 	}
@@ -331,24 +377,36 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 		ttl = time.Duration(cfg.TTLSeconds) * time.Second
 	}
 	requestID := uuid.NewString()
+	res := &InflightReservation{userID: user.ID, requestID: requestID, amount: estimate, ttl: ttl}
+	if err := res.track("balance"); err != nil {
+		return nil, ErrBillingServiceUnavailable.WithCause(err)
+	}
 	reserveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inflightReservationReserveTimeout)
 	allowed, inflight, err := rc.ReserveInflightBalance(reserveCtx, user.ID, requestID, estimate, balance, ttl)
 	cancel()
 	if err != nil {
+		if res.settlement != nil {
+			res.cache = rc
+			res.uncertain = true
+			res.Release()
+			return nil, ErrBillingServiceUnavailable.WithCause(err)
+		}
+		res.Release()
 		logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation failed for user %d (fail-open): %v", user.ID, err)
 		return nil, nil
 	}
 	if !allowed {
+		res.Release()
 		logger.LegacyPrintf("service.billing_cache", "inflight reservation rejected: user=%d balance=%.6f inflight=%.6f estimate=%.6f", user.ID, balance, inflight, estimate)
 		return nil, ErrInsufficientBalance
 	}
 
-	r := &InflightReservation{cache: rc, userID: user.ID, requestID: requestID, amount: estimate, ttl: ttl}
-	r.refs.Store(1)
+	res.cache = rc
+	res.refs.Store(1)
 	if renewer, ok := s.cache.(InflightBalanceReservationRenewer); renew && ok && renewer != nil {
-		r.startRenewal(renewer)
+		res.startRenewal(renewer)
 	}
-	return r, nil
+	return res, nil
 }
 
 // ============================================

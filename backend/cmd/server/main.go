@@ -10,10 +10,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
+	"github.com/Wei-Shaw/sub2api/internal/server"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
@@ -59,13 +63,60 @@ func init() {
 func main() {
 	// Parse command line flags
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")
+	billingHandoff := flag.String("billing-handoff-json", "", "Verify and switch billing writer mode during downtime")
 	migrateOnly := flag.Bool("migrate-only", false, "Apply database migrations and exit")
 	migrationPlanJSON := flag.Bool("migration-plan-json", false, "Print a read-only database migration plan as JSON and exit")
 	migrationPlanSnapshotJSON := flag.String("migration-plan-snapshot-json", "", "Print a read-only migration plan from an immutable schema_migrations snapshot and exit")
 	migrationApplyPlanJSON := flag.String("migration-apply-plan-json", "", "Apply a verified migration plan from JSON and exit")
 	showVersion := flag.Bool("version", false, "Show version information")
 	clearDashboardCache := flag.Bool("clear-dashboard-cache", false, "Clear and verify the configured dashboard snapshot, then exit")
+	onlineGate := flag.String("migration-online-json", "", "Apply an authenticated online migration Gate and exit")
 	flag.Parse()
+	var handoffRequested bool
+	flag.Visit(func(option *flag.Flag) {
+		handoffRequested = handoffRequested || option.Name == "billing-handoff-json"
+	})
+	if handoffRequested {
+		if flag.NFlag() != 1 || flag.NArg() != 0 {
+			log.Fatal("Billing handoff requires a single, independent command")
+		}
+		cfg, err := config.LoadForBootstrap()
+		if err != nil {
+			log.Fatal("Invalid billing handoff configuration")
+		}
+		client := repository.InitRedis(cfg)
+		defer client.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		receipt, err := repository.BillingHandoff(ctx, os.Getenv("DATA_DIR"), client, *billingHandoff, os.Getenv("SUB2API_BILLING_RECONCILIATION_SHA256"))
+		if err != nil {
+			log.Fatalf("Billing handoff blocked: %v", err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(receipt); err != nil {
+			log.Fatal("Failed to write billing handoff receipt")
+		}
+		return
+	}
+	verifyOnly, modeErr := repository.MigrationVerifyOnly()
+	if modeErr != nil {
+		log.Fatal(modeErr)
+	}
+	var onlineRequested bool
+	flag.Visit(func(option *flag.Flag) {
+		onlineRequested = onlineRequested || option.Name == "migration-online-json"
+	})
+	if onlineRequested {
+		if *onlineGate == "" || flag.NFlag() != 1 || flag.NArg() != 0 {
+			log.Fatal("Online migration requires a single, independent command")
+		}
+		if err := runOnlineMigration(*onlineGate); err != nil {
+			log.Fatalf("Online migration paused: %v", err)
+		}
+		return
+	}
+	if verifyOnly && (*setupMode || *migrateOnly || *migrationApplyPlanJSON != "") {
+		log.Fatal("Setup and legacy migration commands are disabled in verify-only mode")
+	}
 	if *clearDashboardCache {
 		if *setupMode || *migrateOnly || *migrationPlanJSON || *migrationPlanSnapshotJSON != "" || *migrationApplyPlanJSON != "" || *showVersion {
 			fmt.Fprintln(os.Stderr, "dashboard_cache_refresh=failed reason=conflicting_mode")
@@ -189,6 +240,9 @@ func main() {
 
 	// Check if setup is needed
 	if setup.NeedsSetup() {
+		if verifyOnly {
+			log.Fatal("Verify-only startup requires an installed application")
+		}
 		// Check if auto-setup is enabled (for Docker deployment)
 		if setup.AutoSetupEnabled() {
 			log.Println("Auto setup mode enabled...")
@@ -245,6 +299,16 @@ func runSetupServer() {
 }
 
 func runMainServer() {
+	monitor, err := server.ConfigureReleaseMonitor()
+	if err != nil {
+		log.Fatalf("Invalid release environment: %v", err)
+	}
+	if monitor != nil {
+		dataDir := filepath.Dir(strings.TrimSpace(os.Getenv("SUB2API_BACKGROUND_ACTIVATION_FILE")))
+		if err := web.PrepareReleaseAssets(dataDir); err != nil {
+			log.Fatalf("Failed to prepare release assets: %v", err)
+		}
+	}
 	cfg, err := config.LoadForBootstrap()
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
@@ -261,12 +325,41 @@ func runMainServer() {
 		BuildType: BuildType,
 	}
 
+	writerDirectory := setup.GetDataDir()
+	if monitor != nil {
+		writerDirectory = filepath.Dir(strings.TrimSpace(os.Getenv("SUB2API_BACKGROUND_ACTIVATION_FILE")))
+	}
+	writerClient := repository.InitRedis(cfg)
+	writerCtx, stopWriterCheck := context.WithTimeout(context.Background(), 10*time.Second)
+	writerLock, err := repository.AcquireBillingWriter(writerCtx, writerDirectory, writerClient, monitor != nil)
+	stopWriterCheck()
+	_ = writerClient.Close()
+	if err != nil {
+		log.Fatalf("Billing writer blocked: %v", err)
+	}
+	defer writerLock.Close()
 	app, err := initializeApplication(buildInfo)
 	if err != nil {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
-	service.CloseReleaseActivationRegistration()
 	defer app.Cleanup()
+	var ordinaryRequests atomic.Int64
+	if monitor != nil {
+		dataDir := filepath.Dir(strings.TrimSpace(os.Getenv("SUB2API_BACKGROUND_ACTIVATION_FILE")))
+		if err := monitor.StartSettlements(dataDir, app.Gateway); err != nil {
+			log.Fatalf("Failed to initialize settlement journal: %v", err)
+		}
+	} else if cfg.Database.UserPlatformQuotaFlusherEnabled {
+		if err := app.Gateway.StartOrdinaryQuotaJournal(writerDirectory); err != nil {
+			log.Fatalf("Failed to initialize quota journal: %v", err)
+		}
+		next := app.Server.Handler
+		app.Server.Handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			ordinaryRequests.Add(1)
+			defer ordinaryRequests.Add(-1)
+			next.ServeHTTP(writer, request)
+		})
+	}
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)
@@ -282,9 +375,24 @@ func runMainServer() {
 		}
 	}
 
+	listener, err := net.Listen("tcp", app.Server.Addr)
+	if err != nil {
+		log.Fatalf("Failed to listen: %v", err)
+	}
+	if monitor != nil {
+		control, err := monitor.Start(app.Server.Addr, func(ctx context.Context) bool {
+			return app.DB.PingContext(ctx) == nil && app.Redis.Ping(ctx).Err() == nil
+		})
+		if err != nil {
+			log.Fatalf("Failed to start release monitor: %v", err)
+		}
+		defer control.Close()
+	}
+	service.CloseReleaseActivationRegistration()
+
 	// 启动服务器
 	go func() {
-		if err := app.Server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := app.Server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Failed to start server: %v", err)
 		}
 	}()
@@ -306,6 +414,8 @@ func runMainServer() {
 
 	if err := app.Server.Shutdown(ctx); err != nil {
 		log.Printf("Server forced to shutdown: %v", err)
+	} else if monitor == nil && cfg.Database.UserPlatformQuotaFlusherEnabled && ordinaryRequests.Load() == 0 {
+		app.Gateway.ConfirmOrdinaryQuotaDrain()
 	}
 
 	log.Println("Server exited")

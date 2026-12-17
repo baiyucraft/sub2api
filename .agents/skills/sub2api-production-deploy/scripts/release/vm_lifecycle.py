@@ -747,6 +747,30 @@ def _finalization_owner(original: dict, record: dict) -> dict:
     }
 
 
+def _blocked_consumption_worker(runner: dict) -> bool:
+    return (runner.get('status') == 'blocked_reconciliation' and type(runner.get('exit_code')) is int
+            and runner['exit_code'] == 1 and type(runner.get('terminal_receipt_schema')) is int
+            and runner['terminal_receipt_schema'] == 1 and runner.get('deployment_mode') == 'downtime'
+            and re.fullmatch(r'[1-9][0-9]{2,8}', str(runner.get('profile'))) is not None and int(runner['profile']) >= 297)
+
+
+def _finalization_worker_matches(runner: dict, expected: str) -> bool:
+    if runner.get('status') != expected:
+        return False
+    if expected == 'running':
+        return (runner.get('terminal_receipt_schema') == 1 and runner.get('deployment_mode') == 'downtime'
+                and re.fullmatch(r'[1-9][0-9]{2,8}', str(runner.get('profile'))) is not None
+                and int(runner['profile']) >= 297 and 'exit_code' in runner and runner['exit_code'] is None)
+    return type(runner.get('exit_code')) is int and runner['exit_code'] != 0
+
+
+def _finalization_lease_matches(lease: dict, expected: str) -> bool:
+    if expected == 'running':
+        return (lease.get('vm_power_status') == 'running' and re.fullmatch('[0-9a-f]{32}', str(lease.get('lease_token'))) is not None
+                and (lease.get('lease_status'), lease.get('vm_cleanup_status')) in {('active', 'pending'), ('retained', 'retained_failure')})
+    return lease.get('lease_status') == 'retained'
+
+
 def _validate_finalization_record(
     run_dir: Path, settings: VMSettings, release_id: str, commit: str, *,
     expected_runner_status: str = "failed",
@@ -769,18 +793,19 @@ def _validate_finalization_record(
         or (stopped and expected_runner_status != "blocked_reconciliation")
         or type(record.get("finished_at")) is not int
         or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("evidence_sha256", "")))
-        or original.get("lease_status") != "retained"
-        or lifecycle.get("lease_status") != "retained"
+        or not _finalization_lease_matches(original, expected_runner_status)
+        or not _finalization_lease_matches(lifecycle, expected_runner_status)
+        or (expected_runner_status == 'running' and original != lifecycle)
         or original.get("initially_running") is not preserve or original.get("vm_started_by_release") is not (not preserve)
         or ((preserve or stopped) and (
-            original != lifecycle or original.get("vm_cleanup_status") != "retained_failure"
+            original != lifecycle or (expected_runner_status != 'running' and original.get("vm_cleanup_status") != "retained_failure")
             or original.get("vm_power_status") != "running"
         ))
         or any(original.get(key) != lifecycle.get(key) for key in _FINALIZATION_IDENTITY)
         or original.get("release_id") != release_id or original.get("source_commit") != commit
         or original.get("vm_identity") != settings.identity or record.get("vm_boot_id") != original.get("vm_boot_id")
         or runner.get("release_id") != release_id or runner.get("commit") != commit
-        or runner.get("status") != expected_runner_status or type(runner.get("exit_code")) is not int or runner["exit_code"] == 0
+        or not _finalization_worker_matches(runner, expected_runner_status)
         or runner.get("pid") != original.get("pid") or runner.get("process_token") != original.get("process_token")
         or record.get("original_owner_sha256") != _file_sha256(run_dir / "vm-finalization-owner.json")
         or record.get("original_lifecycle_sha256") != _file_sha256(run_dir / "vm-lifecycle.json")
@@ -835,7 +860,7 @@ class RetainedVMFinalization(VMLease):
         self, run_dir: Path, release_id: str, commit: str, runner: dict, *,
         process_identity: Callable[[int], str | None], ssh=None,
         preserve_running_vm: bool = False, expected_runner_status: str = "failed",
-        already_stopped: bool = False,
+        already_stopped: bool = False, consumed_reconciliation: bool = False,
     ):
         super().__init__(run_dir, release_id, ssh, commit=commit)
         self.commit = commit
@@ -850,11 +875,16 @@ class RetainedVMFinalization(VMLease):
             or (already_stopped and (preserve_running_vm or expected_runner_status != "blocked_reconciliation"))
         ):
             raise VMLifecycleError("vm_finalization_mode_unproven")
-        if expected_runner_status != "failed" and (
+        if consumed_reconciliation:
+            if (consumed_reconciliation is not True or already_stopped or expected_runner_status != 'blocked_reconciliation'
+                    or not _blocked_consumption_worker(runner)):
+                raise VMLifecycleError('vm_finalization_worker_unproven')
+        elif expected_runner_status not in ("failed", "running") and (
             expected_runner_status != "blocked_reconciliation" or preserve_running_vm
         ):
             raise VMLifecycleError("vm_finalization_worker_unproven")
         self.expected_runner_status = expected_runner_status
+        self.consumed_reconciliation = consumed_reconciliation
         self.preserve_running_vm = preserve_running_vm
         self.already_stopped = already_stopped
         self.mode = FINALIZATION_SHUTDOWN
@@ -901,8 +931,7 @@ class RetainedVMFinalization(VMLease):
             current_runner = _read_state(self.run_dir / "runner.json")
             if (
                 current_runner != self.runner or current_runner.get("release_id") != self.release_id
-                or current_runner.get("commit") != self.commit or current_runner.get("status") != self.expected_runner_status
-                or type(current_runner.get("exit_code")) is not int or current_runner["exit_code"] == 0
+                or current_runner.get("commit") != self.commit or not _finalization_worker_matches(current_runner, self.expected_runner_status)
             ):
                 raise VMLifecycleError("vm_finalization_worker_unproven")
             existing = _read_state(self.run_dir / "vm-finalization.json", finalization=True)
@@ -928,14 +957,15 @@ class RetainedVMFinalization(VMLease):
             lifecycle = self.original_lifecycle
             if (
                 not self.original_owner or self.original_owner != lifecycle
-                or lifecycle.get("lease_status") != "retained"
+                or not _finalization_lease_matches(lifecycle, self.expected_runner_status)
+                or (self.consumed_reconciliation and not _finalization_lease_matches(lifecycle, 'running'))
                 or lifecycle.get("release_id") != self.release_id or lifecycle.get("source_commit") != self.commit
                 or lifecycle.get("vm_identity") != self.settings.identity
                 or lifecycle.get("pid") != current_runner["pid"] or lifecycle.get("process_token") != current_runner["process_token"]
                 or lifecycle.get("initially_running") is not self.preserve_running_vm
                 or lifecycle.get("vm_started_by_release") is not (not self.preserve_running_vm)
                 or ((self.preserve_running_vm or self.already_stopped) and (
-                    lifecycle.get("vm_cleanup_status") != "retained_failure"
+                    (self.expected_runner_status != 'running' and lifecycle.get("vm_cleanup_status") != "retained_failure")
                     or lifecycle.get("vm_power_status") != "running"
                 ))
                 or not isinstance(lifecycle.get("lease_token"), str) or not lifecycle["lease_token"]

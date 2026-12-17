@@ -817,6 +817,53 @@ def finalizer(h, retained, **kwargs):
                                     process_identity=kwargs.pop("process_identity", lambda _pid: None), ssh=h.ssh, **kwargs)
 
 
+@pytest.mark.parametrize('active', [False, True])
+@pytest.mark.parametrize('preserve', [False, True])
+def test_dead_downtime_worker_finalizes_original_lease_only(h, active, preserve):
+    h.running = preserve
+    runner = make_retained(h)
+    runner.update(status='running', exit_code=None, deployment_mode='downtime', profile='297', terminal_receipt_schema=1)
+    (h.run_dir / 'runner.json').write_text(json.dumps(runner), encoding='utf-8')
+    original = h.owner()
+    if active:
+        original.update(lease_status='active', vm_cleanup_status='pending')
+    h.write_owner(original)
+    (h.run_dir / 'vm-lifecycle.json').write_text(json.dumps(original), encoding='utf-8')
+    kwargs = dict(expected_runner_status='running', preserve_running_vm=preserve)
+    with pytest.raises(vm.VMLifecycleError):
+        with finalizer(h, runner, process_identity=lambda _pid: runner['process_token'], **kwargs):
+            pytest.fail('live worker permitted')
+    with finalizer(h, runner, **kwargs) as lease:
+        lease.complete(evidence_sha256='b' * 64, before_owner_commit=lambda: None)
+    result = vm.verify_retained_finalization(h.run_dir, 'release-a', 'a' * 40, expected_runner_status='running')
+    assert result['status'] == 'verified'
+    assert json.loads((h.run_dir / 'runner.json').read_bytes()) == runner
+    assert json.loads((h.run_dir / 'vm-lifecycle.json').read_bytes()) == original
+
+
+@pytest.mark.parametrize('preserve', [False, True])
+def test_blocked_consumption_retained_worker(h, preserve):
+    h.running = preserve
+    runner = make_retained(h)
+    runner.update(status='blocked_reconciliation', deployment_mode='downtime', profile='297', terminal_receipt_schema=1)
+    (h.run_dir / 'runner.json').write_text(json.dumps(runner), encoding='utf-8')
+    original = h.owner()
+    kwargs = dict(expected_runner_status=runner['status'], preserve_running_vm=preserve, consumed_reconciliation=True)
+    for reason in (dict(lease_status='active', vm_cleanup_status='pending'), dict(vm_cleanup_status='unknown'), dict(lease_token='')):
+        h.write_owner(dict(original, **reason))
+        (h.run_dir / 'vm-lifecycle.json').write_text(json.dumps(h.owner()), encoding='utf-8')
+        with pytest.raises(vm.VMLifecycleError):
+            with finalizer(h, runner, **kwargs):
+                pytest.fail('invalid retained owner permitted')
+    h.write_owner(original)
+    (h.run_dir / 'vm-lifecycle.json').write_text(json.dumps(original), encoding='utf-8')
+    with finalizer(h, runner, **kwargs) as lease:
+        lease.complete(evidence_sha256='b' * 64, before_owner_commit=lambda: None)
+    result = vm.verify_retained_finalization(h.run_dir, 'release-a', 'a' * 40, expected_runner_status=runner['status'])
+    assert result['vm_power_status'] == ('running' if preserve else 'stopped')
+    assert json.loads((h.run_dir / 'runner.json').read_bytes()) == runner
+
+
 def test_recovery_finalization_verifies_an_already_stopped_vm_without_power_operations(h, retained):
     retained["status"] = "blocked_reconciliation"
     runner = h.run_dir / "runner.json"

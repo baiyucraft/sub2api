@@ -329,7 +329,13 @@ write_release_active_override() {
   local health_url
   health_url=$(sub2api_healthcheck_url "$network_mode" "$host_port") || return 1
   {
-    printf 'services:\n  sub2api:\n    image: %s\n    container_name: sub2api\n' "$image" || return 1
+    printf 'services:\n  sub2api:\n    image: %s\n' "$image" || return 1
+    if [[ ${7:-sub2api} == sub2api ]]; then
+      printf '    container_name: sub2api\n' || return 1
+    else
+      [[ $7 =~ ^sub2api-candidate-[a-zA-Z0-9_.-]+$ ]] || return 1
+      printf '    container_name: %s\n' "$7" || return 1
+    fi
     if [[ $network_mode == host || -n $instance_id ]]; then
       printf '    environment:\n' || return 1
       if [[ $network_mode == host ]]; then
@@ -337,15 +343,25 @@ write_release_active_override() {
       fi
       if [[ -n $instance_id ]]; then
         printf '      SUB2API_INSTANCE_ID: %s\n' "$instance_id" || return 1
+        if [[ ${7:-sub2api} != sub2api ]]; then printf '      SUB2API_RELEASE_MODE: blue_green\n' || return 1; fi
         printf '      SUB2API_BACKGROUND_ACTIVATION_FILE: /app/data/.sub2api-active-instance\n' || return 1
         if [[ $gate_channel_monitor == true ]]; then
           printf '      SUB2API_CHANNEL_MONITOR_PUBLIC_READY_FILE: /app/data/.sub2api-channel-monitor-public-ready\n' || return 1
         fi
       fi
     fi
+    local restart_id=${instance_id%-*}
+    if [[ $restart_id =~ ^[0-9]{3,9}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ && ${restart_id%%-*} -ge 297 ]]; then
+      printf '    command: ["/bin/sh", "/run/sub2api-rollback/start.sh"]\n' || return 1
+    else
+      restart_id=
+    fi
     printf '    healthcheck:\n' || return 1
     printf '      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "%s"]\n' "$health_url" || return 1
     printf '    volumes:\n' || return 1
+    if [[ -n $restart_id ]]; then
+      printf '      - type: bind\n        source: /opt/sub2api/releases/%s/restart-input\n        target: /run/sub2api-rollback\n        read_only: true\n        bind:\n          create_host_path: false\n' "$restart_id" || return 1
+    fi
     printf '      - type: volume\n        source: sub2api_observer\n        target: /app/.tmp/maibon-probe-observation\n' || return 1
     printf 'volumes:\n  sub2api_observer:\n    driver: local\n' || return 1
   } > "$output"

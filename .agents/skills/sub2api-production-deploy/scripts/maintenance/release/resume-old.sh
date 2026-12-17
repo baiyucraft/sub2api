@@ -22,6 +22,13 @@ old_release_id=$(sed -n 's/^release_id=//p' "$state_dir/pre-active-app")
 [[ -z $old_release_id || $old_release_id =~ ^[A-Za-z0-9_.-]{1,128}$ ]]
 if [[ $deployment_mode == downtime ]]; then
   source "$assets_dir/downtime.sh"
+  billing_restore_sha256=${1:-}
+  [[ $# == 0 || ( $# == 1 && $billing_restore_sha256 =~ ^[a-f0-9]{64}$ && $context_profile -ge 297 ) ]]
+  if [[ -n $billing_restore_sha256 ]]; then
+    billing_private_file "$state_dir/billing-review-required"
+    [[ -f $state_dir/downtime-stop-intent && ! -L $state_dir/downtime-stop-intent &&
+       ! -e $state_dir/billing-ordinary-to-managed-intent && ! -L $state_dir/billing-ordinary-to-managed-intent ]]
+  fi
   domain=${PUBLIC_DOMAIN:?PUBLIC_DOMAIN is required}
   direct_ip=${DIRECT_IP:?DIRECT_IP is required}
   cd "$deploy_dir"
@@ -72,6 +79,7 @@ if [[ $deployment_mode == downtime ]]; then
     exited_runtime=$running_runtime
     current=$(downtime_runtime) || downtime_probe_failure "$?" 72 application_unknown
     [[ $current == "$exited_runtime" ]] || downtime_failure 73 generation_changed
+    assert_legacy_handoff managed-to-ordinary || downtime_failure 76 application_writers_unproven
     printf '%s %s\n' "$release_id" "${exited_runtime% *}" > "$state_dir/downtime-restart-intent.tmp"
     mv -T -- "$state_dir/downtime-restart-intent.tmp" "$state_dir/downtime-restart-intent"
     docker start "$running_id" >/dev/null || downtime_failure 77 application_unhealthy
@@ -92,11 +100,12 @@ if [[ $deployment_mode == downtime ]]; then
   if [[ $empty_plan == true ]]; then
     assert_empty_plan_rollback
     cmp -s "$state_dir/old-slot" "$active_slot_file"
-    if [[ -n $old_instance_id ]]; then write_release_activation_marker sub2api "$old_instance_id"; fi
+    if [[ -n $old_instance_id ]]; then write_release_activation_marker "$active_container" "$old_instance_id"; fi
   fi
   headers=$(mktemp "$state_dir/.old-health.XXXXXXXX")
   trap 'rm -f -- "$headers"' EXIT
   check_resume_readiness
+  restore_billing_restart "$running_id" || downtime_failure 76 application_writers_unproven
   if [[ $empty_plan == false ]]; then assert_downtime_unmigrated; else assert_empty_plan_rollback; fi
   assert_no_application_writers "$running_id" || downtime_probe_failure "$?" 76 application_writers_unproven
   if [[ $nginx_state == inactive || -e $state_dir/downtime-drain-intent || -L $state_dir/downtime-drain-intent ]]; then

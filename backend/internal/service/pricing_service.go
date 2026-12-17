@@ -432,7 +432,7 @@ func (s *PricingService) startUpdateScheduler() {
 		for {
 			select {
 			case <-ticker.C:
-				if remoteEnabled {
+				if remoteEnabled && backgroundReleaseActivation.permitsMaintenance() {
 					if err := s.syncWithRemote(); err != nil {
 						logger.LegacyPrintf("service.pricing", "[Pricing] Sync failed: %v", err)
 					}
@@ -468,7 +468,7 @@ func (s *PricingService) checkAndUpdatePricing() error {
 	// 如果配置了哈希URL，通过远程哈希检查是否有更新。本地文件已加载，服务已可用，
 	// 校验放到后台做：远端慢或不通时不挡启动与监听（fetchRemoteHash 请求挂住时会一直等到客户端超时）。
 	if s.cfg.Pricing.HashURL != "" {
-		go s.checkRemoteHashOnStartup()
+		startReleaseActivatedTask(func() { go s.checkRemoteHashOnStartup() })
 		return nil
 	}
 
@@ -481,7 +481,7 @@ func (s *PricingService) checkAndUpdatePricing() error {
 	fileAge := time.Since(info.ModTime())
 	maxAge := time.Duration(s.cfg.Pricing.UpdateIntervalHours) * time.Hour
 
-	if fileAge > maxAge {
+	if fileAge > maxAge && backgroundReleaseActivation.permitsMaintenance() {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Local file is %v old, updating...", fileAge.Round(time.Hour))
 		if err := s.downloadPricingData(); err != nil {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Download failed, using existing file: %v", err)

@@ -20,6 +20,8 @@ type PublicSettingsProvider interface {
 // FrontendServer is a stub for non-embed builds
 type FrontendServer struct{}
 
+func PrepareReleaseAssets(string) error { return nil }
+
 // NewFrontendServer returns an error when frontend is not embedded
 func NewFrontendServer(settingsProvider PublicSettingsProvider) (*FrontendServer, error) {
 	return nil, errors.New("frontend not embedded")

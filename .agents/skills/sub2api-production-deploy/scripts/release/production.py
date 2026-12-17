@@ -16,7 +16,8 @@ from pathlib import Path
 
 from .atomic import atomic_write, canonical_json
 from .backup_maintenance import UPLOAD_RESERVE_BYTES, ensure_backup_capacity
-from .capacity import check_peak_capacity, promotion_reserve
+from .capacity import (check_peak_capacity, dual_instance_budget,
+                       filesystem_peaks, measure, measure_live_capacity, promotion_reserve)
 from .environment import DeploymentEnvironment, deployment_role_nodes, load_deployment_environment
 from .gate import verify_gate
 from .manifest import committed_profile_contract, sha256_file, validate_image_id
@@ -52,6 +53,8 @@ DOWNTIME_FAILURE_CODES = {
     79: 'sample_timeout', 80: 'background_not_ready', 81: 'outbox_unconfirmed', 82: 'ingress_unconfirmed',
     -1: 'ssh_disconnected',
 }
+BLUE_GREEN_DRAIN_FIELDS = {"drained_instance", "drained_boot", "drain_zero_samples", "settlement_receipt_sha256"}
+BLUE_GREEN_WINDOWS = {f"window_{index}_{key}" for index in range(1, 5) for key in ("requests", "errors", "seconds")}
 RECOVERED_CLAIM_FIELDS = {
     "recovery_marker_verified", "release_claim_reconciled", "plaintext_state_removed",
     "active_slot_verified", "application_health", "nginx_active", "backup_timer_enabled",
@@ -554,8 +557,10 @@ def gate_consumption_probe_script(
     image_id: str,
     active_claim: str = "/opt/sub2api/releases/.active-release",
     active_slot: str = "/opt/sub2api/active-app",
+    *, blue_green: bool = False,
 ) -> str:
     consumed = f"{release_dir}/.consumed"
+    expected_container = f"sub2api-candidate-{release_id}" if blue_green else "sub2api"
     recovered = f"{release_dir}/.recovered"
     compose_probe = '''
 export ACTIVE_CLAIM=$1 RELEASE_DIR=$2
@@ -584,12 +589,12 @@ read_slot_fields() {{
 slot_container= slot_image= slot_release= slot_port= slot_instance=
 slot_readable=false
 if test -f \"$slot\" && test ! -L \"$slot\" && read_slot_fields 2>/dev/null; then slot_readable=true; fi
-expected_instance={shlex.quote(f'{release_id}-active')}
+expected_instance={shlex.quote(release_id + ('-candidate' if blue_green else '-active'))}
 health_headers=$(mktemp /tmp/sub2api-consumed-probe.XXXXXX)
 trap 'rm -f \"$health_headers\"' EXIT
 managed_upstream=${{NGINX_MANAGED_UPSTREAM:-/etc/nginx/conf.d/sub2api-release-upstream.conf}}
 slot_valid=false
-if test \"$slot_readable\" = true && test \"$slot_container\" = sub2api && {{ test \"$slot_port\" = 18080 || test \"$slot_port\" = 18081; }} && test \"$slot_instance\" = \"$expected_instance\" && test \"$slot_image\" = {shlex.quote(image_id)} && test \"$slot_release\" = {shlex.quote(release_id)} && probe_equals {shlex.quote(image_id)} docker inspect -f '{{{{.Image}}}}' \"$slot_container\" 2>/dev/null && probe_equals healthy docker inspect -f '{{{{.State.Health.Status}}}}' \"$slot_container\" 2>/dev/null && curl -sS -D \"$health_headers\" -o /dev/null \"http://127.0.0.1:$slot_port/health\" && grep -Eiq \"^x-sub2api-instance:[[:space:]]*$expected_instance\\r?$\" \"$health_headers\" && grep -Eiq '^x-sub2api-background-ready:[[:space:]]*true\\r?$' \"$health_headers\" && grep -Fq \"server 127.0.0.1:$slot_port;\" \"$managed_upstream\" && probe_equals active systemctl is-active nginx 2>/dev/null; then
+if test \"$slot_readable\" = true && test \"$slot_container\" = {shlex.quote(expected_container)} && {{ test \"$slot_port\" = 18080 || test \"$slot_port\" = 18081; }} && test \"$slot_instance\" = \"$expected_instance\" && test \"$slot_image\" = {shlex.quote(image_id)} && test \"$slot_release\" = {shlex.quote(release_id)} && probe_equals {shlex.quote(image_id)} docker inspect -f '{{{{.Image}}}}' \"$slot_container\" 2>/dev/null && probe_equals healthy docker inspect -f '{{{{.State.Health.Status}}}}' \"$slot_container\" 2>/dev/null && curl -fsS --max-time 5 -D \"$health_headers\" -o /dev/null \"http://127.0.0.1:$slot_port/health\" && grep -Eiq \"^x-sub2api-instance:[[:space:]]*$expected_instance[[:space:]]*$\" \"$health_headers\" && grep -Eiq '^x-sub2api-background-ready:[[:space:]]*true[[:space:]]*$' \"$health_headers\" && grep -Fq \"server 127.0.0.1:$slot_port;\" \"$managed_upstream\" && probe_equals active systemctl is-active nginx 2>/dev/null; then
   slot_valid=true
 fi
 compose_valid=false
@@ -629,7 +634,7 @@ class ProductionRelease:
         return path
 
     def __init__(self, gate_dir: Path, profile_name: str, environment: DeploymentEnvironment | None = None,
-                 *, before_claim_guard=None) -> None:
+                 *, before_claim_guard=None, resume_result: dict | None = None) -> None:
         self.gate_dir = gate_dir
         self.profile = get_release_profile(profile_name)
         self.document = verify_gate(gate_dir, TRUSTED_KEY, profile_name, accepted_schemas=frozenset({2}))
@@ -731,6 +736,14 @@ class ProductionRelease:
             "stage": "init",
             "history": [],
         }
+        if resume_result is not None:
+            if (not self.blue_green or resume_result.get("release_id") != self.release_id
+                    or resume_result.get("deployment_mode") != "blue-green"
+                    or resume_result.get("status") not in {"running", "failed", "blocked_reconciliation", "verified"}
+                    or not isinstance(resume_result.get("history"), list)):
+                raise RuntimeError("invalid interrupted blue-green release")
+            self.result = resume_result
+            return
         with self.result_path.open("xb") as result_file:
             result_file.write(canonical_json(self.result) + b"\n")
             result_file.flush()
@@ -1124,6 +1137,172 @@ exit "$code"
             "catalog_sha256": plan["catalog_sha256"],
         })
 
+    @property
+    def blue_green(self) -> bool:
+        return "online_migration" in getattr(self, "manifest", {}) and self.deployment_mode == "blue-green"
+
+    def blue_green_action(self, action: str, fields: set[str], timeout: int = 300) -> dict[str, str]:
+        if not self.blue_green:
+            raise RuntimeError("missing signed blue-green policy")
+        script = f'''set -Eeuo pipefail
+export RELEASE_DIR={shlex.quote(self.release_dir)}
+domain={shlex.quote(self.profile["public_domain"])}
+direct_ip={shlex.quote(self.profile["direct_public_ip"])}
+claim=/opt/sub2api/releases/.active-release
+[[ -d $claim && ! -L $claim ]]
+printf '%s  %s\\n' {sha256_file(self.gate_dir / 'gate.json')} "$claim/gate.json" {sha256_file(self.gate_dir / 'gate.sig')} "$claim/gate.sig" | sha256sum --status -c -
+source {self.active_assets}/context.sh
+bg_action {shlex.quote(action)}
+'''
+        return self.run_remote("racknerd", script, fields, timeout=timeout)
+
+    def verify_blue_green_routes(self, instance: str, background: bool, phase: str, *, identity: dict | None = None) -> None:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", instance):
+            raise RuntimeError("invalid public instance identity")
+        domain = self.environment.public_domain
+        evidence = {**(identity or {}), "instance_id": instance, "background_ready": str(background).lower()}
+        for name, route in (("direct", self.environment.direct_route), ("relay", self.environment.relay_route)):
+            script = f'''set -Eeuo pipefail
+headers=$(mktemp)
+trap 'rm -f -- "$headers"' EXIT
+code=$(curl -fsS -H 'Connection: close' -H 'Cache-Control: no-cache' -D "$headers" -o /dev/null -w '%{{http_code}}' --connect-timeout 3 --max-time 5 --resolve {shlex.quote(domain + ':443:' + route['address'])} {shlex.quote('https://' + domain + '/health')})
+[[ $code == 200 ]]
+awk -v instance={shlex.quote(instance)} -v background={str(background).lower()} '
+  {{sub(/\\r$/, "")}}
+  tolower($1)=="x-sub2api-instance:" {{if (++ids!=1 || NF!=2 || $2!=instance) exit 1}}
+  tolower($1)=="x-sub2api-background-ready:" {{if (++roles!=1 || NF!=2 || $2!=background) exit 1}}
+  END {{if (ids!=1 || roles!=1) exit 1}}' "$headers"
+printf 'version_verified=pass\\n'
+'''
+            values = self.run_remote(route["observer"], script, {"version_verified"}, timeout=30)
+            if values.get("version_verified") != "pass":
+                raise RuntimeError("public version could not be confirmed")
+            evidence[name] = "pass"
+        self.record_blue_green(phase, evidence)
+
+    def record_blue_green(self, phase: str, evidence: dict[str, str]) -> None:
+        matching = [event for event in self.result["history"] if event.get("stage") == phase]
+        if not matching:
+            self.stage(phase, evidence)
+        elif len(matching) != 1 or matching[0].get("evidence") != evidence:
+            raise RuntimeError("inconsistent blue-green receipt: " + phase)
+
+    def resume_blue_green(self, action: str) -> None:
+        history = {event["stage"]: event.get("evidence", {}) for event in self.result["history"]}
+        if (not self.blue_green or history.get("blue_green_backup_verified", {}).get("online_backup") != "pass"
+                or "nginx_ingress_applied" not in history or "blue_green_baseline_verified" not in history):
+            raise RuntimeError("blue-green backup or ingress receipt is unavailable")
+        self.backup_values = history.get('backup_verified', {})
+        if history['blue_green_backup_verified'].get('promoted_receipt_sha256') != promoted_receipt_sha(self.release_id, self.backup_values):
+            raise RuntimeError('interrupted release backup receipt differs')
+        if 'blue_green_reverse_drained' in history:
+            if action != 'rollback':
+                raise RuntimeError('drained rollback cannot resume forward')
+            self.validate_reverse_drain(history['blue_green_reverse_drained'])
+            return
+        consumed = self.remote_gate_consumed()
+        if consumed is None:
+            raise RuntimeError("cannot determine remote Gate state")
+        if self.result.get('status') == 'verified' and not consumed:
+            raise RuntimeError('verified release cannot replay production steps')
+        if consumed:
+            if action != "continue" or "blue_green_consume_ready" not in history:
+                raise RuntimeError("consumed Gate cannot be rolled back or replayed")
+            self.verify_blue_green_routes(f"{self.release_id}-candidate", True, "blue_green_promoted")
+            cleanup = self.finish_consumed_cleanup()
+            self.result["status"] = "verified"
+            self.stage("production_verified_after_reconciliation", {**history['blue_green_consume_ready'], "gate_consumed": "true", **cleanup})
+            return
+        phase = self.blue_green_action("resume-phase", {"resume_phase"})["resume_phase"]
+        self.stage("blue_green_resuming", {"resume_phase": phase, "action": action})
+        if action == "rollback" and phase in {"route", "observe", "reverse"}:
+            self.reverse_blue_green()
+            return
+        if action != "continue" or phase not in {"switch", "route", "observe", "promote"}:
+            raise RuntimeError("unsafe blue-green resume direction")
+        self.resume_phase = phase
+        if 'candidate_healthy' in history:
+            self.check_blue_green_start_capacity(candidate=history['candidate_healthy'])
+        if phase == "switch":
+            if "candidate_healthy" not in history:
+                self.bind_migration_plan()
+                self.switch()
+            pending = {step['filename'] for step in self.evidence['migration_evidence']['pending']}
+            self.migration_plan = {'existing': [item for item in self.manifest['migration_catalog'] if item['filename'] not in pending]}
+            self.postflight_migration_hooks_v2()
+        elif "candidate_healthy" not in history:
+            raise RuntimeError("candidate readiness was not recorded")
+        if phase == "promote" or (phase == "observe" and "blue_green_promotion_ready" in history):
+            ready = history["blue_green_promotion_ready"]
+            if not all(isinstance(ready.get(key), dict) for key in ("direct", "relay", "verified", "attribution")):
+                raise RuntimeError("public verification receipts are missing")
+            self.complete_switch("blue-green", ready["direct"], ready["relay"], ready["verified"], ready["attribution"])
+        else:
+            self.verify_and_finalize()
+
+    def reverse_blue_green(self) -> None:
+        self.stage("blue_green_rollback_intent")
+        values = self.rollback_route()
+        self.verify_blue_green_routes(values["rollback_instance"], True, "blue_green_rollback_verified")
+        self.stage("blue_green_reverse_draining", timeout=3900)
+        drained = self.blue_green_action("reverse-drain", {"reverse_drain"} | BLUE_GREEN_DRAIN_FIELDS, timeout=3900)
+        self.validate_reverse_drain(drained)
+        restored = self.restore_backup_units(quoted_env({"STATE_ROOT": "/opt/sub2api/backups/release-state", "STATE_DIR": self.state_dir}))
+        self.stage("blue_green_reverse_drained", {**drained, **restored})
+
+    def validate_reverse_drain(self, drained: dict) -> None:
+        candidate = next(event['evidence'] for event in self.result['history'] if event['stage'] == 'candidate_healthy')
+        if (drained.get("reverse_drain") != "drained" or drained.get("drain_zero_samples") != "3"
+                or drained.get('drained_instance') != f'{self.release_id}-candidate'
+                or drained.get('drained_boot') != candidate['candidate_boot']
+                or not re.fullmatch('[a-f0-9]{64}', drained.get('settlement_receipt_sha256', ''))):
+            raise RuntimeError("candidate drain unconfirmed")
+
+    def finish_blue_green_rollback(self) -> dict[str, str]:
+        history = {event['stage']: event.get('evidence', {}) for event in self.result['history']}
+        if not self.blue_green or 'blue_green_reverse_drained' not in history:
+            raise RuntimeError("rollback requires confirmed reverse drain")
+        self.validate_reverse_drain(history['blue_green_reverse_drained'])
+        prior = history['blue_green_rollback_verified']
+        if prior['instance_id'] != history['blue_green_baseline_verified']['instance_id']:
+            raise RuntimeError('rollback instance differs from original slot')
+        status_script = f'''set -Eeuo pipefail
+claim=/opt/sub2api/releases/.active-release
+release={shlex.quote(self.release_dir)}
+[[ ! -e $release/.consumed && ! -L $release/.consumed && ! -L $release/.recovered && ! -L $claim ]]
+if [[ -d $release/.recovered ]]; then
+  [[ ! -e $claim ]]
+  claim=$release/.recovered
+  phase=recovered
+elif [[ -f $claim/plaintext-cleaned && ! -L $claim/plaintext-cleaned ]]; then
+  phase=cleaned
+else
+  phase=retire
+fi
+[[ -d $claim && ! -L $claim/gate.json && ! -L $claim/gate.sig ]]
+printf '%s  %s\\n' {sha256_file(self.gate_dir / 'gate.json')} "$claim/gate.json" {sha256_file(self.gate_dir / 'gate.sig')} "$claim/gate.sig" | sha256sum --status -c -
+printf 'phase=%s\\n' "$phase"
+'''
+        phase = self.run_remote('racknerd', status_script, {'phase'})['phase']
+        if phase not in {'retire', 'cleaned', 'recovered'}:
+            raise RuntimeError('rollback claim state is unconfirmed')
+        if phase == 'retire':
+            self.rollback_nginx_ingress()
+        self.verify_blue_green_routes(prior["instance_id"], True, "blue_green_rollback_verified")
+        env = quoted_env({"RELEASE_DIR": self.release_dir})
+        if phase == 'retire':
+            if self.blue_green_action("retire", {"candidate_retired"}).get('candidate_retired') != 'true':
+                raise RuntimeError('rollback candidate retirement unconfirmed')
+            cleaned = self.run_remote("racknerd", f"{env} {self.active_assets}/cleanup-state.sh", {"plaintext_state_removed", "state_cleanup"})
+            if cleaned.get("plaintext_state_removed") != "true":
+                raise RuntimeError("blue-green rollback cleanup is incomplete")
+        if phase != 'recovered':
+            self.run_remote("racknerd", f"{env} {self.active_assets}/reconcile.sh", {"release_claim_reconciled"})
+        script = recovered_claim_probe_script(self.release_id, self.image_id, sha256_file(self.gate_dir / "gate.json"), sha256_file(self.gate_dir / "gate.sig"))
+        recovered = self.run_remote("racknerd", script, RECOVERED_CLAIM_FIELDS)
+        validate_recovered_claim_evidence(recovered, self.image_id, self.manifest["production_current_image_id"])
+        return recovered
+
     def verify_public_health_routes(self, phase: str) -> tuple[dict[str, str], dict[str, str]]:
         """Verify both public HTTPS health routes without issuing a model request.
 
@@ -1211,7 +1390,7 @@ exit "$code"
             raise RuntimeError("freeze state directory differs from release state")
         if any(values.get(field) != "true" for field in checks):
             raise RuntimeError("release freeze evidence is incomplete")
-        if downtime and values.get("pre_switch_image_id") != self.evidence["production_current_image_id"]:
+        if (downtime or self.blue_green) and values.get("pre_switch_image_id") != self.evidence["production_current_image_id"]:
             raise RuntimeError("frozen application differs from signed baseline")
         self.stage("release_state_captured", values)
 
@@ -1229,7 +1408,7 @@ exit "$code"
             backup_values["AGE_RECIPIENT_FILE"] = f"{self.release_dir}/backup-recipient.txt"
         backup_env = quoted_env(backup_values)
         fields = BACKUP_FIELDS
-        if getattr(self, "deployment_mode", None) == "downtime":
+        if getattr(self, "deployment_mode", None) == "downtime" or self.blue_green:
             fields = fields.union(ONLINE_FIELDS)
         try:
             return self.run_remote(
@@ -1310,7 +1489,7 @@ exit "$code"
         self.backup_values = values
         if values.get("local_restore_point_ready") != "true":
             raise RuntimeError("local coordinated restore point is not ready")
-        if getattr(self, 'deployment_mode', None) == 'downtime':
+        if getattr(self, 'deployment_mode', None) == 'downtime' or self.blue_green:
             if online_receipt(self.release_id, values)['backup_attempt_id'] != f'{self.release_id}-{attempt}':
                 raise RuntimeError('downtime backup attempt differs')
         artifact_size = values.get("artifact_size", "")
@@ -1398,7 +1577,7 @@ exit "$code"
                 or int(free_bytes) < minimum_after_copy):
             raise RuntimeError("promoted recovery point has insufficient backup capacity")
         self.backup_values = {**values, **promoted}
-        if getattr(self, 'deployment_mode', None) == 'downtime':
+        if getattr(self, 'deployment_mode', None) == 'downtime' or self.blue_green:
             promoted_receipt_sha(self.release_id, self.backup_values)
         self.stage("backup_verified", self.backup_values)
 
@@ -1783,10 +1962,66 @@ observe_downtime_requests
             for phase in hook.get("postflight", ("postflight",)):
                 self.run_remote("racknerd", f"{env} {self.active_assets}/{hook['script']} {phase} >/dev/null && printf 'hook_verified=true\\n'", {"hook_verified"})
 
+    def check_blue_green_start_capacity(self, *, candidate: dict | None = None) -> str:
+        node = self.environment.direct_route['target_node']
+        self.environment.assert_current()
+        self.runner.assert_configuration_current()
+        fields = {'candidate_state', 'candidate_port', 'capacity_at'}
+        if candidate is not None:
+            state = self.blue_green_action('resume-state', fields | {'candidate_boot'})
+            if (state.get('candidate_state') != 'running' or state.get('candidate_port') not in {'18080', '18081'}
+                    or state['candidate_port'] != candidate.get('candidate_port') or not state.get('candidate_boot')
+                    or state['candidate_boot'] != candidate.get('candidate_boot')):
+                raise RuntimeError('blue-green resumed candidate identity is unconfirmed')
+        else:
+            state = self.blue_green_action('start-state', fields)
+        observed = measure(self.runner, node, 'racknerd')
+        live = (measure_live_capacity(self.runner, node, candidate_port=int(state['candidate_port']))
+                if candidate is not None else measure_live_capacity(self.runner, node))
+        budget = dual_instance_budget(self.evidence['dual_instance_peak'], live)
+        running = state.get('candidate_state') == 'running'
+        if (state.get('candidate_port') != str(live['candidate_port']) or state.get('candidate_state') not in {'absent', 'running'}
+                or running and ((candidate is None and getattr(self, 'resume_phase', '') != 'switch') or live['port_available'] != 0)):
+            raise RuntimeError('blue-green candidate capacity identity is unconfirmed')
+        disk = budget['additional_disk_bytes']
+        inodes = budget['additional_disk_inodes']
+        required = budget['required']
+        if running:
+            required = {**required, 'port': 0}
+        filesystems = filesystem_peaks('racknerd', observed, {'candidate': disk}, self.profile['minimum_rack_free_bytes'],
+                                       inode_costs=inodes)
+        enough = (all(item['sufficient'] for item in filesystems) and
+                  all(budget['available'][name] >= amount for name, amount in required.items()))
+        self.stage('blue_green_start_capacity', {**state, 'sufficient': enough, 'required': required,
+                                                'available': budget['available'], 'filesystems': filesystems})
+        if not enough:
+            raise RuntimeError('blue-green candidate start capacity is insufficient')
+        if not re.fullmatch(r'[0-9]{10}', state.get('capacity_at', '')):
+            raise RuntimeError('blue-green capacity measurement time is unconfirmed')
+        if candidate is not None:
+            confirmed = self.blue_green_action('resume-state', fields | {'candidate_boot'})
+            if (any(confirmed.get(name) != state[name] for name in ('candidate_port', 'candidate_state', 'candidate_boot'))
+                    or not 0 <= int(confirmed['capacity_at']) - int(state['capacity_at']) < 60):
+                raise RuntimeError('blue-green capacity sample is stale')
+        return state['capacity_at']
+
     def switch(self) -> None:
+        if self.blue_green:
+            self.check_blue_green_start_capacity()
         self.stage("migration_and_switch", timeout=1200)
         self.migration_started = True
         env = quoted_env({"RELEASE_DIR": self.release_dir, "DEPLOYMENT_MODE": self.deployment_mode})
+        if getattr(self, "resume_phase", "") == "switch" and self.blue_green:
+            env += " BG_RESUME=true"
+        if self.blue_green:
+            migrated = self.run_remote('racknerd', f'{env} BG_PHASE=migrate {self.active_assets}/switch.sh',
+                                       {'migration_checked'}, timeout=1200)
+            if migrated.get('migration_checked') != 'true':
+                raise RuntimeError('online migration completion is unconfirmed')
+            self.stage('blue_green_migration_checked', migrated)
+            measured_at = self.check_blue_green_start_capacity()
+            env += f' BG_PHASE=start BG_CAPACITY_AT={measured_at}'
+            self.stage('migration_and_switch', timeout=1200)
         allowed = {
             "migration_verified", "running_image_id", "internal_health", "public_traffic_enabled",
             "candidate_container", "candidate_port", "active_container", "active_port",
@@ -1911,6 +2146,8 @@ observe_downtime_requests
                 "prompt_audit_jobs",
                 "prompt_audit_events",
             }
+        if self.blue_green:
+            allowed.update({"catalog_sha256", "plan_sha256", "production_snapshot_sha256", "candidate_boot", "old_boot"})
         try:
             values = self.run_remote(
                 "racknerd",
@@ -2058,6 +2295,7 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
         self.stage("candidate_healthy", values)
 
     def verify_and_finalize(self) -> None:
+        resume_phase = getattr(self, "resume_phase", "")
         deployment_mode = getattr(self, "deployment_mode", "blue-green")
         self.stage("public_route_verification", timeout=3300)
         expose_env = quoted_env({
@@ -2067,14 +2305,19 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             "DIRECT_IP": self.profile["direct_public_ip"],
         })
         self.route_switch_attempted = True
-        exposed = self.run_remote(
-            "racknerd",
-            f"{expose_env} {self.active_assets}/expose.sh",
-            {"public_traffic_enabled", "nginx_reload", "new_active_container", "new_active_port", "previous_container", "previous_port"},
-        )
+        if resume_phase != "observe":
+            if resume_phase == "route":
+                expose_env += " BG_RESUME=true"
+            exposed = self.run_remote(
+                "racknerd",
+                f"{expose_env} {self.active_assets}/expose.sh",
+                {"public_traffic_enabled", "nginx_reload", "new_active_container", "new_active_port", "previous_container", "previous_port"},
+            )
+            self.stage("nginx_reloaded", exposed)
         self.public_exposed = True
         self.route_switched = True
-        self.stage("nginx_reloaded", exposed)
+        if self.blue_green:
+            self.verify_blue_green_routes(f"{self.release_id}-candidate", False, "blue_green_routed")
         verify_env = quoted_env(
             {
                 "RELEASE_DIR": self.release_dir,
@@ -2098,6 +2341,19 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             "canary_usage_records": "0",
         }
         self.stage("split_route_verified", {"direct_path": direct["route_health"], "dmit_path": dmit["route_health"], **attribution})
+        if self.blue_green:
+            self.stage("blue_green_observing", timeout=300)
+            observed = self.blue_green_action("observe", {"observation", "observation_seconds", "observation_windows", "candidate_boot", "candidate_port",
+                                                         "baseline_requests", "baseline_errors", "baseline_uptime"} | BLUE_GREEN_WINDOWS)
+            self.record_blue_green("blue_green_observed", observed)
+            if (observed.get("observation") != "pass" or observed.get("observation_windows") != "4"
+                    or int(observed.get("observation_seconds", "0")) < 120):
+                raise RuntimeError("blue-green observation failed")
+            self.verify_blue_green_routes(f"{self.release_id}-candidate", False, "blue_green_observation_verified")
+            self.stage("blue_green_promotion_ready", {"direct": direct, "relay": dmit, "verified": verified, "attribution": attribution})
+        self.complete_switch(deployment_mode, direct, dmit, verified, attribution)
+
+    def complete_switch(self, deployment_mode, direct, dmit, verified, attribution) -> None:
         finalize_env = quoted_env(
             {
                 "RELEASE_DIR": self.release_dir,
@@ -2106,7 +2362,7 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             }
         )
         finalize_stage = "downtime_finalizing" if deployment_mode == "downtime" else "old_slot_draining"
-        self.stage(finalize_stage, timeout=7500)
+        self.stage(finalize_stage, timeout=7500 if not self.blue_green else 3900)
         try:
             final = self.run_remote(
                 "racknerd",
@@ -2114,10 +2370,10 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
                 {
                     "auto_sync_enabled", "running_image_id", "final_health", "final_logs",
                     "background_activation", "compose_managed", "old_container", "old_port",
-                    "drain_status", "drain_connections", "candidate_drain_connections",
+                    "drain_status", "drain_connections", "candidate_drain_connections", "drain_seconds",
                     "prompt_audit_disabled", "prompt_audit_jobs", "prompt_audit_events",
-                },
-                timeout=7500,
+                } | (BLUE_GREEN_DRAIN_FIELDS if self.blue_green else set()),
+                timeout=3900 if self.blue_green else 7500,
             )
         except BaseException:
             try:
@@ -2141,7 +2397,17 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
         if final["drain_status"] not in {"drained", "not_applicable"}:
             raise RuntimeError(f"old application slot did not drain: {final['drain_status']}")
         completed_stage = "downtime_finalized" if deployment_mode == "downtime" else "old_slot_drained"
-        self.stage(completed_stage, final)
+        if self.blue_green:
+            self.record_blue_green(completed_stage, final)
+        else:
+            self.stage(completed_stage, final)
+        if self.blue_green:
+            self.verify_blue_green_routes(f"{self.release_id}-candidate", True, "blue_green_promoted")
+            proof = self.blue_green_action("final-verified", BLUE_GREEN_DRAIN_FIELDS | {
+                "version_verified", "candidate_boot", "candidate_port", "old_port"})
+            if proof.get("version_verified") != "pass":
+                raise RuntimeError("promoted candidate identity unconfirmed")
+            self.record_blue_green('blue_green_final_verified', proof)
         relay_route = self.environment.relay_route
         relay_health = (
             f"{{ required_observed=$(curl -sS --resolve {shlex.quote(self.environment.public_domain)}:443:"
@@ -2154,6 +2420,16 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
         backup_units = self.restore_backup_units(restore_env)
         self.units_masked = False
         self.stage("post_switch_services_restored", {**external_final, **backup_units})
+        ready = {**verified, 'direct_route_health': direct['route_health'], 'direct_streaming': direct['streaming'],
+                 'dmit_route_health': dmit['route_health'], 'dmit_streaming': dmit['streaming'], **attribution,
+                 **final, **external_final, **backup_units}
+        if self.blue_green:
+            from .supervisor import verify_blue_green_history
+
+            verify_blue_green_history(self.result, self.release_id, self.manifest, self.evidence)
+            self.record_blue_green('blue_green_consume_ready', ready)
+        elif int(self.manifest.get('profile', 0)) >= 297:
+            self.stage('downtime_consume_ready', ready)
         consume_env = quoted_env({"RELEASE_DIR": self.release_dir})
         consumed = self.run_remote(
             "racknerd",
@@ -2172,13 +2448,7 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
             {"candidate_removed", "previous_removed"},
         )
         self.result["status"] = "verified"
-        route_evidence = {
-            "direct_route_health": direct["route_health"],
-            "direct_streaming": direct["streaming"],
-            "dmit_route_health": dmit["route_health"],
-            "dmit_streaming": dmit["streaming"],
-        }
-        self.stage("production_verified", {**verified, **route_evidence, **attribution, **final, **external_final, **backup_units, **consumed, **slot_cleanup, **cleaned})
+        self.stage('production_verified', {**ready, **consumed, **slot_cleanup, **cleaned})
 
     def recover(self) -> None:
         downtime = getattr(self, 'deployment_mode', None) == 'downtime'
@@ -2539,7 +2809,8 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
         values = self.run_remote(
             "racknerd",
             f"claim={claim}; if test ! -d \"$claim\" && test -d {consumed}; then claim={consumed}; fi; {quoted_env({'RELEASE_DIR': self.release_dir, 'PUBLIC_DOMAIN': self.profile['public_domain'], 'DIRECT_IP': self.profile['direct_public_ip']})} ACTIVE_CLAIM=\"$claim\" \"$claim/assets/rollback-route.sh\"",
-            {"route_rollback", "nginx_reload", "active_container", "active_port", "candidate_preserved"},
+            {"route_rollback", "nginx_reload", "active_container", "active_port", "candidate_preserved"}
+            | ({"rollback_instance"} if self.blue_green else set()),
         )
         self.route_switched = False
         self.public_exposed = False
@@ -2562,7 +2833,7 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
         try:
             values = self.run_remote(
                 "racknerd",
-                gate_consumption_probe_script(self.release_dir, self.release_id, self.image_id),
+                gate_consumption_probe_script(self.release_dir, self.release_id, self.image_id, blue_green=self.blue_green),
                 {"gate_consumed"},
             )
         except BaseException:
@@ -2629,6 +2900,8 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                     self.runner, self.environment, self.profile, self.gate_dir.parent,
                     self.release_id, (self.manifest.get('recovery_gate') or {}).get('mode', 'specialized'),
                     self.evidence['candidate_size'],
+                    **({"gate_manifest": self.manifest, "gate_evidence": self.evidence}
+                       if int(self.manifest.get("profile", 0)) >= 297 else {}),
                 )
             if resume_preflight:
                 self.before_claim_guard()
@@ -2637,6 +2910,9 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
             self.preflight()
             self.verify_public_health_routes("pre_switch")
             self.freeze()
+            if self.blue_green:
+                eligible = self.blue_green_action("eligible", {"active_instance", "old_boot", "running_image_id"})
+                self.verify_blue_green_routes(eligible["active_instance"], True, "blue_green_baseline_verified", identity=eligible)
             if getattr(self, 'deployment_mode', None) == 'downtime':
                 if getattr(self, 'manifest', {}).get('schema') == 2:
                     self.prepare_downtime()
@@ -2647,6 +2923,12 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
             else:
                 self.migration_preflight()
                 self.backup()
+                if self.blue_green:
+                    confirmed = self.blue_green_action("backup-verified", {"online_backup", "promoted_receipt_sha256"})
+                    if (confirmed.get("online_backup") != "pass" or confirmed.get("promoted_receipt_sha256") !=
+                            promoted_receipt_sha(self.release_id, self.backup_values)):
+                        raise RuntimeError("online backup receipt unavailable")
+                    self.stage("blue_green_backup_verified", confirmed)
             self.apply_nginx_ingress()
             self.bind_migration_plan()
             self.switch()
@@ -2697,14 +2979,36 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                 raise
             if gate_consumed:
                 try:
+                    ready = {}
+                    if self.blue_green or int(self.manifest.get('profile', 0)) >= 297:
+                        stage = 'blue_green_consume_ready' if self.blue_green else 'downtime_consume_ready'
+                        records = [event['evidence'] for event in self.result['history'] if event['stage'] == stage]
+                        if len(records) != 1:
+                            raise RuntimeError('missing or ambiguous consumption evidence')
+                        ready = records[0]
+                    if self.blue_green:
+                        self.verify_blue_green_routes(f'{self.release_id}-candidate', True, 'blue_green_promoted')
                     cleanup = self.finish_consumed_cleanup()
                 except BaseException:
                     self.result["status"] = "blocked_reconciliation"
                     self.stage("consumed_cleanup_requires_reconciliation", {"gate_consumed": "true"})
                     raise
                 self.result["status"] = "verified"
-                self.stage("production_verified_after_reconciliation", {"gate_consumed": "true", **cleanup})
+                self.stage("production_verified_after_reconciliation", {**ready, "gate_consumed": "true", **cleanup})
                 return
+            if self.blue_green and (self.migration_started or self.route_switch_attempted):
+                self.result["status"] = "blocked_reconciliation"
+                if self.route_switch_attempted and self.result.get("stage") in {
+                    "public_route_verification", "nginx_reloaded", "blue_green_routed", "blue_green_observed",
+                    "post_switch_public_health_failed", "post_switch_public_health_verified",
+                }:
+                    try:
+                        self.reverse_blue_green()
+                    except BaseException:
+                        self.stage("route_rollback_requires_reconciliation")
+                else:
+                    self.stage("blue_green_preserved")
+                raise
             if getattr(self, "deployment_mode", None) == "downtime" and (
                 getattr(self, "route_switch_attempted", False) or self.public_exposed
             ):

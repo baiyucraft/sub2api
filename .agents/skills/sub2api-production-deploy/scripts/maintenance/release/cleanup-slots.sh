@@ -8,6 +8,17 @@ deploy_dir=${DEPLOY_DIR:-/opt/sub2api}
 managed_upstream=${NGINX_MANAGED_UPSTREAM:-/etc/nginx/conf.d/sub2api-release-upstream.conf}
 [[ -f $active_slot_file && ! -L $active_slot_file ]]
 _required_1=$(sed -n 's/^container=//p' "$active_slot_file")
+if [[ ${blue_green_v1:-false} == true ]]; then
+  [[ ${_required_1} == "$candidate_container" ]]
+  grep -Fxq "release_id=$release_id" "$active_slot_file"
+  grep -Fxq "instance_id=$candidate_instance_id" "$active_slot_file"
+  grep -Fxq "image_id=$candidate_image_id" "$active_slot_file"
+  identity=$(docker inspect -f '{{.Image}} {{.State.Health.Status}}' "$candidate_container")
+  [[ $identity == "$candidate_image_id healthy" ]]
+  assert_final_compose_closure "$deploy_dir" "$active_port"
+  printf 'candidate_removed=false\nprevious_removed=false\n'
+  exit 0
+fi
 [[ ${_required_1} == sub2api ]]
 active_port=$(sed -n 's/^port=//p' "$active_slot_file")
 [[ $active_port == 18080 || $active_port == 18081 ]]

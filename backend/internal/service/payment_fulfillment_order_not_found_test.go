@@ -69,6 +69,17 @@ func TestHandlePaymentNotification_UnknownOrder_ReturnsSentinel(t *testing.T) {
 	require.Contains(t, err.Error(), notification.OrderID)
 }
 
+func TestPaymentConfirmationTransientFailureRequiresRetry(t *testing.T) {
+	svc := &PaymentService{entClient: newOrderNotFoundTestClient(t)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := svc.GetWebhookProviders(ctx, payment.TypeEasyPay, "test")
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, svc.confirmPayment(ctx, 123, "test", 1, "test", nil), context.Canceled)
+	require.ErrorIs(t, svc.alreadyProcessed(ctx, &dbent.PaymentOrder{ID: 123}), context.Canceled)
+	require.ErrorIs(t, svc.confirmPayment(context.Background(), 123, "test", 1, "test", nil), ErrOrderNotFound)
+}
+
 // TestHandlePaymentNotification_NonSuccessStatus_Skips documents the
 // short-circuit that precedes the DB lookup: when the notification is not a
 // success event (e.g. Stripe non-payment events that reach us via the webhook

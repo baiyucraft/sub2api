@@ -200,6 +200,35 @@ def build_report(root: Path, *, result=None, error=None, resumed=False, failed_s
     timings.update({name: _duration(stamps.get(start), stamps.get(end)) for name, (start, end) in intervals.items()})
     downtime, source = _downtime(stamps, evidence.get("downtime_stopped", {})) if mode == "downtime" else (None, None)
     backup = evidence.get("backup_verified", {})
+    blue_green = {}
+    if mode == "blue-green" and "online_migration" in manifest:
+        observed = evidence.get("blue_green_observed", {})
+        drained = evidence.get("old_slot_drained", {})
+        promoted = evidence.get("blue_green_promoted", {})
+        proof = evidence.get('blue_green_final_verified', {})
+        blue_green["blue_green"] = {
+            "observation": _allowed(observed.get("observation"), ("pass", "readiness", "own_5xx")),
+            "seconds": _number(observed.get("observation_seconds")),
+            "windows": _number(observed.get("observation_windows")),
+            "samples": [{key: _number(observed.get(f'window_{index}_{key}')) for key in ('requests', 'errors', 'seconds')}
+                        for index in range(1, 5)],
+            "baseline_requests": _number(observed.get("baseline_requests")),
+            "baseline_errors": _number(observed.get("baseline_errors")),
+            "baseline_uptime": _number(observed.get("baseline_uptime")),
+            "drain_seconds": _number(drained.get("drain_seconds")),
+            "drain_zero_samples": _number(drained.get("drain_zero_samples")),
+            "settlement_receipt_sha256": _match(drained.get('settlement_receipt_sha256'), r'[a-f0-9]{64}'),
+            "migration_verified": _allowed(evidence.get("candidate_healthy", {}).get("migration_verified"), ("true",)),
+            "old_drain": _allowed(drained.get("drain_status"), ("drained", "timeout")),
+            "reverse_drain": _allowed(evidence.get("blue_green_reverse_drained", {}).get("reverse_drain"), ("drained",)),
+            "background_activation": _allowed(drained.get("background_activation"), ("pass",)),
+            "direct_version": _allowed(promoted.get("direct"), ("pass",)),
+            "relay_version": _allowed(promoted.get("relay"), ("pass",)),
+            "final_version": _allowed(proof.get('version_verified'), ('pass',)),
+            "candidate_port": _allowed(proof.get('candidate_port'), ('18080', '18081')),
+            "candidate_boot": _match(proof.get('candidate_boot'), r'[A-Za-z0-9_.-]{1,128}'),
+            "online_backup": _allowed(evidence.get("blue_green_backup_verified", {}).get("online_backup"), ("pass",)),
+        }
     final = {**evidence.get("production_verified", {}), **evidence.get("production_verified_after_reconciliation", {})}
     result = _object(result)
     candidate = _match(signed.get("candidate_image_id"), IMAGE_ID)
@@ -251,6 +280,7 @@ def build_report(root: Path, *, result=None, error=None, resumed=False, failed_s
                    "bytes": _number(backup.get("artifact_size", backup.get("artifact_bytes")))},
         "claim_consumed": True if consumed else None, "verification": "verified" if verified else "unproven",
         "checks": checks, "outstanding": pending, "failure": failure,
+        **blue_green,
     }
 
 

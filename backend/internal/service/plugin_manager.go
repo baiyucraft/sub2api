@@ -303,7 +303,8 @@ func (m *PluginManager) reconcileLoop(ctx context.Context, done chan struct{}) {
 func (m *PluginManager) reconcileOnce(ctx context.Context) error {
 	m.operationMu.Lock()
 	defer m.operationMu.Unlock()
-	if maintenance, ok := m.repo.(PluginMaintenanceRepository); ok {
+	canMaintain := backgroundReleaseActivation.permitsMaintenance()
+	if maintenance, ok := m.repo.(PluginMaintenanceRepository); ok && canMaintain {
 		if _, err := maintenance.RecoverExpiredPluginMaintenance(ctx); err != nil {
 			return fmt.Errorf("recover plugin maintenance: %w", err)
 		}
@@ -319,7 +320,9 @@ func (m *PluginManager) reconcileOnce(ctx context.Context) error {
 		}
 		return fmt.Errorf("读取插件启用状态: %w", err)
 	}
-	m.cleanupStaleLocalInstallations(installations)
+	if canMaintain {
+		m.cleanupStaleLocalInstallations(installations)
+	}
 	var enabled *PluginInstallation
 	for _, installation := range installations {
 		if !hasEnabledOpenAIBinding(installation.Bindings) {
@@ -334,7 +337,7 @@ func (m *PluginManager) reconcileOnce(ctx context.Context) error {
 	}
 	if enabled == nil {
 		for _, installation := range installations {
-			if installation.State != PluginStateStarting || !m.startingStateExpired(installation) {
+			if !canMaintain || installation.State != PluginStateStarting || !m.startingStateExpired(installation) {
 				continue
 			}
 			if err := m.repo.UpdateState(
@@ -387,7 +390,7 @@ func (m *PluginManager) reconcileOnce(ctx context.Context) error {
 			}
 			return healthErr
 		}
-		if enabled.State == PluginStateError || (enabled.State == PluginStateStarting && m.startingStateExpired(enabled)) {
+		if canMaintain && (enabled.State == PluginStateError || (enabled.State == PluginStateStarting && m.startingStateExpired(enabled))) {
 			return m.repo.MarkRuntimeHealthy(ctx, enabled.ID, enabled.BinarySHA256, enabled.ConfigEncrypted)
 		}
 		return nil
@@ -431,12 +434,14 @@ func (m *PluginManager) reconcileOnce(ctx context.Context) error {
 		runtime.kill()
 		return nil
 	}
-	if err := m.repo.MarkRuntimeHealthy(ctx, enabled.ID, enabled.BinarySHA256, enabled.ConfigEncrypted); err != nil {
-		runtime.kill()
-		if errors.Is(err, ErrPluginStateChanged) {
-			return nil
+	if canMaintain {
+		if err := m.repo.MarkRuntimeHealthy(ctx, enabled.ID, enabled.BinarySHA256, enabled.ConfigEncrypted); err != nil {
+			runtime.kill()
+			if errors.Is(err, ErrPluginStateChanged) {
+				return nil
+			}
+			return err
 		}
-		return err
 	}
 
 	m.mu.Lock()
