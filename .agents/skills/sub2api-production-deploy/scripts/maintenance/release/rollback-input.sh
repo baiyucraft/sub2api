@@ -74,13 +74,21 @@ bg_restart_target() {
   fi
 }
 
+bg_gate_sha256() {
+  local line
+  line=$(sha256sum -b < "$1") || return 1
+  [[ $line =~ ^[0-9a-f]{64}" *-"$ ]] || return 1
+  printf '%s\n' "${line%% *}"
+}
+
 bg_authorize_successor() {
   local directory=$1 instance=$2 old=$3 candidate=$4 previous=$5 successor=$6 digest=$7 count=$8
-  local input="$directory/active" timestamp
+  local input="$directory/active" timestamp actual
   [[ $previous =~ ^([1-9][0-9]{2,8}-[0-9a-f]{12})-[0-9]+-[0-9a-f]{8}$ && $successor == "${BASH_REMATCH[1]}-"* &&
      $successor =~ ^[1-9][0-9]{2,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ && $previous != "$successor" &&
-     $digest =~ ^[0-9a-f]{64}$ && $count =~ ^[1-9][0-9]{0,8}$ && ! -L $directory/successor &&
-     $(sha256sum "$input/gate.json" | awk '{print $1}') == "$digest" ]] || return 1
+     $digest =~ ^[0-9a-f]{64}$ && $count =~ ^[1-9][0-9]{0,8}$ && ! -L $directory/successor ]] || return 1
+  actual=$(bg_gate_sha256 "$input/gate.json") || return 1
+  [[ $actual == "$digest" ]] || return 1
   bg_restart_binding "$directory" "$instance" "$old" "$candidate" "$previous" "$input" || return 1
   timestamp=$(date +%s) || return 1
   jq -e --argjson now "$timestamp" --argjson count "$count" '
@@ -125,8 +133,8 @@ bg_restart_binding() {
     cmp -s "$directory/active/gate.json" "$input/gate.json" && cmp -s "$directory/active/gate.sig" "$input/gate.sig" || return 1
   else
     lower=$(jq -er '.evidence.online_migration.completed_prefix | arrays | length | select(. > 0)' "$input/gate.json") || return 1
-    digest=$(sha256sum "$directory/active/gate.json" | awk '{print $1}') || return 1
-    next_digest=$(sha256sum "$input/gate.json" | awk '{print $1}') || return 1
+    digest=$(bg_gate_sha256 "$directory/active/gate.json") || return 1
+    next_digest=$(bg_gate_sha256 "$input/gate.json") || return 1
     bg_immutable_receipt "$directory/successor" check "$previous" "$identifier" "$digest" "$lower" "$instance" "$old" "$candidate" || return 1
     [[ ! -L $directory/active/progress && -f $directory/active/progress ]] || return 1
     local progress

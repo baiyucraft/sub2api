@@ -351,7 +351,9 @@ def test_reissue_expired_prefix_binds_both_gates_and_progress(tmp_path):
             pytest.skip('OpenSSL with Ed25519 support required')
         body += f'\nopenssl() {{ "{Path(openssl).as_posix()}" "$@"; }}\n'
     body += f'\nprevious={previous} next={successor} other={other} old={old_image} new={candidate}\n'
+    body += f'digest={hashlib.sha256((tmp_path / "original/gate.json").read_bytes()).hexdigest()}\n'
     assert shell(body + r'''
+awk() { echo 'awk: command not found' >&2; return 127; }
 if [[ $OSTYPE == msys* ]]; then
   jq() { command jq -b "$@"; }
   stat() { if [[ $2 == '%u:%a:%h' ]]; then echo "$(id -u):444:1"; else echo "$(id -u):755"; fi; }
@@ -362,7 +364,6 @@ directory=$(pwd -P)/mounted
 bg_prepare_restart_dir "$directory" instance "$old"
 bind=("$directory" instance "$old" "$new")
 bg_arm_restart "${bind[@]}" "$previous" original
-digest=$(sha256sum original/gate.json | awk '{print $1}')
 authorize=("${bind[@]}" "$previous" "$next" "$digest" 1)
 if bg_authorize_successor "${authorize[@]}"; then exit 2; fi
 printf 'base|0\n' > pre-migrations.tsv
@@ -373,12 +374,17 @@ ledger='[{"filename":"base","checksum":"0"},{"filename":"A","checksum":"1"}]'
 [[ $(bg_expired_prefix) == 1 ]]
 now=20
 if bg_arm_restart "${bind[@]}" "$previous" original; then exit 4; fi
+if (sha256sum() { command sha256sum "$@"; return 1; }; bg_authorize_successor "${authorize[@]}"); then exit 8; fi
+if (sha256sum() { printf '%s *-\nextra\n' "$digest"; }; bg_authorize_successor "${authorize[@]}"); then exit 9; fi
+if bg_authorize_successor "${bind[@]}" "$previous" "$next" "$(printf '%064d' 0)" 1; then exit 10; fi
+[[ ! -e $directory/successor && ! -e $directory/active/progress ]]
 bg_authorize_successor "${authorize[@]}"
 bg_authorize_successor "${authorize[@]}"
 bg_restart_binding "${bind[@]}" "$previous" original
 [[ $(cat "$directory/active/progress") == 1 ]]
 if bg_arm_restart "${bind[@]}" "$other" other; then exit 5; fi
 if bg_arm_restart "${bind[@]}" "$next" gap; then exit 6; fi
+if (sha256sum() { command sha256sum "$@"; return 1; }; bg_arm_restart "${bind[@]}" "$next" next); then exit 11; fi
 [[ ! -e $directory/accepted ]]
 bg_arm_restart "${bind[@]}" "$next" next
 bg_arm_restart "${bind[@]}" "$next" next
@@ -387,6 +393,14 @@ bg_confirm_restart "$directory" 2
 bg_arm_restart "${bind[@]}" "$next" next
 [[ $(cat "$directory/active/progress") == 2 ]]
 cmp original/gate.json "$directory/active/gate.json"
+complete=$(pwd -P)/complete
+now=11
+bg_prepare_restart_dir "$complete" instance "$old"
+bg_arm_restart "$complete" instance "$old" "$new" "$previous" original
+bg_confirm_restart "$complete" 2
+bg_arm_restart "$complete" instance "$old" "$new" "$previous" original
+[[ $(<"$complete/active/progress") == 2 && ! -e $complete/successor && ! -e $complete/accepted ]]
+cmp original/gate.json "$complete/active/gate.json"
 echo bound
 ''', tmp_path) == 'bound'
 
