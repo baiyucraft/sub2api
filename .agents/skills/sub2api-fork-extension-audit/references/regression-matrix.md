@@ -509,3 +509,8 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 - `test_profile294_release_contract.py` 核对版本、父级、空迁移列表、未知 profile 拒绝和 Go 1.27.5 构建依赖。历史 293 与迁移 316 沿用独立合同回归。
 - 后端执行 `TestGPT63*`、`TestGPT62*` 及 Responses/Chat/Messages、WebSocket 逐轮模型与策略相关测试。覆盖 GPT‑6.3 Persistent 上限与拒绝时机，以及 fork 账号映射、图片并发与缓存用量归属。
 - 账号管理执行自定义端点服务档位、额度重置、`upstream_account_edit_policy_test.go` 与三种账号编辑 Modal 的测试。覆盖官方单窗选择、派生账号继承字段与白名单、运行态剥离和前端类型检查及构建。
+
+## 官方 0.2.30 与 Profile 298
+
+- 官方目标为 bbdd6de93857a7c3c1a678488f9a963ba4406896。执行 test_profile296_release_contract.py 与 test_profile298_release_contract.py，验证 317、318 顺序及 297、298 的版本、父级和空迁移合同。
+- 运行网关、调度快照、Responses、WebSocket、账号管理和前端账号编辑回归。核对 video_read 直连资格、多轮预留与分轮计价、蓝绿结算交接、非流式断连、派生账号白名单、支付结果标题和静态资源重载。

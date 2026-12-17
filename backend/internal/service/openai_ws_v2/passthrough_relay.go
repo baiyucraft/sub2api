@@ -898,6 +898,10 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 	observed.usage = finalizeRelayTurnUsage(state)
 	observed.terminal = true
 	responseID := strings.TrimSpace(observed.responseID)
+	if responseID == "" {
+		responseID = openAIWSRelayActiveTurnID(state)
+		observed.responseID = responseID
+	}
 	if responseID != "" {
 		state.lastResponseID = responseID
 		if turnTiming, ok := openAIWSRelayDeleteTurnTiming(state, responseID); ok {
@@ -916,7 +920,10 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.firstTokenMs)
 		}
 	} else {
-		state.consumePendingTurnStartedAt()
+		observed.startedAt = state.consumePendingTurnStartedAt()
+		if !observed.startedAt.IsZero() {
+			observed.duration = max(0, now.Sub(observed.startedAt))
+		}
 		openAIWSRelayDiscardActiveTurnTiming(state)
 	}
 	return observed
@@ -931,7 +938,7 @@ func emitTurnComplete(
 		return
 	}
 	responseID := strings.TrimSpace(observed.responseID)
-	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" {
+	if responseID == "" && observed.startedAt.IsZero() && strings.TrimSpace(observed.eventType) != "error" {
 		return
 	}
 	requestModel := ""

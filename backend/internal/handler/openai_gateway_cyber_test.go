@@ -1,11 +1,17 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -79,6 +85,78 @@ func TestRecordCyberPolicyIfMarked_ForwardSuccessSkipsUsageLog(t *testing.T) {
 		h.recordCyberPolicyIfMarked(c, nil, nil, nil, "gpt-5", false /* forwardErrored=false */, nil, service.ChannelUsageFields{}, "")
 	})
 	require.True(t, c.GetBool(cyberPolicyRecordedKey))
+}
+
+func TestOpenAIWSLogicalTurnBillingSurvivesRetry(t *testing.T) {
+	body := []byte(`{"type":"response.create","input":"second"}`)
+	first := openAIWSTurnBilling{}.withPayload([]byte("first"))
+	second := openAIWSTurnBilling{}.withPayload(body)
+	require.NotEqual(t, first.payloadHash, second.payloadHash)
+	require.Equal(t, service.HashUsageRequestPayload(body), second.payloadHash)
+	var turns openAIWSTurnBillingAPIKeys
+	turns.set(2, second)
+	retry, ok := turns.forTurn(2)
+	require.True(t, ok)
+	turns.set(1, retry)
+	replayed, ok := turns.forTurn(1)
+	require.True(t, ok)
+	replayed = replayed.withPayload([]byte("rewritten retry"))
+	require.Equal(t, second.requestID(nil), replayed.requestID(&service.OpenAIForwardResult{}))
+	require.Equal(t, second.payloadHash, replayed.payloadHash)
+	require.NotEqual(t, second.requestID(nil), openAIWSTurnBilling{}.withPayload(body).requestID(nil))
+	require.Equal(t, "resp_retry", replayed.requestID(&service.OpenAIForwardResult{ResponseID: "resp_retry"}))
+	require.Equal(t, "resp_current", replayed.requestID(&service.OpenAIForwardResult{RequestID: "resp_current"}))
+}
+
+type failedCyberBillingRepo struct {
+	service.UsageBillingRepository
+	commands chan *service.UsageBillingCommand
+}
+
+func (repo *failedCyberBillingRepo) Apply(_ context.Context, command *service.UsageBillingCommand) (*service.UsageBillingApplyResult, error) {
+	repo.commands <- command
+	return nil, context.DeadlineExceeded
+}
+
+func TestCyberFailedBillingRegisteredBeforeDrain(t *testing.T) {
+	directory := os.Getenv("SUB2API_TEST_CYBER_SETTLEMENT_DIR")
+	if directory == "" {
+		child := exec.Command(os.Args[0], "-test.run=^TestCyberFailedBillingRegisteredBeforeDrain$")
+		child.Env = append(os.Environ(), "SUB2API_TEST_CYBER_SETTLEMENT_DIR="+t.TempDir())
+		output, err := child.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+	app := &service.GatewayService{}
+	require.NoError(t, app.StartReleaseSettlements(directory, "blue", "first"))
+	cfg := &config.Config{}
+	cfg.Default.RateMultiplier = 1
+	repo := &failedCyberBillingRepo{commands: make(chan *service.UsageBillingCommand, 1)}
+	gateway := service.NewOpenAIGatewayService(nil, nil, repo, nil, nil, nil, nil, cfg, nil, nil,
+		service.NewBillingService(cfg, nil), nil, &service.BillingCacheService{}, nil, &service.DeferredService{},
+		nil, nil, nil, nil, nil, nil, nil)
+	pool := newUsageRecordTestPool(t)
+	handler := &OpenAIGatewayHandler{gatewayService: gateway, usageRecordWorkerPool: pool}
+	request := newTestGinContext()
+	request.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	request.Writer.Header().Set("X-Request-Id", "connection")
+	parent := context.WithValue(request.Request.Context(), ctxkey.ClientRequestID, "connection")
+	service.MarkOpsCyberPolicy(request, service.CyberPolicyMark{UpstreamInTok: 1200})
+	key := &service.APIKey{ID: 2, User: &service.User{ID: 1}}
+	body := []byte(`{"input":"current"}`)
+	billing := openAIWSTurnBilling{}.withPayload(body)
+	handler.recordCyberPolicyIfMarkedWithBillingContext(request, parent, key, &service.Account{ID: 3}, nil,
+		"gpt-5.1", true, body, service.ChannelUsageFields{}, billing.payloadHash, time.Now(), billing.requestID(nil))
+	require.EqualValues(t, 1, service.PendingReleaseSettlements().PendingDurable)
+	pool.Stop()
+	require.Len(t, repo.commands, 1)
+	command := <-repo.commands
+	require.Equal(t, billing.requestID(nil), command.RequestID)
+	require.Equal(t, service.HashUsageRequestPayload(body), command.RequestPayloadHash)
+	state := service.PendingReleaseSettlements()
+	require.Zero(t, state.PendingUsageTasks)
+	require.EqualValues(t, 1, state.PendingDurable)
+	require.False(t, state.SettlementVerified)
 }
 
 // TestClearCyberPolicyTurnState verifies F1 at the handler level: after a turn

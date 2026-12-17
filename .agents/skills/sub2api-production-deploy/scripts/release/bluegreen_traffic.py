@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv4Network
 import json
 import re
 import secrets
+import socket
 import subprocess
 import time
 
@@ -14,6 +16,7 @@ import time
 MODEL = "gpt-5.4"
 STREAM_SECONDS = 1810
 PATH = "/v1/responses"
+BRIDGE_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
 def request_body(label: str) -> dict:
@@ -111,6 +114,9 @@ def events(lines):
 
 class Traffic:
     def __init__(self, host: str, key: str):
+        address = IPv4Address(host)
+        if not (address.is_loopback or any(address in network for network in BRIDGE_NETWORKS)):
+            raise ValueError("expected internal fixture address")
         self.host = host
         self.headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
 
@@ -129,15 +135,16 @@ class Traffic:
     def websocket(self, instance: str) -> dict:
         import websocket
 
-        client = websocket.create_connection(f"ws://{self.host}:8080{PATH}", header=self.headers,
-                                             suppress_origin=True, http_no_proxy=[self.host], timeout=35)
-        try:
-            if client.getstatus() != 101 or client.getheaders().get("x-sub2api-instance") != instance:
-                raise RuntimeError("incorrect WebSocket route")
-            client.send(json.dumps({"type": "response.create", **request_body("fixture-long-ws")}))
-            return completed(iter(client.recv, ""), True)
-        finally:
-            client.close(timeout=3)
+        with socket.create_connection((self.host, 8080), timeout=35) as direct:
+            client = websocket.create_connection(f"ws://{self.host}:8080{PATH}", header=self.headers, socket=direct,
+                                                 suppress_origin=True, redirect_limit=0, timeout=35)
+            try:
+                if client.getstatus() != 101 or client.getheaders().get("x-sub2api-instance") != instance:
+                    raise RuntimeError("incorrect WebSocket route")
+                client.send(json.dumps({"type": "response.create", **request_body("fixture-long-ws")}))
+                return completed(iter(client.recv, ""), True)
+            finally:
+                client.close(timeout=3)
 
     def http2(self, instance: str, long_stream=False) -> dict:
         label = "fixture-long-h2-" if long_stream else "fixture-h2-"

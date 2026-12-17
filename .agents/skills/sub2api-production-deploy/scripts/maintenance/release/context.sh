@@ -294,7 +294,14 @@ critical_startup_log_count() {
 }
 
 nginx_draining_worker_count() {
-  local processes
+  local processes master draining active
+  if [[ ${blue_green_v1:-false} == true ]]; then
+    processes=$(bg_nginx_workers) || return 1
+    read -r master draining active <<<"$processes" || return 1
+    [[ -n $active ]] || return 1
+    printf '%s\n' "$draining"
+    return
+  fi
   processes=$("$@" ps -eo args=) || return $?
   awk '$0 == "nginx: worker process is shutting down" {count++} END {print count+0}' <<<"$processes"
 }

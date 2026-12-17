@@ -103,6 +103,45 @@ func TestRecordCyberPolicyUsageLog_BillsRealUpstreamTokens(t *testing.T) {
 	require.InDelta(t, expected.ActualCost, userRepo.lastAmount, 1e-12)
 }
 
+func TestCyberWSBillingUsesTurnIdentityAndAdmittedDiscount(t *testing.T) {
+	logs := &openAIRecordUsageLogRepoStub{inserted: true}
+	charges := &openAIRecordUsageBillingRepoStub{}
+	gateway := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, charges, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	group := &Group{ID: 11, RateMultiplier: 3}
+	key := &APIKey{ID: 2, User: &User{ID: 1}, GroupID: &group.ID, Group: group, Quota: 10, RateLimit5h: 10}
+	parent := context.WithValue(context.Background(), ctxkey.ClientRequestID, "connection")
+	usage := OpenAIUsage{InputTokens: 1200, OutputTokens: 300}
+	full := expectedOpenAICost(t, gateway, "gpt-5.1", usage, group.RateMultiplier)
+	for turn, multiplier := range []float64{3, 0.75, 0} {
+		requestID := []string{"ws-turn:first", "ws-turn:second", "ws-turn:free"}[turn]
+		hash := HashUsageRequestPayload([]byte(requestID))
+		ctx := WithBillingRateSnapshot(parent, BillingRateSnapshot{
+			UserID: key.User.ID, GroupID: group.ID, Multiplier: multiplier, ExplicitZero: multiplier == 0,
+		})
+		gateway.RecordCyberPolicyUsageLog(ctx, CyberPolicyUsageInput{
+			APIKey: key, Account: &Account{ID: 3}, RequestID: requestID, OpenAIWSMode: true,
+			Model: "gpt-5.1", Stream: true, InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
+			RequestPayloadHash: hash, APIKeyService: &openAIRecordUsageAPIKeyQuotaStub{},
+		})
+		require.Equal(t, turn+1, charges.calls)
+		require.Equal(t, requestID, logs.lastLog.RequestID)
+		require.Equal(t, requestID, charges.lastCmd.RequestID)
+		require.Equal(t, hash, charges.lastCmd.RequestPayloadHash)
+		require.Equal(t, RequestTypeCyberBlocked, logs.lastLog.RequestType)
+		require.True(t, logs.lastLog.OpenAIWSMode)
+		require.Positive(t, logs.lastLog.TotalCost)
+		actual := full.ActualCost * multiplier / group.RateMultiplier
+		require.InDelta(t, actual, logs.lastLog.ActualCost, 1e-12)
+		require.InDelta(t, actual, charges.lastCmd.BalanceCost, 1e-8)
+		meter := actual
+		if multiplier == 0 {
+			meter = full.ActualCost
+		}
+		require.InDelta(t, meter, charges.lastCmd.APIKeyQuotaCost, 1e-8)
+		require.InDelta(t, meter, charges.lastCmd.APIKeyRateLimitCost, 1e-8)
+	}
+}
+
 func TestRecordCyberPolicyUsageLog_NonStreamZeroTokensZeroCost(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	userRepo := &openAIRecordUsageUserRepoStub{}

@@ -735,6 +735,120 @@ echo pass
 ''', tmp_path) == "pass"
 
 
+def test_nginx_worker_snapshot_binds_systemd_master_and_rejects_bad_rows(tmp_path):
+    context = (ROOT / "maintenance/release/context.sh").read_text(encoding="utf-8")
+    count = context[context.index("nginx_draining_worker_count()"):context.index("wait_for_application_drain()")]
+    assert shell(count + r'''
+blue_green_v1=true
+master_pid=90
+header=" PID PPID COMMAND"
+master=" 90 1 nginx: master process /usr/sbin/nginx -g daemon off;"
+active=" 91 90 nginx: worker process"
+draining=" 92 90 nginx: worker process is shutting down"
+timeout() {
+  case "$*" in
+    '5 systemctl show --property=MainPID --value nginx') echo "$master_pid"; return "$service_rc" ;;
+    '5 ps -ww -p 90 --ppid 90 -o pid,ppid,args') printf '%s\n' "$rows"; return "$ps_rc" ;;
+    *) return 97 ;;
+  esac
+}
+service_rc=0 ps_rc=0
+valid="$header
+$master
+$active
+$draining"
+rows=$valid
+[[ $(bg_nginx_workers) == '90 1 91' && $(nginx_draining_worker_count timeout 5) == 1 ]]
+for rows in "" "$header" "$header
+$master" "$header
+$active" "$valid
+$master" "$valid
+$active" "$valid
+ 93 77 nginx: worker process" "$valid
+ 93 90 nginx: worker process is shutting" "$valid
+ 93 90 unrelated process" "PID PPID ARGS
+$master
+$active" "$header
+$master
+ x 90 nginx: worker process"; do
+  if nginx_draining_worker_count timeout 5; then exit 1; fi
+done
+rows=$valid
+ps_rc=1
+if bg_nginx_workers; then exit 1; fi
+ps_rc=0 service_rc=1
+if bg_nginx_workers; then exit 1; fi
+service_rc=0 master_pid=0
+if bg_nginx_workers; then exit 1; fi
+echo pass
+''', tmp_path) == "pass"
+
+
+@pytest.mark.parametrize("direction", ["candidate", "rollback"])
+def test_nginx_route_fences_old_workers_and_rechecks_same_target_on_resume(tmp_path, direction):
+    assert shell("direction=" + direction + "\n" + r'''
+state_dir=. release_id=release old_release_id=prior managed_upstream=upstream active_slot_file=slot
+old_container=blue candidate_container=green old_port=18080 candidate_port=18081
+old_instance_id=old candidate_instance_id=new old_image=original candidate_image_id=next
+domain=fixture.invalid direct_ip=127.0.0.1
+if [[ $direction == candidate ]]; then
+  expected=new ready=false image=next target=18081 previous_port=18080
+else
+  expected=old ready=true image=original target=18080 previous_port=18081
+fi
+printf 'server 127.0.0.1:%s;\n' "$previous_port" > upstream
+echo original > slot
+stat() { echo 0:600; }
+docker() { [[ $1 == inspect ]] || return 1; echo "$image healthy"; }
+nginx() { [[ $* == -t ]]; }
+systemctl() { [[ $* == 'reload nginx' ]] || return 1; reloads=$((reloads+1)); }
+sleep() { SECONDS=$((SECONDS+step)); tick=$((tick+1)); }
+bg_nginx_workers() {
+  if (( reloads == 0 )); then echo '90 0 91 92'
+  elif (( reloads == 1 )); then echo '90 1 92 93'
+  elif (( tick == 0 )); then echo '90 2 93 94'
+  elif (( tick == 1 )); then echo '90 2'
+  else echo '90 2 94'; fi
+}
+bg_http() {
+  [[ $2 == "$expected" && $3 == "$ready" ]] || return 1
+  [[ $1 != "http://127.0.0.1:$target" ]] || return 0
+  [[ $1 == "https://$domain" && "$*" == *"--resolve $domain:443:$direct_ip"* ]] || return 1
+  (( tick >= 2 )) || exit 81
+  checks=$((checks+1))
+  [[ $checks != 2 ]]
+}
+reloads=0 checks=0 step=31 tick=0
+if bg_route "$direction"; then exit 2; fi
+[[ $reloads == 1 && $checks == 0 && $(<slot) == original && -e route-switch-intent ]]
+[[ -e bg-$direction-reload && ! -e bg-$direction-routed && ! -e route-switched ]]
+step=1 tick=0
+bg_route "$direction"
+[[ $reloads == 2 && $checks == 4 && -e bg-$direction-routed && -e route-switched && ! -e route-switch-intent ]]
+grep -Fxq "instance_id=$expected" slot
+grep -Fxq "port=$target" slot
+echo pass
+''', tmp_path) == "pass"
+
+
+def test_nginx_route_timeout_or_master_change_never_confirms(tmp_path):
+    assert shell(r'''
+domain=fixture.invalid direct_ip=127.0.0.1 checks=0
+sleep() { SECONDS=$((SECONDS+31)); }
+bg_nginx_workers() { echo '99 0 92'; }
+bg_http() { checks=$((checks+1)); }
+if bg_wait_route '90 0 91' new false; then exit 1; fi
+[[ $checks == 0 ]]
+bg_nginx_workers() { echo '90 0 92'; return 1; }
+if bg_wait_route '90 0 91' new false; then exit 1; fi
+[[ $checks == 0 ]]
+bg_nginx_workers() { echo '90 0 92'; }
+if bg_wait_route '90 0 91' new false; then exit 1; fi
+[[ $checks == 1 ]]
+echo pass
+''', tmp_path) == "pass"
+
+
 def test_drain_requires_three_consecutive_zeros_and_rejects_unknown(tmp_path):
     assert shell('''
 state_dir=. release_id=release

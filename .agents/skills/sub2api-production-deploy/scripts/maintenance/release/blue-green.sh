@@ -316,6 +316,52 @@ bg_lock() {
     "$(sha256sum "$active_claim/gate.json" | awk '{print $1}')" || return 1
 }
 
+bg_nginx_workers() {
+  local master processes
+  master=$(timeout 5 systemctl show --property=MainPID --value nginx) || return 1
+  [[ $master =~ ^[1-9][0-9]*$ && $master != 1 ]] || return 1
+  processes=$(LC_ALL=C timeout 5 ps -ww -p "$master" --ppid "$master" -o pid,ppid,args) || return 1
+  awk -v master="$master" '
+    NR==1 {if (NF!=3 || $1!="PID" || $2!="PPID" || $3!="COMMAND") exit 1; next}
+    $1 !~ /^[1-9][0-9]*$/ || $2 !~ /^[1-9][0-9]*$/ || $1==$2 || seen[$1]++ || $3!="nginx:" {bad=1; exit 1}
+    $1==master && $4=="master" && $5=="process" && NF>=6 {masters++; next}
+    $2==master && $4=="worker" && $5=="process" {
+      if (NF==5) active=active " " $1
+      else if (NF==8 && $6=="is" && $7=="shutting" && $8=="down") draining++
+      else {bad=1; exit 1}
+      next
+    }
+    $2==master && NF==6 && $4=="cache" && ($5=="manager" || $5=="loader") && $6=="process" {next}
+    {bad=1; exit 1}
+    END {
+      if (bad || masters!=1 || (!active && !draining)) exit 1
+      printf "%s %d%s\n", master, draining, active
+    }' <<<"$processes"
+}
+
+bg_wait_route() {
+  local before=$1 instance=$2 background=$3 master old snapshot current active pid
+  local deadline=$((SECONDS+30)) streak=0
+  read -r master _ old <<<"$before" || return 1
+  [[ -n $old ]] || return 1
+  while (( SECONDS < deadline )); do
+    snapshot=$(bg_nginx_workers) || return 1
+    read -r current _ active <<<"$snapshot" || return 1
+    [[ $current == "$master" ]] || return 1
+    for pid in $old; do
+      if [[ " $active " == *" $pid "* ]]; then active=; break; fi
+    done
+    if [[ -n $active ]] && bg_http "https://$domain" "$instance" "$background" --resolve "$domain:443:$direct_ip" --noproxy "$domain"; then
+      streak=$((streak+1))
+      if (( streak >= 2 && SECONDS < deadline )); then return 0; fi
+    else
+      streak=0
+    fi
+    sleep 1 || return 1
+  done
+  return 1
+}
+
 bg_route() {
   local direction=$1 port previous instance background slot_image slot_container slot_release temporary current identity
   case $direction in
@@ -342,13 +388,13 @@ bg_route() {
   printf 'phase=%s\nroute_port=%s\nprevious_port=%s\n' "$direction" "$port" "$previous" > "$temporary" || return 1
   touch -r "$state_dir/bg-$direction-intent" "$temporary" || return 1
   mv -T -- "$temporary" "$state_dir/route-switch-intent" || return 1
-  local saved_upstream
+  local saved_upstream before
   saved_upstream=$(mktemp "$managed_upstream.previous.XXXXXX") || return 1
   cp -p -- "$managed_upstream" "$saved_upstream" || return 1
   temporary=$(mktemp "$managed_upstream.XXXXXX") || return 1
   printf 'upstream sub2api_release_backend {\n    server 127.0.0.1:%s;\n    keepalive 128;\n}\n' "$port" > "$temporary" || return 1
   mv -T -- "$temporary" "$managed_upstream" || return 1
-  if ! nginx -t >/dev/null 2>&1; then
+  if ! nginx -t >/dev/null 2>&1 || ! before=$(bg_nginx_workers) || [[ ! $before =~ ^[0-9]+\ [0-9]+\ [0-9]+ ]]; then
     mv -T -- "$saved_upstream" "$managed_upstream" || return 1
     return 1
   fi
@@ -356,7 +402,7 @@ bg_route() {
   rm -f -- "$saved_upstream" || return 1
   systemctl reload nginx >/dev/null 2>&1 || return 1
   bg_record "$direction-reload" "$release_id" || return 1
-  bg_http "https://$domain" "$instance" "$background" --resolve "$domain:443:$direct_ip" || return 1
+  bg_wait_route "$before" "$instance" "$background" || return 1
   temporary=$(mktemp "$active_slot_file.XXXXXX") || return 1
   printf 'container=%s\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' \
     "$slot_container" "$port" "$slot_image" "$slot_release" "$instance" > "$temporary" || return 1

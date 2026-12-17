@@ -768,6 +768,32 @@ func TestObserveUpstreamMessage_ResponseModelIsTurnLocalAndTerminalWins(t *testi
 	require.False(t, second.responseConflict, "the previous turn must not contaminate this turn")
 }
 
+func TestMissingResponseIDCompletesOnlyAdmittedTurn(t *testing.T) {
+	state := &relayState{}
+	start := time.Unix(100, 0)
+	now := func() time.Time { return start.Add(time.Second) }
+	var completed []RelayTurnResult
+	receive := func(event string) {
+		observed := observeUpstreamMessage(state, []byte(event), start, now, nil)
+		emitTurnComplete(func(turn RelayTurnResult) { completed = append(completed, turn) }, state, observed)
+	}
+	const terminal = `{"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":2}}}`
+	receive(terminal)
+	require.Empty(t, completed)
+	state.setPendingTurnStartedAt(start)
+	receive(terminal)
+	receive(terminal)
+	require.Len(t, completed, 1)
+	require.Empty(t, completed[0].RequestID)
+	require.Equal(t, start, completed[0].StartedAt)
+	require.Equal(t, time.Second, completed[0].Duration)
+	state.setPendingTurnStartedAt(start)
+	receive(`{"type":"response.created","response":{"id":"resp_active"}}`)
+	receive(terminal)
+	require.Len(t, completed, 2)
+	require.Equal(t, "resp_active", completed[1].RequestID)
+}
+
 func TestObserveUpstreamMessage_ResponseIDFallbackPolicy(t *testing.T) {
 	t.Parallel()
 

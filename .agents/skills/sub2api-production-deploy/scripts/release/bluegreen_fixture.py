@@ -120,12 +120,33 @@ application_connection_count() {
   timeout 5 docker exec "$1" awk 'FNR==1 {if ($2!="local_address") exit 1; headers++; next}
     $2 ~ /:1F90$/ && $4=="01" {count++} END {if (headers!=2) exit 1; print count+0}' /proc/net/tcp /proc/net/tcp6
 }
+vm_nginx_workers() {
+  timeout 5 docker top "$proxy" -eo pid,args | awk '
+    NR==1 {if (NF!=2 || $1!="PID" || $2!="COMMAND") exit 1; next}
+    $1 !~ /^[1-9][0-9]*$/ || seen[$1]++ || NF<2 {bad=1; exit 1}
+    $2=="nginx:" && $3=="master" && $4=="process" && NF>=5 {masters++; master=$1; next}
+    $2=="nginx:" && $3=="worker" && $4=="process" {
+      if (NF==4) active=active " " $1
+      else if (NF==7 && $5=="is" && $6=="shutting" && $7=="down") draining++
+      else {bad=1; exit 1}
+      next
+    }
+    {bad=1; exit 1}
+    END {
+      if (bad || masters!=1 || (!active && !draining)) exit 1
+      printf "%s %d%s\n", master, draining, active
+    }'
+}
 nginx_draining_worker_count() {
-  if [[ $(timeout 5 docker inspect -f '{{.State.Status}} {{.State.Pid}}' "$proxy") == 'exited 0' ]]; then
+  local status workers
+  status=$(timeout 5 docker inspect -f '{{.State.Status}} {{.State.Pid}}' "$proxy") || return 1
+  if [[ $status == 'exited 0' ]]; then
     printf '0\n'
     return
   fi
-  timeout 5 docker top "$proxy" -eo args= | awk '/^nginx: worker process is shutting down/ {count++} END {print count+0}'
+  [[ $status =~ ^running\ [1-9][0-9]*$ ]] || return 1
+  workers=$(vm_nginx_workers) || return 1
+  awk '{print $2}' <<<"$workers"
 }
 shift 4
 "$@"
@@ -628,13 +649,29 @@ class Lab:
                        ["-c", "/fixture/nginx.conf", "-g", "daemon off;"])
         else:
             docker("exec", self.name("nginx"), "nginx", "-c", "/fixture/nginx.conf", "-t")
+            master, _, *old = self.helper("vm_nginx_workers").split()
+            require(old, "no active nginx worker before reload")
             docker("kill", "--signal=HUP", self.name("nginx"))
         url = f"http://{self.address('nginx')}:8080/health"
+        consecutive = 0
 
         def check():
+            nonlocal consecutive
+            if not initial:
+                current, _, *active = self.helper("vm_nginx_workers").split()
+                require(current == master, "nginx master changed")
+                if not active or not set(old).isdisjoint(active):
+                    consecutive = 0
+                    return False
             response = subprocess.run(["curl", "-q", "--noproxy", "*", "-fs", "--max-time", "4", "-D", "-",
                                        "-o", "/dev/null", url], capture_output=True, text=True, timeout=6)
-            return response.returncode == 0 and "x-sub2api-instance: " + self.instance(role) in response.stdout.lower().splitlines()
+            lines = response.stdout.splitlines()
+            instances = [line.split(":", 1)[1].strip() for line in lines
+                         if line.lower().startswith("x-sub2api-instance:")]
+            matched = (response.returncode == 0 and lines and lines[0].split()[1:2] == ["200"]
+                       and instances == [self.instance(role)])
+            consecutive = consecutive + 1 if matched else 0
+            return consecutive >= 2
 
         wait_until(check, 30)
         self.generations["nginx"] = self.generation("nginx")

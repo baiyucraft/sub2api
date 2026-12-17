@@ -40,7 +40,8 @@ EXPANSIONS = {"990001_vm_expand_a.sql": b"ALTER TABLE redeem_codes ADD COLUMN vm
               "990002_vm_expand_b.sql": b"ALTER TABLE redeem_codes ADD COLUMN vm_optional_b text;\n"}
 SOURCES = ("Dockerfile", ".dockerignore", "deploy/docker-entrypoint.sh", "backend", "frontend", "docs/legal")
 SCRIPT_DIRS = ("release/", "logging/", "maintenance/release/", "tests/release/")
-CHECK_INPUTS = ("release.py", "postrelease_business.py", "release/postrelease_business.sql", "release/trust/vm-gate-ed25519.pub")
+CHECK_INPUTS = ("release.py", "postrelease_business.py", "release/postrelease_business.sql", "release/trust/vm-gate-ed25519.pub",
+                "release/sub2api-version-watchdog.service", "release/sub2api-version-watchdog.timer")
 LINUX_CASES = (
     "tests/release/test_backup_keys.py::BackupKeyBoundaryTest::test_unix_tool_mode_retains_owner_execute",
     "tests/release/test_backup_release_retention_concurrency.py::ReleaseRetentionConcurrencyTest::test_busy_retention_or_promotion_lock_blocks_before_deletion",

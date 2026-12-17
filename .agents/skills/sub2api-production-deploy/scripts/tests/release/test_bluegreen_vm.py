@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -779,8 +779,11 @@ def test_isolated_bundle_exact_check_inputs(tmp_path, monkeypatch, capsys):
     (root / ".tmp").mkdir(parents=True)
     (root / isolated.OVERLAY).parent.mkdir(parents=True)
     (root / isolated.OVERLAY).write_bytes(b"candidate")
-    inputs = {"release.py", "postrelease_business.py", "release/postrelease_business.sql", "release/trust/vm-gate-ed25519.pub"}
+    inputs = {"release.py", "postrelease_business.py", "release/postrelease_business.sql", "release/trust/vm-gate-ed25519.pub",
+              "release/sub2api-version-watchdog.service", "release/sub2api-version-watchdog.timer"}
+    assert set(isolated.CHECK_INPUTS) == inputs
     extras = {"other.py", "release/trust/other.pub", "release/other.sql", "release/trust/key.pem", "release/trust/other.py",
+              "release/other.service", "release/other.timer", "release/sub2api-version-watchdog.env",
               "release/deploy.local.json", "release/.env", "release/blind.key"}
     required = inputs | set(vm.DRILL_ASSETS) | {"release/bluegreen_isolated.py", "release/migration_planner.py", "release/__init__.py"}
     required.update(case.split("::")[0] for case in (*isolated.LINUX_CASES, *isolated.POSTGRES_CASES))
@@ -796,7 +799,7 @@ def test_isolated_bundle_exact_check_inputs(tmp_path, monkeypatch, capsys):
         action, *args = command[3:]
         if action == "ls-files":
             roots = args[args.index("--") + 1:]
-            names = [isolated.OVERLAY, *(vm.SCRIPTS + name for name in required | extras)]
+            names = [isolated.OVERLAY, *(vm.SCRIPTS + name for name in required | extras if (scripts / name).is_file())]
             raw = b"".join(name.encode() + b"\0" for name in names if any(name == path or name.startswith(path.rstrip("/") + "/") for path in roots))
         elif action == "show":
             raw = b"release/trust/vm-gate-ed25519.pub" if args[0].startswith("HEAD:") else legacy
@@ -816,6 +819,8 @@ def test_isolated_bundle_exact_check_inputs(tmp_path, monkeypatch, capsys):
     assert vm.digest(isolated.inventory(root)) == summary["inventory_sha256"]
     for name in inputs:
         (scripts / name).unlink()
+        with pytest.raises(RuntimeError, match="incomplete script bundle"):
+            isolated.package(proof, root / ".tmp" / f"missing-{Path(name).name}.tar")
         with pytest.raises(RuntimeError, match="incomplete script bundle"):
             isolated.inventory(root)
         (scripts / name).write_bytes(name.encode())
@@ -983,6 +988,111 @@ def test_signer_filter_without_keys_or_signing():
     del manifest["online_migration"]
     evidence.clear()
     assert allowed()
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="requires Bash")
+def test_vm_nginx_worker_probe_requires_complete_docker_top(tmp_path):
+    stub = r'''
+timeout() {
+  [[ $1 == 5 && $2 == docker ]] || return 1
+  case "$3" in
+    inspect) echo "$inspect_status"; return "$inspect_rc" ;;
+    top) [[ "$*" == '5 docker top test-nginx -eo pid,args' ]] || return 1
+         printf '%s' "$rows"; return "$top_rc" ;;
+    *) return 1 ;;
+  esac
+}
+'''
+    script = fixture.PROBE.replace("shift 4", stub + "\nshift 4")
+    table = "  PID     COMMAND\n  10    nginx: master process nginx -g daemon off;\n  11 nginx: worker process\n"
+
+    def probe(rows, status="running 10", inspect_rc=0, top_rc=0, action="nginx_draining_worker_count"):
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", script, "probe", fixture.RELEASE.as_posix(),
+                               ".", "release", "test-nginx", action], cwd=tmp_path,
+                              env=dict(os.environ, rows=rows, inspect_status=status,
+                                       inspect_rc=str(inspect_rc), top_rc=str(top_rc)),
+                              capture_output=True, text=True, timeout=10)
+
+    multiple = table + "12 nginx: worker process\n" + "".join(
+        f"{pid} nginx: worker process is shutting down\n" for pid in (13, 14))
+    workers = probe(multiple, action="vm_nginx_workers")
+    assert workers.returncode == 0 and workers.stdout.strip() == "10 2 11 12"
+    for rows, status, expected in [(table, "running 10", "0"), ("", "exited 0", "0"),
+                                   (table + "12\tnginx: worker process is shutting down  \n", "running 10", "1")]:
+        result = probe(rows, status)
+        assert result.returncode == 0 and result.stdout.strip() == expected, result.stderr
+    for rows in ("", "PID COMMAND\n", table.replace("COMMAND", "ARGS"), table.replace("PID", "PID USER"),
+                 table.replace("10 ", "bad "), table.replace("11 ", "10 "), table + "12\n",
+                 table + "13 nginx: master process nginx\n", table + "12 nginx: worker process is shutting\n"):
+        assert probe(rows).returncode != 0
+    assert probe(table, top_rc=1).returncode != 0
+    assert probe(table, "exited 0", inspect_rc=1).returncode != 0
+    assert probe(table, "unknown").returncode != 0
+
+
+def test_route_waits_for_retiring_workers_and_stable_instance(tmp_path, monkeypatch):
+    lab = object.__new__(fixture.Lab)
+    lab.root, lab.network, lab.generations = tmp_path, "test", {}
+    lab.address = Mock(return_value="172.18.0.2")
+    lab.generation = Mock(return_value="same")
+    lab.helper = Mock(side_effect=["10 0 11", "10 0 11 12", "10 1", *(["10 1 12"] * 4)])
+    docker = Mock()
+    health = Mock(side_effect=[Mock(returncode=0, stdout="HTTP/1.1 200 OK\r\nX-Sub2API-Instance: test-" + role + "\r\n")
+                               for role in ("green", "blue", "green", "green")])
+    monkeypatch.setattr(fixture, "docker", docker)
+    monkeypatch.setattr(fixture.subprocess, "run", health)
+    monkeypatch.setattr(fixture.time, "sleep", lambda seconds: None)
+    lab.route("green")
+    assert lab.routed == "green" and health.call_count == 4 and lab.helper.call_count == 7
+    assert docker.call_count == 2 and all(call.args[0][-1].endswith("/health") for call in health.call_args_list)
+    assert docker.call_args.args == ("kill", "--signal=HUP", "test-nginx")
+    lab.helper.side_effect = ["10 0 12", "10 0 13", "10 0 13", "10 0 13", "10 0 13"]
+    ok = "HTTP/1.1 200 OK\r\nX-Sub2API-Instance: test-blue\r\n"
+    health.side_effect = [Mock(returncode=0, stdout=headers) for headers in
+                          (ok + "X-Sub2API-Instance: test-blue\r\n", ok.replace("200", "302"), ok, ok)]
+    lab.route("blue")
+    assert lab.routed == "blue" and health.call_count == 8
+    lab.helper.side_effect = ["10 0 13", "99 0 14"]
+    with pytest.raises(RuntimeError, match="master"):
+        lab.route("green")
+    assert lab.routed == "blue"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "172.18.0.2"])
+def test_vm_websocket_uses_only_direct_fixture_socket(host, monkeypatch):
+    connection = MagicMock()
+    direct = Mock(return_value=connection)
+    client = Mock()
+    client.getstatus.return_value = 101
+    client.getheaders.return_value = {"x-sub2api-instance": "green"}
+    ws = Mock()
+    ws.create_connection.return_value = client
+    monkeypatch.setitem(sys.modules, "websocket", ws)
+    monkeypatch.setattr("socket.create_connection", direct)
+    monkeypatch.setattr(traffic, "completed", lambda messages, long_stream: {"ok": long_stream})
+    for key in ("HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy"):
+        monkeypatch.setenv(key, "http://proxy.invalid:9999")
+    environment = os.environ.copy()
+    fixture_client = traffic.Traffic(host, "synthetic")
+    assert fixture_client.websocket("green") == {"ok": True}
+    direct.assert_called_once_with((host, 8080), timeout=35)
+    assert ws.create_connection.call_args.kwargs["socket"] is connection.__enter__.return_value
+    assert ws.create_connection.call_args.kwargs["redirect_limit"] == 0
+    assert os.environ == environment
+    client.close.assert_called_once_with(timeout=3)
+    client.send.assert_called_once()
+    client.getheaders.return_value = {"x-sub2api-instance": "old"}
+    with pytest.raises(RuntimeError, match="WebSocket route"):
+        fixture_client.websocket("green")
+    client.send.assert_called_once()
+    ws.create_connection.side_effect = OSError("handshake")
+    with pytest.raises(OSError, match="handshake"):
+        fixture_client.websocket("green")
+    assert connection.__exit__.call_count == 3
+    for external in ("8.8.8.8", "0.0.0.0", "169.254.0.1", "example.invalid"):
+        with pytest.raises(ValueError):
+            traffic.Traffic(external, "synthetic").websocket("green")
+    assert direct.call_count == 3
 
 
 @pytest.mark.skipif(not shutil.which("jq") or not shutil.which("bash"), reason="requires Bash and jq")
