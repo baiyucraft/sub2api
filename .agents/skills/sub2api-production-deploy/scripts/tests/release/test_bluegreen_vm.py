@@ -1058,6 +1058,46 @@ def test_route_waits_for_retiring_workers_and_stable_instance(tmp_path, monkeypa
     assert lab.routed == "blue"
 
 
+@pytest.mark.parametrize("target,previous", [("green", "blue"), ("blue", "green")])
+@pytest.mark.parametrize("second,verified,restarted", [(29.9, 29.99, False), (30, 30, False), (31, 31, False),
+                                                       (29.9, 30, False), (29.9, 29.99, True)])
+def test_route_deadline_and_generation(tmp_path, monkeypatch, target, previous, second, verified, restarted):
+    lab = object.__new__(fixture.Lab)
+    lab.root, lab.network, lab.routed = tmp_path, "test", previous
+    lab.generations = {"nginx": "original"}
+    lab.address = Mock(return_value="172.18.0.2")
+    lab.helper = Mock(side_effect=["10 0 11", "10 1 12", "10 1 12"])
+    clock = Mock(now=0)
+    clock.monotonic.side_effect = lambda: clock.now
+    clock.sleep.side_effect = lambda delay: setattr(clock, "now", clock.now + delay)
+    starts = []
+
+    def health(*args, **kwargs):
+        starts.append(clock.now)
+        clock.now = 28 if len(starts) == 1 else second
+        return Mock(returncode=0, stdout=f"HTTP/1.1 200 OK\r\nX-Sub2API-Instance: test-{target}\r\n")
+
+    def generation(role):
+        if not starts:
+            return "verified"
+        clock.now = verified
+        return "restarted" if restarted else "verified"
+
+    lab.generation = Mock(side_effect=generation)
+    monkeypatch.setattr(fixture, "time", clock)
+    monkeypatch.setattr(fixture, "docker", Mock())
+    monkeypatch.setattr(fixture.subprocess, "run", health)
+    if verified < 30 and not restarted:
+        lab.route(target)
+        assert lab.routed == target and lab.generations == {"nginx": "verified"}
+    else:
+        with pytest.raises(RuntimeError, match="generation changed" if restarted else "timeout"):
+            lab.route(target)
+        assert lab.routed == previous and lab.generations == {"nginx": "original"}
+    assert lab.generation.call_count == (1 if second >= 30 else 2)
+    assert starts == [0, 29]
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "172.18.0.2"])
 def test_vm_websocket_uses_only_direct_fixture_socket(host, monkeypatch):
     connection = MagicMock()

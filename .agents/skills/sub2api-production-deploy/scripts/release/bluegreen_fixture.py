@@ -647,7 +647,8 @@ class Lab:
         if initial:
             self.start("nginx", self.images["nginx"], ["-v", f"{proxy}:/fixture:ro", "--entrypoint", "nginx"],
                        ["-c", "/fixture/nginx.conf", "-g", "daemon off;"])
-        else:
+        baseline = self.generation("nginx")
+        if not initial:
             docker("exec", self.name("nginx"), "nginx", "-c", "/fixture/nginx.conf", "-t")
             master, _, *old = self.helper("vm_nginx_workers").split()
             require(old, "no active nginx worker before reload")
@@ -673,8 +674,14 @@ class Lab:
             consecutive = consecutive + 1 if matched else 0
             return consecutive >= 2
 
-        wait_until(check, 30)
-        self.generations["nginx"] = self.generation("nginx")
+        timeout = 30
+        deadline = time.monotonic() + timeout
+        wait_until(check, timeout)
+        require(time.monotonic() < deadline, "nginx route timeout")
+        generation = self.generation("nginx")
+        require(time.monotonic() < deadline, "nginx generation timeout")
+        require(generation == baseline, "nginx generation changed")
+        self.generations["nginx"] = generation
         self.routed = role
 
     def record(self, phase, event):
