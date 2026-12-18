@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import billing_baseline
 from .atomic import atomic_write, canonical_json
 from .manifest import (
     manifest_release_asset_layout,
@@ -60,6 +61,8 @@ def _verify_gate_signature(bundle_dir: Path, public_key: Path) -> dict[str, Any]
 def verify_gate_v1(bundle_dir: Path, public_key: Path, expected_profile: str, allow_expired: bool = False, allow_historical_runner: bool = False, *, verified_document: dict[str, Any] | None = None) -> dict[str, Any]:
     document = verified_document if verified_document is not None else _verify_gate_signature(bundle_dir, public_key)
     manifest = document["manifest"]
+    if billing_baseline.FIELD in manifest:
+        raise RuntimeError("billing database baseline requires Gate v2")
     validate_build_dependency_binding(manifest, required="build_dependency_contract" in manifest)
     evidence = document["evidence"]
     if isinstance(manifest.get("recovery_gate"), dict) and manifest["recovery_gate"].get("schema") == 2:
@@ -497,6 +500,7 @@ def verify_gate_v2(bundle_dir: Path, public_key: Path, expected_profile: str, al
     if evidence.get("checksum_policy_version") != CHECKSUM_POLICY_VERSION:
         raise RuntimeError("Gate v2 checksum policy version is invalid")
     _validate_v2_pending(manifest, evidence)
+    billing_baseline.check_gate(manifest, evidence)
     if manifest.get("deployment_mode") == "blue-green" and int(expected_profile) >= 297:
         from .bluegreen_vm import verify_bluegreen_gate
         from .online_migration import validate_online_migration

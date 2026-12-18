@@ -393,6 +393,19 @@ fi
   [[ ${required_query_7} == "$gate_profile" ]]
 }
 gate_schema=$(jq -er '.manifest.schema' "$gate")
+jq -e '
+  .manifest as $m | .evidence as $e |
+  if $m | has("billing_database_baseline_sha256") then
+    $m.schema == 2 and $m.profile == "298" and $m.deployment_mode == "downtime" and
+    $m.launch_mode == "worker" and $m.new_migrations == [] and ($m | has("online_migration") | not) and
+    ($m.billing_database_baseline_sha256 | type == "string" and test("\\A[a-f0-9]{64}\\z")) and
+    ($m.recovery_gate.base_commit | type == "string" and test("\\A[a-f0-9]{40}\\z")) and
+    $m.recovery_gate.target_commit == $m.commit_sha and $m.recovery_gate.base_commit != $m.commit_sha and
+    $e.migration_evidence.pending == [] and $e.migration_evidence.existing_checksums_verified == true and
+    $e.production_current_image_id == $m.production_current_image_id and $e.candidate_image_id != $e.production_current_image_id and
+    ([$e.production_current_image_id, $e.candidate_image_id] | all(type == "string" and test("\\Asha256:[a-f0-9]{64}\\z")))
+  else true end
+' "$gate" >/dev/null
 if [[ $gate_profile == 242 || $gate_profile == 243 || $gate_profile == 244 || $gate_profile == 245 || $gate_profile == 246 || $gate_profile == 247 || $gate_profile == 248 || $gate_profile == 249 || $gate_profile == 250 || $gate_profile == 251 || $gate_profile == 252 || $gate_profile == 253 || $gate_profile == 254 || $gate_profile == 255 || $gate_profile == 256 || $gate_profile == 257 || $gate_profile == 258 || $gate_profile == 259 || $gate_profile == 260 || $gate_profile == 261 || $gate_profile == 262 || $gate_profile == 263 || $gate_profile == 264 || $gate_profile == 265 || $gate_profile == 266 || $gate_profile == 267 || $gate_profile == 268 || $gate_profile == 269 || $gate_profile == 270 || $gate_profile == 271 || $gate_profile == 272 || $gate_profile == 273 || $gate_profile == 274 || $gate_profile == 275 || $gate_profile == 276 || $gate_profile == 277 || $gate_profile == 278 || $gate_profile == 279 || $gate_profile == 280 || $gate_profile == 281 || $gate_profile == 282 || $gate_profile == 283 || $gate_profile == 284 || $gate_profile == 285 || $gate_profile == 286 ]]; then
   [[ $gate_schema == 2 ]]
   {

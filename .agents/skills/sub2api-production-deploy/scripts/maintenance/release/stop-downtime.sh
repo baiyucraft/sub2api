@@ -12,6 +12,7 @@ cd "$deploy_dir"
 verify_published_freeze
 assert_downtime_online
 assert_online_backup_receipt "${PROMOTED_RECEIPT_SHA256:?verified receipt required}"
+billing_database_selection stop || downtime_failure 76 application_writers_unproven
 prepare_billing_review || downtime_failure 76 application_writers_unproven
 drain_started_at=$(date -u +%Y%m%dT%H%M%SZ)
 drain_downtime_ingress
@@ -30,3 +31,4 @@ stopped_at=$(date -u +%Y%m%dT%H%M%SZ)
 printf '%s\n' "$PROMOTED_RECEIPT_SHA256" > "$state_dir/promoted-receipt.sha256"
 chmod 400 "$state_dir/promoted-receipt.sha256"
 printf 'writes_frozen=true\noutbox_checkpoint=true\ndrain_started_at=%s\nstopped_at=%s\npromoted_receipt_sha256=%s\n' "$drain_started_at" "$stopped_at" "$PROMOTED_RECEIPT_SHA256"
+if billing_database_selected; then printf 'billing_database_baseline_sha256=%s\n' "$BILLING_DATABASE_BASELINE_SHA256"; fi

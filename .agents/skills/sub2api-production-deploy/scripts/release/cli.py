@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import billing_baseline
 from .bootstrap import bootstrap_trust, install_vm_validator
 from .backup_maintenance import ensure_backup_capacity
 from .atomic import atomic_write, canonical_json, read_replaceable_text
@@ -155,6 +156,11 @@ def preflight_recovery(args: argparse.Namespace, doctor: ReleaseDoctor, manifest
             raise RuntimeError('蓝绿暂停，活动槽身份、探针或旧镜像重启挂载未通过。请单独评估停机引导。')
     observed = doctor._run_racknerd_readonly(snapshot_script(), {"snapshot_b64"}, timeout=120)
     snapshot = decode_snapshot(observed["snapshot_b64"])
+    if billing_baseline.selection(manifest):
+        billing_baseline.check_source(snapshot.get("production_current_commit_sha", ""))
+        plan = plan_migrations(manifest["migration_catalog"], snapshot["schema_migrations"])
+        if plan.get("pending") != [] or plan.get("existing_checksums_verified") is not True:
+            raise RuntimeError("billing database baseline requires a verified empty migration plan")
     explicit = getattr(args, "full_recovery_evidence", None)
     report = _recovery_gate_report(args.commit, snapshot, manifest["migration_catalog"],
                                    getattr(args, "recovery_gate_mode", "auto"), explicit,
@@ -594,6 +600,7 @@ def _foreground_release(args, run_dir, manifest):
 def release(args: argparse.Namespace, acquire_lock: bool = True, *, foreground: bool = False) -> None:
     gate_dir = Path(args.gate).resolve()
     document = verify_gate(gate_dir, TRUSTED_VM_PUBLIC_KEY, args.profile, accepted_schemas=frozenset({2}))
+    billing_baseline.check_selection(document["manifest"], getattr(args, billing_baseline.FIELD, None))
     assert_release_allowed(document["manifest"].get("recovery_gate"))
     identifier = document["manifest"]["release_id"]
     run_dir = RUN_ROOT / identifier
@@ -725,6 +732,7 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
             production_snapshot = decode_snapshot(production_doctor["production_snapshot_b64"])
             manifest_path = RUN_ROOT / identifier / "manifest.json"
             current_manifest = json.loads(read_replaceable_text(manifest_path))
+            billing_baseline.check_selection(current_manifest, getattr(args, billing_baseline.FIELD, None))
             recovery_gate = _recovery_gate_report(
                 args.commit,
                 production_snapshot,
@@ -755,7 +763,9 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
                 runner.run("racknerd", f"rm -rf {shlex.quote(rack_pre_gate_dir)} && printf 'pre_gate_input_removed=true\\n'", {"pre_gate_input_removed"})
                 runner.run("local_vm", f"rm -rf {shlex.quote(vm_pre_gate_dir)} && printf 'pre_gate_input_removed=true\\n'", {"pre_gate_input_removed"})
                 pre_gate_input.unlink(missing_ok=True)
-        release(argparse.Namespace(gate=str(gate), profile=args.profile, deployment_mode=deployment_mode), acquire_lock=False)
+        release(argparse.Namespace(gate=str(gate), profile=args.profile, deployment_mode=deployment_mode,
+                                   billing_database_baseline_sha256=getattr(args, billing_baseline.FIELD, None)),
+                acquire_lock=False)
     except BaseException as error:
         if "logger" in locals() and logger:
             try:
@@ -1033,6 +1043,9 @@ def main() -> None:
     for command in ("deploy-follow", "deploy-downtime", "deploy-blue-green", "deploy-auto"):
         mode = {"deploy-downtime": "downtime", "deploy-blue-green": "blue-green", "deploy-auto": "blue-green"}.get(command)
         follow_start_parser = subparsers.add_parser(command, allow_abbrev=False)
+        if command == "deploy-downtime":
+            follow_start_parser.add_argument("--billing-database-baseline", metavar="REPORT_JSON", type=Path,
+                                              help="仅限 296 至 298 停机升级，脱敏核账报告须含发布备份，日常备份可选")
         if command == "deploy-blue-green":
             follow_start_parser.add_argument("--reissue-from", metavar="EXPIRED_RELEASE_ID", help="resume a signed expansion prefix with a fresh Gate")
         follow_start_parser.add_argument("--profile", default=CURRENT_RELEASE_PROFILE)
@@ -1155,6 +1168,14 @@ def main() -> None:
     from .plugin_cli import register_commands as register_plugin_commands
     register_plugin_commands(subparsers)
     args = parser.parse_args()
+    if getattr(args, "billing_database_baseline", None) is not None:
+        if args.profile != "298":
+            parser.error("--billing-database-baseline requires profile 298")
+        try:
+            raw = billing_baseline.selected_report(args)
+        except RuntimeError:
+            parser.error("计费历史报告无效，请核对 296 发布备份来源、脱敏格式和 40 KiB 大小限制")
+        args.billing_database_baseline_sha256 = hashlib.sha256(raw).hexdigest()
     if getattr(args, "requires_deployment_environment", False):
         pin_deployment_environment(SSH_CONFIG)
     result = args.handler(args)

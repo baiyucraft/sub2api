@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from . import billing_baseline
 from .atomic import atomic_write, canonical_json, read_replaceable_bytes
 from .doctor import ReleaseDoctor
 from .gate import verify_gate
@@ -363,6 +364,10 @@ def _reissue_blue_green(previous_id: str, identifier: str, profile: str, commit:
 def start(args: argparse.Namespace, *, announce: bool = True) -> str:
     from .cli import release_id, resolve_deployment_mode
 
+    baseline = billing_baseline.selected_report(args)
+    expected = getattr(args, billing_baseline.FIELD, None)
+    if expected is not None and (baseline is None or hashlib.sha256(baseline).hexdigest() != expected):
+        raise RuntimeError("billing database baseline changed during launch")
     commit = validate_commit(args.commit)
     profile = get_profile(args.profile)
     identifier = release_id(args.profile, commit)
@@ -381,6 +386,8 @@ def start(args: argparse.Namespace, *, announce: bool = True) -> str:
     if int(args.profile) >= 297:
         from .vm_lifecycle import load_settings
         manifest.update(launch_mode='worker', vm_lifecycle_mode='managed' if load_settings() else 'unmanaged')
+    if baseline is not None:
+        billing_baseline.stage_report(run_dir, manifest, baseline)
     write_manifest_once(run_dir / "manifest.json", manifest)
     RunState.create(run_dir / "state.json", identifier)
     now = int(time.time())
@@ -392,6 +399,8 @@ def start(args: argparse.Namespace, *, announce: bool = True) -> str:
         "deployment_mode": deployment_mode,
         "terminal_receipt_schema": 1,
     }
+    if baseline is not None:
+        runner[billing_baseline.FIELD] = billing_baseline.selection(manifest)
     _write_json(run_dir / "runner.json", runner)
     logger = _event_logger(run_dir, deployment_mode)
     logger.emit(
@@ -488,6 +497,8 @@ def worker(args: argparse.Namespace) -> None:
         logger.emit(stage="runner", script="release.supervisor", event="lock_wait_started", message="Release worker is waiting for the release lock")
         with RunLock(RUN_ROOT / ".release.lock"):
             _update_runner(run_dir, status="running")
+            billing_baseline.check_selection(manifest, runner.get(billing_baseline.FIELD))
+            billing_baseline.pinned_report(run_dir, manifest)
             logger.emit(stage="runner", script="release.supervisor", event="lock_acquired", message="Release worker acquired the release lock")
             local_doctor = None
             if manifest.get("schema") == 2:
@@ -511,6 +522,7 @@ def worker(args: argparse.Namespace) -> None:
                         recovery_gate_mode=getattr(args, "recovery_gate_mode", "auto"),
                         full_recovery_evidence=getattr(args, "full_recovery_evidence", None),
                         recovery_evidence_sha256=getattr(args, "recovery_evidence_sha256", None),
+                        billing_database_baseline_sha256=runner.get(billing_baseline.FIELD),
                     ),
                     acquire_lock=False, local_doctor=local_doctor,
                 )
@@ -1235,6 +1247,9 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
     document = verify_gate(run_dir / "gate", TRUSTED_VM_PUBLIC_KEY, str(manifest.get("profile")), **gate_options)
     if document["manifest"] != manifest or manifest.get("release_id") != identifier:
         raise RuntimeError("manifest and signed Gate identity differ")
+    if billing_baseline.FIELD in manifest:
+        runner = _read_json(run_dir / "runner.json", required=True) or {}
+        billing_baseline.check_selection(manifest, runner.get(billing_baseline.FIELD))
     if vm.get("stage") != "vm_validate" or vm.get("status") != "verified":
         raise RuntimeError("VM Gate state is not verified")
     if consumed_reconciliation and release_state.get('status') in ('running', 'blocked_reconciliation'):
@@ -1282,7 +1297,8 @@ def _verified_evidence_view(identifier: str, *, allow_historical_runner: bool = 
             if ('writes_frozen' in captured or captured.get('pre_switch_image_id') != document['evidence']['production_current_image_id']
                     or any(captured.get(k) != 'true' for k in ('backup_units_masked', 'release_state_captured', 'traffic_preserved'))):
                 raise RuntimeError('online release baseline evidence is missing')
-            promoted_receipt_sha(identifier, receipts['backup_verified'], receipts['downtime_stopped'])
+            digest = promoted_receipt_sha(identifier, receipts['backup_verified'], receipts['downtime_stopped'])
+            billing_baseline.verify_history(manifest, document["evidence"], history, digest)
         elif any(receipts[stage].get('writes_frozen') != 'true' for stage in ('release_state_captured', 'backup_verified')):
             raise RuntimeError("downtime write freeze evidence is missing")
     expected = {

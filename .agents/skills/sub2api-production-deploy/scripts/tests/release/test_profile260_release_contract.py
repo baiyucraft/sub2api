@@ -292,8 +292,19 @@ gate_profile=$1
 schema=$2
 gate_version=$3
 profile_id=$4
+payload=$5
 gate=unused
 jq() {
+  # Legacy gates have no database baseline. Run the signed predicate against
+  # the fixture when jq is installed and keep the Bash-only stub fail-closed.
+  if [[ $1 == -e && $2 == *'if $m | has("billing_database_baseline_sha256") then'* && $3 == "$gate" ]]; then
+    if type -P jq >/dev/null; then
+      command jq -e "$2" <<<"$payload"
+    else
+      [[ $payload != *'"billing_database_baseline_sha256"'* ]]
+    fi
+    return
+  fi
   case "$2" in
     .manifest.schema) printf '%s\\n' "$schema" ;;
     .gate_version) printf '%s\\n' "$gate_version" ;;
@@ -308,8 +319,13 @@ jq() {
                 ("2", "1", profile, False), ("2", "2", "261", False),
             ):
                 with self.subTest(profile=profile, schema=schema, version=version, identity=identity):
-                    result = self.run_contract(jq_stub + checks, profile, schema, version, identity)
+                    payload = json.dumps({"manifest": {"profile": profile, "schema": int(schema)}})
+                    result = self.run_contract(jq_stub + checks, profile, schema, version, identity, payload)
                     self.assertEqual(result.returncode == 0, allowed, result.stderr)
+            payload = json.dumps({"manifest": {"profile": profile, "schema": 2,
+                                               "billing_database_baseline_sha256": "a" * 64}})
+            result = self.run_contract(jq_stub + checks, profile, "2", "2", profile, payload)
+            self.assertNotEqual(result.returncode, 0)
 
     def test_dr_signer_and_promoter_reject_mismatched_release_and_drill_profiles(self) -> None:
         signer = fragment("sign-dr-evidence.sh", "[[ $evidence =~", "expected_signature=")

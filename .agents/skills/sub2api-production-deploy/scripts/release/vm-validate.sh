@@ -255,6 +255,18 @@ test_tag="sub2api:vm-test-$commit"
 [[ $commit =~ ^[0-9a-f]{40}$ ]]
 profile=$(jq -er '.profile' "$manifest")
 manifest_schema=$(jq -er '.schema' "$manifest")
+billing_selected=$(jq -r 'has("billing_database_baseline_sha256")' "$manifest")
+[[ $billing_selected == true || $billing_selected == false ]]
+if [[ $billing_selected == true ]]; then
+  jq -e '
+    .schema == 2 and .profile == "298" and .deployment_mode == "downtime" and .launch_mode == "worker" and
+    (has("online_migration") | not) and .new_migrations == [] and
+    (.billing_database_baseline_sha256 | type == "string" and test("\\A[a-f0-9]{64}\\z")) and
+    (.recovery_gate.base_commit | type == "string" and test("\\A[a-f0-9]{40}\\z")) and
+    .recovery_gate.target_commit == .commit_sha and .recovery_gate.base_commit != .commit_sha
+  ' "$manifest" >/dev/null
+  billing_source=$(jq -er '.recovery_gate.base_commit' "$manifest")
+fi
 if [[ -n $reuse_image || -n $reuse_sha || -e $reuse_archive || -L $reuse_archive ]]; then
   [[ $manifest_schema == 2 && $profile =~ ^[1-9][0-9]{2,8}$ && $profile -ge 297 &&
      $reuse_image =~ ^sha256:[0-9a-f]{64}$ && $reuse_sha =~ ^[0-9a-f]{64}$ &&
@@ -549,6 +561,9 @@ if [[ "$manifest_schema" == 2 ]]; then
     [[ "$snapshot_digest" == "${required_query_32}" ]]
   }
   jq -e 'type == "object" and (.current_image_id|type)=="string" and (.production_current_commit_sha|type)=="string" and (.schema_migrations|type)=="array"' "$production_snapshot" >/dev/null
+  if [[ $billing_selected == true ]]; then
+    jq -e --arg source "$billing_source" '.production_current_commit_sha == $source' "$production_snapshot" >/dev/null
+  fi
   {
     required_query_33=$(jq -er '.current_image_id' "$production_snapshot")
     required_query_34=$(jq -er '.production_current_image_id' "$manifest")
@@ -676,6 +691,19 @@ if [[ "$manifest_schema" == 2 ]]; then
     chmod 400 "$verified_profile_contract"
     if [[ "$configured_profile" == true ]]; then
       validate_release_profile_contract "$manifest" "$verified_profile_contract" "$profile"
+      if [[ $billing_selected == true ]]; then
+        # The normal candidate fetch is shallow. Only obtain the exact old
+        # commit when the VM does not already hold that object.
+        if ! git cat-file -e "$billing_source^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$billing_source" >/dev/null 2>&1
+        fi
+        billing_entry=$(git ls-tree "$billing_source" -- "$contract_path")
+        [[ "$billing_entry" == "100644 blob "*$'\t'"$contract_path" ]]
+        git show "$billing_source:$contract_path" | jq -es --slurpfile target "$verified_profile_contract" '
+          length == 1 and .[0].schema == 1 and .[0].profiles[-1].profile == "296" and
+          .[0].profiles == $target[0].profiles[:-2]
+        ' >/dev/null
+      fi
     else
       validate_release_profile_contract_file "$verified_profile_contract"
       jq -e '.profiles == []' "$verified_profile_contract" >/dev/null
@@ -917,6 +945,9 @@ if [[ "$manifest_schema" == 2 ]]; then
   [[ "$actual_plan_exit" == 0 ]]
   printf '%s' "$actual_plan" | jq -e 'type == "object" and (.pending|type)=="array" and (.conflicts|type)=="array" and (.conflicts|length)==0 and (.unknown|type)=="array" and (.unknown|length)==0 and .existing_checksums_verified==true' >/dev/null
   plan_before_pending=$(printf '%s' "$plan_before" | jq -c '.pending | map({filename,checksum})')
+  if [[ $billing_selected == true ]]; then
+    [[ $plan_before_pending == '[]' && $candidate_image_id != "$required_query_34" ]]
+  fi
   actual_plan_pending=$(printf '%s' "$actual_plan" | jq -c '.pending | map({filename,checksum})')
   # A fast probe clones the independent VM development database, not the
   # production snapshot. Keep production admission evidence separate from the

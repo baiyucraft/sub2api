@@ -105,6 +105,19 @@ class RecoveryGateTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "recovery changes require review"):
                         recovery_gate.assert_release_allowed(actual)
 
+    def test_billing_baseline_only_edit_requires_full_review(self) -> None:
+        relative = SCRIPTS_PREFIX + "release/billing_baseline.py"
+        self.write(relative, "original\n")
+        self.git("add", relative)
+        self.git("commit", "-m", "baseline selector")
+        before = self.git("rev-parse", "HEAD")
+        report = classify(self.root, before, self.commit_change(relative))
+        self.assertEqual(report["changed_paths_sha256"], changed_paths_sha256([relative]))
+        self.assertEqual(report["mode"], "full")
+        self.assertIn("recovery_change_requires_review", report["reason_codes"])
+        with self.assertRaisesRegex(RuntimeError, "recovery changes require review"):
+            recovery_gate.assert_release_allowed(report)
+
     def test_control_role_real_git_add_edit_mode_rename_delete(self) -> None:
         relative = SCRIPTS_PREFIX + "release/plugin_api.py"
         before = self.base

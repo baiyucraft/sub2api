@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import billing_baseline
 from .atomic import atomic_write, canonical_json
 from .backup_maintenance import UPLOAD_RESERVE_BYTES, ensure_backup_capacity
 from .capacity import (check_peak_capacity, dual_instance_budget,
@@ -45,6 +47,7 @@ STAGE_BUNDLE_NAME = "stage-assets.tar"
 # Signed downtime.sh owns the inner waits. Reserve time for receipt checks,
 # outbox, graceful container stop or health checks after the ingress wait.
 DOWNTIME_COMMAND_TIMEOUT = 600 + 600
+BILLING_COMMAND_TIMEOUT = DOWNTIME_COMMAND_TIMEOUT + 600
 DOWNTIME_RECONCILE_TIMEOUT = DOWNTIME_COMMAND_TIMEOUT + 600
 DOWNTIME_FAILURE_CODES = {
     70: 'ingress_timeout', 71: 'nginx_unknown', 72: 'application_drain_unknown',
@@ -639,6 +642,8 @@ class ProductionRelease:
         self.profile = get_release_profile(profile_name)
         self.document = verify_gate(gate_dir, TRUSTED_KEY, profile_name, accepted_schemas=frozenset({2}))
         self.manifest = self.document["manifest"]
+        root = gate_dir.parent.parent if gate_dir.parent.name == "before-claim-resume" else gate_dir.parent
+        self.billing_report = billing_baseline.pinned_report(root, self.manifest)
         assert_release_allowed(self.manifest.get("recovery_gate"))
         if (self.manifest.get("recovery_gate") or {}).get("schema") == 2:
             from .backup_keys import reviewed_recipient
@@ -1109,6 +1114,9 @@ exit "$code"
         expected = [{"filename": item.get("filename"), "checksum": item.get("checksum")} for item in signed]
         if actual != expected:
             raise RuntimeError("production pending migration plan differs from signed Gate")
+        if billing_baseline.selection(self.manifest) and (
+                actual or snapshot["production_current_commit_sha"] != self.manifest["recovery_gate"]["base_commit"]):
+            raise RuntimeError("billing database baseline source or migration plan changed")
         if remote_values.get("pre_switch_image_id") != snapshot.get("current_image_id"):
             raise RuntimeError("production current image changed during preflight")
         if remote_values.get("migration_pending_count") != str(len(actual)):
@@ -1581,8 +1589,14 @@ printf 'phase=%s\\n' "$phase"
             promoted_receipt_sha(self.release_id, self.backup_values)
         self.stage("backup_verified", self.backup_values)
 
-    def _downtime_command(self, phase: str, script: str, fields: set[str]) -> dict[str, str]:
+    def _downtime_command(self, phase: str, script: str, fields: set[str], *,
+                          report: bytes | None = None) -> dict[str, str]:
         try:
+            if report is not None:
+                # Keep the report out of process arguments and structured logs.
+                command = "IFS= read -r BILLING_DATABASE_BASELINE_B64 && export BILLING_DATABASE_BASELINE_B64 && " + script
+                return self.run_remote_with_input("racknerd", command, fields, base64.b64encode(report) + b"\n",
+                                                  timeout=BILLING_COMMAND_TIMEOUT)
             return self.run_remote('racknerd', script, fields, timeout=DOWNTIME_COMMAND_TIMEOUT)
         except (RemoteCommandFailed, *SSH_TRANSPORT_ERRORS) as error:
             if isinstance(error, RemoteCommandFailed):
@@ -1650,12 +1664,29 @@ observe_downtime_requests
 
     def stop_downtime(self) -> None:
         digest = promoted_receipt_sha(self.release_id, self.backup_values)
-        self.stage('downtime_draining', timeout=DOWNTIME_COMMAND_TIMEOUT)
-        env = quoted_env({'RELEASE_DIR': self.release_dir, 'PROMOTED_RECEIPT_SHA256': digest})
-        values = self._downtime_command('stop', f'{env} {self.active_assets}/stop-downtime.sh', {
+        env = {'RELEASE_DIR': self.release_dir, 'PROMOTED_RECEIPT_SHA256': digest}
+        fields = {
             'writes_frozen', 'outbox_checkpoint', 'drain_started_at', 'stopped_at', 'promoted_receipt_sha256',
-        })
+        }
+        report = getattr(self, "billing_report", None)
+        selected = billing_baseline.selection(getattr(self, "manifest", {}))
+        if selected != (hashlib.sha256(report).hexdigest() if report is not None else None):
+            raise RuntimeError("billing database baseline selection changed before stop")
+        if selected:
+            if (self.release_id != self.manifest["release_id"] or self.image_id != self.evidence["candidate_image_id"]
+                    or self.production_snapshot["current_image_id"] != self.evidence["production_current_image_id"]
+                    or self.production_snapshot["production_current_commit_sha"] != self.manifest["recovery_gate"]["base_commit"]
+                    or self.migration_plan.get("pending") != [] or self.deployment_mode != "downtime"):
+                raise RuntimeError("billing database baseline identity differs before stop")
+            env["BILLING_DATABASE_BASELINE_SHA256"] = selected
+            fields.add(billing_baseline.FIELD)
+        self.stage('downtime_draining', timeout=BILLING_COMMAND_TIMEOUT if selected else DOWNTIME_COMMAND_TIMEOUT)
+        values = self._downtime_command('stop', f'{quoted_env(env)} {self.active_assets}/stop-downtime.sh',
+                                        fields, report=report)
         promoted_receipt_sha(self.release_id, self.backup_values, values)
+        billing_baseline.check_ack(values, selected)
+        if selected:
+            values.update(billing_baseline.binding(self.manifest, self.evidence, digest))
         self.stage('downtime_stopped', values)
 
     def apply_nginx_ingress(self) -> None:
@@ -2006,9 +2037,19 @@ observe_downtime_requests
         return state['capacity_at']
 
     def switch(self) -> None:
+        selected = billing_baseline.selection(self.manifest)
+        if selected or getattr(self, "billing_report", None) is not None:
+            stopped = [e["evidence"] for e in self.result["history"] if e["stage"] == "downtime_stopped"]
+            if not selected or len(stopped) != 1 or self.deployment_mode != "downtime":
+                raise RuntimeError("billing database baseline stop is unproven")
+            receipt = promoted_receipt_sha(self.release_id, self.backup_values, stopped[0])
+            expected = billing_baseline.binding(self.manifest, self.evidence, receipt)
+            if any(stopped[0].get(k) != v for k, v in expected.items()):
+                raise RuntimeError("billing database baseline stop binding differs")
+        timeout = BILLING_COMMAND_TIMEOUT if selected else 1200
         if self.blue_green:
             self.check_blue_green_start_capacity()
-        self.stage("migration_and_switch", timeout=1200)
+        self.stage("migration_and_switch", timeout=timeout)
         self.migration_started = True
         env = quoted_env({"RELEASE_DIR": self.release_dir, "DEPLOYMENT_MODE": self.deployment_mode})
         if getattr(self, "resume_phase", "") == "switch" and self.blue_green:
@@ -2148,14 +2189,23 @@ observe_downtime_requests
             }
         if self.blue_green:
             allowed.update({"catalog_sha256", "plan_sha256", "production_snapshot_sha256", "candidate_boot", "old_boot"})
+        if selected:
+            env += " " + quoted_env({"BILLING_DATABASE_BASELINE_SHA256": selected})
+            allowed.add(billing_baseline.FIELD)
         try:
             values = self.run_remote(
                 "racknerd",
                 f"{env} {self.active_assets}/switch.sh",
                 allowed,
-                timeout=1200,
+                timeout=timeout,
             )
         except BaseException as error:
+            if selected and (isinstance(error, SSH_TRANSPORT_ERRORS)
+                             or isinstance(error, RemoteCommandFailed) and error.exit_code == -1):
+                self.result["status"] = "blocked_reconciliation"
+                reason = "ssh_timeout" if isinstance(error, TimeoutError) else "ssh_disconnected"
+                self.stage("downtime_command_failed", {"operation": "switch", "downtime_failure_code": reason})
+                raise RuntimeError(f"downtime command unconfirmed: {reason}") from None
             message = str(error)
             failure_reason = "unknown"
             if "returned an undeclared field:" in message:
@@ -2286,6 +2336,9 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
                     })
                 self.stage("migration_switch_failed", failure)
             raise
+        billing_baseline.check_ack(values, selected)
+        if selected and values.get("running_image_id") != self.image_id:
+            raise RuntimeError("billing database baseline candidate differs")
         self.stage("candidate_started", {
             "candidate_container": values["candidate_container"],
             "candidate_port": values["candidate_port"],

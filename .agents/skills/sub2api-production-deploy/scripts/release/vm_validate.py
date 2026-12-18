@@ -9,6 +9,7 @@ import shlex
 import time
 from pathlib import Path
 
+from . import billing_baseline
 from .gate import verify_gate
 from .manifest import manifest_release_asset_layout, release_unit_relative_paths, validate_manifest_profile_contract
 from .profiles import get_profile
@@ -551,6 +552,8 @@ def main() -> None:
     output = Path(args.output)
     manifest = json.loads(read_replaceable_text(manifest_path))
     validate_manifest_profile_contract(manifest, get_profile(str(manifest.get("profile", ""))))
+    billing_baseline.check_manifest(manifest)
+    billing_baseline.pinned_report(manifest_path.parent, manifest)
     space_cleaner_checksum(manifest)
     bluegreen = int(manifest["profile"]) >= 297 and manifest.get("deployment_mode") == "blue-green"
     if bluegreen and (manifest.get("recovery_gate") or {}).get("mode") not in {"specialized", "full"}:
@@ -669,6 +672,8 @@ def main() -> None:
         if cleanup_remote_root:
             runner.run("local_vm", f"rm -rf {remote_root} && printf 'input_removed=true\\n'", {"input_removed"})
     gate = verify_gate(output, TRUSTED_KEY, manifest["profile"], accepted_schemas=frozenset({2}))
+    if (billing_baseline.FIELD in manifest or billing_baseline.FIELD in gate["manifest"]) and gate["manifest"] != manifest:
+        raise RuntimeError("VM changed billing database baseline manifest")
     if reuse and (gate["manifest"] != manifest or gate["evidence"]["candidate_image_id"] != reuse[1]
                   or gate["evidence"]["candidate_archive_sha256"] != reuse[2]):
         raise RuntimeError("VM reissue changed signed candidate")

@@ -519,8 +519,97 @@ billing_private_file() {
   [[ -f $1 && ! -L $1 && -s $1 && $(stat -c '%U:%G:%a:%h' "$1") == root:root:600:1 ]]
 }
 
+# A signed choice is mandatory on both forward entries. During recovery the
+# original signed Gate and the pinned local precheck are the only authority.
+billing_database_selection() {
+  local phase=$1 signed
+  if [[ ${context_profile:-0} != 298 ]]; then
+    [[ -z ${BILLING_DATABASE_BASELINE_B64+x} && -z ${BILLING_DATABASE_BASELINE_SHA256+x} ]] && ! billing_database_selected
+    return $?
+  fi
+  signed=$(jq -er '.manifest | if has("billing_database_baseline_sha256") then
+    .billing_database_baseline_sha256 | select(type=="string" and test("^[a-f0-9]{64}$")) else "absent" end' "$active_claim/gate.json") || return 1
+  if [[ $signed == absent ]]; then
+    [[ -z ${BILLING_DATABASE_BASELINE_B64+x} && -z ${BILLING_DATABASE_BASELINE_SHA256+x} &&
+       ! -e $state_dir/billing-database && ! -L $state_dir/billing-database ]]
+    return $?
+  fi
+  [[ $context_profile == 298 && $deployment_mode == downtime && $manifest_schema == 2 &&
+     $active_release_id == 296-* && ${#migrations[@]} == 0 && $signed == "${BILLING_DATABASE_BASELINE_SHA256:-}" ]] || return 1
+  if [[ $phase == stop ]]; then
+    [[ -n ${BILLING_DATABASE_BASELINE_B64:-} && ! -e $state_dir/billing-database && ! -L $state_dir/billing-database ]] || return 1
+    record_billing_state database "$signed" || return 1
+  else
+    [[ -z ${BILLING_DATABASE_BASELINE_B64+x} ]] || return 1
+    billing_private_file "$state_dir/billing-database" && [[ $(<"$state_dir/billing-database") == "$signed" ]] || return 1
+  fi
+}
+
+billing_database_selected() {
+  [[ -e $state_dir/billing-database || -L $state_dir/billing-database ]]
+}
+
+billing_database_evidence() {
+  local action=$1 receipt signed
+  shift
+  billing_private_file "$state_dir/billing-database" || return 1
+  signed=$(jq -er '.manifest.billing_database_baseline_sha256' "$active_claim/gate.json") || return 1
+  [[ $signed =~ ^[a-f0-9]{64}$ && $(<"$state_dir/billing-database") == "$signed" &&
+     $deployment_mode == downtime && $context_profile == 298 ]] || return 1
+  receipt=$(sha256sum "$state_dir/backup-result" | awk '{print $1}') || return 1
+  [[ $receipt =~ ^[a-f0-9]{64}$ && $(<"$state_dir/backup-result.sha256") == "$receipt  backup-result" ]] || return 1
+  if [[ $action == precheck ]]; then [[ $receipt == "$PROMOTED_RECEIPT_SHA256" ]] || return 1; fi
+  timeout -k 2 90 python3 -I -S -B "$assets_dir/billing_baseline.py" "$action" "$release_id" "$receipt" "$@"
+}
+
+billing_database_idle() {
+  local data=$1 password result marker
+  [[ $(downtime_nginx_state) == inactive ]] && assert_no_application_writers && assert_downtime_storage_idle || return 1
+  [[ -d $data && ! -L $data && $(realpath -e "$data") == "$data" && ! -L $data/.sub2api-settlements ]] || return 1
+  for marker in "$data/.sub2api-ordinary-quota-active" "$data/.sub2api-settlements/.legacy-quota" "$data/.sub2api-settlements/".quota-*; do
+    [[ ! -e $marker && ! -L $marker ]] || return 1
+  done
+  password=$(release_redis_password) || return 1
+  [[ -n $password ]] || return 1
+  result=$(printf '%s\n' "$password" | timeout 5 docker exec -i sub2api-redis sh -c '
+    IFS= read -r REDISCLI_AUTH || exit 1
+    export REDISCLI_AUTH
+    exec redis-cli --no-auth-warning --raw EXISTS billing:upq:dirty billing:upq:flushing
+  ') || return 1
+  [[ $result == 0 ]]
+}
+
+billing_database_compare() {
+  local data=$1 proof=$2 step=$3
+  billing_database_idle "$data" &&
+    billing_database_evidence compare "$proof" "$step" &&
+    billing_database_idle "$data"
+}
+
+# A successful application handoff commits the volume marker last. If its
+# caller died before recording done, verify both stores before skipping work.
+billing_database_mode_matches() {
+  local data=$1 direction=$2 digest=$3 password remote
+  local mode="$data/.sub2api-billing-mode" candidate="$data/.sub2api-billing-candidate"
+  [[ -f $mode && ! -L $mode && -f $candidate && ! -L $candidate ]] || return 1
+  printf '%s:%s' "$direction" "$digest" | cmp -s - "$mode" || return 1
+  printf '%s:%s-active' "$digest" "$release_id" | cmp -s - "$candidate" || return 1
+  password=$(release_redis_password) || return 1
+  [[ -n $password ]] || return 1
+  remote=$(printf '%s\n' "$password" | timeout 5 docker exec -i sub2api-redis sh -c '
+    IFS= read -r REDISCLI_AUTH || exit 1
+    export REDISCLI_AUTH
+    exec redis-cli --no-auth-warning --raw GET billing:writer-mode
+  ') || return 1
+  [[ $remote == "$direction:$digest" ]]
+}
+
 billing_precheck_digest() {
   local history="$state_dir/billing-history" precheck="$state_dir/billing-precheck.json" digest historical
+  if billing_database_selected; then
+    billing_database_evidence precheck-digest
+    return $?
+  fi
   billing_private_file "$history" && billing_private_file "$precheck" || return 1
   digest=$(sha256sum "$precheck" | awk '{print $1}') || return 1
   historical=$(sha256sum "$history" | awk '{print $1}') || return 1
@@ -536,6 +625,10 @@ billing_precheck_digest() {
 prepare_billing_review() {
   local digest
   (( ${context_profile:-0} >= 297 )) || return 0
+  if billing_database_selected; then
+    billing_database_evidence precheck || return 1
+    unset BILLING_DATABASE_BASELINE_B64
+  fi
   if [[ $active_release_id =~ ^([1-9][0-9]{2,8})- ]] && (( BASH_REMATCH[1] >= 297 )); then return 0; fi
   digest=$(billing_precheck_digest) || return 1
   record_billing_state baseline "$digest"
@@ -619,6 +712,18 @@ billing_handoff_command() {
 billing_audit_digest() {
   local runtime=$1 stopped=$2 request="$state_dir/billing-request" proof="$state_dir/billing-reconciliation"
   local audit="$state_dir/billing-audit.json" ledger="$state_dir/billing-ledger" audit_sha path baseline
+  if billing_database_selected; then
+    billing_private_file "$request" || return 1
+    printf '%s\n' "$release_id" "$runtime" "$stopped" "$candidate_image_id" | cmp -s - "$request" || return 1
+    if [[ -e $state_dir/billing-restore-required && ! -e $state_dir/migration-committed &&
+          ! -L $state_dir/migration-committed && ! -e $state_dir/billing-ordinary-to-managed-intent &&
+          ! -L $state_dir/billing-ordinary-to-managed-intent ]]; then
+      billing_database_evidence restore-digest
+    else
+      billing_database_evidence audit-digest
+    fi
+    return $?
+  fi
   baseline=$(billing_precheck_digest) || return 1
   billing_private_file "$state_dir/billing-baseline" && [[ $(<"$state_dir/billing-baseline") == "$baseline" ]] || return 1
   billing_private_file "$state_dir/billing-review-required" || return 1
@@ -648,6 +753,9 @@ approve_billing_review() {
   deadline=$((started + 120))
   record_billing_state window "$release_id" "$runtime" "$stopped" "$started" "$deadline" || return 1
   record_billing_state request "$release_id" "$runtime" "$stopped" "$candidate_image_id" || return 1
+  if billing_database_selected; then
+    billing_database_idle "$data" && billing_database_evidence audit && billing_database_idle "$data" || return 1
+  fi
   while [[ ! -e $proof && ! -L $proof ]]; do
     (( SECONDS >= elapsed && SECONDS - elapsed < 120 )) || return 1
     sleep 2 || return 1
@@ -676,7 +784,7 @@ assert_billing_restore_approval() {
 }
 
 assert_legacy_handoff() {
-  local direction=$1 phase=${2:-apply} stopped runtime mode data policy digest
+  local direction=$1 phase=${2:-apply} stopped runtime mode data policy digest completed=false
   (( ${context_profile:-0} >= 297 )) || return 0
   [[ $direction == ordinary-to-managed || $direction == managed-to-ordinary ]] || return 1
   [[ -f $state_dir/downtime-stop-intent && ! -L $state_dir/downtime-stop-intent ]] || return 1
@@ -716,11 +824,18 @@ assert_legacy_handoff() {
     fi
     record_billing_state restore-required "$release_id" "$runtime" "$stopped" "$candidate_image_id" || return 1
     record_billing_state request "$release_id" "$runtime" "$stopped" "$candidate_image_id" || return 1
+    if billing_database_selected; then
+      billing_database_idle "$data" || return 1
+      if [[ ! -e $state_dir/migration-committed && ! -L $state_dir/migration-committed ]]; then
+        billing_database_evidence restore >/dev/null || return 1
+      fi
+    fi
     [[ ${billing_restore_sha256:-} =~ ^[a-f0-9]{64}$ ]] || return 1
     digest=$(billing_audit_digest "$runtime" "$stopped") || return 1
     [[ $digest == "$billing_restore_sha256" ]] || return 1
     if [[ -e $state_dir/migration-committed || -L $state_dir/migration-committed ]]; then
       billing_private_file "$state_dir/billing-approved" && [[ $(<"$state_dir/billing-approved") == "$digest" ]] || return 1
+      if billing_database_selected; then billing_database_compare "$data" "$digest" return-before || return 1; fi
     fi
     assert_downtime_storage_idle || return 1
     [[ ! -L $data/.sub2api-settlements ]] || return 1
@@ -739,10 +854,34 @@ assert_legacy_handoff() {
   fi
   digest=$(billing_audit_digest "$runtime" "$stopped") || return 1
   billing_private_file "$state_dir/billing-approved" && [[ $digest =~ ^[0-9a-f]{64}$ && $(<"$state_dir/billing-approved") == "$digest" ]] || return 1
+  if billing_database_selected; then
+    billing_database_compare "$data" "$digest" "$direction-before" || return 1
+    if [[ -e $state_dir/billing-$direction-intent || -L $state_dir/billing-$direction-intent ]]; then
+      billing_private_file "$state_dir/billing-$direction-intent" &&
+        [[ $(<"$state_dir/billing-$direction-intent") == "$digest" ]] || return 1
+      if [[ -e $data/.sub2api-billing-mode || -L $data/.sub2api-billing-mode ]]; then
+        local observed_mode
+        [[ -f $data/.sub2api-billing-mode && ! -L $data/.sub2api-billing-mode ]] || return 1
+        observed_mode=$(cat "$data/.sub2api-billing-mode") || return 1
+        if [[ $observed_mode == "$direction:$digest" ]]; then
+          billing_database_mode_matches "$data" "$direction" "$digest" || return 1
+          completed=true
+        fi
+      fi
+    fi
+    if [[ -e $state_dir/billing-$direction-done || -L $state_dir/billing-$direction-done ]]; then
+      [[ $direction == managed-to-ordinary && $completed == true ]] && assert_billing_restore_approval "$runtime" "$stopped"
+      return $?
+    fi
+  fi
   record_billing_state ordinary-to-managed-intent "$digest" || return 1
   record_billing_state "$direction-intent" "$digest" || return 1
   assert_no_application_writers || return 1
-  billing_handoff_command "$direction" "$digest" "$data" || return 1
+  if [[ $completed != true ]]; then billing_handoff_command "$direction" "$digest" "$data" || return 1; fi
+  if billing_database_selected; then
+    billing_database_mode_matches "$data" "$direction" "$digest" || return 1
+    billing_database_compare "$data" "$digest" "$direction-after" || return 1
+  fi
   [[ $(downtime_nginx_state) == inactive ]] || return 1
   assert_no_application_writers || return 1
   [[ $(billing_audit_digest "$runtime" "$stopped") == "$digest" ]] || return 1

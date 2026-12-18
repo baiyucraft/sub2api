@@ -2787,6 +2787,10 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile294_release_contract.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile298_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_history.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_snapshot.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_baseline.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_cli.py",
         "backend/migrations/ollama_cloud_platform_migration_test.go"
       ],
       "recommended_tests": [
@@ -2794,6 +2798,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_release.py"
       ],
       "invariants": [
+        "296 到 298 空计划停机仅可显式选择签名绑定的数据库期初。已验 296 发布快照必需，daily 可选。旧历史仍不可独立核实。停写后核对可见增量及交接前后实存值，保留 120 秒、脏数据阻断和原写者恢复。",
         "当前 profile275 为0.2.18-baiyu、parent274，仅新增302；官方246迁移原字节重编号，Gemini/Antigravity存量生图开关开启，composite不在范围内。274及全部旧SQL/profile/checksum冻结；275继承301停旧写者与coordinated_restore约束，未知276拒绝；恢复敏感blob未分类仍阻断正式发布。",
         "官方0.2.16目标固定4d9ac3e482106d2da3a39fe3e546d8d6801f1cc1；仅把官方242_group_i18n/243_gemini_cached_contents/244_channel_usage/245_mutation_lease原字节重编号292–295，293建表先于294/295；历史profile267为0.2.16-baiyu、parent266、new_migrations精确四项，266及更早版本/parent/SQL/checksum不变；当前272,parent271,version0.2.17-baiyu,无新增迁移，未知273拒绝，未增加恢复审阅豁免，本地登记不代表VM或PostgreSQL验证",
         "官方目标固定 3a6fd1c9db07203ca308aaba69e502bc1f35b307；官方新242仅原字节重编号为290，不修改历史SQL/checksum；仅移除用户平台配额和组合路由两个平台白名单CHECK，渠道监控provider约束保留；平台成员资格由domain共享目录在handler/service/repository/ent校验；本地测试与登记不证明VM Gate或生产部署，不新增恢复分类豁免",

@@ -119,7 +119,10 @@ def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
             removed.update(names)
             continue
         if "_RECOVERY_CONTROL_FILES" in names:
-            additions = {"release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py", "release/release_report.py"}
+            additions = {
+                "release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py",
+                "release/release_report.py", "release/billing_baseline.py",
+            }
             roles = node.value.args[0].generators[0].iter.elts
             added = [role for role in roles if isinstance(role, ast.Constant) and role.value in additions]
             assert {role.value for role in added} == additions and len(added) == len(additions)

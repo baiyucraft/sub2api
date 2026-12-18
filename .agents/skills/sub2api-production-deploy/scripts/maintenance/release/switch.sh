@@ -231,6 +231,7 @@ fi
 _required_6=$(docker ps -aq -f "name=^${migration_container}$")
 [[ -z ${_required_6} ]]
 if [[ $deployment_mode == downtime ]]; then
+  billing_database_selection switch
   mark_switch_stage downtime_stopped
 fi
 begin_migration() {
@@ -958,6 +959,9 @@ printf 'candidate_port=%s\n' "$candidate_port"
 printf 'active_container=%s\n' "$active_container"
 printf 'active_port=%s\n' "$active_port"
 printf 'background_activation=%s\n' "$([[ $deployment_mode == downtime ]] && printf pass || printf pending)"
+if [[ $deployment_mode == downtime ]] && billing_database_selected; then
+  printf 'billing_database_baseline_sha256=%s\n' "$BILLING_DATABASE_BASELINE_SHA256"
+fi
 if [[ $profile == 198 || $profile == 199 || $profile == 202 || $profile == 206 || $profile == 207 || $profile == 208 || $profile == 209 || $profile == 210 || $profile == 212 || $profile == 213 || $profile == 215 || $profile == 232 || $profile == 233 || $profile == 234 || $profile == 235 || $profile == 236 || $profile == 237 || $profile == 238 || $profile == 239 ]]; then
   printf 'managed_monitor_key_names_verified=true\n'
 fi

@@ -27,6 +27,28 @@
 
 ### 普通计费写者交接
 
+#### 296 首次停机接管到 298 的数据库期初
+
+只有在已明确接受旧账期无法独立核实、旧镜像与已签名的 296 备份同源、目标为 298 且 Gate 和实际迁移计划均为空时，才可显式选择本节路径。默认流程继续按下节执行。账务历史保持 `historical_quota=unproven`，不补扣、不回填、不修改余额。数据库快照无法证明未入库的请求、异步漏刷、跨期重置、迟到补偿或冲正，以及历史理论应有余额。
+
+1. 在受控隔离环境恢复经校验的 296 发布包，核对签名恢复证据、原密文及外部摘要。对恢复库运行以下命令。工具与 `billing_snapshot.py` 同目录，原件及恢复证据字段由 `billing_history.py` 固定。可另行核对已解密恢复的 daily，第二条命令仅在有两份真实报告时使用。只有发布包时，直接使用第一份报告，严禁把未解密的备份计入覆盖。
+
+   ```text
+   python3 -I -S -B billing_history.py capture --ciphertext <原密文> --ciphertext-sha256 <SHA256> --restore-evidence <隔离恢复记录> --container <隔离容器> --user sub2api --database <隔离库> --output release-report.json
+   python3 -I -S -B billing_history.py merge --output billing-history-report.json release-report.json daily-report.json
+   ```
+
+   采集器固定使用 `sub2api` 角色，在隔离库的 `REPEATABLE READ READ ONLY` 事务中读取数据。隔离容器名以 `sub2api-history-` 开头，库名以 `sub2api_history_` 开头，各自追加 12 位小写十六进制字符。
+
+2. 操作方通过可信渠道传递报告并独立核对原文件摘要。控制端执行 `release.py deploy-downtime --billing-database-baseline <报告路径>`。报告上限 40 KiB，仅含聚合和摘要，签名清单绑定原字节 SHA256、来源提交及本轮目标。不得向其他模式传入该参数。在线完整备份异地晋升和本地恢复点复核通过后，再采集预核快照。在线备份仍可能早于最后一笔提交，禁止用它覆盖交接期间的业务写入。
+3. 只读一致事务逐行采集用户余额与冻结额、密钥、账号、订阅和平台额度。每份历史报告按原 ID 范围核对至多 2048 条用量及对应冷热去重，历史状态按身份摘要、可变字段和金额差额核对。预核到停写按当前尾部 2048 条窗口的重叠及请求身份验证增量。窗口失去重叠、无法复算或意外变动时阻断。覆盖范围和来源保存在本轮证据中。
+4. 旧写者正常退出且无写者后，在原 120 秒窗口内核对可见增量，按停写实存值取期初。检查未刷或已领取额度、未清洁退出标记、连接和预备事务。正反交接前后均重采并逐项核对，校验卷、Redis、实例和摘要。核账原件仅留在 root 私有目录，按本轮备份 recipient 加密归档到 `/opt/sub2api/releases/<release_id>/billing-<阶段>/records.age`，同目录保留 `receipt.json`。转入受控保管时核对密文摘要，发布目录中的副本不表示已异地晋升。
+5. 失联先用 `reconcile-inspect` 核实当前现场。未写正向交接意图时，先运行 `reconcile <release_id> --mode recover` 生成恢复请求，缺审批时保持停写。迁移未提交时独立核对 `billing-return-only` 的原件摘要，即使未开窗或审核文件半写亦可仅恢复原写者。空计划已经提交时须复验原准时批准的 `billing-reconciliation` 及期初。核账人确认后按下文 `--billing-reconciliation-sha256` 命令显式恢复。发现脏数据、异常退出或代次不明继续阻断。已写正向意图时按原凭据走逆向交接，先校验已完成状态，禁止通过恢复重启正向迁移。
+
+   若已写入 `billing-start-intent`，但无法取得本轮候选结算回执，即使 Compose 看似尚未启动，也须保留当前数据库、数据卷和原件，保持停写并人工核实。禁止删除意图标记或据此认定候选从未启动。
+
+#### 默认独立逐笔核账
+
 首次从普通计费模式停机升级前，安排授权核账人准备历史额度、延迟写入和余额原件。旧版本即使带后台激活文件也须核账。已受管的 297 及以上版本通过内部探针 `billing_managed=true` 和结算核验后继续受管。切换期间主控停止入口、禁用旧容器自动重启、核对正常退出代次并确认无应用写者。仅凭 Redis 脏键为空无法证明历史写入完整。
 
 **停写前准备。** 先确认实际留存的独立逐笔原件能覆盖从上次可信账期到停写的全部请求。按 `api_key_id` 和 `request_id` 对照独立结算流水、`usage_billing_dedup` 与归档 `usage_billing_dedup_archive`，逐笔核对平台、用户、计费金额、额度与余额变动，包括跨账期重置、补偿和冲正。`usage_billing_repo.go` 的去重表仅记录请求身份和指纹。`gateway_usage_billing.go` 的普通额度路径可以在 `repo.Apply` 提交后才更新缓存和异步额度。仅凭 `usage_logs`、去重表、当前余额、Redis 或本地日志无法证明历史完整。发布器没有独立流水导出能力。没有可信外部原件、覆盖有缺口或无法复算时，停止引导，不得用汇总值、空记录或 VM 合成数据代替。
