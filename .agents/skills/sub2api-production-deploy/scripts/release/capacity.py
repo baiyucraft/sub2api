@@ -57,15 +57,58 @@ inventory() {
 }
 '''
 
+POSTGRES_STORAGE = r'''
+pg_id=$(docker inspect -f '{{.Id}}' sub2api-postgres)
+[[ $pg_id =~ ^[0-9a-f]{64}$ ]]
+pg_row=$(docker exec "$pg_id" "${pg_client[@]}" -X -A -t -v ON_ERROR_STOP=1 \
+  -c 'SELECT pg_database_size(current_database())' -c 'SHOW data_directory')
+database=${pg_row%%$'\n'*}
+pg_dir=${pg_row#*$'\n'}
+[[ $database =~ ^[1-9][0-9]*$ ]]
+# A nested bind shadows its parent volume. Map only the deepest covering mount.
+pg_path=$(docker inspect -f '{{json .Mounts}}' "$pg_id" | python3 -I -B -c '
+import json, sys
+from pathlib import PurePosixPath
+
+def absolute(value):
+    path = PurePosixPath(value)
+    if path.anchor != "/" or str(path) != value or ".." in path.parts or not value.isprintable():
+        raise ValueError
+    return path
+
+try:
+    directory = absolute(sys.argv[1])
+    matches = {}
+    for mount in json.load(sys.stdin):
+        dest = absolute(mount["Destination"])
+        if dest == directory or dest in directory.parents:
+            matches.setdefault(dest, []).append(mount)
+    deepest = max(matches, key=lambda path: len(path.parts))
+    selected, = matches[deepest]
+    if selected["Type"] not in ("bind", "volume") or not directory.name:
+        raise ValueError
+    print(absolute(selected["Source"]) / directory.relative_to(deepest))
+except (KeyError, TypeError, ValueError):
+    raise SystemExit(1) from None
+' "$pg_dir")
+host_dir=$(readlink -e -- "$pg_path")
+guest_dir=$(docker exec "$pg_id" readlink -f -- "$pg_dir")
+[[ $guest_dir == "$pg_dir" && $host_dir == "$pg_path" && -d $host_dir ]]
+host_id=$(stat -Lc '%d:%i' -- "$host_dir")
+guest_id=$(docker exec "$pg_id" stat -Lc '%d:%i' -- "$pg_dir")
+[[ $host_id =~ ^[0-9]+:[1-9][0-9]*$ && $host_id == "$guest_id" ]]
+current_id=$(docker inspect -f '{{.Id}}' sub2api-postgres)
+[[ $current_id == "$pg_id" ]]
+storage database "$host_dir"
+'''
+
 DOCKER_PROBE = r'''
 docker_root=$(docker info -f '{{.DockerRootDir}}')
 [[ $docker_root == /* ]]
 storage docker "$docker_root"
 if [[ -e /var/lib/containerd ]]; then storage containerd /var/lib/containerd; else storage containerd "$docker_root"; fi
 storage temporary /tmp
-pg_path=$(docker inspect -f '{{range .Mounts}}{{println .Destination .Source}}{{end}}' sub2api-postgres |
-  awk '$1 ~ /^\/var\/lib\/postgresql(\/data)?$/ { if (NF!=2 || ++count>1) exit 1; print $2 }')
-storage database "${pg_path:-$docker_root}"
+''' + POSTGRES_STORAGE + r'''
 image=$(docker inspect -f '{{.Image}}' "$container")
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
 size=$(docker image inspect -f '{{.Size}}' "$image")
@@ -75,7 +118,7 @@ printf 'image_bytes=%s\ndatabase_bytes=%s\n' "$size" "$database"
 PROBES = {
     'vm': STORAGE_PROBE + r'''
 container=sub2api-dev
-database=$(docker exec sub2api-postgres sh -c 'psql -X -A -t -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-sub2api}" -d sub2api_dev -c "SELECT pg_database_size(current_database())"')
+pg_client=(sh -c 'exec psql -U "${POSTGRES_USER:-sub2api}" -d sub2api_dev "$@"' sh)
 storage source /opt/sub2api-src
 input=/opt/sub2api-deploy/release-input
 if [[ ! -e $input && ! -L $input ]]; then input=/opt/sub2api-deploy; fi
@@ -91,7 +134,7 @@ printf 'exited_containers=%s\n' "$exited"
     'racknerd': STORAGE_PROBE + r'''
 container=$(sed -n 's/^container=//p' /opt/sub2api/active-app)
 [[ $container =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}$ ]]
-database=$(docker exec sub2api-postgres psql -X -A -t -v ON_ERROR_STOP=1 -U sub2api -d sub2api -c 'SELECT pg_database_size(current_database())')
+pg_client=(psql -U sub2api -d sub2api)
 redis=$(docker exec sub2api-redis awk '/^VmRSS:/ && $3=="kB" {printf "%.0f\n", $2*1024}' /proc/1/status)
 data=$(du -sb -- /opt/sub2api/data | awk '{print $1}')
 logs=0

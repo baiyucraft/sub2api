@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -322,6 +323,71 @@ def test_production_capacity_failure_stops_before_stage_and_freeze(doctor, tmp_p
         release.execute()
     release.upload_assets.assert_not_called()
     release.freeze.assert_not_called()
+
+
+PG_PARENT = {'Type': 'volume', 'Destination': '/var/lib/postgresql', 'Source': 'ROOT/volume'}
+PG_CHILD = {'Type': 'bind', 'Destination': '/var/lib/postgresql/data', 'Source': 'ROOT/bind data'}
+
+
+@pytest.mark.parametrize('mounts,directory,expected', [
+    ([PG_PARENT, PG_CHILD], '/var/lib/postgresql/data', 'bind data'),
+    ([PG_CHILD, PG_PARENT], '/var/lib/postgresql/data/base', 'bind data/base'),
+    ([PG_PARENT], '/var/lib/postgresql/18/docker', 'volume/18/docker'),
+    ([PG_CHILD], '/var/lib/postgresql/data', 'bind data'),
+    ([PG_PARENT, PG_CHILD], '/var/lib/postgresql/data2', 'volume/data2'),
+    ([PG_PARENT, PG_CHILD, PG_CHILD], '/var/lib/postgresql/data', None),
+    ([PG_CHILD], '/var/lib/postgresql/data2', None),
+    ([], '/var/lib/postgresql/data', None),
+    ([PG_PARENT], 'relative', None),
+    ([PG_PARENT], '/var/lib/postgresql/../etc', None),
+    ([PG_PARENT, dict(PG_CHILD, Destination='relative')], '/var/lib/postgresql/data', None),
+    ([PG_PARENT, dict(PG_CHILD, Type='tmpfs')], '/var/lib/postgresql/data', None),
+    ([PG_PARENT, dict(PG_CHILD, Source='ROOT/../volume')], '/var/lib/postgresql/data', None),
+    ([dict(PG_CHILD, Source='ROOT/missing')], '/var/lib/postgresql/data', None),
+    ([PG_CHILD], '/var/lib/postgresql/data', 'wrong-inode'),
+    ([PG_CHILD], '/var/lib/postgresql/data', 'wrong-device'),
+    ([PG_CHILD], '/var/lib/postgresql/data', 'symlink'),
+    ([PG_CHILD], '/var/lib/postgresql/data', 'replaced'),
+])
+def test_postgres_storage_requires_verified_deepest_mount(tmp_path, mounts, directory, expected):
+    bash = Path('C:/Program Files/Git/bin/bash.exe')
+    executable = str(bash) if bash.is_file() else shutil.which('bash')
+    if not executable:
+        pytest.skip('Bash required')
+    for name in ('volume/18/docker', 'volume/data2', 'bind data/base'):
+        (tmp_path / name).mkdir(parents=True)
+    script = r'''
+set -Eeuo pipefail
+python3() { "$PYTHON" "$@" | tr -d '\r'; }
+storage() { printf '%s %s %s\n' "$1" "$database" "${2#"$PWD/"}"; }
+pg_client=(psql)
+docker() {
+  case "$1:$3" in
+    inspect:'{{.Id}}')
+      if [[ $CASE == replaced && -n ${pg_id:-} ]]; then printf '%064d\n' 2; else printf '%064d\n' 1; fi ;;
+    inspect:'{{json .Mounts}}') echo "${MOUNTS//ROOT/$PWD}" ;;
+    exec:psql) [[ $* == *'SHOW data_directory'* ]] && printf '123\n%s\n' "$DIRECTORY" ;;
+    exec:readlink) if [[ $CASE == symlink ]]; then echo /elsewhere; else echo "$DIRECTORY"; fi ;;
+    exec:stat)
+      case "$CASE" in
+        wrong-inode) stat -Lc '%d:%i' -- volume ;;
+        wrong-device) stat -Lc '9999999999:%i' -- 'bind data' ;;
+        symlink|replaced) stat -Lc '%d:%i' -- 'bind data' ;;
+        *) stat -Lc '%d:%i' -- "$CASE" ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+}
+''' + capacity.POSTGRES_STORAGE
+    env = dict(os.environ, PYTHON=sys.executable.replace('\\', '/'), MSYS2_ARG_CONV_EXCL='*',
+               MOUNTS=json.dumps(mounts), DIRECTORY=directory, CASE=expected or 'bind data')
+    result = subprocess.run([executable, '--noprofile', '--norc'], input=script, text=True,
+                            cwd=tmp_path, env=env, capture_output=True, timeout=15)
+    if expected in (None, 'wrong-inode', 'wrong-device', 'symlink', 'replaced'):
+        assert result.returncode != 0 and not result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == f'database 123 {expected}\n'
 
 
 def test_storage_probes_are_read_only_and_syntactically_valid():
