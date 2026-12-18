@@ -719,7 +719,14 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
         doctor.run(("vm", "dmit", "backup"))
         if logger:
             logger.emit(stage="doctor", script="release.cli", event="nodes_verified", message="Local, VM, DMIT and backup checks verified")
-        bootstrap = bootstrap_production(args.profile, runner)
+        baseline = getattr(args, billing_baseline.FIELD, None)
+        if local_doctor is not None and args.profile == "298" and deployment_mode == "downtime" and baseline is not None:
+            # The worker pinned the report and checked the 296 source under the release lock.
+            selected = json.loads(read_replaceable_text(RUN_ROOT / identifier / "manifest.json"))
+            billing_baseline.check_selection(selected, baseline)
+            bootstrap = bootstrap_production(args.profile, runner, billing_downtime=True)
+        else:
+            bootstrap = bootstrap_production(args.profile, runner)
         if int(args.profile) >= 297 and deployment_mode == 'blue-green' and bootstrap.get('blue_green_ready') != 'true':
             raise RuntimeError('蓝绿暂停，旧槽签名、共享目录或探针未通过。296 缺探针时请单独授权 deploy-downtime 引导。')
         if logger:

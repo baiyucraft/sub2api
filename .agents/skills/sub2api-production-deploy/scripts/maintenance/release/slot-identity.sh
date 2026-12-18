@@ -30,6 +30,27 @@ bg_data_dir() {
   printf '%s\n' "$directory"
 }
 
+bg_slot_ready() {
+  jq -es --arg id "$1" 'length == 1 and (.[0] | .schema == 1 and .instance_id == $id and
+    .ready == true and .billing_managed == true and .background_ready == true and .background_failed == false and .draining == false and
+    (.boot_id | type == "string" and length > 0) and (.pending_settlements | type == "number"))' >/dev/null
+}
+
+# Exit 2 is reserved for a BusyBox connection refusal with no response body.
+bg_296_downtime_probe() (
+  local instance=$1 scratch rc=0
+  shift
+  scratch=$(mktemp -d) || return 1
+  trap 'rm -f -- "$scratch/body" "$scratch/error"; rmdir -- "$scratch"' EXIT
+  "$@" >"$scratch/body" 2>"$scratch/error" || rc=$?
+  if [[ $rc == 1 && ! -s $scratch/body ]] &&
+     cmp -s "$scratch/error" <(printf "%s\n" "wget: can't connect to remote host (127.0.0.1): Connection refused"); then
+    return 2
+  fi
+  cat "$scratch/error" >&2 || return 1
+  [[ $rc == 0 && ! -s $scratch/error ]] && bg_slot_ready "$instance" <"$scratch/body" || return 1
+)
+
 bg_slot_identity() {
   local container=$1 port=$2 image=$3 trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
   local identity instance identifier directory claim commit version runtime network internal=18081 marker
@@ -58,9 +79,16 @@ bg_slot_identity() {
   network=$(timeout 5 docker inspect -f '{{.HostConfig.NetworkMode}}' "$container") || return 1
   [[ -n $network && $port =~ ^1808[01]$ ]] || return 1
   if [[ $network == host ]]; then internal=$((port+1000)); fi
-  timeout 6 docker exec "$container" wget -q -T 3 -O - "http://127.0.0.1:$internal/internal/release" |
-    jq -es --arg id "$instance" 'length == 1 and (.[0] | .schema == 1 and .instance_id == $id and
-      .ready == true and .billing_managed == true and .background_ready == true and .background_failed == false and .draining == false and
-      (.boot_id | type == "string" and length > 0) and (.pending_settlements | type == "number"))' >/dev/null || return 1
-  printf 'container=%s\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' "$container" "$port" "$image" "$identifier" "$instance"
+  local -a probe=(timeout 6 docker exec "$container" wget -q -T 3 -O - "http://127.0.0.1:$internal/internal/release")
+  local status=0
+  if [[ ${4:-} == downtime-298 && $identifier == 296-* ]]; then
+    [[ $container == sub2api && $instance == "$identifier-active" ]] || return 1
+    jq -e '.profile_id == 296 and .manifest.profile == "296"' "$claim/gate.json" >/dev/null || return 1
+    bg_296_downtime_probe "$instance" "${probe[@]}" || status=$?
+    [[ $status == 0 || $status == 2 ]] || return 1
+  else
+    "${probe[@]}" | bg_slot_ready "$instance" || return 1
+  fi
+  printf 'container=%s\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' "$container" "$port" "$image" "$identifier" "$instance" || return 1
+  return "$status"
 }

@@ -36,7 +36,7 @@ printf 'blue_green_ready=true\n'
 ''')
 
 
-def bootstrap_production(profile_name: str, runner: SSHRunner | None = None) -> dict[str, str]:
+def bootstrap_production(profile_name: str, runner: SSHRunner | None = None, *, billing_downtime: bool = False) -> dict[str, str]:
     runner = runner or SSHRunner()
     trusted_key = __import__("pathlib").Path(__file__).resolve().parent / "trust" / "vm-gate-ed25519.pub"
     trust_sha = sha256_file(trusted_key)
@@ -75,13 +75,15 @@ test ! -L "$active_slot"
 '''
     slot_probe = ''
     if int(profile_name) >= 297:
-        slot_probe = (Path(__file__).resolve().parents[1] / 'maintenance/release/slot-identity.sh').read_text(encoding='utf-8') + r'''
+        policy = "downtime-298" if profile_name == "298" and billing_downtime else "strict"
+        slot_probe = (Path(__file__).resolve().parents[1] / 'maintenance/release/slot-identity.sh').read_text(encoding='utf-8')
+        slot_probe += f'\nslot_policy={policy}\n' + r'''
 blue_green_ready=false
 intent=/opt/sub2api/releases/.slot-bootstrap-intent
 receipt=/opt/sub2api/releases/.slot-bootstrap-verified
 [[ ! -L $intent && ! -L $receipt ]]
 slot_started=$SECONDS
-if verified=$(bg_slot_identity "$active_container" "$active_port" "$active_image"); then
+if verified=$(bg_slot_identity "$active_container" "$active_port" "$active_image" "$slot_policy"); then
   if [[ $(wc -l < "$active_slot") == 3 || -e $intent ]]; then
     if [[ -e $intent ]]; then
       [[ -f $intent && $(stat -c '%u:%a:%h' "$intent") == 0:600:1 ]]
@@ -116,7 +118,13 @@ if verified=$(bg_slot_identity "$active_container" "$active_port" "$active_image
   diff -q <(sort "$active_slot") <(sort <<<"$verified") >/dev/null
   blue_green_ready=true
 else
+  slot_status=$?
   [[ ! -e $intent ]]
+  if [[ $slot_policy == downtime-298 ]]; then
+    # Only a signed, unchanged 296 slot with the known missing endpoint can proceed.
+    [[ $slot_status == 2 ]]
+    cmp -s "$active_slot" <(printf '%s\n' "$verified")
+  fi
 fi
 '''
     lock = 'exec 8>/run/lock/sub2api-production-release.lock\nflock -n 8' if slot_probe else ''
