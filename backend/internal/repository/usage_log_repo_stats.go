@@ -15,6 +15,17 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
+	"golang.org/x/sync/errgroup"
+)
+
+const (
+	// A single GROUPING SETS query is fast for the short windows used by the
+	// usage view. Longer windows can retain a large scoped relation while the
+	// endpoint dimensions are materialized. Keep each database read bounded and
+	// combine the exact aggregates in memory instead of extending the snapshot
+	// timeout for every report.
+	usageStatsChunkWindow      = 24 * time.Hour
+	usageStatsChunkConcurrency = 4
 )
 
 // getQualityStatsBatch returns complete 1h and 24h quality windows plus realtime
@@ -1154,8 +1165,192 @@ func (r *usageLogRepository) GetGlobalStats(ctx context.Context, startTime, endT
 	return stats, nil
 }
 
-// GetStatsWithFilters gets usage statistics with optional filters
+type usageStatsWindow struct {
+	start time.Time
+	end   time.Time
+}
+
+// splitUsageStatsWindows keeps the request's time location and splits at local
+// midnight boundaries. This keeps date boundaries and DST transitions aligned
+// with the handler's timezone parsing while preserving [start,end) exactly.
+func splitUsageStatsWindows(start, end time.Time) []usageStatsWindow {
+	if !end.After(start) {
+		return nil
+	}
+	windows := make([]usageStatsWindow, 0, int(end.Sub(start)/usageStatsChunkWindow)+1)
+	for cursor := start; cursor.Before(end); {
+		next := time.Date(cursor.Year(), cursor.Month(), cursor.Day()+1, 0, 0, 0, 0, cursor.Location())
+		if !next.After(cursor) || next.After(end) {
+			next = cursor.AddDate(0, 0, 1)
+			if !next.After(cursor) || next.After(end) {
+				next = end
+			}
+		}
+		windows = append(windows, usageStatsWindow{start: cursor, end: next})
+		cursor = next
+	}
+	return windows
+}
+
+// GetStatsWithFilters gets usage statistics with optional filters. The short
+// window path intentionally retains the established SQL and its query shape.
+// Longer windows are split so a single refresh cannot hold a large aggregate
+// relation until the report snapshot deadline.
 func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
+	if filters.StartTime == nil || filters.EndTime == nil || !filters.EndTime.After(*filters.StartTime) ||
+		filters.EndTime.Sub(*filters.StartTime) <= usageStatsChunkWindow {
+		return r.getStatsWithFiltersWindow(ctx, filters, true)
+	}
+
+	windows := splitUsageStatsWindows(*filters.StartTime, *filters.EndTime)
+	if len(windows) <= 1 {
+		return r.getStatsWithFiltersWindow(ctx, filters, true)
+	}
+
+	parts := make([]*UsageStats, len(windows))
+	g, gctx := errgroup.WithContext(ctx)
+	sem := make(chan struct{}, usageStatsChunkConcurrency)
+	for i, window := range windows {
+		i, window := i, window
+		g.Go(func() error {
+			select {
+			case sem <- struct{}{}:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+			defer func() { <-sem }()
+
+			segmentFilters := filters
+			start, end := window.start, window.end
+			segmentFilters.StartTime = &start
+			segmentFilters.EndTime = &end
+			stats, err := r.getStatsWithFiltersWindow(gctx, segmentFilters, false)
+			if err != nil {
+				return fmt.Errorf("usage stats segment %s to %s: %w", start.Format(time.RFC3339), end.Format(time.RFC3339), err)
+			}
+			parts[i] = stats
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	merged := mergeUsageStats(parts)
+	if filters.IncludeAccountCostBreakdown {
+		if merged.AccountCostBreakdown == nil {
+			merged.AccountCostBreakdown = &usagestats.AccountCostBreakdown{}
+		}
+		if err := r.addUsageOperationalLedgerCosts(ctx, filters, merged.AccountCostBreakdown); err != nil {
+			return nil, err
+		}
+	}
+	return merged, nil
+}
+
+func mergeUsageStats(parts []*UsageStats) *UsageStats {
+	merged := &UsageStats{}
+	endpointTotals := make(map[string]EndpointStat)
+	upstreamTotals := make(map[string]EndpointStat)
+	pathTotals := make(map[string]EndpointStat)
+	var durationTotal float64
+	var totalAccountCost float64
+	var totalUsageAccountCost float64
+	var totalTotalAccountCost float64
+	var hasUsageAccountCost bool
+	var hasTotalAccountCost bool
+	hasBreakdown := false
+
+	for _, part := range parts {
+		if part == nil {
+			continue
+		}
+		merged.TotalRequests += part.TotalRequests
+		merged.TotalInputTokens += part.TotalInputTokens
+		merged.TotalOutputTokens += part.TotalOutputTokens
+		merged.TotalCacheTokens += part.TotalCacheTokens
+		merged.TotalCacheCreationTokens += part.TotalCacheCreationTokens
+		merged.TotalCacheReadTokens += part.TotalCacheReadTokens
+		merged.TotalCost += part.TotalCost
+		merged.TotalActualCost += part.TotalActualCost
+		merged.TotalExtraCost += part.TotalExtraCost
+		if part.TotalAccountCost != nil {
+			totalAccountCost += *part.TotalAccountCost
+		}
+		if part.TotalUsageAccountCost != nil {
+			totalUsageAccountCost += *part.TotalUsageAccountCost
+			hasUsageAccountCost = true
+		}
+		if part.TotalTotalAccountCost != nil {
+			totalTotalAccountCost += *part.TotalTotalAccountCost
+			hasTotalAccountCost = true
+		}
+		durationTotal += part.AverageDurationMs * float64(part.TotalRequests)
+
+		if part.AccountCostBreakdown != nil {
+			if merged.AccountCostBreakdown == nil {
+				merged.AccountCostBreakdown = &usagestats.AccountCostBreakdown{}
+			}
+			hasBreakdown = true
+			merged.AccountCostBreakdown.USD.BusinessCost += part.AccountCostBreakdown.USD.BusinessCost
+			merged.AccountCostBreakdown.USD.OperationalCost += part.AccountCostBreakdown.USD.OperationalCost
+			merged.AccountCostBreakdown.USD.ExtraCost += part.AccountCostBreakdown.USD.ExtraCost
+		}
+		mergeEndpointStats(endpointTotals, part.Endpoints)
+		mergeEndpointStats(upstreamTotals, part.UpstreamEndpoints)
+		mergeEndpointStats(pathTotals, part.EndpointPaths)
+	}
+
+	merged.TotalTokens = merged.TotalInputTokens + merged.TotalOutputTokens + merged.TotalCacheTokens
+	if merged.TotalRequests > 0 {
+		merged.AverageDurationMs = durationTotal / float64(merged.TotalRequests)
+	}
+	merged.TotalAccountCost = &totalAccountCost
+	if hasUsageAccountCost {
+		merged.TotalUsageAccountCost = &totalUsageAccountCost
+	}
+	if hasTotalAccountCost {
+		merged.TotalTotalAccountCost = &totalTotalAccountCost
+	}
+	if !hasBreakdown {
+		merged.AccountCostBreakdown = nil
+	}
+	merged.Endpoints = sortedEndpointStats(endpointTotals)
+	merged.UpstreamEndpoints = sortedEndpointStats(upstreamTotals)
+	merged.EndpointPaths = sortedEndpointStats(pathTotals)
+	return merged
+}
+
+func mergeEndpointStats(dest map[string]EndpointStat, values []EndpointStat) {
+	for _, value := range values {
+		current := dest[value.Endpoint]
+		current.Endpoint = value.Endpoint
+		current.Requests += value.Requests
+		current.TotalTokens += value.TotalTokens
+		current.Cost += value.Cost
+		current.ActualCost += value.ActualCost
+		current.AccountCost += value.AccountCost
+		dest[value.Endpoint] = current
+	}
+}
+
+func sortedEndpointStats(values map[string]EndpointStat) []EndpointStat {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make([]EndpointStat, 0, len(values))
+	for _, value := range values {
+		result = append(result, value)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Requests != result[j].Requests {
+			return result[i].Requests > result[j].Requests
+		}
+		return result[i].Endpoint < result[j].Endpoint
+	})
+	return result
+}
+
+func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filters UsageLogFilters, includeOperationalLedger bool) (*UsageStats, error) {
 	conditions := make([]string, 0, 9)
 	args := make([]any, 0, 9)
 
@@ -1343,7 +1538,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 
 	stats.TotalAccountCost = &totalAccountCost
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
-	if breakdown != nil {
+	if breakdown != nil && includeOperationalLedger {
 		if err := r.addUsageOperationalLedgerCosts(ctx, filters, breakdown); err != nil {
 			return nil, err
 		}
