@@ -27,7 +27,7 @@ from release.production import gate_consumption_probe_script
 from release.production import quoted_env
 from release.production import RECOVERED_CLAIM_FIELDS
 from release import recovery_bundle
-from release.ssh import UnexpectedRemoteStderr
+from release.ssh import RemoteCommandFailed, SSHRunner, UnexpectedRemoteStderr
 
 
 def recovered_claim_values(candidate: str) -> dict[str, str]:
@@ -1249,6 +1249,131 @@ class ProductionRecoveryTest(unittest.TestCase):
         release = self.release()
         release.run_remote = mock.Mock(side_effect=RuntimeError("reply lost"))
         self.assertIsNone(release.remote_units_masked())
+
+
+class FinalizeContractTest(unittest.TestCase):
+    # assert_prompt_audit_disabled followed by the respective finalize.sh or bg_promote output.
+    common = (
+        b"prompt_audit_disabled=not_applicable\nprompt_audit_jobs=not_applicable\n"
+        b"prompt_audit_events=not_applicable\nauto_sync_enabled=true\n"
+        b"running_image_id=sha256:" + b"a" * 64 + b"\n"
+        b"final_health=pass\nfinal_logs=pass\nbackground_activation=pass\ncompose_managed=pass\n"
+        b"old_container=sub2api\nold_port=18080\n"
+    )
+    stdout = common + (
+        b"drain_status=not_applicable\ndrain_connections=not_applicable\ncandidate_drain_connections=not_applicable\n"
+    )
+    drained = common + b"drain_status=drained\ndrain_connections=0\n"
+    legacy_stdout = drained + b"candidate_drain_connections=0\n"
+    blue_green_stdout = drained + (
+        b"candidate_drain_connections=not_applicable\ndrain_seconds=12\n"
+        b"drained_instance=previous-active\ndrained_boot=previous-boot\ndrain_zero_samples=3\n"
+        b"settlement_receipt_sha256=" + b"b" * 64 + b"\n"
+    )
+
+    def setUp(self) -> None:
+        release = self.release = object.__new__(ProductionRelease)
+        release.deployment_mode = "downtime"
+        release.manifest = {"schema": 2, "profile": "298"}
+        release.profile = {"public_domain": "example.test", "direct_public_ip": "192.0.2.1"}
+        release.environment = SimpleNamespace(assert_current=mock.Mock(), public_domain="example.test",
+                                              relay_route={"address": "192.0.2.2", "observer": "relay"})
+        release._resolve_host = lambda host: host
+        release.release_dir, release.active_assets, release.state_dir = "/release", "/active/assets", "/state"
+        release._remote_raw_logging_ready = False
+        release.result = {"status": "running", "history": []}
+        release.stage = mock.Mock()
+        release.runner = object.__new__(SSHRunner)
+        release.runner.assert_configuration_current = mock.Mock()
+        # Keep run_remote, SSHRunner.run and its strict stdout/stderr parser in the call path.
+        self.transport = release.runner._run_command = mock.Mock()
+
+    def complete(self) -> None:
+        routes = {"route_health": "pass", "streaming": "not_checked"}
+        self.release.complete_switch(self.release.deployment_mode, routes, routes, {}, {})
+
+    def assert_fourteen_fields_accepted(self, stdout: bytes, stage: str) -> None:
+        self.transport.side_effect = [(out, b"", 0) for out in (
+            stdout, b"dmit_final_health=pass\n", b"backup_units_restored=true\n",
+            b"gate_consumed=true\nnginx_ingress_policy=pass\n",
+            b"plaintext_state_removed=true\nstate_cleanup=recovery_point_preserved\n",
+            b"candidate_removed=false\nprevious_removed=false\n",
+        )]
+        self.complete()
+        expected = dict(line.split("=", 1) for line in stdout.decode().splitlines())
+        self.assertEqual(len(expected), 14)
+        self.release.stage.assert_any_call(stage, expected)
+        self.assertEqual(self.release.result["status"], "verified")
+
+    def assert_each_field_required(self, stdout: bytes) -> None:
+        lines = stdout.splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            field = line.split(b"=", 1)[0].decode()
+            with self.subTest(missing=field):
+                self.transport.reset_mock()
+                self.release.stage.reset_mock()
+                incomplete = b"".join(lines[:index] + lines[index + 1:])
+                self.transport.side_effect = [(incomplete, b"", 0), (b"", b"", 1)]
+                with self.assertRaisesRegex(RuntimeError, rf"omitted required fields: \['{field}'\]"):
+                    self.complete()
+                self.release.stage.assert_called_with("finalize_failed", {
+                    "finalize_failure_phase": "unknown", "finalize_failure_line": "0",
+                })
+                self.assertEqual(self.transport.call_count, 2)
+                self.assertIn("finalize-failure", self.transport.call_args.args[1])
+
+    def test_downtime_accepts_all_fourteen_fields_without_drain_seconds(self) -> None:
+        self.assert_fourteen_fields_accepted(self.stdout, "downtime_finalized")
+
+    def test_downtime_requires_each_finalize_field(self) -> None:
+        self.assert_each_field_required(self.stdout)
+
+    def test_legacy_blue_green_requires_only_fourteen_fields(self) -> None:
+        self.release.deployment_mode = "blue-green"
+        self.release.manifest["profile"] = "273"
+        self.assert_each_field_required(self.legacy_stdout)
+        self.assert_fourteen_fields_accepted(self.legacy_stdout, "old_slot_drained")
+
+    def test_blue_green_requires_all_nineteen_fields_before_route_verification(self) -> None:
+        self.release.deployment_mode = "blue-green"
+        self.release.manifest["online_migration"] = {}
+        self.release.release_id = "current"
+        self.release.verify_blue_green_routes = mock.Mock(side_effect=RuntimeError("stop after finalize"))
+        self.assert_each_field_required(self.blue_green_stdout)
+        self.release.verify_blue_green_routes.assert_not_called()
+        self.transport.side_effect = [(self.blue_green_stdout, b"", 0)]
+        with self.assertRaisesRegex(RuntimeError, "stop after finalize"):
+            self.complete()
+        expected = dict(line.split("=", 1) for line in self.blue_green_stdout.decode().splitlines())
+        self.assertEqual(len(expected), 19)
+        self.release.stage.assert_called_with("old_slot_drained", expected)
+        self.release.verify_blue_green_routes.assert_called_once_with("current-candidate", True, "blue_green_promoted")
+
+    def test_downtime_rejects_unexpected_output_and_preserves_diagnostics(self) -> None:
+        for response, error, reason in (
+            ((self.stdout + b"drain_seconds=0\n", b"", 0), RuntimeError, "undeclared field: drain_seconds"),
+            ((self.stdout + b"malformed\n", b"", 0), RuntimeError, "non-structured output"),
+            ((self.stdout, b"unexpected", 0), UnexpectedRemoteStderr, "unexpected stderr"),
+            ((self.stdout, b"", 1), RemoteCommandFailed, "exit code 1"),
+        ):
+            with self.subTest(reason=reason):
+                self.release.stage.reset_mock()
+                self.transport.side_effect = [
+                    response, (b"finalize_failure_phase=downtime_log_gate\nfinalize_failure_line=74\n", b"", 0),
+                ]
+                with self.assertRaisesRegex(error, reason):
+                    self.complete()
+                self.release.stage.assert_called_with("finalize_failed", {
+                    "finalize_failure_phase": "downtime_log_gate", "finalize_failure_line": "74",
+                })
+
+    def test_downtime_rejects_failed_drain_before_consumption(self) -> None:
+        failed = self.stdout.replace(b"drain_status=not_applicable", b"drain_status=timeout")
+        self.transport.return_value = failed, b"", 0
+        with self.assertRaisesRegex(RuntimeError, "old application slot did not drain: timeout"):
+            self.complete()
+        self.transport.assert_called_once()
+        self.release.stage.assert_called_once_with("downtime_finalizing", timeout=7500)
 
 
 class PublicHealthOnlyTest(unittest.TestCase):

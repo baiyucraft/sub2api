@@ -2423,9 +2423,9 @@ printf 'switch_failure_substage=%s\\nswitch_failure_code=%s\\nswitch_failure_lin
                 {
                     "auto_sync_enabled", "running_image_id", "final_health", "final_logs",
                     "background_activation", "compose_managed", "old_container", "old_port",
-                    "drain_status", "drain_connections", "candidate_drain_connections", "drain_seconds",
+                    "drain_status", "drain_connections", "candidate_drain_connections",
                     "prompt_audit_disabled", "prompt_audit_jobs", "prompt_audit_events",
-                } | (BLUE_GREEN_DRAIN_FIELDS if self.blue_green else set()),
+                } | (BLUE_GREEN_DRAIN_FIELDS | {"drain_seconds"} if self.blue_green else set()),
                 timeout=3900 if self.blue_green else 7500,
             )
         except BaseException:
