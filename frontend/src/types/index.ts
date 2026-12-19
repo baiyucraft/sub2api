@@ -234,6 +234,7 @@ export interface UserActivitySummary {
   consumption: UserActivityProgress
   invite: UserActivityInviteProgress
   rate_discount?: UserRateDiscountSnapshot
+  pending_draws?: { id: string; type: string; count: number }[]
 }
 
 export interface UserActivityReward {
@@ -256,6 +257,7 @@ export interface UserActivityActionResponse {
   reward?: UserActivityReward
   rewards?: UserActivityReward[]
   summary?: UserActivitySummary
+  remaining_count?: number
 }
 
 

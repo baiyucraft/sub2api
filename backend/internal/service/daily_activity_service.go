@@ -317,6 +317,13 @@ type DailyActivitySummary struct {
 	Consumption  ActivityProgress          `json:"consumption"`
 	Invite       InviteProgress            `json:"invite"`
 	RateDiscount *UserRateDiscountSnapshot `json:"rate_discount,omitempty"`
+	PendingDraws []ActivityPendingDraw     `json:"pending_draws,omitempty"`
+}
+
+type ActivityPendingDraw struct {
+	ID    int64  `json:"id,string"`
+	Type  string `json:"type"`
+	Count int    `json:"count"`
 }
 
 type ActivityProgress struct {
@@ -427,21 +434,25 @@ func (s *DailyActivityService) Summary(ctx context.Context, userID int64, now ti
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_invitation_milestones WHERE inviter_id=$1`, userID).Scan(&qualified); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL`, userID, activityInviteDraw).Scan(&inviteCredits); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_draw_credits c WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL AND NOT EXISTS (`+activeActivityRangeSQL+`)`, userID, activityInviteDraw).Scan(&inviteCredits); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL`, userID, activityRechargeDraw).Scan(&rechargeCredits); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_draw_credits c WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL AND NOT EXISTS (`+activeActivityRangeSQL+`)`, userID, activityRechargeDraw).Scan(&rechargeCredits); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_draw_credits WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL`, userID, activitySpendDraw).Scan(&spendCredits); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_draw_credits c WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL AND NOT EXISTS (`+activeActivityRangeSQL+`)`, userID, activitySpendDraw).Scan(&spendCredits); err != nil {
 		return nil, err
 	}
 	var claimed int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_reward_records WHERE user_id=$1 AND activity_type=$2 AND period_date=$3 AND status='credited'`, userID, activityDailyGift, date).Scan(&claimed); err != nil {
 		return nil, err
 	}
+	pending, err := s.pendingActivityDraws(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	next := day.AddDate(0, 0, 1).Format(time.RFC3339)
-	return &DailyActivitySummary{Enabled: cfg.Enabled, Balance: balance, ActivityDate: date, Timezone: "Asia/Shanghai", NextResetAt: next, RateDiscount: rateDiscount,
+	return &DailyActivitySummary{Enabled: cfg.Enabled, Balance: balance, ActivityDate: date, Timezone: "Asia/Shanghai", NextResetAt: next, RateDiscount: rateDiscount, PendingDraws: pending,
 		DailyGift:   DailyGiftProgress{Eligible: recharge >= cfg.DailyGiftThreshold && claimed == 0, Claimed: claimed > 0, Threshold: cfg.DailyGiftThreshold, RewardMin: cfg.DailyGiftMinReward, RewardMax: cfg.DailyGiftMaxReward},
 		Recharge:    ActivityProgress{Amount: recharge, Threshold: cfg.RechargeDrawThreshold, AvailableDraws: rechargeCredits, RewardMin: cfg.RechargeDrawMinReward, RewardMax: cfg.RechargeDrawMaxReward},
 		Consumption: ActivityProgress{Amount: spend, Threshold: cfg.ConsumptionDrawThreshold, AvailableDraws: spendCredits, RewardMin: cfg.ConsumptionDrawMinReward, RewardMax: cfg.ConsumptionDrawMaxReward},
@@ -690,23 +701,32 @@ func (s *DailyActivityService) Draw(ctx context.Context, userID int64, activityT
 	if !cfg.Enabled {
 		return nil, ErrActivityDisabled
 	}
-	if count < 1 || count > 50 {
-		return nil, fmt.Errorf("draw count must be between 1 and 50")
+	if count < 1 || count > maxActivityDrawCount {
+		return nil, fmt.Errorf("%w: count must be a positive integer within the supported range", ErrActivityInvalidDraw)
 	}
 	activityType, err := normalizeActivityType(activityType, false)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrActivityInvalidDraw, err)
+	}
+	keyHash := hashActivityKey(idempotencyKey)
+	if count > activityDrawBatchSize && keyHash == nil {
+		return nil, fmt.Errorf("%w: idempotency key is required for a batch draw", ErrActivityInvalidDraw)
 	}
 	if err := s.SyncCredits(ctx, userID, now); err != nil {
 		return nil, err
+	}
+	if count > activityDrawBatchSize {
+		return s.drawReservedActivity(ctx, userID, activityType, count, *keyHash, s.config(ctx))
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	keyHash := hashActivityKey(idempotencyKey)
 	var requestID int64
+	if err = lockActivityDrawUser(ctx, tx, userID); err != nil {
+		return nil, err
+	}
 	if keyHash != nil {
 		err = tx.QueryRowContext(ctx, `INSERT INTO activity_draw_requests(user_id,activity_type,idempotency_key_hash,count) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,activity_type,idempotency_key_hash) DO NOTHING RETURNING id`, userID, activityType, *keyHash, count).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -715,7 +735,7 @@ func (s *DailyActivityService) Draw(ctx context.Context, userID int64, activityT
 				return nil, err
 			}
 			if existingCount != count {
-				return nil, fmt.Errorf("idempotency key was already used with a different draw count")
+				return nil, fmt.Errorf("%w: idempotency key was already used with a different draw count", ErrActivityInvalidDraw)
 			}
 			rows, queryErr := tx.QueryContext(ctx, `SELECT id,activity_type,amount,period_date::text,source,created_at FROM activity_reward_records WHERE user_id=$1 AND metadata->>'draw_request_id'=$2 ORDER BY id`, userID, fmt.Sprint(requestID))
 			if queryErr != nil {
@@ -759,7 +779,7 @@ func (s *DailyActivityService) Draw(ctx context.Context, userID int64, activityT
 		}
 	}
 	// Lock credits in order, then mark them consumed inside the same transaction.
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM activity_draw_credits WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL ORDER BY credit_index FOR UPDATE SKIP LOCKED LIMIT $3`, userID, activityType, count)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM activity_draw_credits c WHERE user_id=$1 AND activity_type=$2 AND consumed_at IS NULL AND NOT EXISTS (`+activeActivityRangeSQL+`) ORDER BY credit_index LIMIT $3 FOR UPDATE`, userID, activityType, count)
 	if err != nil {
 		return nil, err
 	}
@@ -783,47 +803,11 @@ func (s *DailyActivityService) Draw(ctx context.Context, userID int64, activityT
 	if len(ids) < count {
 		return nil, ErrActivityNoCredit
 	}
-	results := make([]DailyActivityReward, 0, count)
-	var totalReward float64
-	for i := 0; i < count; i++ {
-		var minC, maxC int64
-		source := activityType
-		switch activityType {
-		case activityInviteDraw:
-			minC, maxC = int64(math.Round(cfg.InviteDrawMinReward*100)), int64(math.Round(cfg.InviteDrawMaxReward*100))
-		case activityRechargeDraw:
-			minC, maxC = int64(math.Round(cfg.RechargeDrawMinReward*100)), int64(math.Round(cfg.RechargeDrawMaxReward*100))
-		default:
-			minC, maxC = int64(math.Round(cfg.ConsumptionDrawMinReward*100)), int64(math.Round(cfg.ConsumptionDrawMaxReward*100))
-		}
-		cents, e := randomCents(minC, maxC)
-		if e != nil {
-			return nil, e
-		}
-		totalReward += float64(cents) / 100
-		var rewardID int64
-		metadata := `{}`
-		if keyHash != nil {
-			metadata = fmt.Sprintf(`{"draw_request_id":%d}`, requestID)
-		}
-		if err = tx.QueryRowContext(ctx, `INSERT INTO activity_reward_records(user_id,activity_type,amount,source,idempotency_key_hash,rule_version,metadata) VALUES($1,$2,$3,$4,NULL,$5,$6::jsonb) RETURNING id`, userID, activityType, float64(cents)/100, source, activityRuleVersion, metadata).Scan(&rewardID); err != nil {
-			return nil, err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE activity_draw_credits SET consumed_at=NOW() WHERE id=$1 AND consumed_at IS NULL`, ids[i]); err != nil {
-			return nil, err
-		}
-		var reward DailyActivityReward
-		if err = tx.QueryRowContext(ctx, `SELECT id,activity_type,amount,period_date::text,source,created_at FROM activity_reward_records WHERE id=$1`, rewardID).Scan(&reward.ID, &reward.ActivityType, &reward.Amount, &sql.NullString{}, &reward.Source, &reward.CreatedAt); err != nil {
-			return nil, err
-		}
-		if err = recordActivityRewardCost(ctx, tx, reward.ID, userID); err != nil {
-			return nil, err
-		}
-		results = append(results, reward)
-	}
-	if err = creditActivityRewardBalance(ctx, tx, userID, totalReward); err != nil {
+	results, err := awardActivityDrawBatch(ctx, tx, userID, activityType, cfg, ids, requestID, keyHash != nil)
+	if err != nil {
 		return nil, err
 	}
+
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}

@@ -2,14 +2,16 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DailyActivitiesView from '../DailyActivitiesView.vue'
 
-const { getActivitySummary, getActivityRewards, getAffiliateDetail, openDailyActivityGift } = vi.hoisted(() => ({
+const { getActivitySummary, getActivityRewards, getAffiliateDetail, openDailyActivityGift, drawDailyActivity, resumeDailyActivityDraw } = vi.hoisted(() => ({
   getActivitySummary: vi.fn(),
   getActivityRewards: vi.fn(),
   getAffiliateDetail: vi.fn(),
   openDailyActivityGift: vi.fn(),
+  drawDailyActivity: vi.fn(),
+  resumeDailyActivityDraw: vi.fn(),
 }))
 
-vi.mock('@/api/user', () => ({ default: { getActivitySummary, getActivityRewards, getAffiliateDetail, openDailyActivityGift, drawDailyActivity: vi.fn() } }))
+vi.mock('@/api/user', () => ({ default: { getActivitySummary, getActivityRewards, getAffiliateDetail, openDailyActivityGift, drawDailyActivity, resumeDailyActivityDraw } }))
 vi.mock('@/stores/app', () => ({ useAppStore: () => ({ showError: vi.fn(), showSuccess: vi.fn() }) }))
 vi.mock('@/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard: vi.fn() }) }))
 vi.mock('vue-i18n', async (importOriginal) => {
@@ -94,6 +96,35 @@ describe('DailyActivitiesView', () => {
     await wrapper.find('button.btn.btn-primary').trigger('click')
     await flushPromises()
     expect(openDailyActivityGift).toHaveBeenCalledOnce()
+  })
+
+  it('draws all consumption opportunities in one request', async () => {
+    getActivitySummary.mockResolvedValueOnce({
+      enabled: true, activity_date: '2026-12-19', timezone: 'Asia/Shanghai', next_reset_at: '',
+      daily_gift: { eligible: false, claimed: false, threshold: 10 },
+      recharge: { amount: 0, threshold: 50, available_draws: 0 },
+      consumption: { amount: 5050, threshold: 50, available_draws: 101 },
+      invite: { qualified_count: 0, required_count: 5, available_draws: 0, qualification_amount: 10 },
+    })
+    drawDailyActivity.mockResolvedValue({ rewards: [] })
+    const wrapper = mount(DailyActivitiesView, { global })
+    await flushPromises()
+    const card = wrapper.findAll('section.card').find(item => item.text().includes('activities.consumption.title'))!
+    await card.findAll('button')[1].trigger('click')
+    await flushPromises()
+    expect(drawDailyActivity).toHaveBeenCalledWith('consumption', 101, expect.any(String))
+  })
+
+  it('resumes an interrupted draw from the server summary', async () => {
+    const summary = await getActivitySummary()
+    getActivitySummary.mockResolvedValueOnce({ ...summary, pending_draws: [{ id: '53', type: 'spend_draw', count: 101 }] })
+    resumeDailyActivityDraw.mockResolvedValue({ rewards: [], summary })
+    const wrapper = mount(DailyActivitiesView, { global })
+    await flushPromises()
+    const pending = wrapper.findAll('section.card').find(item => item.text().includes('activities.pendingDraw'))!
+    await pending.get('button').trigger('click')
+    await flushPromises()
+    expect(resumeDailyActivityDraw).toHaveBeenCalledWith('53')
   })
 
   it('maps reward types and requests the selected server-side filter', async () => {

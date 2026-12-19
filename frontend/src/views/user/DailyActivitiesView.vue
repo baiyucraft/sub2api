@@ -51,6 +51,13 @@
           <p class="mt-2 text-xs text-gray-500 dark:text-dark-400">{{ t('activities.rateDiscount.manual') }}</p>
         </section>
         <template v-if="summary.enabled">
+        <section v-if="summary.pending_draws?.length" class="card space-y-3 p-5">
+          <h2 class="font-semibold">{{ t('activities.pendingDraw') }}</h2>
+          <div v-for="pending in summary.pending_draws" :key="pending.id" class="flex items-center justify-between gap-3">
+            <span>{{ pendingDrawLabel(pending.type) }} · {{ pending.count }}</span>
+            <button class="btn btn-secondary" :disabled="busy" @click="resumeDraw(pending.id)">{{ t('common.retry') }}</button>
+          </div>
+        </section>
         <div class="grid gap-4 md:grid-cols-2">
           <section class="card flex h-full flex-col border-l-4 border-l-amber-400 p-5">
             <div class="flex items-start justify-between gap-4">
@@ -114,6 +121,7 @@ const ActivityDrawCard = defineComponent({
 })
 
 const { t } = useI18n(); const appStore = useAppStore(); const { copyToClipboard } = useClipboard(); const loading = ref(true); const busy = ref(false); const error = ref(''); const summary = ref<UserActivitySummary | null>(null); const rewards = ref<UserActivityReward[]>([]); const affiliateCode = ref(''); const rewardTypeFilter = ref<'all' | UserActivityRewardType>('all'); const rewardsPage = ref(1); const rewardsPageSize = 20; const rewardsTotal = ref(0)
+const drawKeys = new Map<string, string>()
 const rewardsPages = computed(() => Math.max(1, Math.ceil(rewardsTotal.value / rewardsPageSize)))
 const countdownNow = ref(Date.now())
 let countdownTimer: ReturnType<typeof setInterval> | undefined
@@ -144,9 +152,43 @@ function rewardLabel(type: string): string {
 async function loadRewards(page = 1): Promise<void> { const nextRewards = await userAPI.getActivityRewards({ page, page_size: rewardsPageSize, ...(rewardTypeFilter.value === 'all' ? {} : { type: rewardTypeFilter.value }) }); rewards.value = nextRewards.items; rewardsTotal.value = nextRewards.total; rewardsPage.value = nextRewards.page }
 async function load(): Promise<void> { loading.value = true; error.value = ''; try { const [nextSummary, aff] = await Promise.all([userAPI.getActivitySummary(), userAPI.getAffiliateDetail().catch(() => null)]); summary.value = nextSummary; affiliateCode.value = aff?.aff_code || ''; await loadRewards(1) } catch (err) { error.value = extractApiErrorMessage(err, t('activities.loadFailed')); } finally { loading.value = false } }
 function idempotencyKey(prefix: string): string { if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return `${prefix}-${crypto.randomUUID()}`; return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}` }
-async function applyAction(action: () => Promise<{ reward?: UserActivityReward; rewards?: UserActivityReward[]; summary?: UserActivitySummary }>): Promise<void> { if (busy.value) return; busy.value = true; try { const response = await action(); const added = response.rewards || (response.reward ? [response.reward] : []); if (response.summary) summary.value = response.summary; await load(); appStore.showSuccess(t('activities.rewardClaimed', { amount: added.length ? formatCurrency(added.reduce((sum, item) => sum + item.amount, 0)) : '-' })); } catch (err) { appStore.showError(extractApiErrorMessage(err, t('activities.actionFailed'))) } finally { busy.value = false } }
-function claimGift(): Promise<void> { return applyAction(() => userAPI.openDailyActivityGift(idempotencyKey('daily-gift'))) }
-function draw(type: UserActivityType, count: number): Promise<void> { return applyAction(() => userAPI.drawDailyActivity(type === 'consumption' ? 'consumption' : type, count, idempotencyKey(`draw-${type}`))) }
+async function applyAction(action: () => Promise<{ reward?: UserActivityReward; rewards?: UserActivityReward[]; summary?: UserActivitySummary }>): Promise<boolean> {
+  if (busy.value) return false
+  busy.value = true
+  try {
+    const response = await action()
+    const added = response.rewards || (response.reward ? [response.reward] : [])
+    if (response.summary) summary.value = response.summary
+    else summary.value = await userAPI.getActivitySummary()
+    appStore.showSuccess(t('activities.rewardClaimed', { amount: added.length ? formatCurrency(added.reduce((sum, item) => sum + item.amount, 0)) : '-' }))
+    await loadRewards(1).catch(() => {})
+    return true
+  } catch (err) {
+    appStore.showError(extractApiErrorMessage(err, t('activities.actionFailed')))
+    try { summary.value = await userAPI.getActivitySummary() } catch { /* Keep the last summary. */ }
+    return false
+  } finally {
+    busy.value = false
+  }
+}
+async function claimGift(): Promise<void> { await applyAction(() => userAPI.openDailyActivityGift(idempotencyKey('daily-gift'))) }
+function pendingDrawLabel(type: string): string {
+  const key = ({ recharge_draw: 'recharge', spend_draw: 'consumption', invite_draw: 'invite' } as Record<string, string>)[type] || 'invite'
+  return t(`activities.${key}.title`)
+}
+async function draw(type: UserActivityType, count: number): Promise<void> {
+  const slot = `${type}:${count}`
+  const key = drawKeys.get(slot) || idempotencyKey(`draw-${type}`)
+  drawKeys.set(slot, key)
+  if (await applyAction(() => userAPI.drawDailyActivity(type, count, key))) drawKeys.delete(slot)
+}
+async function resumeDraw(id: string): Promise<void> {
+  const pending = summary.value?.pending_draws?.find(item => item.id === id)
+  if (await applyAction(() => userAPI.resumeDailyActivityDraw(id)) && pending) {
+    const type = ({ recharge_draw: 'recharge', spend_draw: 'consumption', invite_draw: 'invite' } as Record<string, string>)[pending.type]
+    if (type) drawKeys.delete(`${type}:${pending.count}`)
+  }
+}
 async function copyInviteLink(): Promise<void> { if (!affiliateCode.value) return; const link = `${window.location.origin}/register?aff=${encodeURIComponent(affiliateCode.value)}`; await copyToClipboard(link, t('activities.linkCopied')) }
 onMounted(() => { void load() })
 onMounted(() => { countdownTimer = setInterval(() => { countdownNow.value = Date.now() }, 1000) })

@@ -32,6 +32,9 @@ func writeDailyActivityError(c *gin.Context, err error) bool {
 	var status int
 	var message string
 	switch {
+	case stderrors.Is(err, service.ErrActivityInvalidDraw):
+		response.BadRequest(c, err.Error())
+		return true
 	case stderrors.Is(err, service.ErrActivityDisabled):
 		status, message = http.StatusNotFound, "daily activities are disabled"
 	case stderrors.Is(err, service.ErrActivityNotReady):
@@ -117,10 +120,11 @@ func (h *UserHandler) GetDailyActivityRewards(c *gin.Context) {
 }
 
 type DailyActivityDrawRequest struct {
-	ActivityType   string `json:"activity_type"`
-	Type           string `json:"type"`
-	Count          int    `json:"count"`
-	IdempotencyKey string `json:"idempotency_key"`
+	ActivityType    string `json:"activity_type"`
+	Type            string `json:"type"`
+	Count           int    `json:"count"`
+	IdempotencyKey  string `json:"idempotency_key"`
+	ResumeRequestID string `json:"resume_request_id"`
 }
 
 func (h *UserHandler) OpenDailyActivityGift(c *gin.Context) {
@@ -179,7 +183,18 @@ func (h *UserHandler) DrawDailyActivity(c *gin.Context) {
 	if key == "" {
 		key = req.IdempotencyKey
 	}
-	rewards, err := h.dailyActivityService.Draw(c.Request.Context(), subject.UserID, req.ActivityType, req.Count, key, time.Now())
+	var rewards []service.DailyActivityReward
+	var err error
+	if req.ResumeRequestID != "" {
+		id, parseErr := strconv.ParseInt(req.ResumeRequestID, 10, 64)
+		if parseErr != nil || id <= 0 || req.Count != 0 || req.ActivityType != "" || req.Type != "" {
+			response.BadRequest(c, "Invalid draw resume request")
+			return
+		}
+		rewards, err = h.dailyActivityService.ResumeActivityDraw(c.Request.Context(), subject.UserID, id)
+	} else {
+		rewards, err = h.dailyActivityService.Draw(c.Request.Context(), subject.UserID, req.ActivityType, req.Count, key, time.Now())
+	}
 	if err != nil {
 		if writeDailyActivityError(c, err) {
 			return
@@ -192,7 +207,18 @@ func (h *UserHandler) DrawDailyActivity(c *gin.Context) {
 		response.ErrorFrom(c, summaryErr)
 		return
 	}
-	response.Success(c, gin.H{"rewards": rewards, "summary": summary})
+	var remaining int64
+	if len(rewards) > 0 {
+		switch rewards[0].ActivityType {
+		case "recharge_draw":
+			remaining = summary.Recharge.AvailableDraws
+		case "spend_draw":
+			remaining = summary.Consumption.AvailableDraws
+		case "invite_draw":
+			remaining = summary.Invite.AvailableDraws
+		}
+	}
+	response.Success(c, gin.H{"rewards": rewards, "summary": summary, "remaining_count": remaining})
 }
 
 // GetMyPlatformQuotas GET /user/platform-quotas

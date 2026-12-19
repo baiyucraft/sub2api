@@ -875,6 +875,7 @@ export default {
     availableDraws: '可抽次数：{count}',
     drawOne: '抽一次',
     drawAll: '全部抽取',
+    pendingDraw: '继续未完成的抽奖',
     goRecharge: '去充值',
     drawing: '抽取中...',
     rules: '奖励和资格由服务端计算，活动记录可审计。',

@@ -215,8 +215,19 @@ export async function openDailyActivityGift(idempotencyKey?: string): Promise<Us
 }
 
 export async function drawDailyActivity(type: UserActivityType, count = 1, idempotencyKey?: string): Promise<UserActivityActionResponse> {
+  if (!['recharge', 'consumption', 'invite'].includes(type) || !Number.isSafeInteger(count) || count < 1 || count > 2147483647 || (count > 50 && !idempotencyKey?.trim())) {
+    throw Object.assign(new Error('Invalid activity draw request'), { status: 400 })
+  }
   const payload = { activity_type: type === 'recharge' ? 'recharge_draw' : type === 'consumption' ? 'spend_draw' : 'invite_draw', count, ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}) }
-  const { data } = await apiClient.post<UserActivityActionResponse>('/user/activities/draw', payload, idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined)
+  const { data } = await apiClient.post<UserActivityActionResponse>('/user/activities/draw', payload, { timeout: 0, ...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}) })
+  return data
+}
+
+export async function resumeDailyActivityDraw(requestId: string): Promise<UserActivityActionResponse> {
+  if (!/^[1-9]\d*$/.test(requestId)) {
+    throw Object.assign(new Error('Invalid draw request ID'), { status: 400 })
+  }
+  const { data } = await apiClient.post<UserActivityActionResponse>('/user/activities/draw', { resume_request_id: requestId }, { timeout: 0 })
   return data
 }
 
@@ -240,6 +251,7 @@ export const userAPI = {
   getActivityRewards,
   openDailyActivityGift,
   drawDailyActivity,
+  resumeDailyActivityDraw,
 }
 
 export default userAPI

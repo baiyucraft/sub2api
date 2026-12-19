@@ -860,6 +860,7 @@ export default {
     resetAt: 'Progress resets daily at {time}',
     countdown: 'Resets in {time}',
     balance: 'Balance: {amount}',
+    pendingDraw: 'Resume interrupted draws',
     refresh: 'Refresh', loading: 'Loading activities...', loadFailed: 'Failed to load activity data', rewardClaimed: 'Reward credited: {amount}', actionFailed: 'Activity action failed', copyLink: 'Copy invite link', linkCopied: 'Invite link copied', progress: 'Progress', availableDraws: 'Available draws: {count}', drawOne: 'Draw once', drawAll: 'Draw all', goRecharge: 'Recharge now', drawing: 'Drawing...', rules: 'Eligibility and rewards are calculated server-side and activity records are auditable.', rewardRange: 'Reward per draw: {range}',
     dailyGift: { title: 'Daily Recharge Gift', description: 'Recharge {amount} today to claim once', progress: "Today\'s recharge progress", remaining: '{amount} more to claim', claimed: 'Claimed today', eligible: 'Threshold reached, claim your gift', unavailable: 'Recharge to unlock', resetHint: 'Resets daily at 00:00 · One claim per day', button: 'Claim gift' },
     recharge: { title: 'Recharge Draw', description: 'Earn one draw for each {amount} recharged today', amount: 'Today recharge' },

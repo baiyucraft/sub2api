@@ -111,6 +111,7 @@ func TestDailyActivityDrawCostsShareTransactionForEveryType(t *testing.T) {
 				svc.SetCostCacheInvalidators(func() { require.NoError(t, mock.ExpectationsWereMet()); invalidations++ })
 				expectCostCreditSync(mock)
 				mock.ExpectBegin()
+				expectActivityDrawUserLock(mock)
 				mock.ExpectQuery("SELECT id FROM activity_draw_credits").WithArgs(int64(7), typ, 2).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(101).AddRow(102))
 				costErr := errors.New("second cost unavailable")
 				for i := int64(0); i < 2; i++ {
@@ -205,6 +206,7 @@ func TestDailyActivityDrawMissingBalanceRecipientRollsBack(t *testing.T) {
 	svc.SetCostCacheInvalidators(func() { invalidations++ })
 	expectCostCreditSync(mock)
 	mock.ExpectBegin()
+	expectActivityDrawUserLock(mock)
 	mock.ExpectQuery("SELECT id FROM activity_draw_credits").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(101))
 	mock.ExpectQuery("INSERT INTO activity_reward_records").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(81))
 	mock.ExpectExec("UPDATE activity_draw_credits SET consumed_at").WillReturnResult(sqlmock.NewResult(0, 1))
@@ -226,6 +228,7 @@ func TestDailyActivityDrawReplayValidatesCostsWithoutConsumingAgain(t *testing.T
 	svc := NewDailyActivityService(db, nil)
 	expectCostCreditSync(mock)
 	mock.ExpectBegin()
+	expectActivityDrawUserLock(mock)
 	mock.ExpectQuery("INSERT INTO activity_draw_requests").WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("SELECT id,count FROM activity_draw_requests").WillReturnRows(sqlmock.NewRows([]string{"id", "count"}).AddRow(53, 2))
 	mock.ExpectQuery("SELECT id,activity_type,amount,period_date::text,source,created_at FROM activity_reward_records").
@@ -272,6 +275,7 @@ func TestDailyActivityDrawCreditCursorFailureRollsBack(t *testing.T) {
 	svc := NewDailyActivityService(db, nil)
 	expectCostCreditSync(mock)
 	mock.ExpectBegin()
+	expectActivityDrawUserLock(mock)
 	cursorErr := errors.New("credit cursor unavailable")
 	mock.ExpectQuery("SELECT id FROM activity_draw_credits").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(101).AddRow(102).RowError(1, cursorErr))
 	mock.ExpectRollback()
