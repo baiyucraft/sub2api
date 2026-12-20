@@ -14,7 +14,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(SCRIPTS))
-from release import billing_baseline as billing, cli, observer, production, supervisor, vm_lifecycle
+from release import billing_baseline as billing, cli, observer, production, profiles, supervisor, vm_lifecycle
 
 SOURCE = "3aeb71ec44cd0c46775dad095f99ee98598f78b7"
 TARGET = "b" * 40
@@ -59,7 +59,7 @@ def evidence():
 @pytest.mark.parametrize("args", [
     ["deploy"], ["deploy-start"], ["deploy-auto"], ["deploy-blue-green"], ["deploy-follow"],
     ["release"], ["vm-validate"], ["reconcile"], ["deploy-downtime", "--profile", "297"],
-    ["deploy-downtime", "--mode", "blue-green"],
+    ["deploy-downtime", "--profile", "299"], ["deploy-downtime", "--mode", "blue-green"],
 ])
 def test_no_other_public_entry(monkeypatch, args):
     pin = mock.Mock()
@@ -71,8 +71,15 @@ def test_no_other_public_entry(monkeypatch, args):
     pin.assert_not_called()
 
 
+@pytest.fixture
+def historical_298(monkeypatch):
+    # Exercise the original 296 -> 298 launcher with 298 as its then-current profile.
+    monkeypatch.setattr(profiles, "CURRENT_RELEASE_PROFILE", "298")
+    monkeypatch.setattr(cli, "CURRENT_RELEASE_PROFILE", "298")
+
+
 @pytest.mark.parametrize("kinds", [("release",), ("release", "daily")])
-def test_launcher_copies_exact_bytes_without_path_or_payload_in_worker(tmp_path, monkeypatch, kinds):
+def test_launcher_copies_exact_bytes_without_path_or_payload_in_worker(tmp_path, monkeypatch, kinds, historical_298):
     source = tmp_path / "private-file.json"
     raw = report_bytes(*kinds)
     source.write_bytes(raw)
@@ -178,7 +185,7 @@ def test_daily_without_release_rejected_before_environment_pin(tmp_path, monkeyp
     assert "private" not in str(capsys.readouterr())
 
 
-def test_changed_input_after_argument_parsing_is_not_silently_used(monkeypatch, tmp_path):
+def test_changed_input_after_argument_parsing_is_not_silently_used(monkeypatch, tmp_path, historical_298):
     path = tmp_path / "fixture.json"
     path.write_bytes(report_bytes())
     monkeypatch.setattr(cli, "_git_output", lambda *a, **k: TARGET)

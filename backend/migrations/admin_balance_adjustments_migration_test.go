@@ -8,7 +8,7 @@ import (
 )
 
 func TestAdminBalanceAdjustmentsMigrationDefinesKindsAndUniqueGiftLink(t *testing.T) {
-	content, err := FS.ReadFile("290_admin_balance_adjustments.sql")
+	content, err := FS.ReadFile("322_admin_balance_adjustments.sql")
 	require.NoError(t, err)
 	sql := strings.Join(strings.Fields(string(content)), " ")
 	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS adjustment_kind")

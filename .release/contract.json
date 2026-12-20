@@ -76,6 +76,22 @@
       "parent": "297",
       "version": "0.2.30-baiyu",
       "new_migrations": []
+    },
+    {
+      "profile": "299",
+      "parent": "298",
+      "version": "0.2.30-baiyu",
+      "new_migrations": [
+        "319_activity_draw_reservations.sql",
+        "320_wallet_ledger_foundation.sql",
+        "321_financial_ledgers.sql",
+        "322_admin_balance_adjustments.sql",
+        "323_usage_export_tasks.sql",
+        "324_usage_billing_settlements.sql",
+        "325_usage_cost_ledger.sql",
+        "326_refund_receivables.sql",
+        "327_adaptive_scheduling.sql"
+      ]
     }
   ]
 }

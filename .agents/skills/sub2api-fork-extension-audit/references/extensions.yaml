@@ -181,21 +181,60 @@
     "295": {"version": "0.2.29-baiyu", "parent": "294", "gate_schema": 2, "new_migrations": ["317_user_rate_discount_activity.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "296": {"version": "0.2.29-baiyu", "parent": "295", "gate_schema": 2, "new_migrations": ["318_activity_spend_floors.sql"], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
     "297": {"version": "0.2.29-baiyu", "parent": "296", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
-    "298": {"version": "0.2.30-baiyu", "parent": "297", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}}
+    "298": {"version": "0.2.30-baiyu", "parent": "297", "gate_schema": 2, "new_migrations": [], "release_policy": {"compatibility_image": "production_current", "migration_source": "database_state"}},
+    "299": {
+      "version": "0.2.30-baiyu",
+      "parent": "298",
+      "gate_schema": 2,
+      "new_migrations": [
+        "319_activity_draw_reservations.sql",
+        "320_wallet_ledger_foundation.sql",
+        "321_financial_ledgers.sql",
+        "322_admin_balance_adjustments.sql",
+        "323_usage_export_tasks.sql",
+        "324_usage_billing_settlements.sql",
+        "325_usage_cost_ledger.sql",
+        "326_refund_receivables.sql",
+        "327_adaptive_scheduling.sql"
+      ],
+      "release_policy": {
+        "compatibility_image": "production_current",
+        "migration_source": "database_state"
+      }
+    }
   },
   "current_profile": {
-    "id": "298",
+    "id": "299",
     "status": "pending",
     "version": "0.2.30-baiyu",
-    "parent": "297",
+    "parent": "298",
     "gate_schema": 2,
-    "new_migrations": [],
+    "new_migrations": [
+      "319_activity_draw_reservations.sql",
+      "320_wallet_ledger_foundation.sql",
+      "321_financial_ledgers.sql",
+      "322_admin_balance_adjustments.sql",
+      "323_usage_export_tasks.sql",
+      "324_usage_billing_settlements.sql",
+      "325_usage_cost_ledger.sql",
+      "326_refund_receivables.sql",
+      "327_adaptive_scheduling.sql"
+    ],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
     }
   },
   "migration_contracts": {
+    "319_activity_draw_reservations.sql": "354664720f28e3e109e7f4c016b664f09c4f7099b977130411f45a9c05334033",
+    "320_wallet_ledger_foundation.sql": "c90972e687fd0479199a9824c40a6fdf0ca9258fdb87343bd779c43d45bd2483",
+    "321_financial_ledgers.sql": "186e1b6c78b0156e59aff1d1111fa7477c2e7511879b06eb6a1a783f641fa351",
+    "322_admin_balance_adjustments.sql": "71abb9c49f99685ae34695af9257392670627518108daf9a628c93b39a80d485",
+    "323_usage_export_tasks.sql": "7ed03d17395b2cc629e4510e5fcedb2c6c77e132c22fb79f31ecb41a8a5d7c16",
+    "324_usage_billing_settlements.sql": "ea232cbebbd3ed5ea31fd632a64dbe716527f45b2512b3254434fa5355e7e9c4",
+    "325_usage_cost_ledger.sql": "9197cd13259774ef158b87bcedbac2904a35d2e86710befc24ff40dd5b56808f",
+    "326_refund_receivables.sql": "ada0763615d6701b23e32aad14ad0ab2ecb15e40b7199b3f7872ef2c09710988",
+
     "327_adaptive_scheduling.sql": "3bdf1b9a1cbc7605e0b0f6d425bd364f20fc0f2748d463bde8864d65c40e985b",
     "316_ollama_cloud_channel_monitor_provider.sql": "71bbc7247112b678a35bfd10b21cbbe8f1e28bfd5053ebe9d723f268fc312a9e",
     "315_upstream_key_platform_catalog.sql": "43c587a3fb203ca45244722502bdcb3726000ad8c45f40a449e22675d07e71b9",
@@ -302,6 +341,7 @@
     "318_activity_spend_floors.sql": "557b090a5cb5d8a8b95b998292445f31a67a625b55818bab46449577d741b6d3"
   },
   "migration_renames": {
+    "fork_290_admin_balance_adjustments": "322_admin_balance_adjustments.sql",
     "official_243_ollama_cloud_channel_monitor_provider": "316_ollama_cloud_channel_monitor_provider.sql",
     "official_249_add_usage_logs_api_key_cost_index_notx": "309_add_usage_logs_api_key_cost_index_notx.sql",
     "official_250_openai_cache_write_ttl": "310_openai_cache_write_ttl.sql",
@@ -340,6 +380,65 @@
     "official_251_group_usage_rollup_nonblocking_build": "312_group_usage_rollup_nonblocking_build.sql"
   },
   "migration_assertions": {
+    "backend/migrations/319_activity_draw_reservations.sql": [
+      "ALTER TABLE activity_draw_requests",
+      "ADD COLUMN IF NOT EXISTS first_credit_index BIGINT",
+      "ADD COLUMN IF NOT EXISTS last_credit_index BIGINT",
+      "ADD COLUMN IF NOT EXISTS settled_count INTEGER",
+      "WHERE settled_count < count AND last_credit_index IS NOT NULL"
+    ],
+    "backend/migrations/320_wallet_ledger_foundation.sql": [
+      "INSERT INTO wallet_ledger_opening_balances (user_id, balance)",
+      "SELECT id, balance\nFROM users\nON CONFLICT (user_id) DO NOTHING",
+      "CREATE TABLE IF NOT EXISTS wallet_ledger (",
+      "CONSTRAINT wallet_ledger_operation_uq UNIQUE (operation_id)"
+    ],
+    "backend/migrations/321_financial_ledgers.sql": [
+      "CREATE TABLE IF NOT EXISTS cash_ledger (",
+      "CREATE TABLE IF NOT EXISTS subscription_ledger (",
+      "CREATE TABLE IF NOT EXISTS affiliate_ledger (",
+      "CREATE TABLE IF NOT EXISTS cost_ledger (",
+      "ALTER TABLE cost_ledger ADD COLUMN IF NOT EXISTS reversal_of BIGINT"
+    ],
+    "backend/migrations/322_admin_balance_adjustments.sql": [
+      "ALTER TABLE redeem_codes",
+      "adjustment_kind IS NULL OR adjustment_kind IN ('recharge', 'gift', 'adjustment')",
+      "redeem_code_id BIGINT REFERENCES redeem_codes(id) ON DELETE RESTRICT",
+      "CREATE UNIQUE INDEX IF NOT EXISTS extra_cost_entries_redeem_code_uq",
+      "WHERE redeem_code_id IS NOT NULL"
+    ],
+    "backend/migrations/323_usage_export_tasks.sql": [
+      "CREATE TABLE IF NOT EXISTS usage_export_tasks",
+      "CHECK (format IN ('csv','xlsx'))",
+      "CHECK (progress >= 0 AND progress <= 100)",
+      "ON usage_export_tasks(status, lease_until, created_at)"
+    ],
+    "backend/migrations/324_usage_billing_settlements.sql": [
+      "CREATE TABLE IF NOT EXISTS usage_billing_settlements",
+      "UNIQUE (request_id, api_key_id)",
+      "UNIQUE (operation_id)",
+      "WHERE status IN ('pending', 'processing')"
+    ],
+    "backend/migrations/325_usage_cost_ledger.sql": [
+      "usage_log_id BIGINT PRIMARY KEY REFERENCES usage_logs(id) ON DELETE CASCADE",
+      "CREATE TRIGGER usage_logs_cost_ledger_dual_write",
+      "AFTER INSERT OR UPDATE OF account_stats_cost, total_cost, account_rate_multiplier",
+      "CREATE OR REPLACE FUNCTION reconcile_usage_cost_ledger("
+    ],
+    "backend/migrations/326_refund_receivables.sql": [
+      "CREATE TABLE IF NOT EXISTS refund_receivables",
+      "operation_id VARCHAR(128) NOT NULL UNIQUE",
+      "deducted_amount + receivable_amount <= refund_amount + 0.00000001",
+      "CHECK (status IN ('open', 'settled', 'cancelled'))"
+    ],
+    "backend/migrations/327_adaptive_scheduling.sql": [
+      "INSERT INTO settings (key, value, updated_at)",
+      "'upstream_adaptive_scheduling'",
+      "\"low_rate_first\":false",
+      "\"adaptive_concurrency\":false",
+      "ON CONFLICT (key) DO NOTHING"
+    ],
+
     "backend/migrations/316_ollama_cloud_channel_monitor_provider.sql": [
       "ADD CONSTRAINT channel_monitors_provider_check",
       "ADD CONSTRAINT channel_monitor_request_templates_provider_check",
@@ -2793,7 +2892,17 @@
         "backend/internal/repository/migrations_schema_integration_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile292_release_contract.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile293_release_contract.py",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile294_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile294_release_contract.py",
+        "backend/migrations/319_activity_draw_reservations.sql",
+        "backend/migrations/320_wallet_ledger_foundation.sql",
+        "backend/migrations/321_financial_ledgers.sql",
+        "backend/migrations/322_admin_balance_adjustments.sql",
+        "backend/migrations/323_usage_export_tasks.sql",
+        "backend/migrations/324_usage_billing_settlements.sql",
+        "backend/migrations/325_usage_cost_ledger.sql",
+        "backend/migrations/326_refund_receivables.sql",
+        "backend/migrations/327_adaptive_scheduling.sql",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py"
       ],
       "symbols": [
         "PROFILES",
@@ -2896,7 +3005,16 @@
         "311_group_force_openai_ultrafast.sql",
         "312_group_usage_rollup_nonblocking_build.sql",
         "315_upstream_key_platform_catalog.sql",
-        "316_ollama_cloud_channel_monitor_provider.sql"
+        "316_ollama_cloud_channel_monitor_provider.sql",
+        "319_activity_draw_reservations.sql",
+        "320_wallet_ledger_foundation.sql",
+        "321_financial_ledgers.sql",
+        "322_admin_balance_adjustments.sql",
+        "323_usage_export_tasks.sql",
+        "324_usage_billing_settlements.sql",
+        "325_usage_cost_ledger.sql",
+        "326_refund_receivables.sql",
+        "327_adaptive_scheduling.sql"
       ],
       "required_tests": [
         "backend/migrations/profile_275_migrations_test.go",
@@ -2984,7 +3102,16 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_snapshot.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_baseline.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_cli.py",
-        "backend/migrations/ollama_cloud_platform_migration_test.go"
+        "backend/migrations/ollama_cloud_platform_migration_test.go",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py",
+        "backend/migrations/wallet_ledger_foundation_migration_test.go",
+        "backend/migrations/financial_ledgers_migration_test.go",
+        "backend/migrations/admin_balance_adjustments_migration_test.go",
+        "backend/migrations/usage_export_migration_test.go",
+        "backend/migrations/usage_billing_settlements_migration_test.go",
+        "backend/migrations/usage_cost_ledger_migration_test.go",
+        "backend/migrations/refund_receivables_migration_test.go",
+        "backend/migrations/adaptive_scheduling_migration_test.go"
       ],
       "recommended_tests": [
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_signer_assets.py",
@@ -3025,7 +3152,8 @@
         "profile282现为历史profile，保持0.2.19-baiyu、parent281、仅新增307_user_default_group_rate_percent.sql；原始profile/SQL/checksum/恢复审阅不变。profile283为0.2.20-baiyu、parent282，仅新增原字节重编号的308_mcp_oauth.sql；目标官方249_mcp_oauth SQL原字节相同。全部入口接纳283并拒绝未知284，current-only仅283；保留downtime和301停旧写者/coordinated_restore，不新增恢复豁免。",
         "Profile285为0.2.22-baiyu、parent284，仅新增原字节重编号311/312。",
         "历史 profile 286 为0.2.23-baiyu、parent285，仅新增313渠道 Ultra Fast 倍率；历史 profile 287 为0.2.24-baiyu、parent286，288 为0.2.25-baiyu、parent287，289 为0.2.26-baiyu、parent288，均无新增迁移。profile 290 为0.2.26-baiyu、parent289，仅新增314_upstream_operational_costs.sql；profile 291 为0.2.27-baiyu、parent290，无新增迁移；历史 profile 292 为0.2.27-baiyu、parent291，仅新增315_upstream_key_platform_catalog.sql，原始 SHA-256 与 migration_contracts 一致。后续新增 profile 继续从当前 profile 连续追加并绑定迁移与 checksum。仍继承downtime、停旧写者和301 coordinated_restore。",
-        "Profile 293 为 0.2.28-baiyu，父级 292，仅新增 316_ollama_cloud_channel_monitor_provider.sql。官方 aa5d53fe81509314f371d53e3b3aa6495ac88b00 的 243 SQL 仅重编号。316 仅扩大两张渠道监控表的 provider CHECK，保留旧 provider 并接受 ollama_cloud，继续拒绝 typesafe 和未知值。平台成员资格仍由应用目录校验，历史 SQL、profile 和 checksum 保持冻结。"
+        "Profile 293 为 0.2.28-baiyu，父级 292，仅新增 316_ollama_cloud_channel_monitor_provider.sql。官方 aa5d53fe81509314f371d53e3b3aa6495ac88b00 的 243 SQL 仅重编号。316 仅扩大两张渠道监控表的 provider CHECK，保留旧 provider 并接受 ollama_cloud，继续拒绝 typesafe 和未知值。平台成员资格仍由应用目录校验，历史 SQL、profile 和 checksum 保持冻结。",
+        "Profile 299 继承 298 的 0.2.30-baiyu，按 319 至 327 顺序执行。322 保留未发布的管理员余额调整原始字节，旧 290 仅归属平台约束迁移。先停止余额写入再采集 320 期初，321 先于 325 创建成本账本。"
       ]
     },
     {
