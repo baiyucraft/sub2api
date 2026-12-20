@@ -22,18 +22,24 @@ type adaptiveRequest struct {
 	health     *AdaptiveHealth
 	legacyPool bool
 	mu         sync.Mutex
-	pending    map[int64]*adaptiveAttempt
-	closed     bool
+	// Gate send boundaries separately from transport callback state. Only a
+	// real account switch finalizes the preceding account's physical retries.
+	boundary          sync.Mutex
+	current, reserved *adaptiveAttempt
+	closed            bool
 }
 
 type adaptiveAttempt struct {
-	stopRenew context.CancelFunc
-	a         *Account
-	id        AdaptiveID
-	token     string
-	status    int
-	sent      bool
-	outcome   string
+	stopRenew          context.CancelFunc
+	a                  *Account
+	id                 AdaptiveID
+	token              string
+	status             int
+	sent               bool
+	outcome            string
+	target             ConcurrencyTarget
+	generation         int64
+	admittedGeneration int64
 }
 
 func (s *ConcurrencyService) adaptiveHealthStore() *AdaptiveHealth {
@@ -79,7 +85,7 @@ func newAdaptiveRequest(ctx context.Context, settings *SettingService, capacity 
 	if !cfg.Enabled {
 		return ctx, func() {}
 	}
-	r := &adaptiveRequest{cfg: cfg, settings: settings, capacity: capacity, health: capacity.adaptiveHealthStore(), pending: make(map[int64]*adaptiveAttempt)}
+	r := &adaptiveRequest{cfg: cfg, settings: settings, capacity: capacity, health: capacity.adaptiveHealthStore()}
 	r.legacyPool = settings.hasExplicitPoolBreaker(ctx)
 	ctx = WithAdaptiveConcurrency(context.WithValue(ctx, adaptiveRequestKey{}, r), cfg.AdaptiveConcurrency)
 	return ctx, func() { r.flush(ctx, true) }
@@ -128,25 +134,48 @@ func (r *adaptiveRequest) register(ctx context.Context, a *Account, model string
 	if r == nil || a == nil {
 		return
 	}
-	id := adaptiveIdentity(a, model)
+	id := adaptiveIdentity(a, model).withPolicy(r.policy(a))
+	// Keep physical admission separate from the last valid receipt. A later
+	// Key can enter the same pool before the former stream's callback runs.
+	generation := adaptiveAdmissionGeneration(ctx, a.SchedulingConcurrencyTarget())
+	r.boundary.Lock()
+	defer r.boundary.Unlock()
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return
 	}
-	p := r.pending[a.ID]
-	if p != nil && p.id == id {
-		p.a = a
-		return
-	}
-	if p != nil && p.token != "" {
-		if p.stopRenew != nil {
-			p.stopRenew()
+	previous, p := r.current, r.reserved
+	r.reserved = nil
+	if previous != nil && previous.id == id {
+		if !previous.sent {
+			previous.admittedGeneration = generation
 		}
-		r.health.Observe(ctx, p.id, p.token, "cancel", r.policy(a))
+		r.mu.Unlock()
+		r.settle(ctx, p)
+		return
 	}
-	p = &adaptiveAttempt{a: a, id: id}
-	r.pending[a.ID] = p
+	r.current = nil
+	r.mu.Unlock()
+	if previous != nil && previous.a.ID == a.ID {
+		// A remapped retry cannot settle a probe for the former model.
+		previous.outcome = ""
+	}
+	r.settle(ctx, previous)
+	if p != nil && p.id != id {
+		r.settle(ctx, p)
+		p = nil
+	}
+	if p == nil {
+		p = &adaptiveAttempt{a: a, id: id}
+	}
+	r.mu.Lock()
+	p.admittedGeneration = generation
+	r.current = p
+	r.mu.Unlock()
+	if p.token != "" {
+		return
+	}
 	if r.health != nil && (r.policy(a).AccountBreaker || r.cfg.RouteHealth && id.Route != "") {
 		readCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 		defer cancel()
@@ -186,13 +215,21 @@ func (r *adaptiveRequest) renew(parent context.Context, p *adaptiveAttempt) {
 }
 
 func (r *adaptiveRequest) reserve(ctx context.Context, a *Account, id AdaptiveID) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	id = id.withPolicy(r.policy(a))
+	r.boundary.Lock()
+	defer r.boundary.Unlock()
 	if r.closed {
 		return false
 	}
-	if p := r.pending[a.ID]; p != nil {
-		return p.id == id && p.token != ""
+	if p := r.current; p != nil && p.id == id {
+		return p.token != ""
+	}
+	if p := r.reserved; p != nil {
+		if p.id == id {
+			return p.token != ""
+		}
+		r.reserved = nil
+		r.settle(ctx, p)
 	}
 	bounded, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 	defer cancel()
@@ -200,12 +237,9 @@ func (r *adaptiveRequest) reserve(ctx context.Context, a *Account, id AdaptiveID
 	if token == "" {
 		return false
 	}
-	if r.pending == nil {
-		r.pending = make(map[int64]*adaptiveAttempt)
-	}
 	p := &adaptiveAttempt{a: a, id: id, token: token}
 	r.renew(ctx, p)
-	r.pending[a.ID] = p
+	r.reserved = p
 	return true
 }
 
@@ -216,7 +250,7 @@ func markAdaptiveWSWritten(ctx context.Context, accountID int64) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.pending[accountID]; p != nil {
+	if p := r.current; p != nil && p.id.AccountID == accountID {
 		p.sent = true
 		p.status = http.StatusOK
 	}
@@ -234,7 +268,7 @@ func RecordAdaptiveHTTP(req *http.Request, accountID int64, resp *http.Response)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.pending[accountID]; p != nil {
+	if p := r.current; p != nil && p.id.AccountID == accountID {
 		p.status = resp.StatusCode
 		p.sent = true
 	}
@@ -305,12 +339,10 @@ func FinishAdaptiveAttempt(ctx context.Context, a *Account, result any, err erro
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	p := r.pending[a.ID]
-	if p == nil || !p.sent {
+	p := r.current
+	if p == nil || p.id.AccountID != a.ID || !p.sent {
 		return
 	}
-	// WS admission may refresh the concurrency policy between two turns.
-	p.a = a
 	incomplete, valid := false, false
 	switch v := result.(type) {
 	case *OpenAIForwardResult:
@@ -338,7 +370,11 @@ func FinishAdaptiveAttempt(ctx context.Context, a *Account, result any, err erro
 	}
 	outcome := adaptiveOutcome(p.status, incomplete, err)
 	if (outcome != "success" || valid) && outcome != "" && ctx.Err() == nil {
-		p.outcome = outcome
+		// Freeze the accepted sample before another Key can replace the
+		// same pool's admission generation, including between WS turns.
+		p.a, p.outcome = a, outcome
+		p.target = a.SchedulingConcurrencyTarget()
+		p.generation = p.admittedGeneration
 	}
 	p.sent = false
 }
@@ -351,8 +387,8 @@ func FinishAdaptiveWSTurn(ctx context.Context, a *Account, model string, result 
 		return
 	}
 	r.mu.Lock()
-	pending := r.pending[a.ID]
-	sent := pending != nil && pending.sent
+	pending := r.current
+	sent := pending != nil && pending.id.AccountID == a.ID && pending.sent
 	r.mu.Unlock()
 	if !sent && result == nil {
 		return
@@ -371,49 +407,53 @@ func FinishAdaptiveWSTurn(ctx context.Context, a *Account, model string, result 
 }
 
 func (r *adaptiveRequest) flush(parent context.Context, final bool) {
+	r.boundary.Lock()
+	defer r.boundary.Unlock()
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	current, reserved := r.current, r.reserved
+	r.current, r.reserved = nil, nil
+	r.closed = final || r.closed
+	r.mu.Unlock()
+	r.settle(parent, current)
+	r.settle(parent, reserved)
+}
+
+func (r *adaptiveRequest) settle(parent context.Context, p *adaptiveAttempt) {
+	if p == nil {
 		return
 	}
-	pending := r.pending
-	r.pending = make(map[int64]*adaptiveAttempt)
-	r.closed = final
-	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 250*time.Millisecond)
 	defer cancel()
-	for _, p := range pending {
-		if p.stopRenew != nil {
-			p.stopRenew()
+	if p.stopRenew != nil {
+		p.stopRenew()
+	}
+	outcome := p.outcome
+	if outcome == "" {
+		if p.token == "" {
+			return
 		}
-		outcome := p.outcome
-		if outcome == "" {
-			if p.token == "" {
-				continue
-			}
-			outcome = "cancel"
+		outcome = "cancel"
+	}
+	var health, capacity *AdaptiveState
+	if r.health != nil {
+		health = r.health.Observe(ctx, p.id, p.token, outcome, r.policy(p.a))
+	}
+	if r.capacity != nil && r.cfg.AdaptiveConcurrency && outcome != "cancel" {
+		capacity = r.capacity.observeAdaptiveConcurrency(ctx, p.target, p.generation, outcome == "success", outcome == "shared_overload" || outcome == "overload" && !p.a.IsUpstreamBound())
+	}
+	for _, event := range []*AdaptiveState{health, capacity} {
+		if event == nil {
+			continue
 		}
-		var health, capacity *AdaptiveState
-		if r.health != nil {
-			health = r.health.Observe(ctx, p.id, p.token, outcome, r.policy(p.a))
-		}
-		if r.capacity != nil && r.cfg.AdaptiveConcurrency && outcome != "cancel" {
-			capacity = r.capacity.ObserveAdaptiveConcurrency(ctx, p.a, outcome == "success", outcome == "shared_overload" || outcome == "overload" && !p.a.IsUpstreamBound())
-		}
-		for _, event := range []*AdaptiveState{health, capacity} {
-			if event == nil {
-				continue
-			}
-			if r.settings != nil && p.a.IsUpstreamBound() {
-				if events, ok := r.settings.settingRepo.(interface {
-					AppendAdaptiveEvent(context.Context, *Account, AdaptiveState) error
-				}); ok {
-					if err := events.AppendAdaptiveEvent(ctx, p.a, *event); err != nil {
-						slog.WarnContext(ctx, "adaptive scheduling event write failed", "account_id", p.a.ID)
-					}
+		if r.settings != nil && p.a.IsUpstreamBound() {
+			if events, ok := r.settings.settingRepo.(interface {
+				AppendAdaptiveEvent(context.Context, *Account, AdaptiveState) error
+			}); ok {
+				if err := events.AppendAdaptiveEvent(ctx, p.a, *event); err != nil {
+					slog.WarnContext(ctx, "adaptive scheduling event write failed", "account_id", p.a.ID)
 				}
 			}
-			slog.InfoContext(ctx, "adaptive_scheduling.transition", "account_id", p.a.ID, "platform", p.a.Platform, "reason", event.Reason, "failures", event.Failures, "samples", event.Samples, "retry_after_seconds", event.RetryAfterSeconds, "previous_concurrency", event.PreviousConcurrency, "effective_concurrency", event.EffectiveConcurrency)
 		}
+		slog.InfoContext(ctx, "adaptive_scheduling.transition", "account_id", p.a.ID, "platform", p.a.Platform, "reason", event.Reason, "failures", event.Failures, "samples", event.Samples, "retry_after_seconds", event.RetryAfterSeconds, "previous_concurrency", event.PreviousConcurrency, "effective_concurrency", event.EffectiveConcurrency)
 	}
 }

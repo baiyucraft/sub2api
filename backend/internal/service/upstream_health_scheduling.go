@@ -25,7 +25,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 				if !protectionPolicyEvaluationCurrent(guardCtx) {
 					break
 				}
-				account, err := s.selectAccountForModelWithExclusionsCore(withCacheGuardTentativeSelection(withProtectionCandidateTier(guardCtx, preference.ScopeIDs, tier)), guardGroupID, sessionHash, requestedModel, exclusions(tier))
+				account, err := s.selectAccountForModelWithExclusionsCore(withCacheGuardTentativeSelection(withProtectionCandidateTier(guardCtx, preference.ScopeIDs, tier)), guardGroupID, sessionHash, gatewayEffectiveSchedulingModel(guardCtx, guardGroupID, requestedModel, derefGroupID(groupID)), exclusions(tier))
 				if !protectionPolicyEvaluationCurrent(guardCtx) {
 					break
 				}
@@ -51,7 +51,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		preference, guardCtx, guardGroupID, base := s.gatewayCacheGuardPreference(ctx, groupID, sessionHash, requestedModel, excludedIDs)
 		if preference.Active {
 			result, err, handled := selectGatewayCacheGuardTiers(guardCtx, preference, base, func(selectCtx context.Context, excluded map[int64]struct{}) (*AccountSelectionResult, error) {
-				return s.selectAccountWithLoadAwarenessCore(selectCtx, guardGroupID, sessionHash, requestedModel, excluded, metadataUserID, sub2apiUserID)
+				return s.selectAccountWithLoadAwarenessCore(selectCtx, guardGroupID, sessionHash, gatewayEffectiveSchedulingModel(guardCtx, guardGroupID, requestedModel, derefGroupID(groupID)), excluded, metadataUserID, sub2apiUserID)
 			})
 			if handled && err == nil && result != nil && result.Account != nil {
 				result.cacheGuardProtectedSelection = true
@@ -170,14 +170,18 @@ func (s *GatewayService) gatewayCacheGuardPreference(ctx context.Context, groupI
 	if settings.Mode != upstreamcacheguard.Protect || !settings.ContainsGroup(*resolvedGroupID) {
 		return noPreference, ctx, groupID, nil
 	}
+	if derefGroupID(groupID) != *resolvedGroupID {
+		ctx = WithoutCompositeRouteContext(ctx)
+	}
 	guardCtx := s.withGroupContext(ctx, group)
 	guardCtx = withProtectionPolicyEvaluation(guardCtx, runner.protectionPolicyReader())
-	guardCtx = withGatewayProtectionRecheck(guardCtx, resolvedGroupID, model)
 	guardCtx = s.withGatewayProfitControlGate(guardCtx, resolvedGroupID)
 	guardCtx, platform, forced, err := s.resolvePlatform(guardCtx, resolvedGroupID, group, model)
 	if err != nil {
 		return noPreference, ctx, groupID, nil
 	}
+	model = gatewayEffectiveSchedulingModel(guardCtx, resolvedGroupID, model, derefGroupID(groupID))
+	guardCtx = withGatewayProtectionRecheck(guardCtx, resolvedGroupID, model)
 	accounts, _, err := s.listSchedulableAccounts(guardCtx, resolvedGroupID, platform, forced)
 	if err != nil {
 		return noPreference, ctx, groupID, nil

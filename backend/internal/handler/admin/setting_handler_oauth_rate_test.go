@@ -23,7 +23,8 @@ func TestSettingHandler_OAuthSchedulingRateRoundTrip(t *testing.T) {
 		value   any
 		status  int
 	}{
-		{"absent keeps default", nil, `{}`, "1", float64(1), http.StatusOK},
+		{"absent keeps default", nil, `{}`, "", float64(1), http.StatusOK},
+		{"one is explicit", nil, `{"openai_oauth_scheduling_rate_multiplier":1}`, "1", float64(1), http.StatusOK},
 		{"omitted preserves override", map[string]string{service.SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.7"}, `{}`, "0.7", 0.7, http.StatusOK},
 		{"clear override", map[string]string{service.SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.7"}, `{"openai_oauth_scheduling_rate_multiplier":null}`, "", nil, http.StatusOK},
 		{"omitted preserves cleared", map[string]string{service.SettingKeyOpenAIOAuthSchedulingRateMultiplier: ""}, `{}`, "", nil, http.StatusOK},
@@ -46,7 +47,13 @@ func TestSettingHandler_OAuthSchedulingRateRoundTrip(t *testing.T) {
 				require.Empty(t, repo.lastUpdates)
 				return
 			}
-			require.Equal(t, tt.stored, repo.values[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier])
+			if tt.name == "absent keeps default" {
+				require.NotContains(t, repo.lastUpdates, service.SettingKeyOpenAIOAuthSchedulingRateMultiplier)
+				require.NotContains(t, repo.values, service.SettingKeyOpenAIOAuthSchedulingRateMultiplier)
+			} else {
+				require.Contains(t, repo.values, service.SettingKeyOpenAIOAuthSchedulingRateMultiplier)
+				require.Equal(t, tt.stored, repo.values[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier])
+			}
 			var body struct {
 				Data map[string]any `json:"data"`
 			}

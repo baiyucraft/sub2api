@@ -431,7 +431,7 @@ type AccountSchedulerGroupScore struct {
 
 const accountListGroupUngroupedQueryValue = "ungrouped"
 
-const accountSchedulerScoreAlgorithmVersion = "openai-scheduler-score-v2"
+const accountSchedulerScoreAlgorithmVersion = "openai-scheduler-score-v3"
 
 func accountSchedulerScorePoolFingerprint(accounts []*service.Account) string {
 	ids := make([]int64, len(accounts))
@@ -651,6 +651,7 @@ func (h *AccountHandler) scoreOpenAIAccountSchedulerPool(
 	accounts []service.Account,
 	loadMap map[int64]*service.AccountLoadInfo,
 	pageAccountIDs map[int64]struct{},
+	groupID *int64,
 ) map[int64]*AccountSchedulerScore {
 	if len(accounts) == 0 {
 		return nil
@@ -672,12 +673,7 @@ func (h *AccountHandler) scoreOpenAIAccountSchedulerPool(
 		loadMap = h.fetchOpenAIAccountLoadMap(ctx, openAIAccounts)
 	}
 
-	var scores map[int64]service.OpenAIAccountSchedulerScoreSnapshot
-	if h.rateLimitService != nil {
-		scores = h.rateLimitService.BuildOpenAIAccountSchedulerScoreSnapshot(ctx, openAIAccounts, loadMap)
-	} else {
-		scores = service.BuildOpenAIAccountSchedulerScoreSnapshot(openAIAccounts, loadMap)
-	}
+	scores := h.rateLimitService.BuildOpenAIAccountSchedulerGroupScoreSnapshot(ctx, openAIAccounts, loadMap, groupID)
 	result := make(map[int64]*AccountSchedulerScore, min(len(pageAccountIDs), len(scores)))
 	fingerprint := accountSchedulerScorePoolFingerprint(openAIAccounts)
 	for accountID := range pageAccountIDs {
@@ -730,6 +726,7 @@ func (h *AccountHandler) buildOpenAIAccountSchedulerScores(
 	ctx context.Context,
 	accounts []service.Account,
 	filterPool []service.Account,
+	filterGroupID int64,
 ) (map[int64]*AccountSchedulerScore, map[int64][]AccountSchedulerGroupScore) {
 	if len(accounts) == 0 {
 		return nil, nil
@@ -799,14 +796,18 @@ func (h *AccountHandler) buildOpenAIAccountSchedulerScores(
 	}
 	loadMap := h.fetchOpenAIAccountLoadMap(ctx, loadUnion)
 
-	baseScores := h.scoreOpenAIAccountSchedulerPool(ctx, filterPool, loadMap, pageOpenAIAccountIDs)
+	var filterGroup *int64
+	if filterGroupID > 0 {
+		filterGroup = &filterGroupID
+	}
+	baseScores := h.scoreOpenAIAccountSchedulerPool(ctx, filterPool, loadMap, pageOpenAIAccountIDs, filterGroup)
 
 	groupScoresByAccount := make(map[int64][]AccountSchedulerGroupScore)
 	scoreGroupPool := func(groupID *int64, groupNameByID map[int64]string, groupPriorityByAccount map[int64]int, pool []service.Account) {
 		if len(pool) == 0 {
 			return
 		}
-		scores := h.scoreOpenAIAccountSchedulerPool(ctx, pool, loadMap, pageOpenAIAccountIDs)
+		scores := h.scoreOpenAIAccountSchedulerPool(ctx, pool, loadMap, pageOpenAIAccountIDs, groupID)
 		for accountID, schedulerScore := range scores {
 			groupScore := AccountSchedulerGroupScore{
 				GroupID:               groupID,
@@ -1205,7 +1206,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 	if includeSchedulerScore && pageHasOpenAIAccounts {
 		schedulerFilterPool := h.listAccountSchedulerScoreFilterPool(c.Request.Context(), platform, accountType, status, search, groupID, privacyMode)
-		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(listCtx, accounts, schedulerFilterPool)
+		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(listCtx, accounts, schedulerFilterPool, groupID)
 	}
 
 	upstreamKeyIDs := accountListUpstreamKeyIDs(accounts)

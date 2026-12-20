@@ -21,6 +21,22 @@ type AdaptiveID struct {
 	Platform  string
 	Route     string
 	Key       string
+	// A zero mask retains all domains for callers inspecting raw health.
+	disabled int
+}
+
+func (id AdaptiveID) withPolicy(cfg AdaptiveSchedulingSettings) AdaptiveID {
+	id.disabled = 0
+	if !cfg.Enabled || !cfg.AccountBreaker {
+		id.disabled |= 1
+	}
+	if !cfg.Enabled || !cfg.RouteHealth {
+		id.disabled |= 2
+	}
+	if !cfg.Enabled || !cfg.RecentOverload {
+		id.disabled |= 4
+	}
+	return id
 }
 
 type AdaptiveState struct {
@@ -89,10 +105,12 @@ func (h *AdaptiveHealth) Read(ctx context.Context, ids []AdaptiveID) map[int64]A
 			batch := group[:min(len(group), batchSize)]
 			group = group[len(batch):]
 			keys := make([]string, 0, 4*len(batch))
+			args := []any{"read"}
 			for _, id := range batch {
 				keys = append(keys, adaptiveDomainKeys(prefix, id)...)
+				args = append(args, id.disabled)
 			}
-			rows, err := adaptiveHealthScript.Run(ctx, h.client, keys, "read").Slice()
+			rows, err := adaptiveHealthScript.Run(ctx, h.client, keys, args...).Slice()
 			if err != nil || len(rows) != len(batch) {
 				return result
 			}
@@ -140,7 +158,7 @@ func (h *AdaptiveHealth) Claim(ctx context.Context, id AdaptiveID) string {
 	}
 	keys := adaptiveDomainKeys(h.platformPrefix(id.Platform), id)
 	token := rand.Text()
-	ok, err := adaptiveHealthScript.Run(ctx, h.client, keys, "claim", token, adaptiveDigest(id.Key)).Int()
+	ok, err := adaptiveHealthScript.Run(ctx, h.client, keys, "claim", token, adaptiveDigest(id.Key), id.disabled).Int()
 	if err != nil || ok != 1 {
 		return ""
 	}

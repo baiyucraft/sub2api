@@ -379,7 +379,8 @@ describe('admin AccountsView — 账号行展示', () => {
       'dark:text-white',
     ]))
     expect(link.classes()).not.toContain('text-primary-600')
-    const tooltip = wrapper.findComponent(HelpTooltip)
+    const tooltip = wrapper.findAllComponents(HelpTooltip).find(node => node.element.contains(link.element))
+    if (!tooltip) throw new Error('Missing tooltip for the account link')
     expect(tooltip.props('content')).toBe('https://relay.example.com')
     expect(tooltip.props('widthClass')).toBe('w-max max-w-sm break-all')
     expect(tooltip.classes()).toEqual(expect.arrayContaining(['inline-flex', 'items-center', 'align-middle', '-ml-1']))

@@ -48,6 +48,21 @@ local function state(d)
     return 'half_open'
 end
 
+-- Mask historical state per candidate, without deleting another request's
+-- lease or counters. Recent overload shares storage with the account breaker
+-- but remains an independent policy.
+local function visible(a, r, hide_account, hide_route, hide_overload)
+    if hide_account then
+        a.deadline, a.lease, a.last = 0, 0, 0
+    end
+    if hide_route then r = nil end
+    if hide_overload then a.overload = 0 end
+    return a, r
+end
+local function apply_policy(a, r, mask)
+    return visible(a, r, mask % 2 == 1, math.floor(mask / 2) % 2 == 1, mask >= 4)
+end
+
 local function snapshot(a, r, event)
     local rs, as = state(r), state(a)
     local probe = a.lease > now or (r and r.lease > now)
@@ -80,6 +95,7 @@ if op == 'read' then
             r = routes[key] or load(key, KEYS[i+3], 60)
             routes[key] = r
         end
+        a, r = apply_policy(a, r, number(ARGV[#rows+2]))
         rows[#rows+1] = snapshot(a, r)
     end
     return rows
@@ -101,6 +117,7 @@ local function reserve(d)
     redis.call('EXPIRE', d.key, math.max(86400, math.ceil((d.overload - now) / 1000)))
 end
 if op == 'claim' then
+    a, r = apply_policy(a, r, number(ARGV[4]))
     if a.deadline > now or a.lease > now or (r and (r.deadline > now or r.lease > now)) then
         return 0
     end
@@ -128,6 +145,10 @@ if token ~= '' then
     if route_probe then release(r) end
 end
 if outcome == 'cancel' then return nil end
+local function transition(event)
+    local account, route = visible(a, r, account_delay == 0, route_delay == 0, overload_ttl == 0)
+    return snapshot(account, route, event)
+end
 local event
 local failed = outcome ~= 'success'
 local overloaded = outcome == 'overload' or outcome == 'shared_overload'
@@ -142,7 +163,7 @@ end
 -- signal recent overload, but must not affect samples or settle a probe.
 if token == '' and ((account_delay > 0 and a.deadline > 0) or
                    (route_delay > 0 and r and r.deadline > 0)) then
-    if event then return snapshot(a, r, event) end
+    if event then return transition(event) end
     return nil
 end
 
@@ -261,5 +282,5 @@ if account_delay > 0 and not shared then
     end
 end
 
-if event then return snapshot(a, r, event) end
+if event then return transition(event) end
 return nil

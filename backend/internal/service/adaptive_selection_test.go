@@ -64,7 +64,7 @@ func TestAdaptiveOutcomeAttribution(t *testing.T) {
 func TestAdaptiveRequestRetryAndWS(t *testing.T) {
 	f := newAdaptiveFixture(t)
 	a := adaptiveTestAccount(1, 0.5)
-	r := &adaptiveRequest{health: f.AdaptiveHealth, cfg: f.cfg, pending: make(map[int64]*adaptiveAttempt)}
+	r := &adaptiveRequest{health: f.AdaptiveHealth, cfg: f.cfg}
 	ctx := context.WithValue(f.ctx, adaptiveRequestKey{}, r)
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid", nil)
 	for _, code := range []int{503, 529, 200} {
@@ -98,7 +98,7 @@ func TestAdaptivePriceFallbackAndIsolation(t *testing.T) {
 	b := adaptiveTestAccount(2, 0.045)
 	states := map[int64]AdaptiveState{1: {RecentOverload: true}, 2: {}}
 	candidate := func(low bool) bool {
-		_, allowed := adaptiveAlternatives(r, nil, "m", a, []Account{*a, *b}, states, nil, low, false)
+		_, allowed := adaptiveAlternatives(r, openAIAdvancedSchedulerRuntimeSettings{}, nil, "m", a, []Account{*a, *b}, states, nil, low, false)
 		return len(allowed) == 1
 	}
 	require.True(t, candidate(false))
@@ -196,11 +196,11 @@ func TestAdaptiveProbeRateAndAnthropicAddress(t *testing.T) {
 		"fresh_until": now.Add(time.Hour).UTC().Format(time.RFC3339Nano),
 		"data":        map[string]any{"billing_scope": "token", "resolved_rate_multiplier": 0.8, "peak_rate_enabled": false, "effective_rate_multiplier": 0.8},
 	}}
-	cost, known := adaptiveRate(a)
+	cost, known := (openAIAdvancedSchedulerRuntimeSettings{}).adaptiveRate(a)
 	require.True(t, known)
 	require.Equal(t, 0.8, cost)
 	a.Extra[UpstreamBillingProbeExtraKey].(map[string]any)["fresh_until"] = now.Add(-time.Second).UTC().Format(time.RFC3339Nano)
-	_, known = adaptiveRate(a)
+	_, known = (openAIAdvancedSchedulerRuntimeSettings{}).adaptiveRate(a)
 	require.False(t, known)
 }
 
@@ -221,7 +221,7 @@ func TestAdaptiveHalfOpenRoutesUseOneRealAttempt(t *testing.T) {
 		return &AccountSelectionResult{Account: chosen, Acquired: true, ReleaseFunc: func() {}}, OpenAIAccountScheduleDecision{}, nil
 	}
 	for _, want := range []int64{1, 2} {
-		r := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth, pending: make(map[int64]*adaptiveAttempt)}
+		r := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth}
 		defer r.flush(f.ctx, true)
 		result, _, err := adaptiveSelect(f.ctx, r, nil, "m", nil, false, pick, nil, nil)
 		require.NoError(t, err)
@@ -273,7 +273,7 @@ func TestAdaptiveTextMediaAndDisconnect(t *testing.T) {
 	require.False(t, AdaptiveGeminiTextRequest([]byte("{}"), "gemini-tts"))
 	require.False(t, AdaptiveGeminiTextRequest([]byte("{\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}"), "gemini"))
 	f := newAdaptiveFixture(t)
-	r := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth, pending: make(map[int64]*adaptiveAttempt)}
+	r := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth}
 	a := adaptiveTestAccount(1, 0.1)
 	ctx := context.WithValue(f.ctx, adaptiveRequestKey{}, r)
 	FinishAdaptiveWSTurn(ctx, a, "m", &OpenAIForwardResult{ClientDisconnect: true}, nil)

@@ -364,6 +364,7 @@ type UserWithConcurrency struct {
 }
 
 type AccountLoadInfo struct {
+	AdaptiveLimit      int `json:"-"`
 	AccountID          int64
 	CurrentConcurrency int
 	WaitingCount       int
@@ -509,6 +510,15 @@ func (s *ConcurrencyService) GetAccountProxyConcurrencyTargetsBatch(ctx context.
 // shared upstream pool.
 func (s *ConcurrencyService) AcquireTargetSlot(ctx context.Context, target ConcurrencyTarget) (*AcquireResult, error) {
 	target = target.Normalized()
+	slot := selectionSlot(ctx)
+	if slot != nil && slot.held.ID > 0 && slot.held.Kind == target.Kind && slot.held.ID == target.ID {
+		if !sameAdmissionTarget(ctx, slot.held, target) {
+			// Stale candidate. Do not turn a policy mismatch into contention.
+			return &AcquireResult{}, nil
+		}
+		slot.admitted, slot.borrowed = target, true
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
+	}
 	// Legacy caches cannot observe generic unlimited targets. Production Redis
 	// implements ConcurrencyTargetCache and records them without enforcing a
 	// hard limit, keeping current usage visible while LoadRate remains zero.
@@ -542,6 +552,9 @@ func (s *ConcurrencyService) AcquireTargetSlot(ctx context.Context, target Concu
 	}
 
 	if acquired {
+		if slot != nil {
+			slot.admitted, slot.borrowed = target, false
+		}
 		return &AcquireResult{
 			Acquired: true,
 			ReleaseFunc: func() {
@@ -806,6 +819,31 @@ func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts 
 		return map[int64]*AccountLoadInfo{}, nil
 	}
 
+	if slot := selectionSlot(ctx); slot != nil && slot.held.ID > 0 {
+		// Read after admission. Never subtract a slot from a pre-admission
+		// snapshot, a shared cache entry, another pool, or its wait queue.
+		loads, err := s.fetchAccountsLoadBatch(ctx, accounts)
+		if err != nil {
+			return nil, err
+		}
+		private := cloneAccountLoadMap(loads)
+		for _, a := range accounts {
+			target := ConcurrencyTarget{Kind: a.TargetKind, ID: a.TargetID, Limit: a.MaxConcurrency, Adaptive: a.Adaptive}
+			info := private[a.ID]
+			if info == nil || !sameAdmissionTarget(ctx, slot.held, target) || info.CurrentConcurrency <= 0 {
+				continue
+			}
+			info.CurrentConcurrency = loads[a.ID].CurrentConcurrency - 1
+			limit := a.MaxConcurrency
+			if info.AdaptiveLimit > 0 {
+				limit = info.AdaptiveLimit
+			}
+			if limit > 0 {
+				info.LoadRate = (info.CurrentConcurrency + info.WaitingCount) * 100 / limit
+			}
+		}
+		return private, nil
+	}
 	ttl := time.Duration(s.accountLoadCacheTTL.Load())
 	// Learned limits can change on any instance. Never serve a denominator
 	// from a previous generation or share it with non-adaptive requests.

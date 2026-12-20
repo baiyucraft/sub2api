@@ -310,6 +310,34 @@ describe('admin AccountsView scheduler score column', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['oauth_default', 'OAuth 默认倍率 1.00×（未配置）'],
+    ['oauth_setting', 'OAuth 调度配置倍率 1.00×'],
+    ['account', '账号倍率 1.00×'],
+    ['upstream', '上游有效倍率 1.00×（含充值倍率）'],
+    ['probe', '有效探测倍率 1.00×']
+  ])('explains the %s rate and starred exemption separately', async (source, label) => {
+    const data = await listAccounts()
+    const factors = data.items[1].scheduler_scores[0].factors
+    Object.assign(factors[1], {
+      rate_source: source, reason: source === 'oauth_default' ? 'billing_rate_fallback' : '',
+      preferred_exempt: true, contribution: 0, weight: 0
+    })
+    Object.assign(factors[2], { raw: 0.75, normalized: 0.375, available: true, stale: false, reason: '', weight: 0 })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="scheduler-score-2"] button[aria-haspopup="dialog"]').trigger('click')
+    const multiplier = wrapper.get('[data-factor="upstream_multiplier"]')
+    expect(multiplier.text()).toContain(label)
+    expect(multiplier.text()).toContain('本组星标账号不计倍率贡献')
+    expect(multiplier.text()).not.toContain('实际倍率')
+    expect(multiplier.text()).not.toContain('默认计费倍率')
+    const quota = wrapper.get('[data-factor="quota_headroom"]')
+    expect(quota.text()).toContain('7 日剩余')
+    expect(quota.findAll('dd').map(value => value.text())).toEqual(['75%', '0.375', '0', '0'])
+    wrapper.unmount()
+  })
+
   it('renders per-group scores for grouped accounts', async () => {
     const wrapper = mountView()
     await flushPromises()

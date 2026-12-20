@@ -124,14 +124,25 @@ func (s *ConcurrencyService) ObserveAdaptiveConcurrency(ctx context.Context, a *
 	if s == nil || a == nil || !AdaptiveConcurrencyEnabled(ctx) {
 		return nil
 	}
-	cache, ok := s.cache.(adaptiveConcurrencyCache)
 	target := a.SchedulingConcurrencyTarget()
-	if !ok || target.Adaptive.Ceiling <= 0 || target.ID <= 0 || target.Limit <= 0 {
-		return nil
+	return s.observeAdaptiveConcurrency(ctx, target, adaptiveAdmissionGeneration(ctx, target), success, overload)
+}
+
+func adaptiveAdmissionGeneration(ctx context.Context, target ConcurrencyTarget) int64 {
+	if !AdaptiveConcurrencyEnabled(ctx) {
+		return 0
 	}
 	scope := ctx.Value(adaptiveConcurrencyContextKey{}).(*adaptiveAdmissions)
 	value, _ := scope.generations.Load(target.Key())
 	generation, _ := value.(int64)
+	return generation
+}
+
+func (s *ConcurrencyService) observeAdaptiveConcurrency(ctx context.Context, target ConcurrencyTarget, generation int64, success, overload bool) *AdaptiveState {
+	cache, ok := s.cache.(adaptiveConcurrencyCache)
+	if !ok || !AdaptiveConcurrencyEnabled(ctx) || target.Adaptive.Ceiling <= 0 || target.ID <= 0 || target.Limit <= 0 {
+		return nil
+	}
 	opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	event, err := cache.ObserveAdaptiveConcurrency(opCtx, target, generation, success, overload)

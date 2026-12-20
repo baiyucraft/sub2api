@@ -58,6 +58,7 @@ type cachedOpenAIAdvancedSchedulerSetting struct {
 }
 
 type openAIAdvancedSchedulerRuntimeSettings struct {
+	oauthRateExplicit              bool
 	lowUpstreamRatePriorityEnabled bool
 	oauthSchedulingRateMultiplier  *float64
 	enabled                        bool
@@ -2393,6 +2394,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		if time.Now().UnixNano() < cached.expiresAt {
 			return openAIAdvancedSchedulerRuntimeSettings{
 				lowUpstreamRatePriorityEnabled: cached.lowUpstreamRatePriorityEnabled,
+				oauthRateExplicit:              cached.oauthRateExplicit,
 				oauthSchedulingRateMultiplier:  cached.oauthSchedulingRateMultiplier,
 				enabled:                        cached.enabled,
 				stickyWeightedEnabled:          cached.stickyWeightedEnabled,
@@ -2404,10 +2406,12 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 	}
 
 	result, _, _ := openAIAdvancedSchedulerSettingSF.Do(openAIAdvancedSchedulerSettingKey, func() (any, error) {
-		if cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting); ok && cached != nil {
+		before := openAIAdvancedSchedulerSettingCache.Load()
+		if cached, ok := before.(*cachedOpenAIAdvancedSchedulerSetting); ok && cached != nil {
 			if time.Now().UnixNano() < cached.expiresAt {
 				return openAIAdvancedSchedulerRuntimeSettings{
 					lowUpstreamRatePriorityEnabled: cached.lowUpstreamRatePriorityEnabled,
+					oauthRateExplicit:              cached.oauthRateExplicit,
 					oauthSchedulingRateMultiplier:  cached.oauthSchedulingRateMultiplier,
 					enabled:                        cached.enabled,
 					stickyWeightedEnabled:          cached.stickyWeightedEnabled,
@@ -2460,7 +2464,8 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 			}
 		}
 
-		openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
+		// A concurrent admin save takes precedence over an older in-flight read.
+		openAIAdvancedSchedulerSettingCache.CompareAndSwap(before, &cachedOpenAIAdvancedSchedulerSetting{
 			oauthRateExplicit:              oauthRateExplicit,
 			lowUpstreamRatePriorityEnabled: lowUpstreamRatePriorityEnabled,
 			oauthSchedulingRateMultiplier:  oauthSchedulingRateMultiplier,
@@ -2472,6 +2477,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 			expiresAt:                      time.Now().Add(openAIAdvancedSchedulerSettingCacheTTL).UnixNano(),
 		})
 		return openAIAdvancedSchedulerRuntimeSettings{
+			oauthRateExplicit:              oauthRateExplicit,
 			lowUpstreamRatePriorityEnabled: lowUpstreamRatePriorityEnabled,
 			oauthSchedulingRateMultiplier:  oauthSchedulingRateMultiplier,
 			enabled:                        enabled,
@@ -3405,43 +3411,52 @@ type OpenAIAccountSchedulerScoreSnapshot struct {
 // score. Raw and normalized values are both included because most scheduler
 // factors are normalized relative to the current candidate pool.
 type OpenAIAccountSchedulerScoreFactor struct {
-	Name         string  `json:"name"`
-	Raw          float64 `json:"raw"`
-	Normalized   float64 `json:"normalized"`
-	Weight       float64 `json:"weight"`
-	Contribution float64 `json:"contribution"`
-	Available    bool    `json:"available"`
-	Stale        bool    `json:"stale"`
-	Reason       string  `json:"reason,omitempty"`
+	RateSource      string  `json:"rate_source,omitempty"`
+	PreferredExempt bool    `json:"preferred_exempt,omitempty"`
+	Name            string  `json:"name"`
+	Raw             float64 `json:"raw"`
+	Normalized      float64 `json:"normalized"`
+	Weight          float64 `json:"weight"`
+	Contribution    float64 `json:"contribution"`
+	Available       bool    `json:"available"`
+	Stale           bool    `json:"stale"`
+	Reason          string  `json:"reason,omitempty"`
 }
 
 func (s *RateLimitService) BuildOpenAIAccountSchedulerScoreSnapshot(
-	ctx context.Context,
-	accounts []*Account,
-	loadMap map[int64]*AccountLoadInfo,
+	ctx context.Context, accounts []*Account, loadMap map[int64]*AccountLoadInfo,
 ) map[int64]OpenAIAccountSchedulerScoreSnapshot {
-	gateway := &OpenAIGatewayService{cfg: nil, rateLimitService: s}
-	if s != nil {
-		gateway.cfg = s.cfg
+	return s.BuildOpenAIAccountSchedulerGroupScoreSnapshot(ctx, accounts, loadMap, nil)
+}
+
+func (s *RateLimitService) BuildOpenAIAccountSchedulerGroupScoreSnapshot(
+	ctx context.Context, accounts []*Account, loadMap map[int64]*AccountLoadInfo, groupID *int64,
+) map[int64]OpenAIAccountSchedulerScoreSnapshot {
+	gateway := &OpenAIGatewayService{rateLimitService: s}
+	if s == nil {
+		return openAIScoreScope{groupID: groupID, oauthDefault: true}.build(accounts, loadMap, gateway.openAIWSSchedulerWeights(), false, parseOpenAIOAuthSchedulingRateMultiplier(nil))
 	}
-	return buildOpenAIAccountSchedulerScoreSnapshot(
-		accounts,
-		loadMap,
-		gateway.openAIWSSchedulerWeightsForRequest(ctx),
-		gateway.isOpenAIAdvancedSchedulerStickyWeightedEnabled(ctx),
-		gateway.openAIOAuthSchedulingRateMultiplier(ctx),
-	)
+	gateway.cfg = s.cfg
+	settings := gateway.openAIAdvancedSchedulerRuntimeSettings(ctx)
+	return openAIScoreScope{groupID: groupID, oauthDefault: !settings.oauthRateExplicit}.build(
+		accounts, loadMap, gateway.openAIWSSchedulerWeightsForRequest(ctx),
+		settings.enabled && settings.stickyWeightedEnabled, settings.oauthSchedulingRateMultiplier)
 }
 
-func BuildOpenAIAccountSchedulerScoreSnapshot(
-	accounts []*Account,
-	loadMap map[int64]*AccountLoadInfo,
-) map[int64]OpenAIAccountSchedulerScoreSnapshot {
-	gateway := &OpenAIGatewayService{}
-	return buildOpenAIAccountSchedulerScoreSnapshot(accounts, loadMap, gateway.openAIWSSchedulerWeights(), false, parseOpenAIOAuthSchedulingRateMultiplier(nil))
+func BuildOpenAIAccountSchedulerScoreSnapshot(accounts []*Account, loadMap map[int64]*AccountLoadInfo) map[int64]OpenAIAccountSchedulerScoreSnapshot {
+	return (*RateLimitService)(nil).BuildOpenAIAccountSchedulerScoreSnapshot(context.Background(), accounts, loadMap)
 }
 
-func buildOpenAIAccountSchedulerScoreSnapshot(
+type openAIScoreScope struct {
+	groupID      *int64
+	oauthDefault bool
+}
+
+func buildOpenAIAccountSchedulerScoreSnapshot(accounts []*Account, loadMap map[int64]*AccountLoadInfo, weights GatewayOpenAIWSSchedulerScoreWeightsView, stickyWeightedEnabled bool, oauthSchedulingRateMultiplier *float64) map[int64]OpenAIAccountSchedulerScoreSnapshot {
+	return openAIScoreScope{}.build(accounts, loadMap, weights, stickyWeightedEnabled, oauthSchedulingRateMultiplier)
+}
+
+func (scope openAIScoreScope) build(
 	accounts []*Account,
 	loadMap map[int64]*AccountLoadInfo,
 	weights GatewayOpenAIWSSchedulerScoreWeightsView,
@@ -3543,44 +3558,31 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 				}
 			}
 		}
-		quotaHeadroomFactor := 0.0
-		if weights.QuotaHeadroom > 0 {
-			quotaHeadroomFactor = openAIQuotaHeadroomFactor(candidate.account, now)
-		}
+		quota := openAIQuotaHeadroom(candidate.account, now)
 		upstreamCostFactor := openAIUpstreamCostNeutralFactor
 		if factor, ok := upstreamCostFactors[candidate.account.ID]; ok {
 			upstreamCostFactor = factor
 		}
-		upstreamRate, upstreamRateKnown, usesDefaultRate := resolveOpenAISchedulingRate(candidate.account, now, oauthSchedulingRateMultiplier)
+		upstreamRate, upstreamRateKnown, source := openAISchedulingRateSource(candidate.account, now, oauthSchedulingRateMultiplier)
+		if source == "oauth_setting" && scope.oauthDefault {
+			source = "oauth_default"
+		}
 		upstreamCostWeight := weights.UpstreamCost
 		upstreamRateReason := ""
 		switch {
 		case !upstreamRateKnown:
 			upstreamRateReason = "upstream_rate_unavailable"
 			upstreamCostWeight = 0
-		case usesDefaultRate:
+		case source == "billing_default" || source == "oauth_default":
 			upstreamRateReason = "billing_rate_fallback"
 			// Show the effective weight when default rates help differentiate the pool.
 			if !hasUpstreamCostSignal {
 				upstreamCostWeight = 0
 			}
 		}
-		quotaAvailable := false
-		quotaStale := false
-		quotaReason := "quota_snapshot_missing"
-		if len(candidate.account.Extra) > 0 {
-			quotaStale = openAIQuotaHeadroomSnapshotStale(candidate.account.Extra, now)
-			if quotaStale {
-				quotaReason = "quota_snapshot_stale"
-			} else {
-				_, window7d := openAICanonicalQuotaWindows(candidate.account.Extra, now)
-				quotaAvailable = window7d.hasUsed && !window7d.reset
-				if quotaAvailable {
-					quotaReason = ""
-				} else {
-					quotaReason = "quota_window_missing"
-				}
-			}
+		preferred := isAccountPreferredForGroup(candidate.account, scope.groupID)
+		if preferred {
+			upstreamCostWeight = 0
 		}
 		loadReason := ""
 		if !candidate.loadKnown {
@@ -3595,8 +3597,8 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 			{Name: "ttft", Normalized: ttftFactor, Weight: weights.TTFT, Contribution: weights.TTFT * ttftFactor, Reason: "runtime_stats_unavailable"},
 			{Name: "cache_hit_rate", Reason: "runtime_stats_unavailable"},
 			{Name: "reset", Raw: resetRaw, Normalized: resetFactor, Weight: weights.Reset, Contribution: weights.Reset * resetFactor, Available: resetRaw > 0, Reason: resetReason},
-			{Name: "quota_headroom", Raw: quotaHeadroomFactor, Normalized: quotaHeadroomFactor, Weight: weights.QuotaHeadroom, Contribution: weights.QuotaHeadroom * quotaHeadroomFactor, Available: quotaAvailable, Stale: quotaStale, Reason: quotaReason},
-			{Name: "upstream_multiplier", Raw: upstreamRate, Normalized: upstreamCostFactor, Weight: upstreamCostWeight, Contribution: upstreamCostWeight * (upstreamCostFactor - openAIUpstreamCostNeutralFactor), Available: upstreamRateKnown, Reason: upstreamRateReason},
+			{Name: "quota_headroom", Raw: quota.raw, Normalized: quota.factor, Weight: weights.QuotaHeadroom, Contribution: weights.QuotaHeadroom * quota.factor, Available: quota.reason == "", Stale: quota.reason == "quota_snapshot_stale", Reason: quota.reason},
+			{Name: "upstream_multiplier", RateSource: source, PreferredExempt: preferred, Raw: upstreamRate, Normalized: upstreamCostFactor, Weight: upstreamCostWeight, Contribution: upstreamCostWeight * (upstreamCostFactor - openAIUpstreamCostNeutralFactor), Available: upstreamRateKnown, Reason: upstreamRateReason},
 			{Name: "group_priority", Reason: "group_context_unavailable"},
 		}
 		baseScore := 0.0
@@ -3722,25 +3724,36 @@ func openAISchedulingRate(account *Account, now time.Time, oauthSchedulingRateMu
 }
 
 func resolveOpenAISchedulingRate(account *Account, now time.Time, oauthSchedulingRateMultiplier *float64) (rate float64, known, usedDefault bool) {
+	rate, known, source := openAISchedulingRateSource(account, now, oauthSchedulingRateMultiplier)
+	return rate, known, source == "billing_default"
+}
+
+func openAISchedulingRateSource(account *Account, now time.Time, oauthSchedulingRateMultiplier *float64) (rate float64, known bool, source string) {
 	if account == nil || (!account.IsOpenAIApiKey() && !account.IsOpenAIOAuthLike()) {
-		return 0, false, false
+		return 0, false, ""
 	}
 	if account.IsUpstreamBound() || account.IsSub2APIUpstream() {
 		rate, ok := upstreamSourceSchedulingRate(account)
-		return rate, ok, false
+		if !ok {
+			return 0, false, ""
+		}
+		return rate, true, "upstream"
 	}
 	if account.IsOpenAIOAuthLike() {
 		if rate := oauthSchedulingRateMultiplier; rate != nil && *rate >= 0 && !math.IsNaN(*rate) && !math.IsInf(*rate, 0) {
-			return *rate, true, false
+			return *rate, true, "oauth_setting"
 		}
 	} else if rate, ok := openAIFreshUpstreamBillingRate(account, now); ok {
-		return rate, true, false
+		return rate, true, "probe"
 	}
 	rate = account.BillingRateMultiplier()
 	if math.IsNaN(rate) || math.IsInf(rate, 0) {
-		return 0, false, false
+		return 0, false, ""
 	}
-	return rate, true, account.RateMultiplier == nil || *account.RateMultiplier < 0
+	if account.RateMultiplier == nil || *account.RateMultiplier < 0 {
+		return rate, true, "billing_default"
+	}
+	return rate, true, "account"
 }
 
 // compare returns -1 when a should be selected before b, 1 when b should be
@@ -3778,22 +3791,38 @@ func openAIFreshUpstreamBillingRate(account *Account, now time.Time) (float64, b
 }
 
 func openAIQuotaHeadroomFactor(account *Account, now time.Time) float64 {
-	if account == nil || len(account.Extra) == 0 || openAIQuotaHeadroomSnapshotStale(account.Extra, now) {
-		return openAIQuotaHeadroomNeutralFactor
+	return openAIQuotaHeadroom(account, now).factor
+}
+
+type quotaHeadroom struct {
+	raw, factor float64
+	reason      string
+}
+
+func openAIQuotaHeadroom(account *Account, now time.Time) quotaHeadroom {
+	q := quotaHeadroom{factor: openAIQuotaHeadroomNeutralFactor, reason: "quota_snapshot_missing"}
+	if account == nil || account.Extra["codex_usage_updated_at"] == nil {
+		return q
+	}
+	if openAIQuotaHeadroomSnapshotStale(account.Extra, now) {
+		q.reason = "quota_snapshot_stale"
+		return q
 	}
 	window5h, window7d := openAICanonicalQuotaWindows(account.Extra, now)
-	if !window7d.hasUsed || window7d.reset {
-		return openAIQuotaHeadroomNeutralFactor
+	if !window7d.hasUsed {
+		q.reason = "quota_window_missing"
+		return q
 	}
-
-	factor := 1 - clamp01(window7d.usedPercent/100)
-	if window5h.hasUsed && !window5h.reset {
-		remaining := 1 - clamp01(window5h.usedPercent/100)
-		if remaining < openAIQuotaHeadroomSecondaryLowRemain {
-			factor *= openAIQuotaHeadroomNeutralFactor
-		}
+	if window7d.reset {
+		q.reason = "quota_window_reset"
+		return q
 	}
-	return factor
+	q.raw = 1 - clamp01(window7d.usedPercent/100)
+	q.factor, q.reason = q.raw, ""
+	if window5h.hasUsed && !window5h.reset && 1-clamp01(window5h.usedPercent/100) < openAIQuotaHeadroomSecondaryLowRemain {
+		q.factor *= openAIQuotaHeadroomNeutralFactor
+	}
+	return q
 }
 
 type openAICanonicalQuotaWindow struct {

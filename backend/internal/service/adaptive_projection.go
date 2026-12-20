@@ -35,7 +35,7 @@ func (s *RateLimitService) AdaptiveAccountProjections(ctx context.Context, capac
 		return nil
 	}
 	cfg := s.settingService.AdaptiveSettings(ctx)
-	legacy := s.settingService.hasExplicitPoolBreaker(ctx)
+	policy := adaptiveRequest{cfg: cfg, legacyPool: s.settingService.hasExplicitPoolBreaker(ctx)}
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	ptrs := make([]*Account, len(accounts))
@@ -47,7 +47,7 @@ func (s *RateLimitService) AdaptiveAccountProjections(ctx context.Context, capac
 		if model != "" {
 			actual = adaptiveModel(a, model)
 		}
-		ids[i] = adaptiveIdentity(a, actual)
+		ids[i] = adaptiveIdentity(a, actual).withPolicy(policy.policy(a))
 	}
 	limits := capacity.AdaptiveConcurrencyBatch(WithAdaptiveConcurrency(ctx, cfg.Enabled && cfg.AdaptiveConcurrency), ptrs)
 	var states map[int64]AdaptiveState
@@ -72,7 +72,7 @@ func (s *RateLimitService) AdaptiveAccountProjections(ctx context.Context, capac
 		}
 		if !cfg.Enabled {
 			v.Source = "disabled"
-		} else if legacy && isOpenAIAPIKeyHealthBreakerAccount(a) {
+		} else if policy.legacyPool && isOpenAIAPIKeyHealthBreakerAccount(a) {
 			v.Source = "legacy_pool"
 			v.AccountState = "unknown"
 		}
@@ -89,7 +89,7 @@ func (s *RateLimitService) AdaptiveGroupProjection(ctx context.Context, v *Adapt
 	if groupID != nil && view.Source != "disabled" {
 		view.LowRateFirst = LowRateFirstEnabled(ctx, groupID, s.settingService)
 		if policies := s.settingService.adaptiveGroupPolicies.Load(); policies != nil {
-			if p, ok := policies.ProtectionPolicy(*groupID); ok && p.LowRateFirst != nil {
+			if p, ok := policies.ProtectionPolicy(*groupID); ok && p.LowRateFirst != nil && view.Source != "legacy_pool" {
 				view.Source = "group"
 			}
 		}

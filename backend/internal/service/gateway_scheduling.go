@@ -110,30 +110,6 @@ func (s *GatewayService) selectAccountForModelWithExclusionsCore(ctx context.Con
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) selectAccountWithLoadAwarenessCore(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
-	pick := func(inner context.Context, exclusions map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-		result, err := s.selectAccountWithLoadAwarenessBase(inner, groupID, sessionHash, requestedModel, exclusions, metadataUserID, sub2apiUserID)
-		return result, OpenAIAccountScheduleDecision{}, err
-	}
-	selection, _, err := adaptiveSelect(ctx, adaptiveFrom(ctx), groupID, requestedModel, excludedIDs, false, pick, nil, func(result *AccountSelectionResult) error {
-		return s.commitGatewayProtectionSession(ctx, result, sessionHash)
-	})
-	return selection, err
-}
-
-func (s *GatewayService) selectAccountWithLoadAwarenessBase(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
-	// 调试日志：记录调度入口参数
-	excludedIDsList := make([]int64, 0, len(excludedIDs))
-	for id := range excludedIDs {
-		excludedIDsList = append(excludedIDsList, id)
-	}
-	slog.Debug("account_scheduling_starting",
-		"group_id", derefGroupID(groupID),
-		"model", requestedModel,
-		"session", shortSessionHash(sessionHash),
-		"excluded_ids", excludedIDsList)
-
-	cfg := s.schedulingConfig()
-
 	// 检查 Claude Code 客户端限制（可能会替换 groupID 为降级分组）
 	origGroupID := derefGroupID(groupID)
 	group, groupID, err := s.checkClaudeCodeRestriction(ctx, groupID)
@@ -150,11 +126,47 @@ func (s *GatewayService) selectAccountWithLoadAwarenessBase(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	if derefGroupID(groupID) != origGroupID {
+	requestedModel = gatewayEffectiveSchedulingModel(ctx, groupID, requestedModel, origGroupID)
+	ctx = withGatewayProtectionRecheck(ctx, groupID, requestedModel)
+
+	pick := func(inner context.Context, exclusions map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		result, err := s.selectAccountWithLoadAwarenessBase(inner, groupID, group, platform, hasForcePlatform, sessionHash, requestedModel, exclusions, metadataUserID, sub2apiUserID)
+		return result, OpenAIAccountScheduleDecision{}, err
+	}
+	selection, _, err := adaptiveSelect(ctx, adaptiveFrom(ctx), groupID, requestedModel, excludedIDs, false, pick, nil, func(result *AccountSelectionResult) error {
+		return s.commitGatewayProtectionSession(ctx, result, sessionHash)
+	})
+	return selection, err
+}
+
+// Resolve the outbound model once for both the guarded tier and ordinary
+// scheduler. A fallback group's channel mapping takes precedence over the
+// composite route that selected its platform.
+func gatewayEffectiveSchedulingModel(ctx context.Context, groupID *int64, model string, original int64) string {
+	if routing, ok := channelRoutingModelFromContext(ctx, groupID); ok && routing.mapping.Mapped && routing.mapping.MappedModel != "" {
+		return routing.mapping.MappedModel
+	}
+	if derefGroupID(groupID) != original {
 		if upstreamModel, ok := ResolvedUpstreamModelFromContext(ctx); ok && upstreamModel != "" {
-			requestedModel = upstreamModel
+			return upstreamModel
 		}
 	}
+	return model
+}
+
+func (s *GatewayService) selectAccountWithLoadAwarenessBase(ctx context.Context, groupID *int64, group *Group, platform string, hasForcePlatform bool, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	// 调试日志：记录调度入口参数
+	excludedIDsList := make([]int64, 0, len(excludedIDs))
+	for id := range excludedIDs {
+		excludedIDsList = append(excludedIDsList, id)
+	}
+	slog.Debug("account_scheduling_starting",
+		"group_id", derefGroupID(groupID),
+		"model", requestedModel,
+		"session", shortSessionHash(sessionHash),
+		"excluded_ids", excludedIDsList)
+
+	cfg := s.schedulingConfig()
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须在解析出目标平台/账号池与上游模型后执行。

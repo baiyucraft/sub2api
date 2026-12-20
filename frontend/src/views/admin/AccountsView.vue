@@ -728,8 +728,8 @@
             </div>
             <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-gray-600 dark:text-dark-300 sm:grid-cols-4">
               <div>
-                <dt>{{ t('admin.accounts.schedulerScore.raw') }}</dt>
-                <dd class="font-mono">{{ factor.available ? formatSchedulerScore(factor.raw) : '—' }}</dd>
+                <dt>{{ t(factor.name === 'quota_headroom' ? 'admin.accounts.schedulerScore.weekRemaining' : 'admin.accounts.schedulerScore.raw') }}</dt>
+                <dd class="font-mono">{{ formatSchedulerRaw(factor) }}</dd>
               </div>
               <div>
                 <dt>{{ t('admin.accounts.schedulerScore.normalized') }}</dt>
@@ -744,11 +744,11 @@
                 <dd class="font-mono font-semibold">{{ formatSchedulerContribution(factor.contribution) }}</dd>
               </div>
             </dl>
-            <p v-if="factor.reason" class="text-xs text-gray-600 dark:text-dark-300">{{ formatSchedulerFactorReason(factor.reason) }}</p>
+            <p v-if="factor.reason && factor.rate_source !== 'oauth_default'" class="text-xs text-gray-600 dark:text-dark-300">{{ formatSchedulerFactorReason(factor.reason) }}</p>
             <p v-if="factor.name === 'upstream_multiplier' && factor.available && factor.raw != null" class="text-xs font-medium">
-              {{ t(factor.reason === 'billing_rate_fallback' ? 'admin.upstreamManagement.adaptive.defaultRate' : 'admin.upstreamManagement.adaptive.actualRate', { rate: formatMultiplier(factor.raw) }) }}
+              {{ formatSchedulerRate(factor) }}
             </p>
-            <p v-if="factor.name === 'upstream_multiplier'" class="text-xs text-gray-600 dark:text-dark-300">{{ t('admin.accounts.schedulerScore.upstreamContribution') }}</p>
+            <p v-if="factor.name === 'upstream_multiplier'" class="text-xs text-gray-600 dark:text-dark-300">{{ t(factor.preferred_exempt ? 'admin.accounts.schedulerScore.preferredExempt' : 'admin.accounts.schedulerScore.upstreamContribution') }}</p>
           </li>
         </ul>
       </div>
@@ -1794,6 +1794,18 @@ const formatSchedulerScoreGroup = (score: AccountSchedulerGroupScore): string =>
 const formatSchedulerFactorName = (factor: AccountSchedulerScoreFactor): string => {
   const key = `admin.accounts.schedulerScore.factors.${factor.name}`
   return te(key) ? t(key) : factor.name
+}
+
+const formatSchedulerRaw = (factor: AccountSchedulerScoreFactor): string => {
+  if (!factor.available || factor.raw == null) return '—'
+  return factor.name === 'quota_headroom' ? formatSchedulerScore(factor.raw * 100) + '%' : formatSchedulerScore(factor.raw)
+}
+
+const formatSchedulerRate = (factor: AccountSchedulerScoreFactor): string => {
+  const rate = formatMultiplier(factor.raw ?? 0)
+  const key = 'admin.accounts.schedulerScore.rateSources.' + factor.rate_source
+  if (factor.rate_source && te(key)) return t(key, { rate })
+  return t(factor.reason === 'billing_rate_fallback' ? 'admin.upstreamManagement.adaptive.defaultRate' : 'admin.upstreamManagement.adaptive.actualRate', { rate })
 }
 
 const formatSchedulerFactorStatus = (factor: AccountSchedulerScoreFactor): string => {

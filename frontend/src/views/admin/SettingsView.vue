@@ -5531,6 +5531,7 @@
                   <input
                     id="openai-oauth-scheduling-rate-multiplier"
                     v-model.number="form.openai_oauth_scheduling_rate_multiplier"
+                    @input="oauthRateEdited = true"
                     class="input pr-8"
                     data-testid="openai-oauth-scheduling-rate-multiplier"
                     min="0"
@@ -5619,6 +5620,7 @@
                   <input
                     id="openai-oauth-scheduling-rate-multiplier"
                     v-model.number="form.openai_oauth_scheduling_rate_multiplier"
+                    @input="oauthRateEdited = true"
                     class="input pr-8"
                     data-testid="openai-oauth-scheduling-rate-multiplier"
                     min="0"
@@ -10472,6 +10474,8 @@ function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] 
   return listPlatformIds().filter((platform) => !!map?.[platform]);
 }
 
+// A displayed legacy default of 1 is only explicit after user input.
+const oauthRateEdited = ref(false);
 const form = reactive<SettingsForm>({
   registration_enabled: true,
   email_verify_enabled: false,
@@ -11786,6 +11790,7 @@ async function loadSettings() {
       }
     }
     // For this optional override, null explicitly selects per-account rates.
+    oauthRateEdited.value = false;
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
@@ -12572,8 +12577,10 @@ async function saveSettings() {
         form.payment_alipay_mobile_precreate_deep_link,
       openai_low_upstream_rate_priority_enabled:
         form.openai_low_upstream_rate_priority_enabled,
-      openai_oauth_scheduling_rate_multiplier:
-        oauthSchedulingRate === "" ? null : oauthSchedulingRate,
+      ...(oauthRateEdited.value && {
+        openai_oauth_scheduling_rate_multiplier:
+          oauthSchedulingRate === "" ? null : oauthSchedulingRate,
+      }),
       openai_advanced_scheduler_enabled: form.openai_advanced_scheduler_enabled,
       openai_advanced_scheduler_sticky_weighted_enabled:
         form.openai_advanced_scheduler_sticky_weighted_enabled,
@@ -12693,6 +12700,7 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    oauthRateEdited.value = false;
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }

@@ -1833,9 +1833,23 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(input.element.value).toBe("");
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
-    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
-      openai_oauth_scheduling_rate_multiplier: null,
-    }));
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("openai_oauth_scheduling_rate_multiplier");
+  });
+
+  it("keeps the legacy OAuth default implicit until the rate is edited", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_advanced_scheduler_enabled: true });
+    const wrapper = mountView();
+    await flushPromises();
+    const input = wrapper.get<HTMLInputElement>('[data-testid="openai-oauth-scheduling-rate-multiplier"]');
+    expect(input.element.value).toBe("1");
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("openai_oauth_scheduling_rate_multiplier");
+    await input.setValue("0");
+    await input.setValue("1");
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ openai_oauth_scheduling_rate_multiplier: 1 }));
   });
 
   it("places and explains rate controls for both scheduling modes", async () => {

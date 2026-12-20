@@ -341,7 +341,7 @@ func TestAccountHandlerListReturnsSchedulerScoresPerGroup(t *testing.T) {
 			require.InDelta(t, expected.baseScore, score.BaseScore, 1e-9)
 			require.Equal(t, 2, score.CandidatePoolSize)
 			require.NotEmpty(t, score.CandidatePoolFingerprint)
-			require.Equal(t, "openai-scheduler-score-v2", score.AlgorithmVersion)
+			require.Equal(t, "openai-scheduler-score-v3", score.AlgorithmVersion)
 
 			var sum float64
 			factors := make(map[string]service.OpenAIAccountSchedulerScoreFactor, len(score.Factors))
@@ -756,4 +756,63 @@ func TestAccountHandlerUpstreamHealthHistoryInvalidatesETag(t *testing.T) {
 	router.ServeHTTP(changed, request)
 	require.Equal(t, http.StatusOK, changed.Code)
 	require.NotEqual(t, firstETag, changed.Header().Get("ETag"))
+}
+
+func TestAccountHandlerListSchedulerScorePreferredGroupIsolation(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.UpstreamCost = 1.5
+	router, adminSvc := setupAccountListRouterWithRateLimit(service.NewRateLimitService(nil, nil, cfg, nil, nil))
+	adminSvc.accounts = nil
+	for i, price := range []float64{.1, .9} {
+		id := int64(i + 1)
+		adminSvc.accounts = append(adminSvc.accounts, service.Account{
+			ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, RateMultiplier: &price, GroupIDs: []int64{41, 42},
+			AccountGroups: []service.AccountGroup{{GroupID: 41, AccountID: id, SchedulerPreferred: i == 0}, {GroupID: 42, AccountID: id}},
+		})
+	}
+	for _, filter := range []string{"", "&group=41"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts?page=1&page_size=20&platform=openai&include_scheduler_score=1"+filter, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var payload struct {
+			Data struct {
+				Items []struct {
+					ID     int64                        `json:"id"`
+					Base   AccountSchedulerScore        `json:"scheduler_score"`
+					Groups []AccountSchedulerGroupScore `json:"scheduler_scores"`
+				} `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		require.Len(t, payload.Data.Items, 2)
+		for _, item := range payload.Data.Items {
+			check := func(score AccountSchedulerScore, preferred bool) {
+				t.Helper()
+				for _, f := range score.Factors {
+					if f.Name != "upstream_multiplier" {
+						continue
+					}
+					require.Equal(t, "account", f.RateSource)
+					require.Equal(t, preferred, f.PreferredExempt)
+					require.InDelta(t, 1+f.Contribution, score.BaseScore, 1e-9)
+					if preferred {
+						require.Zero(t, f.Weight)
+						require.Zero(t, f.Contribution)
+					} else if item.ID == 1 {
+						require.Positive(t, f.Contribution)
+					} else {
+						require.Negative(t, f.Contribution)
+					}
+					return
+				}
+				t.Fatal("missing rate factor")
+			}
+			check(item.Base, item.ID == 1 && filter != "")
+			require.Len(t, item.Groups, 2)
+			for _, group := range item.Groups {
+				check(group.AccountSchedulerScore, item.ID == 1 && *group.GroupID == 41)
+			}
+		}
+	}
 }

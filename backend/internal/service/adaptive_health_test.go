@@ -534,6 +534,16 @@ func TestAdaptiveHealthRealRedis(t *testing.T) {
 			id, token := selectID(w), tokens[w]
 			peer := instances[1-w%2]
 			require.True(t, peer.Read(ctx, scenario.pool)[first.AccountID].Probe)
+			cfgOff := cfg
+			cfgOff.RouteHealth = scenario.name != "route"
+			cfgOff.AccountBreaker = scenario.name != "account"
+			masked := first.withPolicy(cfgOff)
+			hidden := peer.Read(ctx, []AdaptiveID{masked})[first.AccountID]
+			require.False(t, hidden.Probe)
+			require.Zero(t, hidden.RetryAfterSeconds)
+			require.Empty(t, hidden.Reason)
+			require.Empty(t, peer.Claim(ctx, masked))
+			require.True(t, peer.Read(ctx, scenario.pool)[first.AccountID].Probe)
 			require.True(t, peer.Renew(ctx, id, token))
 			wrong := id
 			wrong.Key += "-different"

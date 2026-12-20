@@ -635,6 +635,7 @@
         "backend/internal/service/adaptive_health_test.go",
         "backend/internal/service/adaptive_projection.go",
         "backend/internal/service/adaptive_replay_test.go",
+        "backend/internal/service/adaptive_review_test.go",
         "backend/internal/service/adaptive_request.go",
         "backend/internal/service/adaptive_scheduling_settings.go",
         "backend/internal/service/adaptive_scheduling_settings_test.go",
@@ -722,6 +723,7 @@
         "backend/internal/service/adaptive_concurrency_test.go",
         "backend/internal/service/adaptive_health_test.go",
         "backend/internal/service/adaptive_replay_test.go",
+        "backend/internal/service/adaptive_review_test.go",
         "backend/internal/service/adaptive_scheduling_settings_test.go",
         "backend/internal/service/adaptive_selection_test.go",
         "backend/internal/service/openai_account_scheduler_score_snapshot_test.go",
@@ -735,6 +737,7 @@
         "frontend/src/views/admin/__tests__/UpstreamConfigsView.spec.ts"
       ],
       "invariants": [
+        "同池同策略切换 Key 复用原槽，跨账号按尝试顺序结算，停用的熔断维度不阻塞其他探测。降级后按有效组和模型判定。",
         "同保护层、可比且不更贵并经原门禁实际准入才允许主动绕行。保留原绑定与兜底，不增加上游请求。",
         "Redis 原子维护短窗、租约与按真实目标的并发。降额不能中断在途请求，余额、订阅和利润公式不变。",
         "旧显式配置优先，配置项省略保留，管理端静态投影不虚构评分贡献，事件脱敏。"
@@ -748,6 +751,9 @@
       "risk_level": "medium",
       "paths": [
         "backend/internal/service/openai_account_scheduler.go",
+        "backend/internal/service/setting_update.go",
+        "backend/internal/handler/admin/setting_handler_update.go",
+        "frontend/src/views/admin/SettingsView.vue",
         "backend/internal/handler/admin/account_handler.go",
         "frontend/src/views/admin/AccountsView.vue",
         "frontend/src/types/index.ts",
@@ -756,16 +762,19 @@
       ],
       "symbols": ["include_scheduler_score", "OpenAIAccountSchedulerScoreFactor", "billing_rate_fallback"],
       "api_routes": ["/admin/accounts", "/admin/upstream-management/accounts"],
-      "settings_keys": [],
+      "settings_keys": ["openai_oauth_scheduling_rate_multiplier"],
       "migration_files": [],
       "required_tests": [
         "backend/internal/service/openai_account_scheduler_score_snapshot_test.go",
         "backend/internal/service/openai_account_scheduler_upstream_cost_test.go",
         "backend/internal/handler/admin/account_handler_list_test.go",
+        "backend/internal/handler/admin/setting_handler_oauth_rate_test.go",
+        "frontend/src/views/admin/__tests__/SettingsView.spec.ts",
         "frontend/src/views/admin/__tests__/AccountsView.schedulerScore.spec.ts"
       ],
       "invariants": [
         "调度权值列默认隐藏，开启后按完整候选池计算静态快照，基础分与粘性加分分别核对。",
+        "分组星标免倍率贡献，7 日真实余量独立于 5 小时折减与权重，OAuth 缺省、清空、显式值和探测来源可区分。",
         "默认倍率与实测倍率混用时，倍率贡献按调度使用的倍率和中性基准 0.5 计算，保留正负号。"
       ]
     },

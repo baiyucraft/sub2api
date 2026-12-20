@@ -520,6 +520,11 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	auditReq := settingsAuditRequest(req)
 	omitted := omittedSettingKeys(sentFields)
+	// The pointer's legacy read default (1.0) must not become an explicit
+	// override when saving an unrelated field. JSON null still clears it.
+	if _, sent := sentFields[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier]; !sent {
+		omitted[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier] = struct{}{}
+	}
 	if err := service.ValidateChannelMonitorProbeTimeouts(req.ChannelMonitorProbeFirstTimeoutSeconds, req.ChannelMonitorProbeTimeoutIncrementSeconds); err != nil {
 		response.ErrorFrom(c, err)
 		return

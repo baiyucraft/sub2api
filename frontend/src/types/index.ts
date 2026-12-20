@@ -2013,6 +2013,8 @@ export type AccountListItem = Omit<Account, 'groups' | 'account_groups'>
 
 export interface AccountSchedulerScoreFactor {
   name: string
+  rate_source?: 'oauth_default' | 'billing_default' | 'oauth_setting' | 'account' | 'upstream' | 'probe'
+  preferred_exempt?: boolean
   raw?: number | null
   normalized?: number | null
   weight?: number | null

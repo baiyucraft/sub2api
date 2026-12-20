@@ -50,7 +50,7 @@ func TestAdaptiveReplaySchedulerEntry(t *testing.T) {
 			}
 			baseline := replay(f.ctx)
 			f.record(AdaptiveID{AccountID: baseline, Platform: PlatformOpenAI}, "overload", 1)
-			runtime := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth, pending: make(map[int64]*adaptiveAttempt)}
+			runtime := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth}
 			ctx := context.WithValue(f.ctx, adaptiveRequestKey{}, runtime)
 			defer runtime.flush(ctx, true)
 			alternative := replay(ctx)
@@ -83,7 +83,7 @@ func TestAdaptiveReplayJointProtection(t *testing.T) {
 					coldCandidateReportTTFT(t, svc, ctx, 3, 60000, 5)
 					f := newAdaptiveFixture(t)
 					f.record(adaptiveIdentity(&accounts[0], "gpt-test"), "overload", 1)
-					r := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth, pending: make(map[int64]*adaptiveAttempt)}
+					r := &adaptiveRequest{cfg: f.cfg, health: f.AdaptiveHealth}
 					ctx = context.WithValue(ctx, adaptiveRequestKey{}, r)
 					defer r.flush(ctx, true)
 					group := int64(100)

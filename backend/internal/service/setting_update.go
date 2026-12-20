@@ -90,12 +90,15 @@ func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, se
 		s.refreshCachedSettings(settings)
 		return
 	}
-	stored, err := s.GetAllSettings(ctx)
+	stored, err := s.settingRepo.GetAll(ctx)
 	if err != nil {
+		openAIAdvancedSchedulerSettingSF.Forget(openAIAdvancedSchedulerSettingKey)
+		openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{})
 		slog.Warn("refresh cached settings after partial update failed", "error", err)
 		return
 	}
-	s.refreshCachedSettings(stored)
+	_, explicit := stored[SettingKeyOpenAIOAuthSchedulingRateMultiplier]
+	s.refreshCachedSettingsWithOAuthSource(s.parseSettings(stored), explicit)
 }
 
 func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, settings *SystemSettings) (map[string]string, error) {
@@ -741,6 +744,10 @@ func (s *SettingService) buildAuthSourceDefaultUpdates(ctx context.Context, sett
 }
 
 func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
+	s.refreshCachedSettingsWithOAuthSource(settings, true)
+}
+
+func (s *SettingService) refreshCachedSettingsWithOAuthSource(settings *SystemSettings, oauthRateExplicit bool) {
 	if settings == nil {
 		return
 	}
@@ -796,7 +803,8 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	openAIAdvancedSchedulerSettingSF.Forget(openAIAdvancedSchedulerSettingKey)
 	openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
 		lowUpstreamRatePriorityEnabled: settings.OpenAILowUpstreamRatePriorityEnabled,
-		oauthSchedulingRateMultiplier:  settings.OpenAIOAuthSchedulingRateMultiplier,
+		oauthRateExplicit:              oauthRateExplicit,
+		oauthSchedulingRateMultiplier:  cloneAccountValuePointer(settings.OpenAIOAuthSchedulingRateMultiplier),
 		enabled:                        settings.OpenAIAdvancedSchedulerEnabled,
 		stickyWeightedEnabled:          settings.OpenAIAdvancedSchedulerStickyWeightedEnabled,
 		subscriptionPriorityEnabled:    settings.OpenAIAdvancedSchedulerSubscriptionPriorityEnabled,

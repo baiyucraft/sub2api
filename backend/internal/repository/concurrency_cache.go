@@ -1303,13 +1303,16 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 			waitingCount = v
 		}
 		loadRate := 0
+		adaptiveLimit := 0
 		if cmd.adaptive.cmd != nil {
 			cmd.maxConcurrency = cmd.adaptive.effective()
+			adaptiveLimit = cmd.maxConcurrency
 		}
 		if cmd.maxConcurrency > 0 {
 			loadRate = (currentConcurrency + waitingCount) * 100 / cmd.maxConcurrency
 		}
 		targetLoads[targetKey] = &service.AccountLoadInfo{
+			AdaptiveLimit:      adaptiveLimit,
 			CurrentConcurrency: currentConcurrency,
 			WaitingCount:       waitingCount,
 			LoadRate:           loadRate,

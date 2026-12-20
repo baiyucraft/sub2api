@@ -214,3 +214,78 @@ func TestBuildOpenAIAccountSchedulerScoreSnapshotExplainsResetWindow(t *testing.
 	require.Zero(t, schedulerScoreSnapshotFactor(t, snapshots[1], "ttft").Raw)
 	require.False(t, schedulerScoreSnapshotFactor(t, snapshots[2], "reset").Available)
 }
+
+func TestSchedulerScoreQuotaRawAndEffective(t *testing.T) {
+	now := time.Now()
+	stamp := func(delta time.Duration) string { return now.Add(delta).Format(time.RFC3339) }
+	for _, weight := range []float64{0, 2} {
+		accounts := []*Account{
+			{ID: 1, Extra: map[string]any{"codex_usage_updated_at": stamp(-time.Minute), "codex_7d_used_percent": 25., "codex_5h_used_percent": 95.}},
+			{ID: 2, Extra: map[string]any{"codex_usage_updated_at": stamp(-time.Minute), "codex_7d_used_percent": 25., "codex_5h_used_percent": 95., "codex_5h_reset_at": stamp(-time.Minute)}},
+			{ID: 3, Extra: map[string]any{"codex_usage_updated_at": stamp(-time.Minute), "codex_7d_used_percent": 25., "codex_7d_reset_at": stamp(-time.Minute)}},
+			{ID: 4, Extra: map[string]any{"codex_usage_updated_at": stamp(-9 * time.Hour), "codex_7d_used_percent": 95.}},
+			{ID: 5, Extra: map[string]any{"unrelated": true}},
+			{ID: 6, Extra: map[string]any{"codex_usage_updated_at": stamp(-time.Minute), "codex_5h_used_percent": 20.}},
+		}
+		scores := buildOpenAIAccountSchedulerScoreSnapshot(accounts, nil, GatewayOpenAIWSSchedulerScoreWeightsView{QuotaHeadroom: weight}, false, nil)
+		for i, reason := range []string{"", "", "quota_window_reset", "quota_snapshot_stale", "quota_snapshot_missing", "quota_window_missing"} {
+			factor := schedulerScoreSnapshotFactor(t, scores[int64(i+1)], "quota_headroom")
+			require.Equal(t, reason, factor.Reason)
+			require.Equal(t, reason == "", factor.Available)
+			require.Equal(t, reason == "quota_snapshot_stale", factor.Stale)
+			if factor.Available {
+				require.Equal(t, .75, factor.Raw)
+			}
+			want := []float64{.375, .75, .5, .5, .5, .5}[i]
+			require.Equal(t, want, factor.Normalized)
+			require.Equal(t, want*weight, factor.Contribution)
+			require.Equal(t, openAIQuotaHeadroomFactor(accounts[i], now), want)
+		}
+	}
+}
+
+func TestSchedulerScorePreferredRatePerGroup(t *testing.T) {
+	group, other := int64(1), int64(2)
+	a, b := adaptiveTestAccount(1, .1), adaptiveTestAccount(2, .8)
+	a.AccountGroups = []AccountGroup{{GroupID: group, SchedulerPreferred: true}, {GroupID: other}}
+	b.AccountGroups = []AccountGroup{{GroupID: group}, {GroupID: other, SchedulerPreferred: true}}
+	w := GatewayOpenAIWSSchedulerScoreWeightsView{Priority: 1, UpstreamCost: 1.5, Previous: 2, SessionSticky: 3}
+	for _, id := range []*int64{nil, &group, &other} {
+		scores := openAIScoreScope{groupID: id}.build([]*Account{a, b}, nil, w, true, nil)
+		for _, account := range []*Account{a, b} {
+			snapshot := scores[account.ID]
+			rate := schedulerScoreSnapshotFactor(t, snapshot, "upstream_multiplier")
+			require.Equal(t, "upstream", rate.RateSource)
+			require.Equal(t, *account.RateMultiplier, rate.Raw)
+			if isAccountPreferredForGroup(account, id) {
+				require.True(t, rate.PreferredExempt)
+				require.Zero(t, rate.Weight)
+				require.Zero(t, rate.Contribution)
+			} else {
+				require.False(t, rate.PreferredExempt)
+				require.Equal(t, 1.5, rate.Weight)
+				if account == a {
+					require.Positive(t, rate.Contribution)
+				} else {
+					require.Negative(t, rate.Contribution)
+				}
+			}
+			require.InDelta(t, 1+rate.Contribution, snapshot.BaseScore, 1e-9)
+			require.InDelta(t, 6+rate.Contribution, snapshot.StickyScore, 1e-9)
+		}
+	}
+}
+
+func TestSchedulerScoreRateSources(t *testing.T) {
+	oauth := upstreamCostTestOAuthAccount(1)
+	oauth.RateMultiplier = floatPtr(.3)
+	probe := upstreamCostTestAccount(2, UpstreamBillingProbeStatusOK, .2, time.Now().Add(-time.Minute), time.Hour)
+	api := &Account{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, RateMultiplier: floatPtr(1)}
+	missing := &Account{ID: 4, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	scores := BuildOpenAIAccountSchedulerScoreSnapshot([]*Account{oauth, probe, api, missing}, nil)
+	for i, want := range []string{"oauth_default", "probe", "account", "billing_default"} {
+		factor := schedulerScoreSnapshotFactor(t, scores[int64(i+1)], "upstream_multiplier")
+		require.Equal(t, want, factor.RateSource)
+		require.Equal(t, i == 0 || i == 3, factor.Reason == "billing_rate_fallback")
+	}
+}

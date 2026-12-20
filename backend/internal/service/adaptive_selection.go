@@ -4,12 +4,39 @@ import (
 	"context"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
 )
 
 type adaptivePoolKey struct{}
+
+// An ordinary selection already owns its slot. A tentative alternative may
+// borrow that exact upstream admission, never an account slot or a different
+// policy. The holder is scoped to one synchronous pick, not later queue retries.
+type adaptiveSlotKey struct{}
+type adaptiveSlot struct {
+	held, admitted ConcurrencyTarget
+	borrowed       bool
+}
+
+func selectionSlot(ctx context.Context) *adaptiveSlot {
+	if ctx == nil {
+		return nil
+	}
+	slot, _ := ctx.Value(adaptiveSlotKey{}).(*adaptiveSlot)
+	return slot
+}
+
+func pickWithSlot(ctx context.Context, pick adaptivePick, denied map[int64]struct{}, held ConcurrencyTarget) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error, adaptiveSlot) {
+	slot := &adaptiveSlot{held: held}
+	result, decision, err := pick(context.WithValue(ctx, adaptiveSlotKey{}, slot), denied)
+	finished := *slot
+	*slot = adaptiveSlot{} // SelectionCtx may outlive the pick.
+	return result, decision, err, finished
+}
+
 type adaptiveLockedKey struct{}
 
 func adaptiveLocked(ctx context.Context) bool {
@@ -34,7 +61,7 @@ func adaptiveModel(a *Account, model string) string {
 	return a.GetMappedModel(model)
 }
 
-func adaptiveRate(a *Account) (float64, bool) {
+func (rates openAIAdvancedSchedulerRuntimeSettings) adaptiveRate(a *Account) (float64, bool) {
 	if a == nil || a.UpstreamStalePausedAt != nil || a.UpstreamStalePauseKeyID != nil {
 		return 0, false
 	}
@@ -48,9 +75,13 @@ func adaptiveRate(a *Account) (float64, bool) {
 		}
 	}
 	if a.IsOpenAIOAuthLike() {
-		// A scheduler default of 1.0 is not an observed cost.
-		if c, _ := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting); c != nil && c.expiresAt > now.UnixNano() && c.oauthRateExplicit && c.oauthSchedulingRateMultiplier != nil {
-			return *c.oauthSchedulingRateMultiplier, true
+		// The legacy missing-key default is not proof of a competitive
+		// price. An explicit clear restores the known account multiplier.
+		if !rates.oauthRateExplicit {
+			return 0, false
+		}
+		if rate := rates.oauthSchedulingRateMultiplier; rate != nil {
+			return *rate, true
 		}
 	}
 	if a.IsOpenAIApiKey() || a.IsOpenAIOAuthLike() {
@@ -73,8 +104,8 @@ func adaptiveBlocked(s AdaptiveState, cfg AdaptiveSchedulingSettings) bool {
 // Preserve the ordinary result (including its slot) until a candidate from
 // the same protection tier has passed the original scheduler and DB recheck.
 // Exclusions only ever narrow the original caller's set.
-func adaptiveAlternatives(r *adaptiveRequest, groupID *int64, model string, base *Account, pool []Account, states map[int64]AdaptiveState, excluded map[int64]struct{}, low, subscription bool) (map[int64]struct{}, map[int64]AdaptiveID) {
-	rate, known := adaptiveRate(base)
+func adaptiveAlternatives(r *adaptiveRequest, rates openAIAdvancedSchedulerRuntimeSettings, groupID *int64, model string, base *Account, pool []Account, states map[int64]AdaptiveState, excluded map[int64]struct{}, low, subscription bool) (map[int64]struct{}, map[int64]AdaptiveID) {
+	rate, known := rates.adaptiveRate(base)
 	if !known {
 		return nil, nil
 	}
@@ -98,12 +129,12 @@ func adaptiveAlternatives(r *adaptiveRequest, groupID *int64, model string, base
 		if subscription && base.IsOpenAIChatGPTSubscription() != a.IsOpenAIChatGPTSubscription() {
 			continue
 		}
-		price, ok := adaptiveRate(a)
+		price, ok := rates.adaptiveRate(a)
 		if !ok || price > best || (!blocked && price == rate) {
 			continue
 		}
 		state, ok := states[a.ID]
-		if !ok || adaptiveBlocked(state, r.policy(a)) || state.RouteState == "half_open" || state.AccountState == "half_open" {
+		if !ok || adaptiveBlocked(state, r.policy(a)) || adaptiveNeedsProbe(state, r.policy(a)) {
 			continue
 		}
 		if low && price < best {
@@ -138,11 +169,15 @@ func adaptiveSelect(ctx context.Context, r *adaptiveRequest, groupID *int64, mod
 	if !pool.low && !r.cfg.AccountBreaker && !r.cfg.RouteHealth && !r.cfg.RecentOverload {
 		return pick(ctx, excluded)
 	}
-	baseline, decision, err := pick(context.WithValue(ctx, adaptivePoolKey{}, pool), excluded)
+	baseline, decision, err, original := pickWithSlot(context.WithValue(ctx, adaptivePoolKey{}, pool), pick, excluded, ConcurrencyTarget{})
 	if err != nil || baseline == nil || baseline.Account == nil || baseline.protection != nil || baseline.IsSchedulingProtectionMigration() {
 		return baseline, decision, err
 	}
 	a := baseline.Account
+	var held ConcurrencyTarget
+	if baseline.Acquired && baseline.ReleaseFunc != nil && original.admitted.Kind == ConcurrencyTargetUpstream && original.admitted.ID > 0 && sameAdmissionTarget(ctx, original.admitted, a.SchedulingConcurrencyTarget()) {
+		held = original.admitted
+	}
 	sticky := pool.sticky > 0 || baseline.stickySessionHit || decision.StickySessionHit || decision.StickyPreviousHit
 	if !sticky && !cacheGuardTentativeSelection(ctx) {
 		baseline.adaptiveBind = true
@@ -166,7 +201,7 @@ func adaptiveSelect(ctx context.Context, r *adaptiveRequest, groupID *int64, mod
 		extra = pool.load
 	}
 	if len(pool.accounts) == 0 {
-		id := adaptiveIdentity(a, adaptiveModel(a, model))
+		id := adaptiveIdentity(a, adaptiveModel(a, model)).withPolicy(r.policy(a))
 		state := r.health.Read(readCtx, []AdaptiveID{id})[a.ID]
 		if adaptiveNeedsProbe(state, r.policy(a)) && !state.Probe && r.reserve(ctx, a, id) {
 			return fallback()
@@ -180,10 +215,10 @@ func adaptiveSelect(ctx context.Context, r *adaptiveRequest, groupID *int64, mod
 	for i := range pool.accounts {
 		candidate := &pool.accounts[i]
 		if candidate.ID != a.ID {
-			ids = append(ids, adaptiveIdentity(candidate, adaptiveModel(candidate, model)))
+			ids = append(ids, adaptiveIdentity(candidate, adaptiveModel(candidate, model)).withPolicy(r.policy(candidate)))
 		}
 	}
-	ids = append(ids, adaptiveIdentity(a, adaptiveModel(a, model)))
+	ids = append(ids, adaptiveIdentity(a, adaptiveModel(a, model)).withPolicy(r.policy(a)))
 	states := r.health.Read(readCtx, ids)
 	state := states[a.ID]
 	if adaptiveNeedsProbe(state, r.policy(a)) && !state.Probe {
@@ -195,21 +230,47 @@ func adaptiveSelect(ctx context.Context, r *adaptiveRequest, groupID *int64, mod
 		state.Probe = true
 		states[a.ID] = state
 	}
+	var rates openAIAdvancedSchedulerRuntimeSettings
+	if a.Platform == PlatformOpenAI && r.settings != nil {
+		// One settings snapshot for the whole comparison, including the
+		// refreshed candidate. API-key-only pools need no settings read.
+		needsRate := a.IsOpenAIOAuthLike()
+		for i := 0; !needsRate && i < len(pool.accounts); i++ {
+			needsRate = pool.accounts[i].IsOpenAIOAuthLike()
+		}
+		if needsRate {
+			gateway := OpenAIGatewayService{rateLimitService: &RateLimitService{settingService: r.settings}}
+			rates = gateway.openAIAdvancedSchedulerRuntimeSettings(ctx)
+		}
+	}
 	remaining := excluded
 	for {
-		deny, allowed := adaptiveAlternatives(r, groupID, model, a, pool.accounts, states, remaining, pool.low && !sticky, subscription)
+		deny, allowed := adaptiveAlternatives(r, rates, groupID, model, a, pool.accounts, states, remaining, pool.low && !sticky, subscription)
 		if len(allowed) == 0 || !protectionPolicyEvaluationCurrent(ctx) {
 			return fallback()
 		}
-		alt, altDecision, altErr := pick(withCacheGuardTentativeSelection(ctx), deny)
+		alt, altDecision, altErr, slot := pickWithSlot(withCacheGuardTentativeSelection(ctx), pick, deny, held)
 		if alt != nil && altErr == nil && alt.Acquired && alt.Account != nil && protectionPolicyEvaluationCurrent(ctx) {
 			fresh := alt.Account
 			id, ok := allowed[fresh.ID]
-			cost, valid := adaptiveRate(fresh)
-			rate, comparable := adaptiveRate(a)
-			if ok && comparable && id == adaptiveIdentity(fresh, adaptiveModel(fresh, model)) && valid && cost <= rate && (!subscription || a.IsOpenAIChatGPTSubscription() == fresh.IsOpenAIChatGPTSubscription()) && isAccountPreferredForGroup(a, groupID) == isAccountPreferredForGroup(fresh, groupID) &&
+			cost, valid := rates.adaptiveRate(fresh)
+			rate, comparable := rates.adaptiveRate(a)
+			// Hydration and the final DB check may have changed capacity or
+			// policy after the preliminary ranking.
+			admitted := slot.admitted.ID == 0 || sameAdmissionTarget(ctx, slot.admitted, fresh.SchedulingConcurrencyTarget())
+			if admitted && ok && comparable && id == adaptiveIdentity(fresh, adaptiveModel(fresh, model)) && valid && cost <= rate && (!subscription || a.IsOpenAIChatGPTSubscription() == fresh.IsOpenAIChatGPTSubscription()) && isAccountPreferredForGroup(a, groupID) == isAccountPreferredForGroup(fresh, groupID) &&
 				(commit == nil || cacheGuardTentativeSelection(ctx) || commit(alt) == nil) {
-				if baseline.ReleaseFunc != nil {
+				if slot.borrowed {
+					// Only transfer ownership after all hard checks and session
+					// registration. Failed picks have no claim on the real slot.
+					releaseAlt, releaseHeld := alt.ReleaseFunc, baseline.ReleaseFunc
+					alt.ReleaseFunc = sync.OnceFunc(func() {
+						if releaseAlt != nil {
+							releaseAlt()
+						}
+						releaseHeld()
+					})
+				} else if baseline.ReleaseFunc != nil {
 					baseline.ReleaseFunc()
 				}
 				alt.adaptiveTemporary = sticky
