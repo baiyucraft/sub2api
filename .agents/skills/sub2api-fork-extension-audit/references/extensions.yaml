@@ -586,6 +586,35 @@
   "registered_support_paths": [".agents/skills/sub2api-production-deploy/**", ".agents/skills/sub2api-fork-extension-audit/**", "backend/**", "frontend/**", "deploy/**", "Dockerfile", "Makefile", "DEV_GUIDE.md", "README*.md", "docs/**", ".docs/codex-key-traffic-audit-2026-09-19-ttft.md", ".docs/codex-key-traffic-audit-2026-09-19-ttft.summary.json", ".docs/codex-key-traffic-audit-2026-09-19.md", ".docs/codex-key-traffic-audit-2026-09-19.summary.json", "skills/sub2api-admin/SKILL.md", "skills/sub2api-admin/references/admin-cli.md", "openspec/**", "重磅推出活动.md", ".gitignore", ".gitattributes", ".dockerignore"],
   "extensions": [
     {
+      "id": "openai-scheduler-score-snapshot",
+      "title": "管理端 OpenAI 调度评分快照",
+      "description": "账号列表按需展示候选池与分组的版本化评分明细，区分基础分、粘性投影和倍率来源。",
+      "ownership": "fork",
+      "risk_level": "medium",
+      "paths": [
+        "backend/internal/service/openai_account_scheduler.go",
+        "backend/internal/handler/admin/account_handler.go",
+        "frontend/src/views/admin/AccountsView.vue",
+        "frontend/src/types/index.ts",
+        "frontend/src/i18n/locales/zh/admin/accounts.ts",
+        "frontend/src/i18n/locales/en/admin/accounts.ts"
+      ],
+      "symbols": ["include_scheduler_score", "OpenAIAccountSchedulerScoreFactor", "billing_rate_fallback"],
+      "api_routes": ["/admin/accounts", "/admin/upstream-management/accounts"],
+      "settings_keys": [],
+      "migration_files": [],
+      "required_tests": [
+        "backend/internal/service/openai_account_scheduler_score_snapshot_test.go",
+        "backend/internal/service/openai_account_scheduler_upstream_cost_test.go",
+        "backend/internal/handler/admin/account_handler_list_test.go",
+        "frontend/src/views/admin/__tests__/AccountsView.schedulerScore.spec.ts"
+      ],
+      "invariants": [
+        "调度权值列默认隐藏，开启后按完整候选池计算静态快照，基础分与粘性加分分别核对。",
+        "默认倍率与实测倍率混用时，倍率贡献按调度使用的倍率和中性基准 0.5 计算，保留正负号。"
+      ]
+    },
+    {
       "id": "upstream-account-table-refresh-performance",
       "title": "上游账号表健康质量批量计算与刷新稳定性",
       "description": "每Key有界健康历史与精确confidence分流，列表内联质量和筛选结果复用，进行中读取共享与独立取消，前端统一请求身份和递归结构共享。",

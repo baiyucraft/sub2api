@@ -553,6 +553,17 @@
                 <span>{{ formatSchedulerScore(score.base_score) }}</span>
                 <span class="text-gray-300 dark:text-gray-600">/</span>
                 <span class="text-primary-700 dark:text-primary-300">{{ formatStickySchedulerScore(score) }}</span>
+                <button
+                  v-if="score.factors?.length"
+                  type="button"
+                  class="ml-0.5 inline-flex rounded p-1 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:text-dark-400 dark:hover:bg-dark-700 dark:hover:text-primary-300"
+                  aria-haspopup="dialog"
+                  :aria-label="t('admin.accounts.schedulerScore.showFactorsFor', { account: row.name, group: formatSchedulerScoreGroup(score) })"
+                  :title="t('admin.accounts.schedulerScore.showFactors')"
+                  @click.stop="selectedSchedulerScore = { accountName: row.name, score }"
+                >
+                  <Icon name="infoCircle" size="xs" aria-hidden="true" />
+                </button>
               </div>
             </div>
             <span v-else class="text-sm text-gray-400 dark:text-dark-500">-</span>
@@ -653,6 +664,72 @@
       </template>
       <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
     </TablePageLayout>
+    <BaseDialog
+      :show="selectedSchedulerScore !== null"
+      :title="t('admin.accounts.schedulerScore.factorBreakdown')"
+      width="wide"
+      :close-on-click-outside="true"
+      @close="selectedSchedulerScore = null"
+    >
+      <div v-if="selectedSchedulerScore" class="space-y-4 text-sm">
+        <div>
+          <p class="break-words font-medium">{{ selectedSchedulerScore.accountName }} · {{ formatSchedulerScoreGroup(selectedSchedulerScore.score) }}</p>
+          <p class="mt-1 text-gray-600 dark:text-dark-300">{{ t('admin.accounts.schedulerScore.snapshotHint') }}</p>
+        </div>
+        <dl class="grid grid-cols-2 gap-3 rounded-lg bg-gray-50 p-3 dark:bg-dark-800 sm:grid-cols-4">
+          <div>
+            <dt>{{ t('admin.accounts.schedulerScore.baseShort') }}</dt>
+            <dd class="font-mono">{{ formatSchedulerScore(selectedSchedulerScore.score.base_score) }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('admin.accounts.schedulerScore.stickyShort') }}</dt>
+            <dd class="font-mono">{{ formatStickySchedulerScore(selectedSchedulerScore.score) }}</dd>
+          </div>
+          <div v-if="selectedSchedulerScore.score.candidate_pool_size != null">
+            <dt>{{ t('admin.accounts.schedulerScore.candidatePoolSize') }}</dt>
+            <dd class="font-mono">{{ selectedSchedulerScore.score.candidate_pool_size }}</dd>
+          </div>
+          <div v-if="selectedSchedulerScore.score.algorithm_version">
+            <dt>{{ t('admin.accounts.schedulerScore.algorithmVersion') }}</dt>
+            <dd class="break-all font-mono">{{ selectedSchedulerScore.score.algorithm_version }}</dd>
+          </div>
+          <div v-if="selectedSchedulerScore.score.candidate_pool_fingerprint" class="col-span-full">
+            <dt>{{ t('admin.accounts.schedulerScore.candidatePoolFingerprint') }}</dt>
+            <dd class="break-all font-mono text-xs">{{ selectedSchedulerScore.score.candidate_pool_fingerprint }}</dd>
+          </div>
+        </dl>
+        <ul class="divide-y divide-gray-100 dark:divide-dark-700">
+          <li v-for="factor in selectedSchedulerScore.score.factors" :key="factor.name" :data-factor="factor.name" class="space-y-1.5 py-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="break-words font-medium">{{ formatSchedulerFactorName(factor) }}</span>
+              <span class="shrink-0 text-xs" :class="factor.available && !factor.stale ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'">
+                {{ formatSchedulerFactorStatus(factor) }}
+              </span>
+            </div>
+            <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-gray-600 dark:text-dark-300 sm:grid-cols-4">
+              <div>
+                <dt>{{ t('admin.accounts.schedulerScore.raw') }}</dt>
+                <dd class="font-mono">{{ factor.available ? formatSchedulerScore(factor.raw) : '—' }}</dd>
+              </div>
+              <div>
+                <dt>{{ t('admin.accounts.schedulerScore.normalized') }}</dt>
+                <dd class="font-mono">{{ formatSchedulerScore(factor.normalized) }}</dd>
+              </div>
+              <div>
+                <dt>{{ t('admin.accounts.schedulerScore.weight') }}</dt>
+                <dd class="font-mono">{{ formatSchedulerScore(factor.weight) }}</dd>
+              </div>
+              <div>
+                <dt>{{ t('admin.accounts.schedulerScore.contribution') }}</dt>
+                <dd class="font-mono font-semibold">{{ formatSchedulerContribution(factor.contribution) }}</dd>
+              </div>
+            </dl>
+            <p v-if="factor.reason" class="text-xs text-gray-600 dark:text-dark-300">{{ formatSchedulerFactorReason(factor.reason) }}</p>
+            <p v-if="factor.name === 'upstream_multiplier'" class="text-xs text-gray-600 dark:text-dark-300">{{ t('admin.accounts.schedulerScore.upstreamContribution') }}</p>
+          </li>
+        </ul>
+      </div>
+    </BaseDialog>
     <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
     <EditAccountModal
       :show="showEdit"
@@ -742,6 +819,7 @@ import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
@@ -782,7 +860,7 @@ import { getFloatingPanelPosition } from '@/utils/floatingPanel'
 import { formatMultiplier } from '@/utils/formatters'
 import { escapeCsvCell } from '@/utils/csv'
 import type { Column } from '@/components/common/types'
-import type { Account, AccountListItem, AccountPlatform, AccountQualityFilter, AccountQualityStats, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, ProxyListItem, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
+import type { Account, AccountListItem, AccountPlatform, AccountQualityFilter, AccountQualityStats, AccountSchedulerGroupScore, AccountSchedulerScoreFactor, AccountType, AccountUsageInfo, Proxy as AccountProxy, ProxyListItem, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
 
 const CreateAccountModal = defineAsyncComponent(() => import('@/components/account/CreateAccountModal.vue'))
 const EditAccountModal = defineAsyncComponent(() => import('@/components/account/EditAccountModal.vue'))
@@ -883,7 +961,7 @@ const props = withDefaults(defineProps<{
   scope: 'all'
 })
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const route = useRoute()
 const appStore = useAppStore()
 const authStore = useAuthStore()
@@ -1652,10 +1730,16 @@ const autoRefreshIntervalLabel = (sec: number) => {
   return `${sec}s`
 }
 
-const formatSchedulerScore = (value: unknown): string => {
-  const num = Number(value)
-  if (!Number.isFinite(num)) return '-'
-  return num.toFixed(6).replace(/\.?0+$/, '')
+const selectedSchedulerScore = ref<{ accountName: string; score: AccountSchedulerGroupScore } | null>(null)
+
+const formatSchedulerScore = (value: number | null | undefined): string => {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return value.toFixed(6).replace(/\.?0+$/, '')
+}
+
+const formatSchedulerContribution = (value: number | null | undefined): string => {
+  const formatted = formatSchedulerScore(value)
+  return value != null && value > 0 && formatted !== '0' && formatted !== '—' ? `+${formatted}` : formatted
 }
 
 const formatStickySchedulerScore = (score: AccountSchedulerGroupScore): string => {
@@ -1680,6 +1764,22 @@ const formatSchedulerScoreGroup = (score: AccountSchedulerGroupScore): string =>
   if ('group_name' in score && score.group_name) return score.group_name
   if ('group_id' in score && score.group_id != null) return `#${score.group_id}`
   return t('admin.accounts.schedulerScore.ungrouped')
+}
+
+const formatSchedulerFactorName = (factor: AccountSchedulerScoreFactor): string => {
+  const key = `admin.accounts.schedulerScore.factors.${factor.name}`
+  return te(key) ? t(key) : factor.name
+}
+
+const formatSchedulerFactorStatus = (factor: AccountSchedulerScoreFactor): string => {
+  if (factor.stale) return t('admin.accounts.schedulerScore.statusStale')
+  if (!factor.available) return t('admin.accounts.schedulerScore.statusUnavailable')
+  return t('admin.accounts.schedulerScore.statusAvailable')
+}
+
+const formatSchedulerFactorReason = (reason: string): string => {
+  const key = `admin.accounts.schedulerScore.reasons.${reason}`
+  return te(key) ? t(key) : t('admin.accounts.schedulerScore.reasons.unknown')
 }
 
 const loadSavedColumns = (scope: AccountScope = props.scope) => {
@@ -2397,7 +2497,8 @@ const isAnyModalOpen = computed(() => {
     showUpstreamKeyEvents.value ||
     showSchedulePanel.value ||
     showErrorPassthrough.value ||
-    showTLSFingerprintProfiles.value
+    showTLSFingerprintProfiles.value ||
+    selectedSchedulerScore.value !== null
   )
 })
 

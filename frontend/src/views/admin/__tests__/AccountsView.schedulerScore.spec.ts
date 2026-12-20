@@ -57,11 +57,17 @@ vi.mock('@/stores/auth', () => ({
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  const { default: locale } = await import('@/i18n/locales/zh/admin/accounts')
+  const i18n = actual.createI18n({
+    legacy: false,
+    locale: 'zh',
+    messages: { zh: { admin: { accounts: { schedulerScore: locale.accounts.schedulerScore } } } },
+    missingWarn: false,
+    fallbackWarn: false
+  })
   return {
     ...actual,
-    useI18n: () => ({
-      t: (key: string) => key
-    })
+    useI18n: () => i18n.global
   }
 })
 
@@ -176,7 +182,41 @@ describe('admin AccountsView scheduler score column', () => {
               group_name: 'group-five',
               base_score: 2,
               sticky_score: 3,
-              sticky_weighted_enabled: true
+              sticky_weighted_enabled: true,
+              candidate_pool_size: 7,
+              candidate_pool_fingerprint: 'pool-abc',
+              algorithm_version: 'score-v2',
+              factors: [
+                {
+                  name: 'queue_depth',
+                  raw: 4,
+                  normalized: 0.8,
+                  weight: 0.25,
+                  contribution: 0.2,
+                  available: true,
+                  stale: false
+                },
+                {
+                  name: 'upstream_multiplier',
+                  raw: 1,
+                  normalized: 1 / 3,
+                  weight: 1.5,
+                  contribution: -0.25,
+                  available: true,
+                  stale: false,
+                  reason: 'billing_rate_fallback'
+                },
+                {
+                  name: 'quota_headroom',
+                  raw: 0,
+                  normalized: 0,
+                  weight: 1,
+                  contribution: 0,
+                  available: false,
+                  stale: true,
+                  reason: 'quota_snapshot_stale'
+                }
+              ]
             }
           ]
         },
@@ -214,7 +254,7 @@ describe('admin AccountsView scheduler score column', () => {
     const ungroupedCell = wrapper.find('[data-test="scheduler-score-1"]')
     expect(ungroupedCell.exists()).toBe(true)
     expect(ungroupedCell.text()).toContain('1.234567')
-    expect(ungroupedCell.text()).toContain('admin.accounts.schedulerScore.ungrouped')
+    expect(ungroupedCell.text()).toContain('未分组')
     expect(ungroupedCell.text()).not.toBe('-')
   })
 
@@ -226,6 +266,37 @@ describe('admin AccountsView scheduler score column', () => {
     expect(groupedCell.exists()).toBe(true)
     expect(groupedCell.text()).toContain('group-five')
     expect(groupedCell.text()).toContain('2')
+  })
+
+  it('opens the selected breakdown and shows the default multiplier with its signed contribution', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-factor]').exists()).toBe(false)
+    const openButton = wrapper.get('[data-test="scheduler-score-2"] button[aria-haspopup="dialog"]')
+    expect(openButton.attributes('aria-label')).toContain('grouped-openai')
+    await openButton.trigger('click')
+
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('评分因子明细')
+    expect(dialog.text()).toContain('粘性总分')
+    expect(dialog.text()).toContain('pool-abc')
+    expect(dialog.text()).toContain('score-v2')
+    expect(dialog.get('[data-factor="queue_depth"]').text()).toContain('+0.2')
+
+    const multiplier = dialog.get('[data-factor="upstream_multiplier"]')
+    expect(multiplier.text()).toContain('使用默认计费倍率')
+    expect(multiplier.text()).toContain('（归一化值 − 0.5）× 权重')
+    expect(multiplier.findAll('dd').map((value) => value.text())).toEqual(['1', '0.333333', '1.5', '-0.25'])
+
+    const staleQuota = dialog.get('[data-factor="quota_headroom"]')
+    expect(staleQuota.text()).toContain('过期')
+    expect(staleQuota.get('dd').text()).toBe('—')
+
+    await dialog.get('button[aria-label="Close modal"]').trigger('click')
+    expect(wrapper.find('[data-factor]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('keeps scheduler score hidden for old saved column settings until the admin opts in again', async () => {

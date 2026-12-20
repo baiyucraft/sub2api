@@ -3359,6 +3359,21 @@ type OpenAIAccountSchedulerScoreSnapshot struct {
 	StickyScore           float64
 	StickyScoreInfinity   bool
 	StickyWeightedEnabled bool
+	Factors               []OpenAIAccountSchedulerScoreFactor
+}
+
+// OpenAIAccountSchedulerScoreFactor explains one contribution to a scheduler
+// score. Raw and normalized values are both included because most scheduler
+// factors are normalized relative to the current candidate pool.
+type OpenAIAccountSchedulerScoreFactor struct {
+	Name         string  `json:"name"`
+	Raw          float64 `json:"raw"`
+	Normalized   float64 `json:"normalized"`
+	Weight       float64 `json:"weight"`
+	Contribution float64 `json:"contribution"`
+	Available    bool    `json:"available"`
+	Stale        bool    `json:"stale"`
+	Reason       string  `json:"reason,omitempty"`
 }
 
 func (s *RateLimitService) BuildOpenAIAccountSchedulerScoreSnapshot(
@@ -3403,15 +3418,14 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 			continue
 		}
 		loadInfo := loadMap[account.ID]
+		loadKnown := loadInfo != nil
 		if loadInfo == nil {
 			loadInfo = &AccountLoadInfo{AccountID: account.ID}
 		}
 		candidates = append(candidates, openAIAccountCandidateScore{
 			account:   account,
 			loadInfo:  loadInfo,
-			errorRate: 0,
-			ttft:      0,
-			hasTTFT:   false,
+			loadKnown: loadKnown,
 		})
 	}
 	if len(candidates) == 0 {
@@ -3435,29 +3449,29 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 	}
 
 	minResetRemaining, maxResetRemaining := 0.0, 0.0
-	hasResetSample := false
+	var resetRemaining []float64
 	now := time.Now()
 	upstreamCostFactors := map[int64]float64(nil)
+	hasUpstreamCostSignal := false
 	if weights.UpstreamCost > 0 {
-		accounts := make([]*Account, 0, len(candidates))
-		for _, candidate := range candidates {
-			accounts = append(accounts, candidate.account)
-		}
 		upstreamCostFactors = openAIUpstreamCostFactors(accounts, now, oauthSchedulingRateMultiplier)
+		for _, factor := range upstreamCostFactors {
+			if factor != openAIUpstreamCostNeutralFactor {
+				hasUpstreamCostSignal = true
+				break
+			}
+		}
 	}
 	if weights.Reset > 0 {
-		for _, candidate := range candidates {
+		resetRemaining = make([]float64, len(candidates))
+		for index, candidate := range candidates {
 			end, ok := openAISchedulingResetWindowEnd(candidate.account, now)
 			if !ok {
 				continue
 			}
 			remaining := end.Sub(now).Seconds()
-			if !hasResetSample {
-				minResetRemaining, maxResetRemaining = remaining, remaining
-				hasResetSample = true
-				continue
-			}
-			if remaining < minResetRemaining {
+			resetRemaining[index] = remaining
+			if minResetRemaining == 0 || remaining < minResetRemaining {
 				minResetRemaining = remaining
 			}
 			if remaining > maxResetRemaining {
@@ -3467,7 +3481,7 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 	}
 
 	result := make(map[int64]OpenAIAccountSchedulerScoreSnapshot, len(candidates))
-	for _, candidate := range candidates {
+	for index, candidate := range candidates {
 		priorityFactor := 1.0
 		if maxPriority > minPriority {
 			priorityFactor = 1 - float64(candidate.priority-minPriority)/float64(maxPriority-minPriority)
@@ -3476,11 +3490,15 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 		queueFactor := 1 - clamp01(float64(candidate.loadInfo.WaitingCount)/float64(maxWaiting))
 		errorFactor := 1.0
 		ttftFactor := 0.5
-		resetFactor := 0.0
-		if weights.Reset > 0 && hasResetSample {
-			if end, ok := openAISchedulingResetWindowEnd(candidate.account, now); ok {
+		resetRaw, resetFactor := 0.0, 0.0
+		resetReason := "disabled"
+		if resetRemaining != nil {
+			resetRaw = resetRemaining[index]
+			resetReason = "reset_window_missing"
+			if resetRaw > 0 {
+				resetReason = ""
 				if maxResetRemaining > minResetRemaining {
-					resetFactor = 1 - clamp01((end.Sub(now).Seconds()-minResetRemaining)/(maxResetRemaining-minResetRemaining))
+					resetFactor = 1 - clamp01((resetRaw-minResetRemaining)/(maxResetRemaining-minResetRemaining))
 				} else {
 					resetFactor = 1
 				}
@@ -3494,21 +3512,70 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 		if factor, ok := upstreamCostFactors[candidate.account.ID]; ok {
 			upstreamCostFactor = factor
 		}
-		baseScore := weights.Priority*priorityFactor +
-			weights.Load*loadFactor +
-			weights.Queue*queueFactor +
-			weights.ErrorRate*errorFactor +
-			weights.TTFT*ttftFactor +
-			weights.Reset*resetFactor +
-			weights.QuotaHeadroom*quotaHeadroomFactor +
-			weights.UpstreamCost*(upstreamCostFactor-openAIUpstreamCostNeutralFactor)
+		upstreamRate, upstreamRateKnown, usesDefaultRate := resolveOpenAISchedulingRate(candidate.account, now, oauthSchedulingRateMultiplier)
+		upstreamCostWeight := weights.UpstreamCost
+		upstreamRateReason := ""
+		switch {
+		case !upstreamRateKnown:
+			upstreamRateReason = "upstream_rate_unavailable"
+			upstreamCostWeight = 0
+		case usesDefaultRate:
+			upstreamRateReason = "billing_rate_fallback"
+			// Show the effective weight when default rates help differentiate the pool.
+			if !hasUpstreamCostSignal {
+				upstreamCostWeight = 0
+			}
+		}
+		quotaAvailable := false
+		quotaStale := false
+		quotaReason := "quota_snapshot_missing"
+		if len(candidate.account.Extra) > 0 {
+			quotaStale = openAIQuotaHeadroomSnapshotStale(candidate.account.Extra, now)
+			if quotaStale {
+				quotaReason = "quota_snapshot_stale"
+			} else {
+				_, window7d := openAICanonicalQuotaWindows(candidate.account.Extra, now)
+				quotaAvailable = window7d.hasUsed && !window7d.reset
+				if quotaAvailable {
+					quotaReason = ""
+				} else {
+					quotaReason = "quota_window_missing"
+				}
+			}
+		}
+		loadReason := ""
+		if !candidate.loadKnown {
+			loadReason = "load_snapshot_missing"
+		}
+		factors := []OpenAIAccountSchedulerScoreFactor{
+			{Name: "protocol_compatibility", Reason: "request_context_unavailable"},
+			{Name: "priority", Raw: float64(candidate.priority), Normalized: priorityFactor, Weight: weights.Priority, Contribution: weights.Priority * priorityFactor, Available: true},
+			{Name: "load", Raw: float64(candidate.loadInfo.LoadRate), Normalized: loadFactor, Weight: weights.Load, Contribution: weights.Load * loadFactor, Available: candidate.loadKnown, Reason: loadReason},
+			{Name: "queue_depth", Raw: float64(candidate.loadInfo.WaitingCount), Normalized: queueFactor, Weight: weights.Queue, Contribution: weights.Queue * queueFactor, Available: candidate.loadKnown, Reason: loadReason},
+			{Name: "error_rate", Normalized: errorFactor, Weight: weights.ErrorRate, Contribution: weights.ErrorRate * errorFactor, Reason: "runtime_stats_unavailable"},
+			{Name: "ttft", Normalized: ttftFactor, Weight: weights.TTFT, Contribution: weights.TTFT * ttftFactor, Reason: "runtime_stats_unavailable"},
+			{Name: "cache_hit_rate", Reason: "runtime_stats_unavailable"},
+			{Name: "reset", Raw: resetRaw, Normalized: resetFactor, Weight: weights.Reset, Contribution: weights.Reset * resetFactor, Available: resetRaw > 0, Reason: resetReason},
+			{Name: "quota_headroom", Raw: quotaHeadroomFactor, Normalized: quotaHeadroomFactor, Weight: weights.QuotaHeadroom, Contribution: weights.QuotaHeadroom * quotaHeadroomFactor, Available: quotaAvailable, Stale: quotaStale, Reason: quotaReason},
+			{Name: "upstream_multiplier", Raw: upstreamRate, Normalized: upstreamCostFactor, Weight: upstreamCostWeight, Contribution: upstreamCostWeight * (upstreamCostFactor - openAIUpstreamCostNeutralFactor), Available: upstreamRateKnown, Reason: upstreamRateReason},
+			{Name: "group_priority", Reason: "group_context_unavailable"},
+		}
+		baseScore := 0.0
+		for _, factor := range factors {
+			baseScore += factor.Contribution
+		}
 		score := OpenAIAccountSchedulerScoreSnapshot{
 			BaseScore:             baseScore,
 			StickyWeightedEnabled: stickyWeightedEnabled,
 			StickyScoreInfinity:   !stickyWeightedEnabled,
+			Factors:               factors,
 		}
 		if stickyWeightedEnabled {
 			score.StickyScore = baseScore + weights.Previous + weights.SessionSticky
+			score.Factors = append(score.Factors,
+				OpenAIAccountSchedulerScoreFactor{Name: "previous_response_sticky", Normalized: 1, Weight: weights.Previous, Contribution: weights.Previous, Available: true, Reason: "static_sticky_projection"},
+				OpenAIAccountSchedulerScoreFactor{Name: "sticky_session", Normalized: 1, Weight: weights.SessionSticky, Contribution: weights.SessionSticky, Available: true, Reason: "static_sticky_projection"},
+			)
 		}
 		result[candidate.account.ID] = score
 	}
@@ -3611,24 +3678,30 @@ func newOpenAILegacyUpstreamRateOrder(accounts []*Account, now time.Time, oauthS
 }
 
 func openAISchedulingRate(account *Account, now time.Time, oauthSchedulingRateMultiplier *float64) (float64, bool) {
+	rate, known, _ := resolveOpenAISchedulingRate(account, now, oauthSchedulingRateMultiplier)
+	return rate, known
+}
+
+func resolveOpenAISchedulingRate(account *Account, now time.Time, oauthSchedulingRateMultiplier *float64) (rate float64, known, usedDefault bool) {
 	if account == nil || (!account.IsOpenAIApiKey() && !account.IsOpenAIOAuthLike()) {
-		return 0, false
+		return 0, false, false
 	}
 	if account.IsUpstreamBound() || account.IsSub2APIUpstream() {
-		if rate, ok := upstreamSourceSchedulingRate(account); ok {
-			return rate, true
-		}
-		return 0, false
+		rate, ok := upstreamSourceSchedulingRate(account)
+		return rate, ok, false
 	}
 	if account.IsOpenAIOAuthLike() {
 		if rate := oauthSchedulingRateMultiplier; rate != nil && *rate >= 0 && !math.IsNaN(*rate) && !math.IsInf(*rate, 0) {
-			return *rate, true
+			return *rate, true, false
 		}
 	} else if rate, ok := openAIFreshUpstreamBillingRate(account, now); ok {
-		return rate, true
+		return rate, true, false
 	}
-	rate := account.BillingRateMultiplier()
-	return rate, !math.IsNaN(rate) && !math.IsInf(rate, 0)
+	rate = account.BillingRateMultiplier()
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0, false, false
+	}
+	return rate, true, account.RateMultiplier == nil || *account.RateMultiplier < 0
 }
 
 // compare returns -1 when a should be selected before b, 1 when b should be

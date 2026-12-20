@@ -409,10 +409,14 @@ func (a AccountWithConcurrency) MarshalJSON() ([]byte, error) {
 }
 
 type AccountSchedulerScore struct {
-	BaseScore             float64 `json:"base_score"`
-	StickyScore           float64 `json:"sticky_score"`
-	StickyScoreInfinity   bool    `json:"sticky_score_infinity"`
-	StickyWeightedEnabled bool    `json:"sticky_weighted_enabled"`
+	BaseScore                float64                                     `json:"base_score"`
+	StickyScore              float64                                     `json:"sticky_score"`
+	StickyScoreInfinity      bool                                        `json:"sticky_score_infinity"`
+	StickyWeightedEnabled    bool                                        `json:"sticky_weighted_enabled"`
+	Factors                  []service.OpenAIAccountSchedulerScoreFactor `json:"factors,omitempty"`
+	CandidatePoolSize        int                                         `json:"candidate_pool_size,omitempty"`
+	CandidatePoolFingerprint string                                      `json:"candidate_pool_fingerprint,omitempty"`
+	AlgorithmVersion         string                                      `json:"algorithm_version,omitempty"`
 }
 
 type AccountSchedulerGroupScore struct {
@@ -423,6 +427,21 @@ type AccountSchedulerGroupScore struct {
 }
 
 const accountListGroupUngroupedQueryValue = "ungrouped"
+
+const accountSchedulerScoreAlgorithmVersion = "openai-scheduler-score-v2"
+
+func accountSchedulerScorePoolFingerprint(accounts []*service.Account) string {
+	ids := make([]int64, len(accounts))
+	for i, account := range accounts {
+		ids[i] = account.ID
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	h := sha256.New()
+	for _, id := range ids {
+		_, _ = fmt.Fprintf(h, "%d\n", id)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 func (h *AccountHandler) accountResponseFromService(account *service.Account) *dto.Account {
 	out := dto.AccountFromService(account)
@@ -622,9 +641,14 @@ func upstreamAccountAvailableActions(account *service.Account) []string {
 	return actions
 }
 
-// scoreOpenAIAccountSchedulerPool 对池内 OpenAI 账号计算调度分数快照。
+// scoreOpenAIAccountSchedulerPool 使用完整的 OpenAI 候选池打分，返回当前页的快照。
 // loadMap 为共享的账号负载数据（含池内全部账号即可，多余条目无害）；传 nil 时自行批查。
-func (h *AccountHandler) scoreOpenAIAccountSchedulerPool(ctx context.Context, accounts []service.Account, loadMap map[int64]*service.AccountLoadInfo) map[int64]AccountSchedulerScore {
+func (h *AccountHandler) scoreOpenAIAccountSchedulerPool(
+	ctx context.Context,
+	accounts []service.Account,
+	loadMap map[int64]*service.AccountLoadInfo,
+	pageAccountIDs map[int64]struct{},
+) map[int64]*AccountSchedulerScore {
 	if len(accounts) == 0 {
 		return nil
 	}
@@ -651,13 +675,22 @@ func (h *AccountHandler) scoreOpenAIAccountSchedulerPool(ctx context.Context, ac
 	} else {
 		scores = service.BuildOpenAIAccountSchedulerScoreSnapshot(openAIAccounts, loadMap)
 	}
-	result := make(map[int64]AccountSchedulerScore, len(scores))
-	for accountID, score := range scores {
-		result[accountID] = AccountSchedulerScore{
-			BaseScore:             score.BaseScore,
-			StickyScore:           score.StickyScore,
-			StickyScoreInfinity:   score.StickyScoreInfinity,
-			StickyWeightedEnabled: score.StickyWeightedEnabled,
+	result := make(map[int64]*AccountSchedulerScore, min(len(pageAccountIDs), len(scores)))
+	fingerprint := accountSchedulerScorePoolFingerprint(openAIAccounts)
+	for accountID := range pageAccountIDs {
+		score, ok := scores[accountID]
+		if !ok {
+			continue
+		}
+		result[accountID] = &AccountSchedulerScore{
+			BaseScore:                score.BaseScore,
+			StickyScore:              score.StickyScore,
+			StickyScoreInfinity:      score.StickyScoreInfinity,
+			StickyWeightedEnabled:    score.StickyWeightedEnabled,
+			Factors:                  score.Factors,
+			CandidatePoolSize:        len(openAIAccounts),
+			CandidatePoolFingerprint: fingerprint,
+			AlgorithmVersion:         accountSchedulerScoreAlgorithmVersion,
 		}
 	}
 	return result
@@ -763,30 +796,32 @@ func (h *AccountHandler) buildOpenAIAccountSchedulerScores(
 	}
 	loadMap := h.fetchOpenAIAccountLoadMap(ctx, loadUnion)
 
-	baseScores := make(map[int64]*AccountSchedulerScore)
-	for accountID, score := range h.scoreOpenAIAccountSchedulerPool(ctx, filterPool, loadMap) {
-		copiedScore := score
-		baseScores[accountID] = &copiedScore
-	}
+	baseScores := h.scoreOpenAIAccountSchedulerPool(ctx, filterPool, loadMap, pageOpenAIAccountIDs)
 
 	groupScoresByAccount := make(map[int64][]AccountSchedulerGroupScore)
 	scoreGroupPool := func(groupID *int64, groupNameByID map[int64]string, groupPriorityByAccount map[int64]int, pool []service.Account) {
 		if len(pool) == 0 {
 			return
 		}
-		scores := h.scoreOpenAIAccountSchedulerPool(ctx, pool, loadMap)
+		scores := h.scoreOpenAIAccountSchedulerPool(ctx, pool, loadMap, pageOpenAIAccountIDs)
 		for accountID, schedulerScore := range scores {
-			if _, ok := pageOpenAIAccountIDs[accountID]; !ok {
-				continue
-			}
 			groupScore := AccountSchedulerGroupScore{
 				GroupID:               groupID,
-				AccountSchedulerScore: schedulerScore,
+				AccountSchedulerScore: *schedulerScore,
 			}
 			if groupID != nil {
 				groupScore.GroupName = groupNameByID[*groupID]
 				if priority, ok := groupPriorityByAccount[accountID]; ok {
 					groupScore.GroupPriority = &priority
+					for factorIndex := range groupScore.Factors {
+						if groupScore.Factors[factorIndex].Name != "group_priority" {
+							continue
+						}
+						groupScore.Factors[factorIndex].Raw = float64(priority)
+						groupScore.Factors[factorIndex].Available = true
+						groupScore.Factors[factorIndex].Reason = "group_metadata_only"
+						break
+					}
 				}
 			}
 			groupScoresByAccount[accountID] = append(groupScoresByAccount[accountID], groupScore)

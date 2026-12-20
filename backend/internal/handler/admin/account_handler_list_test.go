@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -200,10 +201,14 @@ func TestAccountHandlerListLiteStaysBelowResponseBudget(t *testing.T) {
 }
 
 func setupAccountListRouter() (*gin.Engine, *stubAdminService) {
+	return setupAccountListRouterWithRateLimit(nil)
+}
+
+func setupAccountListRouterWithRateLimit(rateLimit *service.RateLimitService) (*gin.Engine, *stubAdminService) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	adminSvc := newStubAdminService()
-	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, rateLimit, nil, nil, nil, nil, nil, nil, nil)
 	router.GET("/api/v1/admin/accounts", handler.List)
 	return router, adminSvc
 }
@@ -239,7 +244,10 @@ func TestAccountHandlerListIncludesCreatedAt(t *testing.T) {
 }
 
 func TestAccountHandlerListReturnsSchedulerScoresPerGroup(t *testing.T) {
-	router, adminSvc := setupAccountListRouter()
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.UpstreamCost = 1.5
+	router, adminSvc := setupAccountListRouterWithRateLimit(service.NewRateLimitService(nil, nil, cfg, nil, nil))
 	now := time.Now().UTC()
 	groupID := int64(41)
 	adminSvc.accounts = []service.Account{
@@ -268,6 +276,19 @@ func TestAccountHandlerListReturnsSchedulerScoresPerGroup(t *testing.T) {
 			Schedulable: true,
 			Concurrency: 10,
 			Priority:    100000,
+			Extra: map[string]any{
+				service.UpstreamBillingProbeExtraKey: map[string]any{
+					"status": service.UpstreamBillingProbeStatusOK,
+					"data": map[string]any{
+						"billing_scope":             "token",
+						"resolved_rate_multiplier":  0.25,
+						"peak_rate_enabled":         false,
+						"effective_rate_multiplier": 0.25,
+					},
+					"received_at": now.Add(-time.Minute).Format(time.RFC3339Nano),
+					"fresh_until": now.Add(time.Hour).Format(time.RFC3339Nano),
+				},
+			},
 			AccountGroups: []service.AccountGroup{
 				{AccountID: 102, GroupID: groupID, Priority: 1, Group: &service.Group{ID: groupID, Name: "openai"}},
 			},
@@ -285,52 +306,69 @@ func TestAccountHandlerListReturnsSchedulerScoresPerGroup(t *testing.T) {
 	var payload struct {
 		Data struct {
 			Items []struct {
-				ID             int64 `json:"id"`
-				SchedulerScore struct {
-					BaseScore float64 `json:"base_score"`
-				} `json:"scheduler_score"`
-				SchedulerScores []struct {
-					GroupID       *int64  `json:"group_id"`
-					GroupName     string  `json:"group_name"`
-					GroupPriority *int    `json:"group_priority"`
-					BaseScore     float64 `json:"base_score"`
-				} `json:"scheduler_scores"`
+				ID              int64                        `json:"id"`
+				SchedulerScore  *AccountSchedulerScore       `json:"scheduler_score"`
+				SchedulerScores []AccountSchedulerGroupScore `json:"scheduler_scores"`
 			} `json:"items"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
 	require.Len(t, payload.Data.Items, 2)
 
-	var high, low *struct {
-		ID             int64 `json:"id"`
-		SchedulerScore struct {
-			BaseScore float64 `json:"base_score"`
-		} `json:"scheduler_score"`
-		SchedulerScores []struct {
-			GroupID       *int64  `json:"group_id"`
-			GroupName     string  `json:"group_name"`
-			GroupPriority *int    `json:"group_priority"`
-			BaseScore     float64 `json:"base_score"`
-		} `json:"scheduler_scores"`
+	expectedByID := map[int64]struct {
+		groupPriority int
+		rate          float64
+		contribution  float64
+		baseScore     float64
+	}{
+		101: {groupPriority: 100, rate: 1, contribution: -0.25, baseScore: 0.75},
+		102: {groupPriority: 1, rate: 0.25, contribution: 0.25, baseScore: 0.25},
 	}
-	for i := range payload.Data.Items {
-		item := &payload.Data.Items[i]
-		switch item.ID {
-		case 101:
-			high = item
-		case 102:
-			low = item
+	for _, item := range payload.Data.Items {
+		expected, ok := expectedByID[item.ID]
+		require.True(t, ok, "unexpected account %d", item.ID)
+		delete(expectedByID, item.ID)
+
+		require.Len(t, item.SchedulerScores, 1)
+		groupScore := item.SchedulerScores[0]
+		require.Equal(t, &groupID, groupScore.GroupID)
+		require.Equal(t, "openai", groupScore.GroupName)
+		require.Equal(t, &expected.groupPriority, groupScore.GroupPriority)
+		require.NotNil(t, item.SchedulerScore)
+		require.Equal(t, item.SchedulerScore.CandidatePoolFingerprint, groupScore.CandidatePoolFingerprint)
+
+		for _, score := range []AccountSchedulerScore{*item.SchedulerScore, groupScore.AccountSchedulerScore} {
+			require.InDelta(t, expected.baseScore, score.BaseScore, 1e-9)
+			require.Equal(t, 2, score.CandidatePoolSize)
+			require.NotEmpty(t, score.CandidatePoolFingerprint)
+			require.Equal(t, "openai-scheduler-score-v2", score.AlgorithmVersion)
+
+			var sum float64
+			factors := make(map[string]service.OpenAIAccountSchedulerScoreFactor, len(score.Factors))
+			for _, factor := range score.Factors {
+				sum += factor.Contribution
+				factors[factor.Name] = factor
+			}
+			require.InDelta(t, score.BaseScore, sum, 1e-9)
+
+			rate := factors["upstream_multiplier"]
+			require.True(t, rate.Available)
+			require.Equal(t, expected.rate, rate.Raw)
+			require.Equal(t, 1.5, rate.Weight)
+			require.InDelta(t, expected.contribution, rate.Contribution, 1e-9)
+			if item.ID == 101 {
+				require.Equal(t, "billing_rate_fallback", rate.Reason)
+			}
 		}
+
+		require.Contains(t, groupScore.Factors, service.OpenAIAccountSchedulerScoreFactor{
+			Name:      "group_priority",
+			Raw:       float64(expected.groupPriority),
+			Available: true,
+			Reason:    "group_metadata_only",
+		})
 	}
-	require.NotNil(t, high)
-	require.NotNil(t, low)
-	require.Len(t, high.SchedulerScores, 1)
-	require.Len(t, low.SchedulerScores, 1)
-	require.Equal(t, groupID, *high.SchedulerScores[0].GroupID)
-	require.Equal(t, "openai", high.SchedulerScores[0].GroupName)
-	require.Equal(t, 100, *high.SchedulerScores[0].GroupPriority)
-	require.Equal(t, 1, *low.SchedulerScores[0].GroupPriority)
-	require.Greater(t, high.SchedulerScores[0].BaseScore, low.SchedulerScores[0].BaseScore)
+	require.Empty(t, expectedByID)
 }
 
 func TestAccountHandlerListSkipsSchedulerScoresByDefault(t *testing.T) {

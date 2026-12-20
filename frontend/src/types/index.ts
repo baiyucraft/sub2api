@@ -1759,12 +1759,7 @@ export interface Account {
   scheduler_concurrency_source?: 'override' | 'provider' | 'unlimited' | 'default' | string
   scheduler_concurrency_uses_default?: boolean
   scheduler_concurrency_unlimited?: boolean
-  scheduler_score?: {
-    base_score: number
-    sticky_score?: number
-    sticky_score_infinity?: boolean
-    sticky_weighted_enabled: boolean
-  } | null
+  scheduler_score?: AccountSchedulerScore | null
   scheduler_scores?: AccountSchedulerGroupScore[] | null
   priority: number
   rate_multiplier?: number // Account billing multiplier (>=0, 0 means free)
@@ -2000,14 +1995,32 @@ export interface UpstreamHealthObservation {
 // operations still use Account from /admin/accounts/:id.
 export type AccountListItem = Omit<Account, 'groups' | 'account_groups'>
 
-export interface AccountSchedulerGroupScore {
-  group_id?: number | null
-  group_name?: string
-  group_priority?: number | null
+export interface AccountSchedulerScoreFactor {
+  name: string
+  raw?: number | null
+  normalized?: number | null
+  weight?: number | null
+  contribution?: number | null
+  available: boolean
+  stale: boolean
+  reason?: string
+}
+
+export interface AccountSchedulerScore {
   base_score: number
   sticky_score?: number
   sticky_score_infinity?: boolean
   sticky_weighted_enabled: boolean
+  factors?: AccountSchedulerScoreFactor[]
+  candidate_pool_size?: number
+  candidate_pool_fingerprint?: string
+  algorithm_version?: string
+}
+
+export interface AccountSchedulerGroupScore extends AccountSchedulerScore {
+  group_id?: number | null
+  group_name?: string
+  group_priority?: number | null
 }
 
 // Account Usage types
