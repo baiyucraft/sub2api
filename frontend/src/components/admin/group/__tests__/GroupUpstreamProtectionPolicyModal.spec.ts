@@ -27,6 +27,22 @@ beforeEach(() => { getSettings.mockReset().mockResolvedValue({ scheduling_protec
 afterEach(() => { wrappers.forEach(wrapper => wrapper.unmount()); wrappers.length = 0 })
 
 describe('GroupUpstreamProtectionPolicyModal', () => {
+  it.each([[null, 1, true], [true, 2, false], [false, 0, null]] as const)(
+    'loads %s and switches low-rate policy via option %i without changing priority',
+    async (before, index, expected) => {
+      getPolicy.mockResolvedValue({ ...policy, low_rate_first: before })
+      const wrapper = render()
+      await flushPromises()
+      const select = wrapper.get<HTMLSelectElement>('[data-test="protection-low-rate-first"]')
+      expect(select.element.selectedIndex).toBe([null, true, false].indexOf(before))
+      select.element.selectedIndex = index
+      await select.trigger('change')
+      await wrapper.get('[data-test="protection-save"]').trigger('click')
+      await flushPromises()
+      expect(updatePolicy).toHaveBeenCalledWith(7, expect.objectContaining({ low_rate_first: expected, priority: 'inherit' }))
+    }
+  )
+
   it('atomically saves both custom guards and the chosen priority, even with global protection off', async () => {
     const wrapper = render()
     await flushPromises()

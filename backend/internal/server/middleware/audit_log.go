@@ -61,6 +61,8 @@ var auditExtraAllowedKeys = map[string]struct{}{
 	"event_id": {}, "requested_count": {}, "deleted_events": {}, "deleted_jobs": {},
 	"matched_count": {}, "snapshot_max_id": {}, "filter_hash": {}, "confirm": {},
 	"upstream_config_id": {}, "upstream_remote_key_id": {},
+	"adaptive_concurrency_enabled": {}, "adaptive_concurrency_start": {}, "adaptive_concurrency_count": {},
+	"adaptive_scheduling_enabled": {}, "low_rate_first": {}, "low_rate_first_inherit": {},
 }
 
 // SetAuditExtra adds allowlisted, scalar details to the current audit entry.

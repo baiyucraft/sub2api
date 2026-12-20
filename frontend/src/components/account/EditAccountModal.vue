@@ -2106,6 +2106,11 @@
           </div>
         </div>
       </div>
+      <AdaptiveConcurrencyField
+        v-if="canEditAdaptiveConcurrency"
+        v-model="adaptiveConcurrency"
+        :limit="adaptiveStartLimit"
+      />
       <div v-if="isUpstreamBoundAccount" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.upstreamRpmLimit') }}</label>
         <input v-model.number="form.rpm_limit" type="number" min="0" max="100000" step="1" class="input"
@@ -3732,6 +3737,8 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
+import AdaptiveConcurrencyField from '@/components/account/AdaptiveConcurrencyField.vue'
+import { adaptiveConcurrencyChange, readAdaptiveConcurrency, validAdaptiveStart } from '@/utils/adaptiveScheduling'
 import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButton.vue'
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
@@ -4994,6 +5001,12 @@ const canSyncUpstreamGroup = computed(() => {
 const isSyncManagedUpstreamAccount = computed(() =>
   props.account?.upstream_model_sync?.mode === 'sync_managed'
 )
+const canEditAdaptiveConcurrency = computed(() =>
+  props.mode !== 'upstream' && props.account?.type === 'oauth' && !isSparkShadow.value &&
+  props.account.upstream_config_id == null && props.account.upstream_key_id == null && !isSyncManagedUpstreamAccount.value
+)
+const adaptiveConcurrency = ref(readAdaptiveConcurrency())
+const adaptiveStartLimit = computed(() => Math.min(form.concurrency, 1_000_000))
 
 const canEditAccountLocalSettings = computed(
   () => !isUpstreamBoundAccount.value || props.mode === 'upstream'
@@ -5201,6 +5214,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     proxy.id > 0 && proxy.binding_type === 'proxy_ip_group' && proxy.proxy_ip_group_id === newAccount.proxy_ip_group_id
   )?.id ?? null
   form.concurrency = newAccount.concurrency
+  adaptiveConcurrency.value = readAdaptiveConcurrency(newAccount.extra)
   form.rpm_limit = Math.max(0, newAccount.rpm_limit ?? 0)
   form.probe_min_input_tokens = Math.max(0, newAccount.probe_min_input_tokens ?? 0)
   form.load_factor = newAccount.load_factor ?? null
@@ -6390,6 +6404,11 @@ const handleSubmit = async () => {
     return
   }
 
+  if (canEditAdaptiveConcurrency.value && adaptiveConcurrency.value.enabled &&
+      !validAdaptiveStart(adaptiveConcurrency.value.start, adaptiveStartLimit.value)) {
+    appStore.showError(t('admin.upstreamManagement.adaptive.invalidStart', { limit: adaptiveStartLimit.value }))
+    return
+  }
   const updatePayload: Record<string, unknown> = { ...form }
   try {
     // 后端期望 proxy_id: 0 表示清除代理，而不是 null
@@ -7214,6 +7233,14 @@ const handleSubmit = async () => {
       // Quota notify config
       writeQuotaNotifyToExtra(newExtra, 'update')
       updatePayload.extra = newExtra
+    }
+
+    if (canEditAdaptiveConcurrency.value) {
+      const change = adaptiveConcurrencyChange(props.account.extra, adaptiveConcurrency.value)
+      if (change) {
+        const extra = (updatePayload.extra as Record<string, unknown> | undefined) ?? props.account.extra
+        updatePayload.extra = { ...extra, adaptive_concurrency: change }
+      }
     }
 
     // 上游ID头名只在改动时写回 extra，避免用弹窗打开时的快照覆盖运行态键。

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -26,12 +27,36 @@ type GroupCacheGuardPolicyInput struct {
 }
 
 type GroupSchedulingProtectionPolicyInput struct {
-	TTFT     *GroupTTFTGuardPolicyInput  `json:"ttft"`
-	Cache    *GroupCacheGuardPolicyInput `json:"cache"`
-	Priority string                      `json:"priority"`
+	LowRateFirst      *bool                       `json:"low_rate_first,omitempty"`
+	ClearLowRateFirst bool                        `json:"-"`
+	TTFT              *GroupTTFTGuardPolicyInput  `json:"ttft"`
+	Cache             *GroupCacheGuardPolicyInput `json:"cache"`
+	Priority          string                      `json:"priority"`
+}
+
+// A missing field preserves a previous override, while null restores inheritance.
+func (input *GroupSchedulingProtectionPolicyInput) UnmarshalJSON(raw []byte) error {
+	type policy GroupSchedulingProtectionPolicyInput
+	var wire struct {
+		policy
+		LowRateFirst json.RawMessage `json:"low_rate_first"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	*input = GroupSchedulingProtectionPolicyInput(wire.policy)
+	if wire.LowRateFirst == nil {
+		return nil
+	}
+	if err := json.Unmarshal(wire.LowRateFirst, &input.LowRateFirst); err != nil {
+		return err
+	}
+	input.ClearLowRateFirst = input.LowRateFirst == nil
+	return nil
 }
 
 type GroupSchedulingProtectionPolicyRecord struct {
+	LowRateFirst             *bool
 	TTFT                     GroupTTFTGuardPolicyRecord
 	CacheMode                *string
 	ThresholdPercent         *float64
@@ -42,6 +67,8 @@ type GroupSchedulingProtectionPolicyRecord struct {
 }
 
 type GroupSchedulingProtectionPolicyWrite struct {
+	LowRateFirst             *bool
+	ClearLowRateFirst        bool
 	TTFTMode                 string
 	TTFTThresholdSeconds     int
 	TTFTMinSamples           int
@@ -80,6 +107,7 @@ type GroupCacheGuardPolicyView struct {
 }
 
 type GroupSchedulingProtectionPolicyView struct {
+	LowRateFirst      *bool                     `json:"low_rate_first"`
 	PlatformSelected  bool                      `json:"platform_selected"`
 	GroupID           int64                     `json:"group_id"`
 	GroupName         string                    `json:"group_name"`
@@ -94,6 +122,7 @@ type GroupSchedulingProtectionPolicyView struct {
 }
 
 type GroupSchedulingProtectionResolvedPolicy struct {
+	LowRateFirst     *bool
 	GroupPlatform    string
 	PlatformSelected bool
 	GroupID          int64
@@ -133,6 +162,10 @@ func (s *GroupSchedulingProtectionPolicySnapshot) Revision() uint64 {
 }
 
 func cloneSchedulingProtectionPolicy(p GroupSchedulingProtectionResolvedPolicy) GroupSchedulingProtectionResolvedPolicy {
+	if p.LowRateFirst != nil {
+		value := *p.LowRateFirst
+		p.LowRateFirst = &value
+	}
 	p.Cache = cloneUpstreamCacheGuardSettings(p.Cache)
 	return p
 }
@@ -184,8 +217,18 @@ type GroupSchedulingProtectionPolicyService struct {
 func NewGroupSchedulingProtectionPolicyService(repo GroupSchedulingProtectionPolicyRepository, settings *SettingService, ttft *GroupTTFTGuardPolicyService, bus GroupTTFTGuardPolicyInvalidationBus) *GroupSchedulingProtectionPolicyService {
 	s := &GroupSchedulingProtectionPolicyService{repo: repo, settings: settings, ttft: ttft, bus: bus, snapshot: map[int64]GroupSchedulingProtectionResolvedPolicy{}}
 	_ = s.RefreshProtectionPolicies(context.Background())
+	if settings != nil {
+		settings.adaptiveGroupPolicies.Store(s)
+	}
 	if bus != nil {
-		bus.SubscribeUpdates(context.Background(), func(int64) { _ = s.RefreshProtectionPolicies(context.Background()) })
+		bus.SubscribeUpdates(context.Background(), func(groupID int64) {
+			if groupID == 0 && settings != nil {
+				settings.openAITTFTGuardUpdateMu.Lock()
+				settings.adaptiveSchedulingCache.Store(nil)
+				settings.openAITTFTGuardUpdateMu.Unlock()
+			}
+			_ = s.RefreshProtectionPolicies(context.Background())
+		})
 	}
 	return s
 }
@@ -301,12 +344,13 @@ func normalizeSchedulingProtectionPolicy(record GroupSchedulingProtectionPolicyR
 			WindowMinutes: cache.WindowMinutes, CooldownMinutes: cache.CooldownMinutes, TrialPercent: cache.TrialPercent, Source: source},
 		Priority: priority, EffectivePriority: effectivePriority, GlobalPriority: priorityGlobal, PrioritySource: prioritySource, UpdatedAt: record.UpdatedAt}
 	view.PlatformSelected = selected
+	view.LowRateFirst = record.LowRateFirst
 	view.TTFT.PlatformSelected = selected
 	if !selected {
 		view.TTFT.Enabled, view.TTFT.EffectiveEnabled = false, false
 		view.Cache.EffectiveMode = upstreamcacheguard.Disabled
 	}
-	return view, GroupSchedulingProtectionResolvedPolicy{GroupID: view.GroupID, GroupPlatform: record.TTFT.GroupPlatform, PlatformSelected: selected, TTFT: ttftResolved, Cache: cache, Priority: effectivePriority, CacheMode: mode, CacheSource: source, PrioritySource: prioritySource}, nil
+	return view, GroupSchedulingProtectionResolvedPolicy{LowRateFirst: record.LowRateFirst, GroupID: view.GroupID, GroupPlatform: record.TTFT.GroupPlatform, PlatformSelected: selected, TTFT: ttftResolved, Cache: cache, Priority: effectivePriority, CacheMode: mode, CacheSource: source, PrioritySource: prioritySource}, nil
 }
 
 func (s *GroupSchedulingProtectionPolicyService) RefreshProtectionPolicies(ctx context.Context) error {
@@ -565,6 +609,7 @@ func (s *GroupSchedulingProtectionPolicyService) PutProtectionPolicy(ctx context
 		return nil, err
 	}
 	w := GroupSchedulingProtectionPolicyWrite{TTFTMode: input.TTFT.Mode, TTFTThresholdSeconds: valueOrRecordOrDefault(input.TTFT.DegradationTTFTSeconds, record.TTFT.DegradationTTFTSeconds, ttft.DegradationTTFTSeconds), TTFTMinSamples: valueOrRecordOrDefault(input.TTFT.MinSamples, record.TTFT.MinSamples, ttft.MinSamples), CacheMode: input.Cache.Mode, ThresholdPercent: cache.ThresholdPercent, RecoveryThresholdPercent: cache.RecoveryThresholdPercent, MinValidRequests: cache.MinValidRequests, Priority: input.Priority}
+	w.LowRateFirst, w.ClearLowRateFirst = input.LowRateFirst, input.ClearLowRateFirst
 	if err := validateGroupTTFTGuardValues(w.TTFTThresholdSeconds, w.TTFTMinSamples); err != nil {
 		return nil, err
 	}

@@ -18,7 +18,7 @@ func (s *OpenAIGatewayService) ValidateSchedulingProtectionSend(ctx context.Cont
 		requireCompact = admission.requireCompact
 	}
 	latest := s.recheckSelectedOpenAIAccountFromDBBeforeProfit(withCacheGuardTentativeSelection(ctx), selected, groupID, selected.Platform, model, requireCompact, "")
-	if latest == nil || latest.ID != selected.ID || latest.Platform != selected.Platform || accountUpstreamKeyID(latest) != accountUpstreamKeyID(selected) || derefGroupID(latest.UpstreamConfigID) != derefGroupID(selected.UpstreamConfigID) || latest.SchedulingConcurrencyTarget() != selected.SchedulingConcurrencyTarget() {
+	if latest == nil || latest.ID != selected.ID || latest.Platform != selected.Platform || accountUpstreamKeyID(latest) != accountUpstreamKeyID(selected) || derefGroupID(latest.UpstreamConfigID) != derefGroupID(selected.UpstreamConfigID) || !sameAdmissionTarget(ctx, latest.SchedulingConcurrencyTarget(), selected.SchedulingConcurrencyTarget()) {
 		return schedulingProtectionScopeChangedError()
 	}
 	if vetoed, _ := openAIProfitControlVetoReason(ctx, latest); vetoed {

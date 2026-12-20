@@ -132,6 +132,64 @@ describe('UpstreamManagementSettingsDialog', () => {
     })
   }
 
+  it('validates adaptive durations and persists feature choices while paused', async () => {
+    const wrapper = mountDialog()
+    await flushPromises()
+    const enabled = wrapper.get('[data-test="adaptive-enabled"]')
+    const start = wrapper.get('[data-test="adaptive-route_cooldown_seconds"]')
+    expect(enabled.text()).toBe('true')
+    expect(wrapper.get('[data-test="adaptive-low_rate_first"]').text()).toBe('false')
+    expect(wrapper.get('[data-test="adaptive-adaptive_concurrency"]').text()).toBe('false')
+    expect(start.element).toHaveProperty('value', '15')
+    for (const value of ['', '0', '1.5', '301']) {
+      await start.setValue(value)
+      expect(wrapper.get('button.btn-primary').attributes('disabled')).toBeDefined()
+    }
+    await start.setValue('18')
+    await wrapper.get('[data-test="adaptive-adaptive_concurrency"]').trigger('click')
+    await enabled.trigger('click')
+    expect(wrapper.get('[data-test="adaptive-route_health"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateSettings.mock.calls[0][0].adaptive_scheduling).toEqual({
+      enabled: false, route_health: true, account_breaker: true, recent_overload: true,
+      low_rate_first: false, adaptive_concurrency: true,
+      route_cooldown_seconds: 18, account_cooldown_seconds: 60, overload_seconds: 60
+    })
+  })
+
+  it.each([
+    ['route_cooldown_seconds', 300],
+    ['account_cooldown_seconds', 900],
+    ['overload_seconds', 86400]
+  ] as const)('enforces the server maximum for %s', async (key, max) => {
+    const wrapper = mountDialog()
+    await flushPromises()
+    const field = wrapper.get(`[data-test="adaptive-${key}"]`)
+    expect(field.attributes('max')).toBe(String(max))
+    await field.setValue(String(max + 1))
+    expect(wrapper.get('button.btn-primary').attributes('disabled')).toBeDefined()
+    await field.setValue(String(max))
+    await wrapper.get('button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateSettings.mock.calls[0][0].adaptive_scheduling[key]).toBe(max)
+  })
+
+  it('keeps stored false values and omits adaptive options from probe updates', async () => {
+    const current = await getSettings()
+    getSettings.mockResolvedValue({ ...current, adaptive_scheduling: { route_health: false, low_rate_first: true } })
+    const wrapper = mountDialog()
+    await flushPromises()
+    expect(wrapper.get('[data-test="adaptive-route_health"]').text()).toBe('false')
+    expect(wrapper.get('[data-test="adaptive-low_rate_first"]').text()).toBe('true')
+    const probe = mountDialog(true, true)
+    await flushPromises()
+    expect(probe.find('[data-test="adaptive-settings"]').exists()).toBe(false)
+    await probe.get('button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateProbeSettings.mock.calls[0][0]).not.toHaveProperty('adaptive_scheduling')
+  })
+
   it('loads only when opened and keeps the TTFT help tip in the dialog', async () => {
     const wrapper = mountDialog(false)
     await flushPromises()

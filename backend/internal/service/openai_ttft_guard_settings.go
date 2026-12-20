@@ -214,6 +214,17 @@ func (s *SettingService) setUpstreamManagementProbeSettings(ctx context.Context,
 		return err
 	}
 	values := map[string]string{SettingKeyUpstreamConfidenceProbe: string(raw)}
+	if settings.AdaptiveScheduling != nil {
+		cfg := EffectiveAdaptiveSettings(&settings)
+		if err := validateAdaptiveSettings(cfg); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		values[SettingKeyAdaptiveScheduling] = string(encoded)
+	}
 	if settings.ProbeIntervalsByPlatform != nil {
 		if err := validateUpstreamProbeIntervalsByPlatform(settings.ProbeIntervalsByPlatform); err != nil {
 			return err
@@ -289,6 +300,12 @@ func (s *SettingService) setOpenAITTFTGuardProbeModelsIntervalAndGuard(ctx conte
 	if err := s.settingRepo.SetMultiple(ctx, values); err != nil {
 		s.openAITTFTGuardUpdateMu.Unlock()
 		return fmt.Errorf("set upstream management settings: %w", err)
+	}
+	if raw, ok := values[SettingKeyAdaptiveScheduling]; ok {
+		var cfg AdaptiveSchedulingSettings
+		if json.Unmarshal([]byte(raw), &cfg) == nil {
+			s.cacheAdaptiveSettings(cfg, openAITTFTGuardConfigCacheTTL)
+		}
 	}
 	s.openAITTFTGuardRevision.Add(1)
 	s.storeOpenAITTFTGuardSnapshot(openAITTFTGuardSnapshot(settings), openAITTFTGuardConfigCacheTTL)

@@ -85,6 +85,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	if service.AdaptiveTextPayload(c.Request.URL.Path, body) && !service.DescribeOpenAIImageRequest(c.Request.URL.Path, reqModel, body, false).RequiresCapability() {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+	}
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
@@ -575,6 +580,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		nonStreamDrain.noteForward(account, result, err)
 
+		service.FinishAdaptiveAttempt(attemptCtx, account, result, err)
 		service.FinishGatewayUpstreamCacheGuardAttempt(attemptCtx, result, err)
 
 		if accountReleaseFunc != nil {

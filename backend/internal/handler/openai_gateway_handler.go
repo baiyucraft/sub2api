@@ -681,6 +681,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 	logOpenAIIngressImagePolicy(reqLog, imageRequest, apiKey.Group, imagePolicyChanged)
 	imageIntent := imageRequest.RequiresCapability()
+	if !imageIntent && service.AdaptiveTextPayload(c.Request.URL.Path, body) {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+	}
 	if imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
 		return
@@ -1202,6 +1207,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
+		service.FinishAdaptiveAttempt(cacheAttemptCtx, account, result, err)
 		service.FinishOpenAIUpstreamCacheGuardAttempt(cacheAttemptCtx, result, err)
 		if videoSlotErr != nil {
 			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "server_error", videoSlotErr.Error(), streamStarted)
@@ -1702,6 +1708,11 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	if service.AdaptiveTextPayload(c.Request.URL.Path, body) {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+	}
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
@@ -2001,6 +2012,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsAnthropic(cacheAttemptCtx, c, account, forwardBody, promptCacheKey, attemptDefaultMappedModel)
 		}()
+		service.FinishAdaptiveAttempt(cacheAttemptCtx, account, result, err)
 		service.FinishOpenAIUpstreamCacheGuardAttempt(cacheAttemptCtx, result, err)
 		var cyberBlockBodyMsg []byte
 		if service.GetOpsCyberPolicy(c) != nil {
@@ -3887,6 +3899,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 	logOpenAIIngressImagePolicy(reqLog, imageRequest, apiKey.Group, imagePolicyChanged)
 	imageIntent := imageRequest.RequiresCapability()
+	if !imageIntent && service.AdaptiveTextPayload(c.Request.URL.Path, firstMessage) {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+		ctx = adaptiveCtx
+	}
 	if imageIntent && !service.GroupAllowsImageGeneration(apiKey.Group) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, service.ImageGenerationPermissionMessage())
 		return
@@ -4373,7 +4391,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// captured by the previous failover account before credential lookup.
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		currentAccountRelease = wrapReleaseOnDone(wsAttemptCtx, accountReleaseFunc)
-		if !selection.SchedulingProtectionBindingDeferred() {
+		if !selection.SchedulingProtectionBindingDeferred() && !selection.AdaptiveTemporary() {
 			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(wsAttemptCtx, apiKey.GroupID, sessionHash, account.ID); err != nil {
 				reqLog.Warn("openai.websocket_bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
@@ -4607,6 +4625,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if turn == 1 {
 					return nil
 				}
+				turnModel := wsForwardModel
+				if mapping := turnChannelMapping.Load(); mapping != nil && mapping.turn == turn && mapping.target != "" {
+					turnModel = openAIChannelForwardModel(mapping.mapping, mapping.target)
+				}
+				currentAccount := h.gatewayService.AdaptiveWSTurnAccount(turnCtx, apiKey.GroupID, account, turnModel)
+				if currentAccount == nil {
+					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer eligible for this connection, please reconnect", nil)
+				}
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
 				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。
@@ -4617,7 +4643,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if !userAcquired {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", nil)
 				}
-				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlotForAccount(ctx, account)
+				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlotForAccount(turnCtx, currentAccount)
 				if err != nil {
 					if userReleaseFunc != nil {
 						userReleaseFunc()
@@ -4630,7 +4656,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					}
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
 				}
-				resolvedAccount, proxyReleaseFunc, proxyErr := h.gatewayService.AcquireOpenAIProxyGroupEgress(ctx, account, sessionHash)
+				resolvedAccount, proxyReleaseFunc, proxyErr := h.gatewayService.AcquireOpenAIProxyGroupEgress(turnCtx, currentAccount, sessionHash)
 				if proxyErr != nil {
 					if accountReleaseFunc != nil {
 						accountReleaseFunc()
@@ -4693,6 +4719,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					turnUpstreamModel = turnRequestedModel
 				}
 				turnUsageFields := turnMapping.ToUsageFields(turnTargetModel, turnUpstreamModel)
+				service.FinishAdaptiveWSTurn(wsAttemptCtx, account, turnUpstreamModel, result, turnErr)
 				billing, rateFound := turnBillingAPIKeys.forTurn(turn)
 				if !rateFound {
 					// An admission failure may also be reported through AfterTurn.

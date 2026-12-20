@@ -90,6 +90,7 @@ type Account struct {
 	UpstreamConcurrencyUsesDefault bool
 	UpstreamConcurrencyUnlimited   bool
 	UpstreamConcurrencyOverride    *int
+	UpstreamAdaptiveConcurrency    AdaptiveConcurrencyPolicy
 	UpstreamStalePauseKeyID        *int64
 	UpstreamStalePausedAt          *time.Time
 	UpstreamLifecycleOwner         string

@@ -57,6 +57,7 @@ export async function list(
     privacy_mode?: string
     lite?: string
     include_scheduler_score?: string
+    scheduler_model?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
     scope?: 'ordinary' | 'upstream'
@@ -137,6 +138,7 @@ export async function listWithEtag(
     privacy_mode?: string
     lite?: string
     include_scheduler_score?: string
+    scheduler_model?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
     scope?: 'ordinary' | 'upstream'

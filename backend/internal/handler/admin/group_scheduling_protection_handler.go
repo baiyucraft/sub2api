@@ -70,5 +70,6 @@ func (h *GroupHandler) PutSchedulingProtectionPolicy(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	auditGroupLowRateFirst(c, input)
 	response.Success(c, view)
 }

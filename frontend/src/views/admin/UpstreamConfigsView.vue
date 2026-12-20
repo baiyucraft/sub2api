@@ -250,6 +250,7 @@
               >
                 {{ upstreamConcurrencyLabel(row) }}
               </div>
+              <AdaptiveSchedulingStatus v-if="row.adaptive_scheduling" :snapshot="row.adaptive_scheduling" shared />
             </div>
           </template>
 
@@ -504,7 +505,7 @@
               </div>
               <div class="rounded-lg border border-white/80 bg-white/80 px-3 py-2.5 dark:border-dark-700 dark:bg-dark-800/80">
                 <span class="block text-[11px] font-medium uppercase tracking-wide text-gray-400 dark:text-dark-400">
-                  {{ t('admin.upstreamConfigs.concurrency.effectiveLimit') }}
+                  {{ t('admin.upstreamManagement.adaptive.configured') }}
                 </span>
                 <strong class="mt-1 block text-sm tabular-nums text-gray-900 dark:text-gray-100">
                   {{ schedulerConcurrencyDraftEffectiveLabel() }}
@@ -531,6 +532,15 @@
               </div>
             </div>
           </div>
+          <AdaptiveConcurrencyField
+            v-if="draftSharedLimit > 0"
+            v-model="adaptiveConcurrency"
+            :limit="draftSharedLimit"
+            shared
+          />
+          <p v-else-if="form.concurrency_mode === 'auto'" class="text-xs text-gray-500 dark:text-gray-400" data-test="adaptive-unlimited">
+            {{ t('admin.upstreamManagement.adaptive.unlimitedHint') }}
+          </p>
         </section>
 
         <section class="space-y-4">
@@ -1686,6 +1696,9 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
+import AdaptiveConcurrencyField from '@/components/account/AdaptiveConcurrencyField.vue'
+import AdaptiveSchedulingStatus from '@/components/account/AdaptiveSchedulingStatus.vue'
+import { adaptiveConcurrencyChange, readAdaptiveConcurrency, validAdaptiveStart } from '@/utils/adaptiveScheduling'
 import PlatformBadge from '@/components/common/PlatformBadge.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -2398,12 +2411,14 @@ function resetForm() {
 
 function openCreate() {
   editing.value = null
+  adaptiveConcurrency.value = readAdaptiveConcurrency()
   resetForm()
   dialogOpen.value = true
 }
 
 function openEdit(item: UpstreamConfig) {
   editing.value = item
+  adaptiveConcurrency.value = readAdaptiveConcurrency(item.extra)
   Object.assign(form, {
     name: item.name,
     provider: item.provider,
@@ -2556,7 +2571,11 @@ async function saveConfig() {
       if (form.newapi_user_id) credentials.newapi_user_id = form.newapi_user_id
     }
 
+    const change = draftSharedLimit.value > 0
+      ? adaptiveConcurrencyChange(editing.value?.extra, adaptiveConcurrency.value)
+      : undefined
     const payload = {
+      ...(change ? { extra: { adaptive_concurrency: change } } : {}),
       name: form.name,
       provider: form.provider,
       site_url: form.provider === 'kedaya' ? KEDAYA_SITE_URL : form.site_url,
@@ -2614,6 +2633,10 @@ function validateFormBeforeSave(): string {
       (form.scheduler_concurrency_override ?? 0) > 1_000_000)
   ) {
     return t('admin.upstreamConfigs.messages.schedulerConcurrencyInvalid')
+  }
+  if (draftSharedLimit.value > 0 && adaptiveConcurrency.value.enabled &&
+      !validAdaptiveStart(adaptiveConcurrency.value.start, draftSharedLimit.value)) {
+    return t('admin.upstreamManagement.adaptive.invalidStart', { limit: draftSharedLimit.value })
   }
   const status = editing.value?.credentials_status || {}
   if (form.provider === 'kedaya') {
@@ -4017,14 +4040,29 @@ function schedulerConcurrencySourceLabel(item: UpstreamConfig | null): string {
   return t(`admin.upstreamConfigs.concurrency.sources.${source}`)
 }
 
-function schedulerConcurrencyDraftSourceLabel(): string {
+const adaptiveConcurrency = ref(readAdaptiveConcurrency())
+// When an override is cleared, preview the provider snapshot instead of reusing the saved override.
+const autoConcurrencyConfig = computed(() => {
+  const item = editing.value
+  return item?.scheduler_concurrency?.source === 'override' ? { ...item, scheduler_concurrency: undefined } : item
+})
+const draftSharedLimit = computed(() => {
+  const item = autoConcurrencyConfig.value
+  const display = item && upstreamConcurrencyDisplay(item)
+  const providerLimit = display && (display.state === 'limited' || display.state === 'providerDefined') && validSchedulerConcurrencyDisplayValue(display)
+    ? Number(display.value?.replace(/,/g, '')) : 0
   if (form.concurrency_mode === 'override') {
-    return t('admin.upstreamConfigs.concurrency.sources.override')
+    const override = form.scheduler_concurrency_override ?? 0
+    return providerLimit ? Math.min(override, providerLimit) : override
   }
-  const source = editing.value?.scheduler_concurrency?.source === 'override'
-    ? 'default'
-    : editing.value?.scheduler_concurrency?.source || 'default'
-  return t(`admin.upstreamConfigs.concurrency.sources.${source}`)
+  if (item?.scheduler_concurrency) return item.scheduler_concurrency.unlimited ? 0 : item.scheduler_concurrency.limit
+  return display?.state === 'unlimited' ? 0 : providerLimit || 100
+})
+
+function schedulerConcurrencyDraftSourceLabel(): string {
+  return form.concurrency_mode === 'override'
+    ? t('admin.upstreamConfigs.concurrency.sources.override')
+    : schedulerConcurrencySourceLabel(autoConcurrencyConfig.value)
 }
 
 function schedulerConcurrencyDraftEffectiveLabel(): string {
@@ -4034,10 +4072,7 @@ function schedulerConcurrencyDraftEffectiveLabel(): string {
       ? t('admin.upstreamConfigs.concurrency.limited', { count: value })
       : '—'
   }
-  if (editing.value?.scheduler_concurrency?.source === 'override') {
-    return t('admin.upstreamConfigs.concurrency.defaultValue', { count: 100 })
-  }
-  return schedulerConcurrencyEffectiveLabel(editing.value)
+  return schedulerConcurrencyEffectiveLabel(autoConcurrencyConfig.value)
 }
 
 function finiteNumberFromExtra(value: unknown): number | null {

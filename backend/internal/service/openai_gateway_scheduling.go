@@ -1033,6 +1033,9 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 	// 2. 获取可调度的 OpenAI 账号
 	// Get schedulable OpenAI accounts
 	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
+	if err == nil {
+		adaptiveCapture(ctx, accounts)
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("query accounts failed: %w", err)
 	}
@@ -1057,7 +1060,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 // The legacy scheduler may retry several candidates before finding a compatible
 // transport. A rejected WebSocket candidate must not redirect the HTTP fallback.
 func (s *OpenAIGatewayService) bindLegacyStickyCandidate(ctx context.Context, groupID *int64, sessionHash string, account *Account, transport OpenAIUpstreamTransport) {
-	if sessionHash == "" || account == nil || gatewayProfitControlGateActive(ctx) || !s.isOpenAIAccountTransportCompatible(account, transport) {
+	if adaptiveDeferBinding(ctx) || cacheGuardTentativeSelection(ctx) || sessionHash == "" || account == nil || gatewayProfitControlGateActive(ctx) || !s.isOpenAIAccountTransportCompatible(account, transport) {
 		return
 	}
 	_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, account.ID, openaiStickySessionTTL)
@@ -1327,6 +1330,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	if sessionHash != "" && s.cache != nil {
 		if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil {
 			stickyAccountID = accountID
+			adaptiveSticky(ctx, accountID)
 		}
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
@@ -1366,6 +1370,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 
 	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
+	if err == nil {
+		adaptiveCapture(ctx, accounts)
+	}
 	if err != nil {
 		return nil, err
 	}

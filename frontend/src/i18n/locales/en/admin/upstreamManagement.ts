@@ -1,5 +1,44 @@
 export default {
   upstreamManagement: {
+    adaptive: {
+      title: 'Adaptive scheduling',
+      description: 'Turning this off pauses the policies below and keeps their settings.',
+      route_health: 'Route health', account_breaker: 'Account circuit breaker', recent_overload: 'Recent overload',
+      low_rate_first: 'Prefer lower rates', adaptive_concurrency: 'Adaptive concurrency',
+      hints: {
+        route_health: 'Temporarily avoid unhealthy shared routes.',
+        account_breaker: 'Pause accounts after repeated failures and probe for recovery after cooldown.',
+        recent_overload: 'Temporarily lower the priority of recently overloaded accounts.',
+        low_rate_first: 'Prefer candidates with lower billing multipliers. Groups can override this preference.',
+        adaptive_concurrency: 'Applies to opted-in OAuth accounts and upstreams with finite concurrency limits.'
+      },
+      advanced: 'Advanced settings', route_cooldown_seconds: 'Route cooldown (s)', account_cooldown_seconds: 'Account cooldown (s)',
+      overload_seconds: 'Overload duration (s)', invalid: 'Enter whole seconds within each indicated range.',
+      model: 'Model (optional)', query: 'Check route health', modelHint: 'Checks shared route health for this model. Route health is unknown without a model.',
+      modelLabel: 'Requested model',
+      groupEnabled: 'On', groupHint: 'Applies to this group only. Inherit uses the global rate preference. Turning off adaptive scheduling pauses this policy.',
+      accountScope: 'Only this independent OAuth account is affected. ',
+      sharedScope: 'All managed keys and accounts on this upstream share one limit. The lower of the manual and reported finite limits applies. ',
+      requiresGlobal: 'Enable both adaptive scheduling and adaptive concurrency globally.',
+      unlimitedHint: 'Set a finite limit to enable adaptive concurrency for this upstream.',
+      start: 'Starting concurrency (optional)', cap: 'Use limit of {limit}', startHint: 'Leave blank or enter 0 to start at the limit of {limit}, or enter a lower value.',
+      invalidStart: 'Starting concurrency must be a whole number from 0 to {limit}.',
+      capacity: 'Concurrency {effective} / {configured}', configured: 'Configured concurrency', effective: 'Effective concurrency',
+      accountHealth: 'Account health', reason: 'Reason', failures: 'Failures / samples', probe: 'Probe active', probing: 'Probing',
+      yes: 'Yes', no: 'No', retry: 'Retry in {seconds}s', expired: 'Expired, refresh for status',
+      defaultRate: 'Default multiplier {rate}×', actualRate: 'Actual multiplier {rate}×',
+      projectionHint: 'Current snapshot. Check event records for actual request and probe outcomes.',
+      sources: {
+        global: 'Global policy', group: 'Group policy', upstream: 'Shared upstream', disabled: 'Disabled', legacy_pool: 'Legacy pool breaker',
+        static_projection: 'Static projection', runtime_event: 'Observed event', runtime: 'Runtime state', unavailable: 'Unavailable'
+      },
+      states: { healthy: 'Healthy', open: 'Open', half_open: 'Half-open', unknown: 'Unknown', disabled: 'Disabled' },
+      reasons: {
+        route_open: 'Route circuit open', account_open: 'Account circuit open', route_half_open: 'Route half-open', account_half_open: 'Account half-open',
+        route_reopen: 'Route circuit reopened', account_reopen: 'Account circuit reopened', route_recovered: 'Route recovered', account_recovered: 'Account recovered',
+        recent_overload: 'Recent overload', platform_all_unhealthy: 'All platform routes unhealthy'
+      }
+    },
     protection: {
       ttftUnsupported: 'TTFT protection currently supports OpenAI groups and their upstream accounts only.',
       platforms: 'Scheduling protection platforms', platformsHint: 'The platform scope applies to upstream accounts and groups. OpenAI is selected by default. TTFT currently supports OpenAI; other selected platforms use cache protection.',

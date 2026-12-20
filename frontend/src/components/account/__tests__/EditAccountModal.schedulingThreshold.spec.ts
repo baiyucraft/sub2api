@@ -128,6 +128,33 @@ function mountModal(account: any) {
   })
 }
 
+describe('EditAccountModal adaptive concurrency', () => {
+  it('saves a lower start only on the independent OAuth account and keeps unrelated extra', async () => {
+    const account = { ...buildAccount('openai'), type: 'oauth', concurrency: 5, extra: { keep: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-test="adaptive-concurrency-enabled"]').trigger('click')
+    const start = wrapper.get('[data-test="adaptive-concurrency-start"]')
+    await start.setValue('6')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    await start.setValue('2')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra).toMatchObject({ keep: true, adaptive_concurrency: { enabled: true, start: 2 } })
+    wrapper.unmount()
+  })
+
+  it.each([{ type: 'apikey' }, { parent_account_id: 3 }, { upstream_config_id: 1, upstream_key_id: 2 }])(
+    'hides the setting on an ineligible account %j', async overrides => {
+      const wrapper = mountModal({ ...buildAccount('openai'), type: 'oauth', ...overrides })
+      expect(wrapper.find('[data-test="adaptive-concurrency"]').exists()).toBe(false)
+      wrapper.unmount()
+    }
+  )
+})
+
 describe('EditAccountModal 账号自动停调阈值覆盖（套餐平台）', () => {
   beforeEach(() => {
     authIsSimpleMode.value = true

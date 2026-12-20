@@ -576,6 +576,12 @@ func redactAccountManagedExtra(extra map[string]any) map[string]any {
 	redacted := make(map[string]any, len(extra))
 	for key, value := range extra {
 		switch {
+		case key == "adaptive_scheduling":
+			continue
+		case key == service.AdaptiveConcurrencyExtraKey:
+			if _, _, valid := service.AdaptiveConcurrencyValues(extra); valid {
+				redacted[key] = value
+			}
 		case key == "upstream_rate_multiplier",
 			key == "upstream_source_rate_multiplier",
 			key == "upstream_recharge_rate",

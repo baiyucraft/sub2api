@@ -74,6 +74,7 @@ export interface GroupCacheGuardPolicy {
   source: GroupTTFTGuardPolicySource
 }
 export interface GroupUpstreamProtectionPolicy {
+  low_rate_first?: boolean | null
   group_id: number
   group_name: string
   group_platform: GroupPlatform
@@ -87,6 +88,7 @@ export interface GroupUpstreamProtectionPolicy {
   updated_at?: string
 }
 export interface UpdateGroupUpstreamProtectionPolicyRequest {
+  low_rate_first?: boolean | null
   priority: GroupUpstreamProtectionPolicy['priority']
   ttft: UpdateGroupTTFTGuardPolicyRequest
   cache: Pick<GroupCacheGuardPolicy, 'mode' | 'threshold_percent' | 'recovery_threshold_percent' | 'min_valid_requests'>

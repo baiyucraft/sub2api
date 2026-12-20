@@ -17,7 +17,7 @@ func (s *GatewayService) WithGatewaySchedulingProtectionMigration(ctx context.Co
 		model := schedulingProtectionSendValidationModel(sendCtx)
 		sendCtx = withGatewayProtectionRecheck(sendCtx, groupID, model)
 		latest, err := s.refreshGatewayProtectionCandidateAt(sendCtx, account, true)
-		if err != nil || latest.SchedulingConcurrencyTarget() != account.SchedulingConcurrencyTarget() {
+		if err != nil || !sameAdmissionTarget(ctx, latest.SchedulingConcurrencyTarget(), account.SchedulingConcurrencyTarget()) {
 			return schedulingProtectionScopeChangedError()
 		}
 		latest, vetoed, reason := s.GatewayProfitControlVetoLatest(sendCtx, latest)

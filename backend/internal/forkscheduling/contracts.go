@@ -80,6 +80,18 @@ type ConcurrencyTarget struct {
 	Kind  string `json:"kind"`
 	ID    int64  `json:"id"`
 	Limit int    `json:"limit"`
+	// Adaptive is a snapshot of the opted-in policy. Limit always retains the
+	// original configured value. Runtime limits live exclusively in Redis.
+	Adaptive AdaptiveConcurrencyPolicy `json:"-"`
+}
+
+// AdaptiveConcurrencyPolicy is shared by every key of the same upstream.
+// A zero ceiling disables it. Revision orders snapshots, including updates
+// that do not change the policy and therefore must not erase learned limits.
+type AdaptiveConcurrencyPolicy struct {
+	Ceiling  int
+	Start    int
+	Revision int64
 }
 
 // ConcurrencyAccountView is the minimal account data needed to resolve the

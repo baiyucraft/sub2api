@@ -1019,6 +1019,15 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	extra := service.MergeOpenAICodexTicketExtra(copyJSONMap(normalizeJSONMap(account.Extra)), currentExtra)
+	if settings.PreserveAdaptiveConcurrency {
+		delete(extra, service.AdaptiveConcurrencyExtraKey)
+		if value, ok := currentExtra[service.AdaptiveConcurrencyExtraKey]; ok && account.Type == service.AccountTypeOAuth && !account.IsShadow() && account.UpstreamConfigID == nil && account.UpstreamKeyID == nil {
+			if extra == nil {
+				extra = make(map[string]any)
+			}
+			extra[service.AdaptiveConcurrencyExtraKey] = value
+		}
+	}
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
@@ -4428,12 +4437,7 @@ func (r *accountRepository) accountsToService(ctx context.Context, accounts []*d
 					enabled = *cfg.SchedulingEnabled
 				}
 				out.UpstreamSchedulingEnabled = &enabled
-				resolvedConcurrency := service.ResolveUpstreamSchedulerConcurrency(cfg.Extra)
-				out.UpstreamConcurrencyLimit = resolvedConcurrency.Limit
-				out.UpstreamConcurrencySource = resolvedConcurrency.Source
-				out.UpstreamConcurrencyUsesDefault = resolvedConcurrency.UsesDefault
-				out.UpstreamConcurrencyUnlimited = resolvedConcurrency.Unlimited
-				out.UpstreamConcurrencyOverride = resolvedConcurrency.Override
+				out.ApplyUpstreamConcurrency(cfg)
 				if cfg.ProxyID != nil {
 					out.ProxyID = cfg.ProxyID
 					if proxy, ok := proxyMap[*cfg.ProxyID]; ok {

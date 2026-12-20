@@ -77,7 +77,8 @@ var (
 	// ARGV[2] = TTL（秒）
 	// ARGV[3] = requestID
 	// 返回 {是否成功, Redis 当前秒}，Go 侧复用同一时间源写活跃索引，省去额外 TIME 往返。
-	acquireScript = redis.NewScript(`
+	// Optional KEYS[3] and ARGV[4:6] select the adaptive target policy.
+	acquireScript = redis.NewScript(adaptiveConcurrencyLua + `
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
 		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
 		redis.replicate_commands()
@@ -106,10 +107,16 @@ var (
 
 		-- 检查是否达到并发上限
 		local count = redis.call('ZCARD', key) + redis.call('ZCARD', liveKey)
+		local generation = 0
+		if KEYS[3] then
+			local limit
+			limit, generation = admissionLimit(KEYS[3], ARGV[4], ARGV[5], ARGV[6], count, now)
+			maxConcurrency = math.min(maxConcurrency, limit)
+		end
 		if count < maxConcurrency then
 			redis.call('ZADD', key, now, requestID)
 			redis.call('EXPIRE', key, ttl)
-			return {1, now}
+			return {1, now, generation}
 		end
 
 		return {0, now}
@@ -137,7 +144,7 @@ var (
 		return redis.call('ZCARD', key) + redis.call('ZCARD', liveKey)
 	`)
 
-	acquireLiveLeaseScript = redis.NewScript(`
+	acquireLiveLeaseScript = redis.NewScript(adaptiveConcurrencyLua + `
 		redis.replicate_commands()
 		local accountRegular = KEYS[1]
 		local accountLive = KEYS[2]
@@ -157,11 +164,21 @@ var (
 		if redis.call('ZSCORE', accountLive, leaseID) ~= false then
 			return 1
 		end
-		local accountCount = redis.call('ZCARD', accountRegular) + redis.call('ZCARD', accountLive)
+		if KEYS[6] then
+			redis.call('ZREMRANGEBYSCORE', accountRegular, '-inf', now - tonumber(ARGV[9]))
+		end
+		local regularCount = redis.call('ZCARD', accountRegular)
+		local accountCount = regularCount + redis.call('ZCARD', accountLive)
 		local userCount = redis.call('ZCARD', userRegular) + redis.call('ZCARD', userLive)
 		local allowance = 0
 		if replacing == 1 then allowance = 1 end
-		if accountMax > 0 and accountCount >= accountMax + allowance then return 0 end
+		local accountAllowance = allowance
+		if KEYS[6] then
+			accountAllowance = math.min(regularCount, allowance)
+			local limit = admissionLimit(KEYS[6], ARGV[6], ARGV[7], ARGV[8], accountCount - accountAllowance, now)
+			accountMax = math.min(accountMax, limit)
+		end
+		if accountMax > 0 and accountCount >= accountMax + accountAllowance then return 0 end
 		if userMax > 0 and userCount >= userMax + allowance then return 0 end
 		redis.call('ZADD', accountLive, now, leaseID)
 		redis.call('ZADD', userLive, now, leaseID)
@@ -657,6 +674,10 @@ func runScriptInt64Pair(ctx context.Context, rdb *redis.Client, script *redis.Sc
 	if err != nil {
 		return 0, 0, err
 	}
+	return scriptInt64Pair(raw)
+}
+
+func scriptInt64Pair(raw any) (int64, int64, error) {
 	first, err := redisScriptInt64At(raw, 0)
 	if err != nil {
 		return 0, 0, fmt.Errorf("parse script value 0: %w", err)
@@ -795,11 +816,28 @@ func (c *concurrencyCache) AcquireConcurrencyTargetSlot(ctx context.Context, tar
 		}
 		return true, nil
 	}
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{slotKey, liveKey}, target.Limit, c.slotTTLSeconds, requestID)
+	keys := []string{slotKey, liveKey}
+	args := []any{target.Limit, c.slotTTLSeconds, requestID}
+	if p := target.Adaptive; p.Ceiling > 0 && service.AdaptiveConcurrencyEnabled(ctx) {
+		keys = append(keys, adaptiveConcurrencyKey(target))
+		args = append(args, p.Ceiling, p.Start, p.Revision)
+	}
+	raw, err := acquireScript.Run(ctx, c.rdb, keys, args...).Slice()
+	if err != nil {
+		return false, err
+	}
+	result, now, err := scriptInt64Pair(raw)
 	if err != nil {
 		return false, err
 	}
 	if result == 1 {
+		if len(keys) == 3 && len(raw) == 3 {
+			generation, err := redisScriptInt64At(raw, 2)
+			if err != nil {
+				return false, err
+			}
+			service.RecordAdaptiveConcurrencyAdmission(ctx, target, generation)
+		}
 		c.touchActiveIndexAt(ctx, indexKey, id, now+int64(c.slotTTLSeconds))
 	}
 	return result == 1, nil
@@ -1008,13 +1046,13 @@ func (c *concurrencyCache) AcquireLiveTargetLease(
 	if replacingRegularSlots {
 		replacing = 1
 	}
-	result, err := acquireLiveLeaseScript.Run(ctx, c.rdb, []string{
-		slotKey,
-		liveKey,
-		userSlotKey(userID),
-		liveUserSlotKey(userID),
-		liveAPIKeySlotKey(apiKeyID),
-	}, target.Limit, userMax, liveLeaseTTLSeconds, leaseID, replacing).Int()
+	keys := []string{slotKey, liveKey, userSlotKey(userID), liveUserSlotKey(userID), liveAPIKeySlotKey(apiKeyID)}
+	args := []any{target.Limit, userMax, liveLeaseTTLSeconds, leaseID, replacing}
+	if p := target.Adaptive; p.Ceiling > 0 && target.Limit > 0 && service.AdaptiveConcurrencyEnabled(ctx) {
+		keys = append(keys, adaptiveConcurrencyKey(target))
+		args = append(args, p.Ceiling, p.Start, p.Revision, c.slotTTLSeconds)
+	}
+	result, err := acquireLiveLeaseScript.Run(ctx, c.rdb, keys, args...).Int()
 	return result == 1, err
 }
 
@@ -1219,6 +1257,7 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 	type targetCmds struct {
 		key            string
 		maxConcurrency int
+		adaptive       adaptiveLimitRead
 		zcardCmd       *redis.IntCmd
 		liveCmd        *redis.IntCmd
 		getCmd         *redis.StringCmd
@@ -1226,7 +1265,7 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 	cmds := make(map[string]targetCmds, len(accounts))
 	accountTargets := make(map[int64]string, len(accounts))
 	for _, acc := range accounts {
-		target := service.ConcurrencyTarget{Kind: acc.TargetKind, ID: acc.TargetID, Limit: acc.MaxConcurrency}
+		target := service.ConcurrencyTarget{Kind: acc.TargetKind, ID: acc.TargetID, Limit: acc.MaxConcurrency, Adaptive: acc.Adaptive}
 		if target.Kind != service.ConcurrencyTargetUpstream || target.ID <= 0 {
 			target.Kind = service.ConcurrencyTargetAccount
 			target.ID = acc.ID
@@ -1239,13 +1278,17 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 		slotKey, liveKey, waitKey, _, _ := targetKeys(target)
 		pipe.ZRemRangeByScore(ctx, slotKey, "-inf", strconv.FormatInt(cutoffTime, 10))
 		pipe.ZRemRangeByScore(ctx, liveKey, "-inf", strconv.FormatInt(now.Unix()-liveLeaseTTLSeconds, 10))
-		cmds[targetKey] = targetCmds{
+		cmd := targetCmds{
 			key:            targetKey,
 			maxConcurrency: acc.MaxConcurrency,
 			zcardCmd:       pipe.ZCard(ctx, slotKey),
 			liveCmd:        pipe.ZCard(ctx, liveKey),
 			getCmd:         pipe.Get(ctx, waitKey),
 		}
+		if target.Adaptive.Ceiling > 0 && service.AdaptiveConcurrencyEnabled(ctx) {
+			cmd.adaptive = readAdaptiveLimit(ctx, pipe, target)
+		}
+		cmds[targetKey] = cmd
 	}
 
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
@@ -1260,6 +1303,9 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 			waitingCount = v
 		}
 		loadRate := 0
+		if cmd.adaptive.cmd != nil {
+			cmd.maxConcurrency = cmd.adaptive.effective()
+		}
 		if cmd.maxConcurrency > 0 {
 			loadRate = (currentConcurrency + waitingCount) * 100 / cmd.maxConcurrency
 		}

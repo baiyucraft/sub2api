@@ -13,6 +13,7 @@
 | NewAPI 兼容 | 旧 `data.id + Cookie`、新 `data.user.id + access_token`、数字/空 code、Bearer 与 `New-Api-User`、三种认证模式；过期 JWT 优先同会话 refresh，Origin/SID 且不带旧 Bearer；路径受限 Cookie 的属性、轮转、删除与 JSON 重启恢复；跨源重定向、身份/SID 变化与过期刷新结果拒绝；transport/403/409/5xx 不追加登录，401/旧无 Cookie/404 等有限回退；AUTH 白名单与 HTTP 状态记录，业务 409 不进入认证冲突冷却 |
 | 认证持久化时序 | login/refresh 成功、业务失败仍保存新密文；checkpoint 保存失败不发业务；失败记账不覆盖刚发布的 secret；成功业务再次序列化 Cookie 轮转；NewAPI 过期句柄保留 refresh 材料、失败不清零异常，恢复动作不重复；Sub2API 原计数与恢复预算保持；脱敏 API/日志不泄露 Token/Cookie |
 | 同步错误归因 | persist/account_apply 错误先按真实落库阶段归类，文本包含 key/group/token 不覆盖为分页、分组或认证失败；SQLSTATE 23 类约束拒绝不标记可重试，连接及事务冲突保持可重试；结构化上游 HTTP/AUTH 错误继续按真实端点和状态码分类 |
+| 自适应上游调度 | 在隔离 Redis 上执行健康窗、同源独立 Key、半开租约、代次和并发竞争测试，在隔离 PostgreSQL 上验证迁移 327、分组策略与 outbox 同事务回滚。回放旧版与高级入口的联合保护、过载、倍率和关闭回退。回归权限、全局设置、分组继承、账号与上游的并发起点、静态投影及双语交互。参见模块指南 18。 |
 | 共享并发 | 同上游多 Key 共享 slot/lease/queue/load，不同上游隔离，优先级来源解析，降低上限不终止已有请求 |
 | 容量故障转移 | 普通 OpenAI 等待队列满按共享并发目标换号；上游绑定账号 429 在同号重试耗尽后按账号换号；共享运行时开关/独立预算/可配置耗尽状态；设置关闭保留上游 429；流式与 WebSocket 不拼接跨账号语义输出；Ops 保留真实 upstream_status=429 |
 | LoadFactor | 普通账号硬并发使用 Concurrency，调度容量使用 LoadFactor 或回退；上游账号忽略派生账号字段；Priority/倍率同步不改 LoadFactor |

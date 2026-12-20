@@ -28,6 +28,40 @@
         </label>
         <p class="mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.protection.sharedMetrics') }}</p>
       </section>
+      <section v-if="!probeOnly" class="space-y-4 rounded-2xl border border-gray-200 p-5 dark:border-dark-700" data-test="adaptive-settings">
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <h4 class="font-semibold text-gray-900 dark:text-white">{{ t('admin.upstreamManagement.adaptive.title') }}</h4>
+            <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.adaptive.description') }}</p>
+          </div>
+          <Toggle v-model="draft.adaptive_scheduling.enabled" data-test="adaptive-enabled" :aria-label="t('admin.upstreamManagement.adaptive.title')" />
+        </div>
+        <div class="grid gap-x-6 gap-y-3 border-t border-gray-200 pt-4 dark:border-dark-700 sm:grid-cols-2">
+          <div v-for="key in adaptiveFeatures" :key="key" class="flex items-start justify-between gap-3">
+            <div>
+              <p class="text-sm font-medium text-gray-800 dark:text-gray-200">{{ t(`admin.upstreamManagement.adaptive.${key}`) }}</p>
+              <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t(`admin.upstreamManagement.adaptive.hints.${key}`) }}</p>
+            </div>
+            <Toggle
+              v-model="draft.adaptive_scheduling[key]"
+              :disabled="!draft.adaptive_scheduling.enabled"
+              :data-test="`adaptive-${key}`"
+              :aria-label="t(`admin.upstreamManagement.adaptive.${key}`)"
+            />
+          </div>
+        </div>
+        <details class="border-t border-gray-200 pt-3 dark:border-dark-700">
+          <summary class="cursor-pointer text-sm font-medium">{{ t('admin.upstreamManagement.adaptive.advanced') }}</summary>
+          <div class="mt-3 grid gap-3 sm:grid-cols-3">
+            <label v-for="(max, key) in adaptiveDurations" :key="key" class="space-y-1.5">
+              <span class="text-sm">{{ t(`admin.upstreamManagement.adaptive.${key}`) }}</span>
+              <input v-model.number="draft.adaptive_scheduling[key]" :data-test="`adaptive-${key}`" type="number" min="1" :max="max" step="1" class="input" />
+              <span class="block text-xs text-gray-500 dark:text-gray-400">1–{{ max }}</span>
+            </label>
+          </div>
+        </details>
+        <p v-if="!adaptiveValid" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ t('admin.upstreamManagement.adaptive.invalid') }}</p>
+      </section>
       <section v-if="!probeOnly" class="rounded-2xl border border-gray-200 bg-gray-50/70 p-5 dark:border-dark-700 dark:bg-dark-800/60">
         <div class="flex items-start justify-between gap-5">
           <div class="min-w-0">
@@ -257,7 +291,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import upstreamManagementAPI, { type ProbePlatformDescriptor, type UpstreamManagementSettings, type UpstreamCacheGuardSettings } from '@/api/admin/upstreamManagement'
+import upstreamManagementAPI, { type AdaptiveSchedulingSettings, type ProbePlatformDescriptor, type UpstreamManagementSettings, type UpstreamCacheGuardSettings } from '@/api/admin/upstreamManagement'
 import { useAppStore } from '@/stores/app'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -282,11 +316,22 @@ const legacyPlatforms: ProbePlatformDescriptor[] = [
   { id: 'anthropic', label: 'Anthropic', models: [], probe_supported: true },
   { id: 'gemini', label: 'Gemini', models: [], probe_supported: true }
 ]
-type SettingsDraft = UpstreamManagementSettings & { cache_guard: UpstreamCacheGuardSettings; scheduling_protection_platforms: string[] }
+type SettingsDraft = UpstreamManagementSettings & {
+  adaptive_scheduling: AdaptiveSchedulingSettings
+  cache_guard: UpstreamCacheGuardSettings
+  scheduling_protection_platforms: string[]
+}
+const adaptiveFeatures = ['route_health', 'account_breaker', 'recent_overload', 'low_rate_first', 'adaptive_concurrency'] as const
+const adaptiveDurations = { route_cooldown_seconds: 300, account_cooldown_seconds: 900, overload_seconds: 86400 }
 const DEFAULT_CONFIDENCE_TIMEOUT_SECONDS = 60
 const MIN_CONFIDENCE_TIMEOUT_SECONDS = 30
 const MAX_CONFIDENCE_TIMEOUT_SECONDS = 90
 const defaults: SettingsDraft = {
+  adaptive_scheduling: {
+    enabled: true, route_health: true, account_breaker: true, recent_overload: true,
+    low_rate_first: false, adaptive_concurrency: false,
+    route_cooldown_seconds: 15, account_cooldown_seconds: 60, overload_seconds: 60
+  },
   scheduling_priority: 'cache_first',
   scheduling_protection_platforms: ['openai'],
   cache_guard: { mode: 'disabled', group_ids: [], threshold_percent: 75, window_minutes: 60, min_valid_requests: 20, recovery_threshold_percent: 80, cooldown_minutes: 10, trial_percent: 10, protection_evidence_expiry_minutes: 15, session_window_migration_threshold_percent: null, recovery_min_sessions: 3 },
@@ -303,6 +348,10 @@ const defaults: SettingsDraft = {
   pool_mode_retry_status_codes: [401, 403, 429]
 }
 const draft = reactive<SettingsDraft>(structuredClone(defaults))
+const adaptiveValid = computed(() => Object.entries(adaptiveDurations).every(([key, max]) => {
+  const value = draft.adaptive_scheduling[key as keyof typeof adaptiveDurations]
+  return Number.isInteger(value) && value >= 1 && value <= max
+}))
 const sessionWindowMigrationThreshold = computed<number | ''>({
   get: () => draft.cache_guard.session_window_migration_threshold_percent ?? '',
   set: value => { draft.cache_guard.session_window_migration_threshold_percent = value === '' ? null : value }
@@ -366,7 +415,7 @@ const valid = computed(() => {
     platforms.value.filter(platform => platform.probe_supported).every(platform => {
       const value = draft.probe_models[platform.id]?.trim() || ''
       return value.length > 0 && value.length <= 120
-    }) && parsePoolModeRetryStatusCodes() !== null && (probeOnly.value || cacheGuardValid.value)
+    }) && parsePoolModeRetryStatusCodes() !== null && (probeOnly.value || (cacheGuardValid.value && adaptiveValid.value))
 })
 
 function parsePoolModeRetryStatusCodes(): number[] | null {
@@ -399,6 +448,7 @@ async function load() {
       upstreamManagementAPI.getProbeModelCandidates()
     ])
     if (request !== loadGeneration || !props.show) return
+    draft.adaptive_scheduling = { ...defaults.adaptive_scheduling, ...settings.adaptive_scheduling }
     draft.cache_guard = { ...defaults.cache_guard, ...settings.cache_guard, group_ids: [...(settings.cache_guard?.group_ids || [])] }
     draft.cache_guard.session_window_migration_threshold_percent = settings.cache_guard?.session_window_migration_threshold_percent ?? null
     draft.cache_guard.recovery_min_sessions = settings.cache_guard?.recovery_min_sessions ?? defaults.cache_guard.recovery_min_sessions
@@ -452,7 +502,11 @@ async function save() {
       if (!confirmed) return
     }
     const payload: UpstreamManagementSettings = {
-      ...(probeOnly.value ? {} : { scheduling_priority: draft.scheduling_priority, scheduling_protection_platforms: [...draft.scheduling_protection_platforms].sort() }),
+      ...(probeOnly.value ? {} : {
+        adaptive_scheduling: { ...draft.adaptive_scheduling },
+        scheduling_priority: draft.scheduling_priority,
+        scheduling_protection_platforms: [...draft.scheduling_protection_platforms].sort()
+      }),
       ttft_guard: { ...draft.ttft_guard },
       probe_guard: {
         enabled: Boolean(draft.probe_guard.enabled),

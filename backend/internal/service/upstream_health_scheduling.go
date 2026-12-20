@@ -66,7 +66,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					// Profit-controlled requests still bind at terminal admission.
 					if preference.Migration && result.Account.ID != preference.KeepAccountID {
 						result.cacheGuardMigrationAccountID = result.Account.ID
-					} else if preference.KeepAccountID == 0 && sessionHash != "" {
+					} else if preference.KeepAccountID == 0 && sessionHash != "" && !result.AdaptiveTemporary() {
 						result.cacheGuardDeferredBinding = true
 					}
 				}
@@ -88,6 +88,9 @@ func selectGatewayCacheGuardTiers(ctx context.Context, preference cacheGuardPref
 		// A saturated destination must leave an existing session on its source.
 		// Only a hard-invalid source allows the original scheduler to replace it.
 		tiers = append(append([][]int64(nil), tiers...), []int64{preference.KeepAccountID})
+	}
+	if preference.Migration || preference.KeepAccountID > 0 || preference.TrialAccountID > 0 {
+		ctx = lockAdaptiveSelection(ctx)
 	}
 	ctx = withProtectionCandidateScope(ctx, preference.candidateScope())
 	exclusions := preference.tierExclusions(base)

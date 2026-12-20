@@ -355,6 +355,7 @@ type AccountWithConcurrency struct {
 	MaxConcurrency int
 	TargetKind     string
 	TargetID       int64
+	Adaptive       AdaptiveConcurrencyPolicy
 }
 
 type UserWithConcurrency struct {
@@ -806,7 +807,9 @@ func (s *ConcurrencyService) getAccountsLoadBatch(ctx context.Context, accounts 
 	}
 
 	ttl := time.Duration(s.accountLoadCacheTTL.Load())
-	if !allowCache || ttl <= 0 {
+	// Learned limits can change on any instance. Never serve a denominator
+	// from a previous generation or share it with non-adaptive requests.
+	if !allowCache || ttl <= 0 || hasAdaptiveConcurrency(ctx, accounts) {
 		return s.fetchAccountsLoadBatch(ctx, accounts)
 	}
 

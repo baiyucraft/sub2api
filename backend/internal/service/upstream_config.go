@@ -82,6 +82,7 @@ type UpstreamConfig struct {
 	Credentials                       map[string]any
 	KedayaPassword                    string `json:"-"`
 	Extra                             map[string]any
+	AdaptiveConcurrencyProvided       bool `json:"-"`
 	SchedulerConcurrencyOverride      *int
 	ClearSchedulerConcurrencyOverride bool
 	ProxyID                           *int64
@@ -109,6 +110,7 @@ type UpstreamConfig struct {
 }
 
 type UpstreamManagementSettings struct {
+	AdaptiveScheduling            *AdaptiveSchedulingSettings     `json:"adaptive_scheduling"`
 	SchedulingProtectionPlatforms []string                        `json:"scheduling_protection_platforms"`
 	SchedulingPriority            string                          `json:"scheduling_priority"`
 	CacheGuard                    *UpstreamCacheGuardSettings     `json:"cache_guard"`
@@ -588,9 +590,14 @@ func (s *UpstreamConfigService) GetProbePlatformCatalog() []UpstreamProbePlatfor
 }
 
 func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (UpstreamManagementSettings, error) {
+	adaptive := DefaultAdaptiveSchedulingSettings()
 	if s == nil || s.settingService == nil {
 		cacheGuard := DefaultUpstreamCacheGuardSettings()
-		return UpstreamManagementSettings{SchedulingProtectionPlatforms: DefaultSchedulingProtectionPlatforms(), SchedulingPriority: SchedulingPriorityCacheFirst, CacheGuard: &cacheGuard, TTFTGuard: *DefaultOpenAITTFTGuardSettings(), ProbeModels: DefaultUpstreamProbeModels(), ProbeIntervalSeconds: DefaultUpstreamProbeIntervalSeconds, ProbeIntervalsByPlatform: map[string]int{}, ProbeGuard: DefaultUpstreamProbeGuardSettings(), ModelAliasRules: map[string]string{}, ConfidenceProbeTimeoutSeconds: DefaultUpstreamConfidenceProbeTimeoutSeconds, ConfidenceProbe: DefaultUpstreamConfidenceProbeSettings(), PoolModeRetryStatusCodes: cloneUpstreamPoolModeRetryStatusCodes(defaultUpstreamPoolModeRetryStatusCodes)}, nil
+		return UpstreamManagementSettings{AdaptiveScheduling: &adaptive, SchedulingProtectionPlatforms: DefaultSchedulingProtectionPlatforms(), SchedulingPriority: SchedulingPriorityCacheFirst, CacheGuard: &cacheGuard, TTFTGuard: *DefaultOpenAITTFTGuardSettings(), ProbeModels: DefaultUpstreamProbeModels(), ProbeIntervalSeconds: DefaultUpstreamProbeIntervalSeconds, ProbeIntervalsByPlatform: map[string]int{}, ProbeGuard: DefaultUpstreamProbeGuardSettings(), ModelAliasRules: map[string]string{}, ConfidenceProbeTimeoutSeconds: DefaultUpstreamConfidenceProbeTimeoutSeconds, ConfidenceProbe: DefaultUpstreamConfidenceProbeSettings(), PoolModeRetryStatusCodes: cloneUpstreamPoolModeRetryStatusCodes(defaultUpstreamPoolModeRetryStatusCodes)}, nil
+	}
+	adaptive, err := s.settingService.loadAdaptiveSettings(ctx, false)
+	if err != nil {
+		return UpstreamManagementSettings{}, err
 	}
 	ttft, err := s.settingService.GetOpenAITTFTGuardSettings(ctx)
 	if err != nil {
@@ -643,7 +650,7 @@ func (s *UpstreamConfigService) GetManagementSettings(ctx context.Context) (Upst
 	if err != nil {
 		return UpstreamManagementSettings{}, err
 	}
-	return UpstreamManagementSettings{SchedulingProtectionPlatforms: platforms, SchedulingPriority: priority, CacheGuard: &cacheGuard, TTFTGuard: *ttft, ProbeModels: models, ProbeIntervalSeconds: interval, ProbeIntervalsByPlatform: intervalsByPlatform, ProbeGuard: guard, ModelAliasRules: aliases, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidence, PoolModeRetryStatusCodes: retryCodes}, nil
+	return UpstreamManagementSettings{AdaptiveScheduling: &adaptive, SchedulingProtectionPlatforms: platforms, SchedulingPriority: priority, CacheGuard: &cacheGuard, TTFTGuard: *ttft, ProbeModels: models, ProbeIntervalSeconds: interval, ProbeIntervalsByPlatform: intervalsByPlatform, ProbeGuard: guard, ModelAliasRules: aliases, ConfidenceProbeTimeoutSeconds: confidenceTimeout, ConfidenceProbe: confidence, PoolModeRetryStatusCodes: retryCodes}, nil
 }
 
 func (s *UpstreamConfigService) getManagementRetryStatusCodes(ctx context.Context) ([]int, error) {
@@ -933,7 +940,11 @@ func (s *UpstreamConfigService) Create(ctx context.Context, config *UpstreamConf
 			return nil, err
 		}
 		delete(config.Extra, Sub2APIPendingCredentialsExtraKey)
+		delete(config.Extra, UpstreamSchedulerConcurrencyOverrideKey)
 		if err := applyUpstreamSchedulerConcurrencyOverride(config); err != nil {
+			return nil, err
+		}
+		if err := ValidateUpstreamAdaptiveConcurrency(config.Extra); err != nil {
 			return nil, err
 		}
 	}
@@ -1014,20 +1025,38 @@ func (s *UpstreamConfigService) updateUpstreamConfig(ctx context.Context, curren
 	if err := s.prepareKedayaCredentials(current, &previous); err != nil {
 		return nil, err
 	}
-	previousOverride := extraValue(current.Extra, UpstreamSchedulerConcurrencyOverrideKey)
+	_, current.AdaptiveConcurrencyProvided = patch.Extra[AdaptiveConcurrencyExtraKey]
 	if patch.Extra != nil {
-		current.Extra = patch.Extra
-	}
-	if !patch.ClearSchedulerConcurrencyOverride && patch.SchedulerConcurrencyOverride == nil && previousOverride != nil {
-		if current.Extra == nil {
-			current.Extra = map[string]any{}
+		if _, exists := patch.Extra["adaptive_scheduling"]; exists {
+			return nil, infraerrors.BadRequest("ADAPTIVE_SCHEDULING_READ_ONLY", "adaptive_scheduling is read-only")
 		}
-		current.Extra[UpstreamSchedulerConcurrencyOverrideKey] = previousOverride
+		// A concurrency-only edit must not replace provider metadata with the
+		// redacted GET response. Provider snapshots and typed overrides are
+		// never authoritative when posted through the generic extra map.
+		if current.AdaptiveConcurrencyProvided {
+			current.Extra = mergeMap(nil, previous.Extra)
+			current.Extra[AdaptiveConcurrencyExtraKey] = patch.Extra[AdaptiveConcurrencyExtraKey]
+		} else {
+			current.Extra = patch.Extra
+			preserveAdaptiveConcurrency(current.Extra, previous.Extra)
+			for _, key := range []string{UpstreamSchedulerConcurrencyOverrideKey, upstreamConcurrencySnapshotKey} {
+				if value, ok := previous.Extra[key]; ok {
+					current.Extra[key] = value
+				} else {
+					delete(current.Extra, key)
+				}
+			}
+		}
 	}
 	current.SchedulerConcurrencyOverride = patch.SchedulerConcurrencyOverride
 	current.ClearSchedulerConcurrencyOverride = patch.ClearSchedulerConcurrencyOverride
 	if err := applyUpstreamSchedulerConcurrencyOverride(current); err != nil {
 		return nil, err
+	}
+	if current.AdaptiveConcurrencyProvided {
+		if err := ValidateUpstreamAdaptiveConcurrency(current.Extra); err != nil {
+			return nil, err
+		}
 	}
 	if err := normalizeAndValidateUpstreamConfig(current, false); err != nil {
 		return nil, err

@@ -1672,7 +1672,23 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export interface AdaptiveSchedulingSnapshot {
+  source: string
+  low_rate_first?: boolean
+  reason: string
+  route_state: string
+  account_state: string
+  failures: number
+  samples: number
+  retry_after_seconds: number
+  probe: boolean
+  recent_overload: boolean
+  configured_concurrency: number
+  effective_concurrency: number
+}
+
 export interface Account {
+  adaptive_scheduling?: AdaptiveSchedulingSnapshot | null
   id: number
   name: string
   notes?: string | null
@@ -2007,6 +2023,7 @@ export interface AccountSchedulerScoreFactor {
 }
 
 export interface AccountSchedulerScore {
+  adaptive_scheduling?: AdaptiveSchedulingSnapshot | null
   base_score: number
   sticky_score?: number
   sticky_score_infinity?: boolean

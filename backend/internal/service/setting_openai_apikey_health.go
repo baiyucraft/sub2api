@@ -12,8 +12,18 @@ import (
 const openAIAPIKeyHealthBreakerSettingsCacheTTL = 30 * time.Second
 
 type cachedOpenAIAPIKeyHealthBreakerSettings struct {
+	explicit  bool
 	settings  OpenAIAPIKeyHealthBreakerSettings
 	expiresAt time.Time
+}
+
+// Keep explicit opt-outs as well as the old failure-only window.
+func (s *SettingService) hasExplicitPoolBreaker(ctx context.Context) bool {
+	if _, err := s.GetOpenAIAPIKeyHealthBreakerSettings(ctx); err != nil {
+		return true
+	}
+	cached, _ := s.openAIAPIKeyHealthBreakerCache.Load().(*cachedOpenAIAPIKeyHealthBreakerSettings)
+	return cached != nil && cached.explicit
 }
 
 func normalizeOpenAIAPIKeyHealthBreakerSettings(settings *OpenAIAPIKeyHealthBreakerSettings) *OpenAIAPIKeyHealthBreakerSettings {
@@ -61,6 +71,7 @@ func (s *SettingService) GetOpenAIAPIKeyHealthBreakerSettings(ctx context.Contex
 	}
 	s.openAIAPIKeyHealthBreakerCache.Store(&cachedOpenAIAPIKeyHealthBreakerSettings{
 		settings:  *settings,
+		explicit:  err == nil && strings.TrimSpace(value) != "",
 		expiresAt: time.Now().Add(openAIAPIKeyHealthBreakerSettingsCacheTTL),
 	})
 	result := *settings

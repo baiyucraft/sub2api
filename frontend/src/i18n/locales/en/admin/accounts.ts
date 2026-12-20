@@ -373,7 +373,7 @@ export default {
         showFactors: 'View score factors',
         showFactorsFor: 'View score factors for {account} in {group}',
         factorBreakdown: 'Score factor breakdown',
-        snapshotHint: 'Candidate-pool snapshot. The sticky total projects the base score plus applicable sticky bonuses.',
+        snapshotHint: 'This static projection cannot confirm which account served a request. The sticky total includes applicable sticky bonuses.',
         upstreamContribution: 'Multiplier contribution = (normalized value − 0.5) × weight.',
         raw: 'Raw',
         normalized: 'Normalized',

@@ -189,7 +189,7 @@ export default {
         showFactors: '查看评分因子',
         showFactorsFor: '查看账号 {account} 在 {group} 的评分因子',
         factorBreakdown: '评分因子明细',
-        snapshotHint: '候选池评分快照。粘性总分为基础分加上满足条件时的粘性奖励。',
+        snapshotHint: '候选池评分为静态推算，不能据此判断实际请求选中了哪个账号。粘性总分为基础分加上满足条件时的粘性奖励。',
         upstreamContribution: '倍率贡献 =（归一化值 − 0.5）× 权重。',
         raw: '原始值',
         normalized: '归一化',

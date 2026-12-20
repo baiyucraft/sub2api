@@ -1,5 +1,44 @@
 export default {
   upstreamManagement: {
+    adaptive: {
+      title: '自适应调度',
+      description: '关闭总开关会暂停以下策略，保留各项配置。',
+      route_health: '路由健康', account_breaker: '账号熔断', recent_overload: '近期过载',
+      low_rate_first: '低倍率优先', adaptive_concurrency: '自适应并发',
+      hints: {
+        route_health: '共享路由异常时，暂时避开这条路由。',
+        account_breaker: '账号失败过多时暂停调度，冷却后试探恢复。',
+        recent_overload: '暂时降低近期过载账号的调度优先级。',
+        low_rate_first: '优先选择计费倍率较低的候选账号。分组可单独设置。',
+        adaptive_concurrency: '仅对单独开启的 OAuth 账号和有限并发上游生效。'
+      },
+      advanced: '高级参数', route_cooldown_seconds: '路由冷却（秒）', account_cooldown_seconds: '账号冷却（秒）',
+      overload_seconds: '过载影响时长（秒）', invalid: '请按各项标注的范围填写整数秒。',
+      model: '调度模型（可选）', query: '查看路由健康', modelHint: '仅查询指定模型的共享路由健康。未指定时路由状态未知。',
+      modelLabel: '查询模型',
+      groupEnabled: '开启', groupHint: '只影响当前分组。继承时使用全局低倍率优先设置，关闭自适应调度总开关后暂停生效。',
+      accountScope: '仅调节此独立 OAuth 账号的并发。',
+      sharedScope: '该上游所有托管 Key 和账号共享同一并发额度。手动上限和上游报告的有限上限取较小值。',
+      requiresGlobal: '需要同时开启全局自适应调度和自适应并发。',
+      unlimitedHint: '无限并发上游不参与自适应并发。设置有限上限后可开启。',
+      start: '起始并发（可选）', cap: '使用上限 {limit}', startHint: '留空或填 0 从上限 {limit} 开始。也可设置较低起点。',
+      invalidStart: '起始并发须为 0 至 {limit} 之间的整数。',
+      capacity: '并发 {effective} / {configured}', configured: '配置并发', effective: '有效并发',
+      accountHealth: '账号健康', reason: '原因', failures: '失败 / 样本', probe: '正在试探', probing: '试探中',
+      yes: '是', no: '否', retry: '{seconds} 秒后可重试', expired: '已到期，待刷新',
+      defaultRate: '默认倍率 {rate}×', actualRate: '实际倍率 {rate}×',
+      projectionHint: '当前状态快照。实际请求与试探结果以事件记录为准。',
+      sources: {
+        global: '全局策略', group: '分组策略', upstream: '上游共享', disabled: '已关闭', legacy_pool: '原有池熔断',
+        static_projection: '静态推算', runtime_event: '真实事件', runtime: '运行状态', unavailable: '状态不可用'
+      },
+      states: { healthy: '健康', open: '熔断', half_open: '半开', unknown: '未知', disabled: '已关闭' },
+      reasons: {
+        route_open: '路由熔断', account_open: '账号熔断', route_half_open: '路由半开', account_half_open: '账号半开',
+        route_reopen: '路由再次熔断', account_reopen: '账号再次熔断', route_recovered: '路由恢复', account_recovered: '账号恢复',
+        recent_overload: '近期过载', platform_all_unhealthy: '平台全部路由异常'
+      }
+    },
     protection: {
       ttftUnsupported: 'TTFT 保护目前仅适用于 OpenAI 分组及其上游账号。',
       platforms: '调度保护生效平台', platformsHint: '平台范围同时约束上游账号和分组。默认 OpenAI；TTFT 目前仅支持 OpenAI，其他选中平台应用缓存保护。',

@@ -46,6 +46,7 @@ const (
 )
 
 type cachedOpenAIAdvancedSchedulerSetting struct {
+	oauthRateExplicit              bool
 	lowUpstreamRatePriorityEnabled bool
 	oauthSchedulingRateMultiplier  *float64
 	enabled                        bool
@@ -1553,7 +1554,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 			release(result)
 			continue
 		}
-		if freshTarget.Key() != target.Key() || freshTarget.Limit != target.Limit {
+		if !sameAdmissionTarget(ctx, target, freshTarget) {
 			release(result)
 			result, attempted, acquireErr = s.tryAcquireOpenAIAccountSlot(ctx, fresh, budget)
 			if !attempted {
@@ -1793,6 +1794,9 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 	budget := newOpenAISelectionProbeBudget()
 	emptyPreferredFallback := "not_configured"
 	accounts, err := s.service.listSchedulableAccounts(ctx, req.GroupID, req.Platform)
+	if err == nil {
+		adaptiveCapture(ctx, accounts)
+	}
 	if err != nil {
 		return nil, 0, 0, 0, 0, emptyPreferredFallback, err
 	}
@@ -2415,6 +2419,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		}
 
 		lowUpstreamRatePriorityEnabled := false
+		oauthRateExplicit := false
 		oauthSchedulingRateMultiplier := parseOpenAIOAuthSchedulingRateMultiplier(nil)
 		enabled := false
 		stickyWeightedEnabled := false
@@ -2428,6 +2433,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 			if values, err := repo.GetMultiple(dbCtx, openAIAdvancedSchedulerRuntimeSettingKeys()); err == nil {
 				lowUpstreamRatePriorityEnabled = strings.EqualFold(strings.TrimSpace(values[SettingKeyOpenAILowUpstreamRatePriorityEnabled]), "true")
 				oauthSchedulingRateMultiplier = parseOpenAIOAuthSchedulingRateMultiplier(values)
+				_, oauthRateExplicit = values[SettingKeyOpenAIOAuthSchedulingRateMultiplier]
 				enabled = strings.EqualFold(strings.TrimSpace(values[openAIAdvancedSchedulerSettingKey]), "true")
 				stickyWeightedEnabled = strings.EqualFold(strings.TrimSpace(values[SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled]), "true")
 				subscriptionPriorityEnabled = strings.EqualFold(strings.TrimSpace(values[SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled]), "true")
@@ -2445,6 +2451,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 				}
 				lowUpstreamRatePriorityEnabled = strings.EqualFold(strings.TrimSpace(fallbackValues[SettingKeyOpenAILowUpstreamRatePriorityEnabled]), "true")
 				oauthSchedulingRateMultiplier = parseOpenAIOAuthSchedulingRateMultiplier(fallbackValues)
+				_, oauthRateExplicit = fallbackValues[SettingKeyOpenAIOAuthSchedulingRateMultiplier]
 				enabled = strings.EqualFold(strings.TrimSpace(fallbackValues[openAIAdvancedSchedulerSettingKey]), "true")
 				stickyWeightedEnabled = strings.EqualFold(strings.TrimSpace(fallbackValues[SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled]), "true")
 				subscriptionPriorityEnabled = strings.EqualFold(strings.TrimSpace(fallbackValues[SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled]), "true")
@@ -2454,6 +2461,7 @@ func (s *OpenAIGatewayService) openAIAdvancedSchedulerRuntimeSettings(ctx contex
 		}
 
 		openAIAdvancedSchedulerSettingCache.Store(&cachedOpenAIAdvancedSchedulerSetting{
+			oauthRateExplicit:              oauthRateExplicit,
 			lowUpstreamRatePriorityEnabled: lowUpstreamRatePriorityEnabled,
 			oauthSchedulingRateMultiplier:  oauthSchedulingRateMultiplier,
 			enabled:                        enabled,
@@ -2893,6 +2901,36 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerCore(
 	previousResponseCanMove bool,
 	useUpstreamTokenCost bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	pick := func(inner context.Context, exclusions map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		return s.selectAccountWithSchedulerBase(inner, groupID, previousResponseID, sessionHash, requestedModel, exclusions, previousResponseExcludedIDs, separatePreviousExclusions, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	}
+	r := adaptiveFrom(ctx)
+	if r == nil || requiredImageCapability != "" || (previousResponseID != "" && !previousResponseCanMove) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) || s.resolveOpenAIGuardianParentAccountID(ctx, groupID) > 0 {
+		return pick(ctx, excludedIDs)
+	}
+	return adaptiveSelect(ctx, r, groupID, requestedModel, excludedIDs, s.isOpenAIAdvancedSchedulerSubscriptionPriorityEnabled(ctx), pick, func() []Account {
+		accounts, _ := s.listSchedulableAccounts(ctx, groupID, platform)
+		return accounts
+	}, nil)
+}
+
+func (s *OpenAIGatewayService) selectAccountWithSchedulerBase(
+	ctx context.Context,
+	groupID *int64,
+	previousResponseID string,
+	sessionHash string,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	previousResponseExcludedIDs map[int64]struct{},
+	separatePreviousExclusions bool,
+	requiredTransport OpenAIUpstreamTransport,
+	requiredCapability OpenAIEndpointCapability,
+	requiredImageCapability OpenAIImagesCapability,
+	requireCompact bool,
+	platform string,
+	previousResponseCanMove bool,
+	useUpstreamTokenCost bool,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
 	ctx = s.withOpenAISchedulingAdmission(ctx, requestedModel, requireCompact)
 	ctx = s.withOpenAIGroupPrivacyRequirement(ctx, groupID)
@@ -3019,6 +3057,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerCore(
 			stickyAccountID = accountID
 		}
 	}
+	adaptiveSticky(ctx, stickyAccountID)
 	stickyWeighted := s.isOpenAIAdvancedSchedulerStickyWeightedEnabled(ctx)
 	subscriptionPriority := s.isOpenAIAdvancedSchedulerSubscriptionPriorityEnabled(ctx)
 	stickyPreviousAccountID := int64(0)

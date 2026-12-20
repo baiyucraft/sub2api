@@ -21,7 +21,12 @@ import (
 )
 
 type UpstreamConfigHandler struct {
-	service *service.UpstreamConfigService
+	capacity *service.ConcurrencyService
+	service  *service.UpstreamConfigService
+}
+
+func ProvideUpstreamConfigHandler(s *service.UpstreamConfigService, capacity *service.ConcurrencyService) *UpstreamConfigHandler {
+	return &UpstreamConfigHandler{service: s, capacity: capacity}
 }
 
 func NewUpstreamConfigHandler(service *service.UpstreamConfigService) *UpstreamConfigHandler {
@@ -253,7 +258,14 @@ func (h *UpstreamConfigHandler) List(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Paginated(c, sanitizeUpstreamConfigsWithThreshold(configs, threshold), total.Total, page, pageSize)
+	rows := sanitizeUpstreamConfigsWithThreshold(configs, threshold)
+	views := h.service.AdaptiveUpstreamProjections(c.Request.Context(), h.capacity, configs)
+	for i := range configs {
+		if v := views[configs[i].ID]; v != nil {
+			rows[i]["adaptive_scheduling"] = v
+		}
+	}
+	response.Paginated(c, rows, total.Total, page, pageSize)
 }
 
 func (h *UpstreamConfigHandler) GetByID(c *gin.Context) {
@@ -275,12 +287,15 @@ func (h *UpstreamConfigHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	// A new config has no provider-verified concurrency snapshot yet.
+	delete(req.Extra, "upstream_concurrency_snapshot")
 	created, err := h.service.Create(c.Request.Context(), upstreamConfigFromRequest(req))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 	clearUpstreamDashboardSnapshots()
+	auditAdaptiveConcurrency(c, req.Extra)
 	response.Success(c, sanitizeUpstreamConfig(created))
 }
 
@@ -300,6 +315,7 @@ func (h *UpstreamConfigHandler) Update(c *gin.Context) {
 		return
 	}
 	clearUpstreamDashboardSnapshots()
+	auditAdaptiveConcurrency(c, req.Extra)
 	response.Success(c, sanitizeUpstreamConfig(updated))
 }
 
@@ -1009,6 +1025,12 @@ func redactedUpstreamExtra(extra map[string]any) map[string]any {
 	filtered := make(map[string]any, len(extra))
 	for key, value := range extra {
 		switch key {
+		case "adaptive_scheduling":
+			continue
+		case service.AdaptiveConcurrencyExtraKey:
+			if _, _, valid := service.AdaptiveConcurrencyValues(extra); !valid {
+				continue
+			}
 		case service.Sub2APIImagePricingSnapshotExtraKey, service.LCodexImageCapabilitySnapshotExtraKey,
 			"sub2api_credential_observation", "sub2api_pending_credentials":
 			continue

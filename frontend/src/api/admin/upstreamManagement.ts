@@ -40,7 +40,20 @@ export interface ProbePlatformDescriptor {
   probe_reason?: string
 }
 
+export interface AdaptiveSchedulingSettings {
+  enabled: boolean
+  route_health: boolean
+  account_breaker: boolean
+  recent_overload: boolean
+  low_rate_first: boolean
+  adaptive_concurrency: boolean
+  route_cooldown_seconds: number
+  account_cooldown_seconds: number
+  overload_seconds: number
+}
+
 export interface UpstreamManagementSettings {
+  adaptive_scheduling?: AdaptiveSchedulingSettings | null
   scheduling_priority?: 'cache_first' | 'ttft_first'
   scheduling_protection_platforms?: string[]
   ttft_guard: TTFTGuardSettings
@@ -168,6 +181,7 @@ export interface UpstreamAccountListParams extends Record<string, unknown> {
   search?: string
   lite?: string
   include_scheduler_score?: string
+  scheduler_model?: string
   include_quality?: string
   sort_by?: string
   sort_order?: 'asc' | 'desc'

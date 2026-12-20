@@ -394,7 +394,8 @@ func (r *upstreamConfigRepository) Create(ctx context.Context, config *service.U
 }
 
 func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.UpstreamConfig) error {
-	return r.withTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
+	var invalidate []int64
+	committed, err := r.withCommittedTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
 		previous, err := client.UpstreamConfig.Query().
 			Where(dbupstreamconfig.IDEQ(config.ID)).
 			ForUpdate().
@@ -409,6 +410,30 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 		previousService := upstreamConfigEntityToService(previous)
 		authChanged := service.UpstreamAuthCredentialFingerprint(previousService) != service.UpstreamAuthCredentialFingerprint(config)
 		extra := copyJSONMap(config.Extra)
+		if extra == nil {
+			extra = map[string]any{}
+		}
+		// Use the provider snapshot and omitted fields from the locked row.
+		// Another administrator or a sync may have saved them after the GET.
+		keep := []string{"upstream_concurrency_snapshot"}
+		if !config.AdaptiveConcurrencyProvided {
+			keep = append(keep, service.AdaptiveConcurrencyExtraKey)
+		}
+		if !config.ClearSchedulerConcurrencyOverride && config.SchedulerConcurrencyOverride == nil {
+			keep = append(keep, service.UpstreamSchedulerConcurrencyOverrideKey)
+		}
+		for _, key := range keep {
+			if value, ok := previous.Extra[key]; ok {
+				extra[key] = value
+			} else {
+				delete(extra, key)
+			}
+		}
+		if config.AdaptiveConcurrencyProvided {
+			if err := service.ValidateUpstreamAdaptiveConcurrency(extra); err != nil {
+				return err
+			}
+		}
 		delete(extra, service.Sub2APIPendingCredentialsExtraKey)
 		if service.IsSub2APIUpstreamProvider(config.Provider) && !authChanged {
 			if pending := previous.Extra[service.Sub2APIPendingCredentialsExtraKey]; pending != nil {
@@ -465,7 +490,8 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 		nameChanged := previous.Name != updatedConfig.Name
 		urlChanged := previous.SiteURL != updatedConfig.SiteURL || stringPointerValue(previous.APIURL) != stringPointerValue(updatedConfig.APIURL)
 		rechargeRateChanged := previous.RechargeRate != updatedConfig.RechargeRate
-		schedulingChanged := previous.SchedulingEnabled != updatedConfig.SchedulingEnabled
+		concurrencyChanged := upstreamConcurrencyChanged(previous.Extra, updatedConfig.Extra)
+		schedulingChanged := previous.SchedulingEnabled != updatedConfig.SchedulingEnabled || concurrencyChanged
 		if !nameChanged && !urlChanged && !rechargeRateChanged && !schedulingChanged {
 			return nil
 		}
@@ -503,6 +529,9 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 		if schedulingChanged {
 			for _, account := range accounts {
 				changedIDs = append(changedIDs, account.ID)
+				if concurrencyChanged {
+					invalidate = append(invalidate, account.ID)
+				}
 			}
 		}
 		if rechargeRateChanged {
@@ -521,6 +550,25 @@ func (r *upstreamConfigRepository) Update(ctx context.Context, config *service.U
 		}
 		return enqueueUpstreamAccountChanges(txCtx, client, changedIDs)
 	})
+	if committed && r.schedulerCache != nil && len(invalidate) > 0 {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		for _, id := range invalidate {
+			if err := r.schedulerCache.DeleteAccount(cleanup, id); err != nil {
+				logger.LegacyPrintf("repository.upstream_config", "[Scheduler] concurrency snapshot cleanup failed: id=%d err=%v", id, err)
+			}
+		}
+	}
+	return err
+}
+
+func upstreamConcurrencyChanged(before, after map[string]any) bool {
+	oldLimit, newLimit := service.ResolveUpstreamSchedulerConcurrency(before), service.ResolveUpstreamSchedulerConcurrency(after)
+	oldEnabled, oldStart, oldOK := service.AdaptiveConcurrencyValues(before)
+	newEnabled, newStart, newOK := service.AdaptiveConcurrencyValues(after)
+	return oldLimit.Limit != newLimit.Limit || oldLimit.Source != newLimit.Source ||
+		oldEnabled != newEnabled || oldStart != newStart || oldOK != newOK ||
+		(oldEnabled && service.UpstreamAdaptiveConcurrencyLimit(before) != service.UpstreamAdaptiveConcurrencyLimit(after))
 }
 
 func stringPointerValue(value *string) string {
@@ -1310,12 +1358,12 @@ func (r *upstreamConfigRepository) BindSub2APIKeyCredential(ctx context.Context,
 
 func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, configID, runID int64, keys []service.UpstreamKey, extraUpdates map[string]any, checkedAt time.Time, complete bool, credentialConfig *service.UpstreamConfig, manualBinding bool) ([]service.UpstreamKey, service.UpstreamKeyReconcileResult, int, error) {
 	var (
-		localKeys                   []service.UpstreamKey
-		reconciled                  service.UpstreamKeyReconcileResult
-		updated                     int
-		archivedHealthKeyIDs        []int64
-		restoredHealthKeyIDs        []int64
-		credentialChangedAccountIDs []int64
+		localKeys            []service.UpstreamKey
+		reconciled           service.UpstreamKeyReconcileResult
+		updated              int
+		archivedHealthKeyIDs []int64
+		restoredHealthKeyIDs []int64
+		invalidateAccountIDs []int64
 	)
 	committed, err := r.withCommittedTx(ctx, func(txCtx context.Context, client *dbent.Client) error {
 		config, err := client.UpstreamConfig.Query().
@@ -1436,7 +1484,7 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 			if needsBinding != previouslyNeededBinding ||
 				((manualBinding || keys[i].RecoveredFromSeal) && keys[i].KeyHash != existing.KeyHash) {
 				for _, account := range accountsByKeyID[existing.ID] {
-					credentialChangedAccountIDs = append(credentialChangedAccountIDs, account.ID)
+					invalidateAccountIDs = append(invalidateAccountIDs, account.ID)
 				}
 			}
 			platformChangedAccountIDs, err := mergeSyncedUpstreamKeyPlatform(txCtx, client, configID, runID, &keys[i], existing, accountsByKeyID[existing.ID], checkedAt)
@@ -1559,7 +1607,15 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 			}
 		}
 		allChangedIDs := append(changedIDs, reconciledAccountIDs...)
-		allChangedIDs = uniqueSortedInt64s(append(allChangedIDs, credentialChangedAccountIDs...))
+		if upstreamConcurrencyChanged(config.Extra, mergedExtra) {
+			// A provider ceiling can change under an unchanged override.
+			// Refresh every sibling through the outbox and evict stale
+			// pre-admission metadata only after the owning transaction commits.
+			for _, account := range accounts {
+				invalidateAccountIDs = append(invalidateAccountIDs, account.ID)
+			}
+		}
+		allChangedIDs = uniqueSortedInt64s(append(allChangedIDs, invalidateAccountIDs...))
 		if manualBinding {
 			if err := client.UpstreamConfig.UpdateOneID(configID).SetExtra(mergedExtra).Exec(txCtx); err != nil {
 				return err
@@ -1593,12 +1649,12 @@ func (r *upstreamConfigRepository) applySyncSnapshot(ctx context.Context, config
 	if err != nil {
 		return nil, service.UpstreamKeyReconcileResult{}, 0, err
 	}
-	if committed && r.schedulerCache != nil && len(credentialChangedAccountIDs) > 0 {
+	if committed && r.schedulerCache != nil && len(invalidateAccountIDs) > 0 {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		for _, accountID := range uniqueSortedInt64s(credentialChangedAccountIDs) {
+		for _, accountID := range uniqueSortedInt64s(invalidateAccountIDs) {
 			if err := r.schedulerCache.DeleteAccount(cleanupCtx, accountID); err != nil {
-				logger.LegacyPrintf("repository.upstream_config", "[Scheduler] credential snapshot cleanup failed: id=%d err=%v", accountID, err)
+				logger.LegacyPrintf("repository.upstream_config", "[Scheduler] account snapshot cleanup failed: id=%d err=%v", accountID, err)
 			}
 		}
 	}

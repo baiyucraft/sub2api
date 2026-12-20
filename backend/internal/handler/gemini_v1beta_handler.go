@@ -404,6 +404,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
 	c.Request = c.Request.WithContext(service.WithChannelRoutingModel(c.Request.Context(), apiKey.GroupID, modelName, channelMapping))
 	reqModel := modelName // 保存映射前的原始模型名
+	if (action == "generateContent" || action == "streamGenerateContent") && service.AdaptiveGeminiTextRequest(body, modelName, channelMapping.MappedModel) {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+	}
 	if action != "countTokens" && geminiImageGenerationRejected(c, apiKey, body, urlModel, reqModel, channelMapping.MappedModel) {
 		googleError(c, http.StatusBadRequest, service.ImageGenerationPermissionMessage())
 		return
@@ -792,6 +797,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		} else {
 			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
 		}
+		service.FinishAdaptiveAttempt(requestCtx, account, result, err)
 		service.FinishGatewayUpstreamCacheGuardAttempt(requestCtx, result, err)
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()

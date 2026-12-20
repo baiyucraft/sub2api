@@ -243,6 +243,7 @@ type CheckMixedChannelRequest struct {
 
 // AccountWithConcurrency extends Account with real-time concurrency info
 type AccountWithConcurrency struct {
+	AdaptiveScheduling *service.AdaptiveProjection `json:"adaptive_scheduling,omitempty"`
 	*dto.Account
 	simpleMode                      bool                                 `json:"-"`
 	CurrentConcurrency              int                                  `json:"current_concurrency"`
@@ -283,6 +284,7 @@ type AccountUpstreamHealth struct {
 // for lite=1. It embeds dto.AccountListItem instead of the full dto.Account,
 // so groups/account_groups never appear in the list payload.
 type AccountListItemWithConcurrency struct {
+	AdaptiveScheduling *service.AdaptiveProjection `json:"adaptive_scheduling,omitempty"`
 	*dto.AccountListItem
 	SchedulerConcurrencyLimit       int                                  `json:"scheduler_concurrency_limit"`
 	SchedulerConcurrencyScope       string                               `json:"scheduler_concurrency_scope"`
@@ -409,6 +411,7 @@ func (a AccountWithConcurrency) MarshalJSON() ([]byte, error) {
 }
 
 type AccountSchedulerScore struct {
+	AdaptiveScheduling       *service.AdaptiveProjection                 `json:"adaptive_scheduling,omitempty"`
 	BaseScore                float64                                     `json:"base_score"`
 	StickyScore              float64                                     `json:"sticky_score"`
 	StickyScoreInfinity      bool                                        `json:"sticky_score_infinity"`
@@ -1106,7 +1109,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	listCtx := c.Request.Context()
+	listCtx := h.rateLimitService.AdaptiveAdminContext(c.Request.Context())
 	if subject, ok := middleware.GetAuthSubjectFromContext(c); ok {
 		role, _ := middleware.GetUserRoleFromContext(c)
 		listCtx = service.WithAccountListReadAuthorization(listCtx, subject.UserID, role)
@@ -1202,7 +1205,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 	if includeSchedulerScore && pageHasOpenAIAccounts {
 		schedulerFilterPool := h.listAccountSchedulerScoreFilterPool(c.Request.Context(), platform, accountType, status, search, groupID, privacyMode)
-		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(c.Request.Context(), accounts, schedulerFilterPool)
+		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(listCtx, accounts, schedulerFilterPool)
 	}
 
 	upstreamKeyIDs := accountListUpstreamKeyIDs(accounts)
@@ -1326,6 +1329,17 @@ func (h *AccountHandler) List(c *gin.Context) {
 	_ = reads.Wait()
 	upstreamHealthSnapshots := service.GlobalUpstreamHealthRegistry().Snapshots(upstreamKeyIDs)
 
+	views := h.rateLimitService.AdaptiveAccountProjections(listCtx, h.concurrencyService, accounts, c.Query("scheduler_model"))
+	for accountID, score := range schedulerScores {
+		if score != nil {
+			score.AdaptiveScheduling = views[accountID]
+		}
+	}
+	for accountID, scores := range schedulerGroupScores {
+		for i := range scores {
+			scores[i].AdaptiveScheduling = h.rateLimitService.AdaptiveGroupProjection(listCtx, views[accountID], scores[i].GroupID)
+		}
+	}
 	// Build response with concurrency info
 	result := make([]AccountWithConcurrency, len(accounts))
 	for i := range accounts {
@@ -1347,6 +1361,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			Account:                  accountResponse,
 			simpleMode:               h.isSimpleMode(),
 			CurrentConcurrency:       concurrencyCounts[acc.ID],
+			AdaptiveScheduling:       views[acc.ID],
 			SchedulerScore:           schedulerScores[acc.ID],
 			SchedulerScores:          schedulerGroupScores[acc.ID],
 			TTFTGuardDegradations:    accountTTFTGuardDegradations,
@@ -1416,6 +1431,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				UpstreamHealth:                  item.UpstreamHealth,
 				AvailableActions:                item.AvailableActions,
 				CurrentConcurrency:              item.CurrentConcurrency,
+				AdaptiveScheduling:              item.AdaptiveScheduling,
 				SchedulerScore:                  item.SchedulerScore,
 				SchedulerScores:                 item.SchedulerScores,
 				CurrentWindowCost:               item.CurrentWindowCost,
@@ -1711,6 +1727,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	// 探测失败不影响账号创建响应。
 	h.scheduleOpenAIResponsesProbe(createdAccount)
 	h.scheduleGrokImportProbe(createdAccount)
+	auditAdaptiveConcurrency(c, req.Extra)
 	response.Success(c, result.Data)
 }
 
@@ -1838,6 +1855,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
 
+	auditAdaptiveConcurrency(c, req.Extra)
 	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
 }
 
@@ -2252,6 +2270,12 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		response.ErrorFrom(c, infraerrors.BadRequest("NOT_OAUTH", "cannot apply oauth credentials to non-OAuth account"))
 		return
 	}
+	next := *existing
+	next.Type = req.Type
+	if err := service.ValidateAccountAdaptiveConcurrency(&next, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if err := service.ValidateOpenAILongContextBillingExtra(existing.Platform, req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -2296,6 +2320,8 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 				"extra_keys", extraKeys,
 				"err", extraErr,
 			)
+		} else {
+			auditAdaptiveConcurrency(c, req.Extra)
 		}
 	}
 
@@ -2735,6 +2761,7 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 	executeAdminIdempotentJSON(c, "admin.accounts.batch_create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		success := 0
 		failed := 0
+		adaptiveCount := 0
 		results := make([]gin.H, 0, len(req.Accounts))
 		// 收集需要异步设置隐私的 OAuth 账号
 		var antigravityPrivacyAccounts []*service.Account
@@ -2808,6 +2835,9 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			// OpenAI APIKey 账号异步探测 /v1/responses 能力。
 			h.scheduleOpenAIResponsesProbe(account)
 			h.scheduleGrokImportProbe(account)
+			if _, _, valid := service.AdaptiveConcurrencyValues(item.Extra); valid {
+				adaptiveCount++
+			}
 			success++
 			results = append(results, gin.H{
 				"name":    account.Name,
@@ -2816,6 +2846,9 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			})
 		}
 
+		if adaptiveCount > 0 {
+			middleware.SetAuditExtra(c, gin.H{"adaptive_concurrency_count": adaptiveCount})
+		}
 		// 异步设置隐私，避免批量创建时阻塞请求
 		adminSvc := h.adminService
 		if len(antigravityPrivacyAccounts) > 0 {
@@ -3030,6 +3063,7 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		return
 	}
 
+	auditAdaptiveConcurrency(c, req.Extra)
 	response.Success(c, result)
 }
 

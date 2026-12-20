@@ -174,6 +174,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	body = parsedReq.Body.Bytes()
 	reqModel := parsedReq.Model
+	if service.AdaptiveTextPayload(c.Request.URL.Path, body) {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+	}
 	reqStream := parsedReq.Stream
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
@@ -558,6 +563,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			} else {
 				result, err = h.geminiCompatService.Forward(requestCtx, c, account, forwardBody)
 			}
+			service.FinishAdaptiveAttempt(requestCtx, account, result, err)
 			service.FinishGatewayUpstreamCacheGuardAttempt(requestCtx, result, err)
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
@@ -1158,6 +1164,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			} else {
 				result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
 			}
+			service.FinishAdaptiveAttempt(requestCtx, account, result, err)
 			service.FinishGatewayUpstreamCacheGuardAttempt(requestCtx, result, err)
 			nonStreamDrain.noteForward(account, result, err)
 
@@ -1414,7 +1421,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failedOverAccountIDs = append(failedOverAccountIDs, attemptedAccountID)
 				}
 			}
-			if sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
+			if !selection.AdaptiveTemporary() && sessionKey != "" && (sessionBoundAccountID == 0 || sessionBoundAccountID == account.ID) {
 				// Forward has completed; finish the bounded write even if the client disconnects.
 				bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 				bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, routingGroupID, sessionKey, account.ID, failedOverAccountIDs)

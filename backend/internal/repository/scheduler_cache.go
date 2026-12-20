@@ -1572,6 +1572,7 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		UpstreamConcurrencyUsesDefault: account.UpstreamConcurrencyUsesDefault,
 		UpstreamConcurrencyUnlimited:   account.UpstreamConcurrencyUnlimited,
 		UpstreamConcurrencyOverride:    account.UpstreamConcurrencyOverride,
+		UpstreamAdaptiveConcurrency:    account.UpstreamAdaptiveConcurrency,
 		UpstreamImagePricing:           account.UpstreamImagePricing,
 		UpstreamVideoPricing:           account.UpstreamVideoPricing,
 		UpstreamLongContext:            account.UpstreamLongContext,
@@ -1579,6 +1580,15 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		GroupIDs:                       filterSchedulerGroupIDs(account.GroupIDs, account.AccountGroups),
 		Credentials:                    filterSchedulerCredentials(account.Credentials),
 		Extra:                          filterSchedulerExtra(account.Extra),
+	}
+	// The first atomic slot attempt can precede full hydration. Only carry
+	// the normalized local policy, never arbitrary nested extra fields.
+	if target := account.SchedulingConcurrencyTarget(); target.Kind == service.ConcurrencyTargetAccount && target.Adaptive.Ceiling > 0 {
+		if metadata.Extra == nil {
+			metadata.Extra = make(map[string]any)
+		}
+		metadata.Extra[service.AdaptiveConcurrencyExtraKey] = map[string]any{"enabled": true, "start": target.Adaptive.Start}
+		metadata.UpdatedAt = account.UpdatedAt
 	}
 	// Media admission runs on this projection before full-account hydration.
 	// Preserve the live JWT tier precedence without copying tokens to metadata.

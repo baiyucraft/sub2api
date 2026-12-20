@@ -1072,6 +1072,51 @@ describe('UpstreamConfigsView', () => {
     })
   })
 
+  it('excludes unlimited upstreams and enables a shared start at the override cap', async () => {
+    const config = upstreamConfig({
+      extra: { keep: 5 },
+      scheduler_concurrency: { source: 'unlimited', unlimited: true, limit: 0 }
+    })
+    mockList([config])
+    updateMock.mockResolvedValueOnce(config)
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="edit-upstream"]').trigger('click')
+    expect(wrapper.find('[data-test="adaptive-concurrency"]').exists()).toBe(false)
+    await wrapper.get('[data-test="scheduler-concurrency-override"]').trigger('click')
+    await wrapper.get('[data-test="scheduler-concurrency-override-input"]').setValue('8')
+    await wrapper.get('[data-test="adaptive-concurrency-enabled"]').trigger('click')
+    expect(wrapper.get('[data-test="adaptive-concurrency-start"]').attributes('max')).toBe('8')
+    await wrapper.get('form#upstream-config-form').trigger('submit')
+    await flushPromises()
+    expect(updateMock.mock.calls[0][1].extra).toEqual({ adaptive_concurrency: { enabled: true, start: 0 } })
+  })
+
+  it('observes the provider cap and explicitly disables a saved shared policy', async () => {
+    const config = upstreamConfig({
+      extra: {
+        upstream_concurrency_snapshot: { status: 'current', semantics: 'limited', limit: 4 },
+        adaptive_concurrency: { enabled: true, start: 2 }
+      },
+      scheduler_concurrency: { source: 'override', override: 9, limit: 9, unlimited: false }
+    })
+    mockList([config])
+    updateMock.mockResolvedValueOnce(config)
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="edit-upstream"]').trigger('click')
+    const start = wrapper.get('[data-test="adaptive-concurrency-start"]')
+    expect(start.attributes('max')).toBe('4')
+    expect(start.element).toHaveProperty('value', '2')
+    await start.setValue('5')
+    await wrapper.get('form#upstream-config-form').trigger('submit')
+    expect(updateMock).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="adaptive-concurrency-enabled"]').trigger('click')
+    await wrapper.get('form#upstream-config-form').trigger('submit')
+    await flushPromises()
+    expect(updateMock.mock.calls[0][1].extra.adaptive_concurrency).toEqual({ enabled: false, start: 0 })
+  })
+
   it('opens create dialog and submits through BaseDialog footer', async () => {
     const wrapper = mountView()
     await flushPromises()

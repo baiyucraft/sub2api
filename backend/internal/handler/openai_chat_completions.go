@@ -75,6 +75,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	if service.AdaptiveTextPayload(c.Request.URL.Path, body) && !service.DescribeOpenAIImageRequest(c.Request.URL.Path, reqModel, body, false).RequiresCapability() {
+		adaptiveCtx, finishAdaptive := h.gatewayService.AdaptiveTextRequest(c.Request.Context())
+		defer finishAdaptive()
+		c.Request = c.Request.WithContext(adaptiveCtx)
+	}
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
@@ -404,6 +409,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsChatCompletions(cacheAttemptCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
+		service.FinishAdaptiveAttempt(cacheAttemptCtx, account, result, err)
 		service.FinishOpenAIUpstreamCacheGuardAttempt(cacheAttemptCtx, result, err)
 		var cyberBlockBodyChat []byte
 		if service.GetOpsCyberPolicy(c) != nil {

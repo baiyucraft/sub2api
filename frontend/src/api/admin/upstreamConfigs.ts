@@ -1,5 +1,5 @@
 import { apiClient } from '../client'
-import type { PaginatedResponse, UpstreamConfidenceSummary } from '@/types'
+import type { AdaptiveSchedulingSnapshot, PaginatedResponse, UpstreamConfidenceSummary } from '@/types'
 
 export type UpstreamProvider = 'sub2api' | 'kedaya' | 'newapi' | 'other'
 export type UpstreamAuthMode = 'user_login' | 'manual_jwt' | 'cookie' | 'access_token'
@@ -95,6 +95,7 @@ export interface UpstreamKey {
 }
 
 export interface UpstreamConfig {
+  adaptive_scheduling?: AdaptiveSchedulingSnapshot | null
   id: number
   name: string
   provider: UpstreamProvider

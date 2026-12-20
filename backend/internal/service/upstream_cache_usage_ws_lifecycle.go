@@ -132,6 +132,9 @@ func (c *upstreamCacheGuardWSFrameConn) WriteFrame(ctx context.Context, typ code
 		}
 	}
 	err := c.inner.WriteFrame(ctx, typ, payload)
+	if err == nil && turn > 0 && c.account != nil {
+		markAdaptiveWSWritten(c.turns.seed, c.account.ID)
+	}
 	if err != nil && turn > 0 {
 		c.turns.finish(turn, nil, err)
 	}

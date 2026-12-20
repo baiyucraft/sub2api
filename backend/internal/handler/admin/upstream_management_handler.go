@@ -18,6 +18,7 @@ type upstreamProbeModelsRequest struct {
 }
 
 type upstreamManagementSettingsRequest struct {
+	AdaptiveScheduling            json.RawMessage                          `json:"adaptive_scheduling"`
 	SchedulingProtectionPlatforms *[]string                                `json:"scheduling_protection_platforms"`
 	SchedulingPriority            *string                                  `json:"scheduling_priority"`
 	CacheGuard                    json.RawMessage                          `json:"cache_guard"`
@@ -215,6 +216,13 @@ func (h *UpstreamConfigHandler) PutUpstreamManagementSettings(c *gin.Context) {
 		req.PoolModeRetryStatusCodes = nil
 		settings.CacheGuard = nil
 		settings.SchedulingProtectionPlatforms = nil
+	} else if len(req.AdaptiveScheduling) > 0 {
+		adaptive, err := service.DecodeAdaptiveSettings(req.AdaptiveScheduling, service.EffectiveAdaptiveSettings(&currentSettings))
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		settings.AdaptiveScheduling = &adaptive
 	}
 	if req.PoolModeRetryStatusCodes != nil {
 		setErr = h.service.SetManagementSettingsWithRetryStatusCodes(c.Request.Context(), settings, req.PoolModeRetryStatusCodes)
@@ -225,6 +233,7 @@ func (h *UpstreamConfigHandler) PutUpstreamManagementSettings(c *gin.Context) {
 		response.ErrorFrom(c, setErr)
 		return
 	}
+	auditAdaptiveSettings(c, settings.AdaptiveScheduling)
 	saved, err := h.service.GetManagementSettings(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)

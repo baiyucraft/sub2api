@@ -231,6 +231,9 @@ func (s *OpenAIGatewayService) selectWithCacheGuardPreference(ctx context.Contex
 			return nil, neutral, nil
 		}
 		trialCtx := withCacheGuardTentativeSelection(withProtectionCandidateTier(ctx, p.ScopeIDs, tier))
+		if p.Migration || trial != nil || p.TrialAccountID > 0 {
+			trialCtx = lockAdaptiveSelection(trialCtx)
+		}
 		if keep {
 			trialCtx = context.WithValue(trialCtx, cacheGuardKeepKey{}, true)
 		}
@@ -327,7 +330,7 @@ func (s *OpenAIGatewayService) selectWithCacheGuardPreference(ctx context.Contex
 			// after obtaining real capacity; profit-gated binding stays terminal.
 			if p.Migration && result.Account.ID != p.KeepAccountID {
 				result.cacheGuardMigrationAccountID = result.Account.ID
-			} else if sessionHash != "" && p.KeepAccountID == 0 {
+			} else if sessionHash != "" && p.KeepAccountID == 0 && !result.AdaptiveTemporary() {
 				result.cacheGuardDeferredBinding = true
 			}
 			attachAllocation(result)

@@ -47,13 +47,19 @@ func (a *Account) SchedulingConcurrencyTarget() ConcurrencyTarget {
 	if a.UpstreamConfigID != nil {
 		upstreamConfigID = *a.UpstreamConfigID
 	}
-	return legacy.ResolveConcurrencyTarget(forkscheduling.ConcurrencyAccountView{
+	target := legacy.ResolveConcurrencyTarget(forkscheduling.ConcurrencyAccountView{
 		AccountID:         a.ID,
 		UpstreamConfigID:  upstreamConfigID,
 		AccountLimit:      a.Concurrency,
 		UpstreamLimit:     a.UpstreamConcurrencyLimit,
 		UpstreamUnlimited: a.UpstreamConcurrencyUnlimited,
 	})
+	if target.Kind == ConcurrencyTargetUpstream {
+		target.Adaptive = a.UpstreamAdaptiveConcurrency
+	} else if a.Type == AccountTypeOAuth && !a.IsShadow() && a.UpstreamConfigID == nil && a.UpstreamKeyID == nil && a.Concurrency > 0 {
+		target.Adaptive = adaptiveConcurrencyPolicy(a.Extra, target.Limit, a.UpdatedAt)
+	}
+	return target
 }
 
 func AccountConcurrencyLoadDescriptor(account *Account) AccountWithConcurrency {
@@ -66,6 +72,7 @@ func AccountConcurrencyLoadDescriptor(account *Account) AccountWithConcurrency {
 		MaxConcurrency: target.Limit,
 		TargetKind:     target.Kind,
 		TargetID:       target.ID,
+		Adaptive:       target.Adaptive,
 	}
 }
 
@@ -86,5 +93,6 @@ func AccountSchedulingLoadDescriptor(account *Account) AccountWithConcurrency {
 		MaxConcurrency: maxConcurrency,
 		TargetKind:     target.Kind,
 		TargetID:       target.ID,
+		Adaptive:       target.Adaptive,
 	}
 }

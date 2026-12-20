@@ -93,6 +93,9 @@ func BeginUpstreamCacheGuardSend(ctx context.Context, account *Account, model, p
 	if ctx == nil {
 		return nil
 	}
+	if r := adaptiveFrom(ctx); r != nil {
+		r.register(ctx, account, model)
+	}
 	prepareCacheGuardEntryDiagnostics(ctx, account, model, protocol)
 	if protocol == "openai_ws" {
 		PrepareOpenAIUpstreamCacheGuardSend(ctx, account, model, protocol)
@@ -119,6 +122,9 @@ func BeginUpstreamCacheGuardSend(ctx context.Context, account *Account, model, p
 func PrepareOpenAIUpstreamCacheGuardSend(ctx context.Context, account *Account, model, protocol string) {
 	if ctx == nil {
 		return
+	}
+	if r := adaptiveFrom(ctx); r != nil {
+		r.register(ctx, account, model)
 	}
 	prepareCacheGuardEntryDiagnostics(ctx, account, model, protocol)
 	if fact, _ := ctx.Value(openAITTFTAttemptKey{}).(*openAITTFTAttempt); fact != nil {

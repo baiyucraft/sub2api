@@ -110,6 +110,17 @@ func (s *GatewayService) selectAccountForModelWithExclusionsCore(ctx context.Con
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) selectAccountWithLoadAwarenessCore(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	pick := func(inner context.Context, exclusions map[int64]struct{}) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		result, err := s.selectAccountWithLoadAwarenessBase(inner, groupID, sessionHash, requestedModel, exclusions, metadataUserID, sub2apiUserID)
+		return result, OpenAIAccountScheduleDecision{}, err
+	}
+	selection, _, err := adaptiveSelect(ctx, adaptiveFrom(ctx), groupID, requestedModel, excludedIDs, false, pick, nil, func(result *AccountSelectionResult) error {
+		return s.commitGatewayProtectionSession(ctx, result, sessionHash)
+	})
+	return selection, err
+}
+
+func (s *GatewayService) selectAccountWithLoadAwarenessBase(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
 	// 调试日志：记录调度入口参数
 	excludedIDsList := make([]int64, 0, len(excludedIDs))
 	for id := range excludedIDs {
@@ -166,6 +177,7 @@ func (s *GatewayService) selectAccountWithLoadAwarenessCore(ctx context.Context,
 		}
 	}
 
+	adaptiveSticky(ctx, stickyAccountID)
 	// [DEBUG-STICKY] 调度器入口日志
 	slog.Info("sticky.scheduler_entry",
 		"group_id", derefGroupID(groupID),
@@ -188,6 +200,12 @@ func (s *GatewayService) selectAccountWithLoadAwarenessCore(ctx context.Context,
 	}
 
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
+		if pool, _ := ctx.Value(adaptivePoolKey{}).(*adaptivePool); pool != nil && stickyAccountID > 0 {
+			pool.load = func() []Account {
+				accounts, _, _ := s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+				return accounts
+			}
+		}
 		// 复制排除列表，用于会话限制拒绝时的重试
 		localExcluded := make(map[int64]struct{})
 		for k, v := range excludedIDs {
@@ -244,6 +262,9 @@ func (s *GatewayService) selectAccountWithLoadAwarenessCore(ctx context.Context,
 	}
 
 	accounts, useMixed, err := s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+	if err == nil {
+		adaptiveCapture(ctx, accounts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1770,6 +1791,9 @@ func (s *GatewayService) TryAcquireAccountRPM(ctx context.Context, account *Acco
 // sessionID: 会话标识符（使用粘性会话的 hash）
 // 返回 true 表示允许（在限制内或会话已存在），false 表示拒绝（超出限制且是新会话）
 func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *Account, sessionID string) bool {
+	if pool, _ := ctx.Value(adaptivePoolKey{}).(*adaptivePool); pool != nil {
+		return true
+	}
 	// A tier can be discarded after finding capacity. Do not reserve Redis
 	// session quota until its caller has accepted the final selection.
 	if cacheGuardTentativeSelection(ctx) {
@@ -1908,7 +1932,7 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, groupID *in
 
 func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
 	hydrated, err := s.hydrateSelectedAccount(ctx, groupID, account)
-	if err == nil && cacheGuardTentativeSelection(ctx) && acquired && (hydrated == nil || hydrated.SchedulingConcurrencyTarget() != account.SchedulingConcurrencyTarget()) {
+	if err == nil && cacheGuardTentativeSelection(ctx) && acquired && (hydrated == nil || !sameAdmissionTarget(ctx, hydrated.SchedulingConcurrencyTarget(), account.SchedulingConcurrencyTarget())) {
 		// The held slot must match the hydrated nomination's capacity identity.
 		err = ErrNoAvailableAccounts
 	}
@@ -2320,6 +2344,9 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		}
 		var err error
 		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+		if err == nil {
+			adaptiveCapture(ctx, accounts)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
@@ -2450,6 +2477,9 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		}
 		var err error
 		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
+		if err == nil {
+			adaptiveCapture(ctx, accounts)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
@@ -2592,6 +2622,9 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		// 2) Select an account from the routed candidates.
 		var err error
 		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, nativePlatform, false)
+		if err == nil {
+			adaptiveCapture(ctx, accounts)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
@@ -2719,6 +2752,9 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	if !accountsLoaded {
 		var err error
 		accounts, _, err = s.listSchedulableAccounts(ctx, groupID, nativePlatform, false)
+		if err == nil {
+			adaptiveCapture(ctx, accounts)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}

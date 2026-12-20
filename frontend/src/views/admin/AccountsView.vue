@@ -12,6 +12,19 @@
             @change="debouncedReload"
             @update:searchQuery="debouncedReload"
           />
+          <form class="flex w-full items-center gap-2 sm:w-auto" data-test="scheduler-model-query" @submit.prevent="applySchedulerModel">
+            <input
+              v-model="schedulerModel"
+              type="search"
+              class="input min-w-0 flex-1 sm:w-44"
+              :aria-label="t('admin.upstreamManagement.adaptive.model')"
+              :placeholder="t('admin.upstreamManagement.adaptive.model')"
+              data-test="scheduler-model"
+              @input="clearEmptySchedulerModel"
+            />
+            <button type="submit" class="btn btn-secondary whitespace-nowrap">{{ t('admin.upstreamManagement.adaptive.query') }}</button>
+            <HelpTooltip :content="t('admin.upstreamManagement.adaptive.modelHint')" />
+          </form>
           <AccountTableActions
             :loading="loading || manualRefreshing"
             :show-create="props.scope !== 'upstream'"
@@ -374,6 +387,7 @@
             <div class="flex min-w-0 flex-col items-start gap-1.5">
               <AccountStatusIndicator :account="row" :hide-protection="scope === 'upstream' || !!row.upstream_key_id || !!row.upstream_protection" @show-temp-unsched="handleShowTempUnsched" />
               <UpstreamProtectionStatus v-if="scope === 'upstream' || row.upstream_key_id || row.upstream_protection" :account="row" />
+              <AdaptiveSchedulingStatus v-if="row.adaptive_scheduling" :snapshot="row.adaptive_scheduling" :model="params.scheduler_model" />
             </div>
           </template>
           <template #cell-upstream_health="{ row }">
@@ -554,7 +568,7 @@
                 <span class="text-gray-300 dark:text-gray-600">/</span>
                 <span class="text-primary-700 dark:text-primary-300">{{ formatStickySchedulerScore(score) }}</span>
                 <button
-                  v-if="score.factors?.length"
+                  v-if="score.factors?.length || score.adaptive_scheduling"
                   type="button"
                   class="ml-0.5 inline-flex rounded p-1 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:text-dark-400 dark:hover:bg-dark-700 dark:hover:text-primary-300"
                   aria-haspopup="dialog"
@@ -698,6 +712,12 @@
             <dd class="break-all font-mono text-xs">{{ selectedSchedulerScore.score.candidate_pool_fingerprint }}</dd>
           </div>
         </dl>
+        <AdaptiveSchedulingStatus
+          v-if="selectedSchedulerScore.score.adaptive_scheduling"
+          :snapshot="selectedSchedulerScore.score.adaptive_scheduling"
+          :model="params.scheduler_model"
+          expanded
+        />
         <ul class="divide-y divide-gray-100 dark:divide-dark-700">
           <li v-for="factor in selectedSchedulerScore.score.factors" :key="factor.name" :data-factor="factor.name" class="space-y-1.5 py-2">
             <div class="flex items-center justify-between gap-2">
@@ -725,6 +745,9 @@
               </div>
             </dl>
             <p v-if="factor.reason" class="text-xs text-gray-600 dark:text-dark-300">{{ formatSchedulerFactorReason(factor.reason) }}</p>
+            <p v-if="factor.name === 'upstream_multiplier' && factor.available && factor.raw != null" class="text-xs font-medium">
+              {{ t(factor.reason === 'billing_rate_fallback' ? 'admin.upstreamManagement.adaptive.defaultRate' : 'admin.upstreamManagement.adaptive.actualRate', { rate: formatMultiplier(factor.raw) }) }}
+            </p>
             <p v-if="factor.name === 'upstream_multiplier'" class="text-xs text-gray-600 dark:text-dark-300">{{ t('admin.accounts.schedulerScore.upstreamContribution') }}</p>
           </li>
         </ul>
@@ -839,6 +862,8 @@ import AccountQualityCell from '@/components/account/AccountQualityCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
+import AdaptiveSchedulingStatus from '@/components/account/AdaptiveSchedulingStatus.vue'
+import { adaptiveDeadline } from '@/utils/adaptiveScheduling'
 import UpstreamImagePricingSummary from '@/components/account/UpstreamImagePricingSummary.vue'
 import UpstreamVideoPricingSummary from '@/components/account/UpstreamVideoPricingSummary.vue'
 import UpstreamModelMappingCell from '@/components/account/UpstreamModelMappingCell.vue'
@@ -2043,6 +2068,12 @@ const fetchAccountTablePage = async (page: number, pageSize: number, filters: Re
   return result
 }
 
+const routeSchedulerModel = computed(() => {
+  const model = route?.query?.scheduler_model
+  return typeof model === 'string' ? model.trim() : ''
+})
+const schedulerModel = ref(routeSchedulerModel.value)
+
 const {
   items: accounts,
   loading,
@@ -2059,6 +2090,7 @@ const {
     preferred: '',
     quality_filter: '' as AccountQualityFilter | '',
     lite: '1',
+    ...(schedulerModel.value ? { scheduler_model: schedulerModel.value } : {}),
     include_scheduler_score: shouldIncludeSchedulerScore() ? '1' : '0',
     sort_by: sortState.sort_by,
     sort_order: sortState.sort_order,
@@ -2115,6 +2147,9 @@ watch(accounts, (rows) => {
   scheduleQualityBoundary()
   rows.forEach((account) => {
     upstreamBillingEligibility.set(account.id, isAccountBillingProbeEligible(account))
+    adaptiveDeadline(account.adaptive_scheduling)
+    adaptiveDeadline(account.scheduler_score?.adaptive_scheduling)
+    account.scheduler_scores?.forEach(score => adaptiveDeadline(score.adaptive_scheduling))
     accountSelectionMetadata.set(account.id, { platform: account.platform, type: account.type })
   })
 }, { immediate: true })
@@ -2250,6 +2285,29 @@ const observeAccountListLoad = (task: Promise<void>) => {
 }
 
 const requestAccountListLoad = (options: AccountLoadOptions = {}) => observeAccountListLoad(load(options))
+
+function applySchedulerModel() {
+  const model = schedulerModel.value.trim()
+  if (model === (params.scheduler_model ?? '')) return
+  if (model) params.scheduler_model = model
+  else delete params.scheduler_model
+  // Never label a previous model's health with a newly submitted model if loading fails.
+  selectedSchedulerScore.value = null
+  accounts.value = []
+  void requestAccountListLoad()
+}
+
+function clearEmptySchedulerModel(event: Event) {
+  if (!(event.target as HTMLInputElement).value.trim() && params.scheduler_model) {
+    schedulerModel.value = ''
+    applySchedulerModel()
+  }
+}
+
+watch(routeSchedulerModel, model => {
+  schedulerModel.value = model
+  applySchedulerModel()
+})
 
 const reload = () => observeAccountListLoad((async () => {
   cancelAccountQualityRequest()

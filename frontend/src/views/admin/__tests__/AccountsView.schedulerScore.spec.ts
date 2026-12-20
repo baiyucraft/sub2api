@@ -58,10 +58,11 @@ vi.mock('@/stores/auth', () => ({
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   const { default: locale } = await import('@/i18n/locales/zh/admin/accounts')
+  const { default: upstream } = await import('@/i18n/locales/zh/admin/upstreamManagement')
   const i18n = actual.createI18n({
     legacy: false,
     locale: 'zh',
-    messages: { zh: { admin: { accounts: { schedulerScore: locale.accounts.schedulerScore } } } },
+    messages: { zh: { admin: { ...upstream, accounts: { schedulerScore: locale.accounts.schedulerScore } } } },
     missingWarn: false,
     fallbackWarn: false
   })
@@ -144,6 +145,11 @@ const baseAccount = {
 }
 
 describe('admin AccountsView scheduler score column', () => {
+  const projection = {
+    source: 'static_projection', route_state: 'open', account_state: 'healthy', reason: 'route_open',
+    failures: 3, samples: 9, probe: true, recent_overload: true, retry_after_seconds: 0,
+    configured_concurrency: 12, effective_concurrency: 5
+  }
   beforeEach(() => {
     localStorage.clear()
 
@@ -163,6 +169,7 @@ describe('admin AccountsView scheduler score column', () => {
           // 未分组账号：后端只返回基础分（scheduler_score），无分组维度分数
           scheduler_score: {
             base_score: 1.234567,
+            adaptive_scheduling: projection,
             sticky_score: 0,
             sticky_weighted_enabled: false
           }
@@ -184,6 +191,7 @@ describe('admin AccountsView scheduler score column', () => {
               sticky_score: 3,
               sticky_weighted_enabled: true,
               candidate_pool_size: 7,
+              adaptive_scheduling: { ...projection, failures: 4, source: 'group', low_rate_first: true },
               candidate_pool_fingerprint: 'pool-abc',
               algorithm_version: 'score-v2',
               factors: [
@@ -258,6 +266,50 @@ describe('admin AccountsView scheduler score column', () => {
     expect(ungroupedCell.text()).not.toBe('-')
   })
 
+  it('scopes health to the submitted model and removes the list parameter on clear', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    expect(listAccounts.mock.calls[0][2]).not.toHaveProperty('scheduler_model')
+    const input = wrapper.get('[data-test="scheduler-model"]')
+    await input.setValue('  mock-model  ')
+    await wrapper.get('[data-test="scheduler-model-query"]').trigger('submit')
+    await flushPromises()
+    expect(listAccounts.mock.calls.at(-1)?.[2].scheduler_model).toBe('mock-model')
+    await wrapper.get('[data-test="scheduler-score-1"] button[aria-haspopup="dialog"]').trigger('click')
+    const status = wrapper.get('[data-test="adaptive-status"]')
+    expect(status.text()).toContain('mock-model')
+    expect(status.text()).toContain('路由健康熔断')
+    await input.setValue('')
+    await flushPromises()
+    expect(listAccounts.mock.calls.at(-1)?.[2]).not.toHaveProperty('scheduler_model')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('opens the ungrouped projection even when the factor array is absent', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="scheduler-score-1"] button[aria-haspopup="dialog"]').trigger('click')
+    const status = wrapper.get('[data-test="adaptive-status"]')
+    expect(status.text()).toContain('静态推算')
+    expect(status.text()).toContain('路由健康未知')
+    expect(status.text()).toContain('3 / 9')
+    expect(status.text()).toContain('试探中')
+    expect(status.text()).toContain('路由熔断')
+    wrapper.unmount()
+  })
+
+  it('renders a measured multiplier separately from the default', async () => {
+    const data = await listAccounts()
+    const rate = data.items[1].scheduler_scores[0].factors[1]
+    Object.assign(rate, { raw: 0.25, reason: '' })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-test="scheduler-score-2"] button[aria-haspopup="dialog"]').trigger('click')
+    expect(wrapper.get('[data-factor="upstream_multiplier"]').text()).toContain('实际倍率 0.25×')
+    wrapper.unmount()
+  })
+
   it('renders per-group scores for grouped accounts', async () => {
     const wrapper = mountView()
     await flushPromises()
@@ -286,6 +338,10 @@ describe('admin AccountsView scheduler score column', () => {
     expect(dialog.get('[data-factor="queue_depth"]').text()).toContain('+0.2')
 
     const multiplier = dialog.get('[data-factor="upstream_multiplier"]')
+    expect(dialog.get('[data-test="adaptive-status"]').text()).toContain('4 / 9')
+    expect(dialog.get('[data-test="adaptive-status"]').text()).toContain('分组策略')
+    expect(dialog.get('[data-test="adaptive-status"]').text()).toContain('低倍率优先是')
+    expect(multiplier.text()).toContain('默认倍率 1.00×')
     expect(multiplier.text()).toContain('使用默认计费倍率')
     expect(multiplier.text()).toContain('（归一化值 − 0.5）× 权重')
     expect(multiplier.findAll('dd').map((value) => value.text())).toEqual(['1', '0.333333', '1.5', '-0.25'])

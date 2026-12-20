@@ -685,6 +685,9 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		Status:              StatusActive,
 		Schedulable:         true,
 	}
+	if err := ValidateAccountAdaptiveConcurrency(account, account.Extra); err != nil {
+		return nil, err
+	}
 	groupSync := input.GroupSyncEnabled != nil && *input.GroupSyncEnabled
 	if groupSync && input.ProbeEnabled != nil && !*input.ProbeEnabled {
 		return nil, ErrUpstreamBillingGroupSyncRequiresProbe
@@ -951,6 +954,8 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if err := prepareUpstreamModelCustomRuleUpdate(account, input); err != nil {
 		return nil, err
 	}
+	_, adaptiveProvided := input.Extra[AdaptiveConcurrencyExtraKey]
+	_, adaptiveSnapshotProvided := input.Extra["adaptive_scheduling"]
 	if account.IsUpstreamBound() {
 		if input.Name != "" || input.Type != "" || input.ProxyID != nil || input.ProxyIPGroupID != nil || input.UpstreamConfigID != nil || input.UpstreamKeyID != nil ||
 			input.Concurrency != nil || input.Priority != nil || input.RateMultiplier != nil || input.LoadFactor != nil ||
@@ -1136,6 +1141,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		normalizedExtra = MergeOpenAICodexTicketExtra(normalizedExtra, account.Extra)
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)
+		preserveAdaptiveConcurrency(normalizedExtra, account.Extra)
 		account.Extra = normalizedExtra
 		if account.Platform == PlatformAntigravity && wasOveragesEnabled && !account.IsOveragesEnabled() {
 			delete(account.Extra, "antigravity_credits_overages") // 清理旧版 overages 运行态
@@ -1293,6 +1299,13 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.Concurrency != nil {
 		account.Concurrency = normalizeAccountConcurrency(account.Platform, account.Type, *input.Concurrency)
 	}
+	if adaptiveProvided || adaptiveSnapshotProvided {
+		if err := ValidateAccountAdaptiveConcurrency(account, input.Extra); err != nil {
+			return nil, err
+		}
+	} else if account.Type != AccountTypeOAuth || account.IsShadow() || account.UpstreamConfigID != nil || account.UpstreamKeyID != nil {
+		delete(account.Extra, AdaptiveConcurrencyExtraKey)
+	}
 	// 只在指针非 nil 时更新 Priority（支持设置为 0）
 	if input.Priority != nil {
 		account.Priority = *input.Priority
@@ -1378,7 +1391,8 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if updater != nil && !account.IsUpstreamBound() {
 		if err := updater.UpdateWithAccountBillingSettings(
 			ctx, account, AccountBillingSettingsUpdate{
-				ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
+				PreserveAdaptiveConcurrency: !adaptiveProvided,
+				ProbeEnabled:                requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
 				GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
 			},
@@ -1439,6 +1453,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 // UpdateAccountExtra 仅对 Extra JSONB 做 key 级合并，避免覆盖其它运行态键
 // （如 model_rate_limits / passive_usage_* 等）。
 func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error {
+	if _, exists := updates["adaptive_scheduling"]; exists {
+		return infraerrors.BadRequest("ADAPTIVE_SCHEDULING_READ_ONLY", "adaptive_scheduling is read-only")
+	}
 	if rawDisabled, exists := updates[OpenAIOAuthAutoDisabledModelsExtraKey]; exists {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
@@ -1476,6 +1493,15 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 		}
 		loadedAccount = account
 		return loadedAccount, nil
+	}
+	if _, exists := updates[AdaptiveConcurrencyExtraKey]; exists {
+		account, err := loadAccount()
+		if err != nil {
+			return err
+		}
+		if err := ValidateAccountAdaptiveConcurrency(account, updates); err != nil {
+			return err
+		}
 	}
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
 		account, err := loadAccount()
@@ -1636,6 +1662,23 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	for _, account := range cachedTargets {
 		if account != nil {
 			targetsByID[account.ID] = account
+		}
+	}
+	if _, exists := input.Extra["adaptive_scheduling"]; exists {
+		return nil, infraerrors.BadRequest("ADAPTIVE_SCHEDULING_READ_ONLY", "adaptive_scheduling is read-only")
+	}
+	if _, exists := input.Extra[AdaptiveConcurrencyExtraKey]; exists {
+		for _, id := range input.AccountIDs {
+			if targetsByID[id] == nil {
+				return nil, ErrAccountNotFound
+			}
+			next := *targetsByID[id]
+			if input.Concurrency != nil {
+				next.Concurrency = *input.Concurrency
+			}
+			if err := ValidateAccountAdaptiveConcurrency(&next, input.Extra); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if openAISettings.any() {

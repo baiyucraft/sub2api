@@ -188,6 +188,7 @@ type AccountDuplicateRepository interface {
 // AccountBillingSettingsUpdate carries explicit edits to fields shared with the billing probe.
 // Omitted fields retain the values in the locked row.
 type AccountBillingSettingsUpdate struct {
+	PreserveAdaptiveConcurrency                     bool
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
@@ -312,6 +313,9 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 	} else {
 		account.AutoPauseOnExpired = true
 	}
+	if err := ValidateAccountAdaptiveConcurrency(account, account.Extra); err != nil {
+		return nil, err
+	}
 	if req.Platform == PlatformOllamaCloud && req.Type != AccountTypeAPIKey {
 		return nil, errors.New("ollama_cloud accounts only support apikey credentials")
 	}
@@ -413,6 +417,14 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		for key, value := range *req.Extra {
 			extra[key] = value
 		}
+		next := *account
+		if req.Concurrency != nil {
+			next.Concurrency = *req.Concurrency
+		}
+		if err := ValidateAccountAdaptiveConcurrency(&next, extra); err != nil {
+			return nil, err
+		}
+		preserveAdaptiveConcurrency(extra, account.Extra)
 		delete(extra, OllamaCloudUsageSessionExtraKey)
 		delete(extra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(extra, OllamaCloudUsageSnapshotExtraKey)

@@ -24,6 +24,15 @@
           </div>
           <p class="text-xs text-gray-500 dark:text-gray-400" data-test="protection-effective-priority">{{ t('admin.upstreamManagement.protection.effective') }}: {{ t(`admin.upstreamManagement.protection.priorities.${effectivePriority}`) }} · {{ source(draft.priority === 'inherit' ? 'global' : 'group') }}</p>
         </fieldset>
+        <label class="block max-w-md">
+          <span class="input-label">{{ t('admin.upstreamManagement.adaptive.low_rate_first') }}</span>
+          <select v-model="lowRateFirst" class="input" data-test="protection-low-rate-first">
+            <option :value="null">{{ t('admin.upstreamManagement.protection.modes.inherit') }}</option>
+            <option :value="true">{{ t('admin.upstreamManagement.adaptive.groupEnabled') }}</option>
+            <option :value="false">{{ t('admin.upstreamManagement.protection.modes.disabled') }}</option>
+          </select>
+          <span class="mt-2 block text-xs leading-5 text-gray-500 dark:text-gray-400">{{ t('admin.upstreamManagement.adaptive.groupHint') }}</span>
+        </label>
         <div class="grid items-start gap-4 md:grid-cols-2">
           <section class="rounded-xl border border-gray-200 p-4 dark:border-dark-600">
             <h4 class="mb-4 flex items-center gap-2 font-semibold text-gray-900 dark:text-white"><Icon name="clock" size="sm" />{{ t('admin.upstreamManagement.ttftGuard.title') }}</h4>
@@ -88,6 +97,7 @@ const scopeChecking = ref(false)
 let generation = 0
 const modes = ['inherit', 'enabled', 'disabled'] as const
 const priorities = ['inherit', 'cache_first', 'ttft_first'] as const
+const lowRateFirst = ref<boolean | null>(null)
 const supportsTTFT = computed(() => props.group?.platform === 'openai')
 const draft = reactive({ priority: 'inherit' as GroupUpstreamProtectionPolicy['priority'], ttft: { mode: 'inherit' as typeof modes[number], degradation_ttft_seconds: 20, min_samples: 5 }, cache: { mode: 'inherit' as typeof modes[number], threshold_percent: 75, recovery_threshold_percent: 80, min_valid_requests: 20 } })
 const cacheFields = [{ key: 'threshold_percent', min: 0, max: 100, step: 0.1 }, { key: 'recovery_threshold_percent', min: 0, max: 100, step: 0.1 }, { key: 'min_valid_requests', min: 1, max: 100000, step: 1 }] as const
@@ -126,6 +136,7 @@ async function load() {
     if (result.platform_selected === false) { rejectPlatform(); return }
     policy.value = result
     draft.priority = result.priority
+    lowRateFirst.value = result.low_rate_first ?? null
     Object.assign(draft.ttft, { mode: result.ttft.mode, degradation_ttft_seconds: result.ttft.degradation_ttft_seconds ?? result.ttft.global_degradation_ttft_seconds, min_samples: result.ttft.min_samples ?? result.ttft.global_min_samples })
     Object.assign(draft.cache, { mode: result.cache.mode, threshold_percent: result.cache.threshold_percent ?? result.cache.global_threshold_percent, recovery_threshold_percent: result.cache.recovery_threshold_percent ?? result.cache.global_recovery_threshold_percent, min_valid_requests: result.cache.min_valid_requests ?? result.cache.global_min_valid_requests })
   } catch (error) {
@@ -143,6 +154,7 @@ async function save() {
   try {
     if (!await checkLatestScope(request) || !props.show || props.group?.id !== groupID) return
     const body: UpdateGroupUpstreamProtectionPolicyRequest = { priority: draft.priority, ttft: { ...draft.ttft }, cache: { ...draft.cache } }
+    if (lowRateFirst.value !== null || policy.value.low_rate_first != null) body.low_rate_first = lowRateFirst.value
     const result = await adminAPI.groups.updateUpstreamProtectionPolicy(groupID, body)
     if (request !== generation || !props.show || props.group?.id !== groupID) return
     if (result.platform_selected === false) { rejectPlatform(); return }

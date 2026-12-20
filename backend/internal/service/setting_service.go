@@ -190,6 +190,8 @@ type SettingService struct {
 	openAITTFTGuardUpdateMu    sync.Mutex
 	openAITTFTGuardBusMu       sync.RWMutex
 	openAITTFTGuardBus         GroupTTFTGuardPolicyInvalidationBus
+	adaptiveSchedulingCache    atomic.Pointer[cachedAdaptiveSettings]
+	adaptiveGroupPolicies      atomic.Pointer[GroupSchedulingProtectionPolicyService]
 
 	// Gateway capacity failover is read on the request hot path. Keep a
 	// stale-while-revalidate snapshot so gateway handlers never query settings
