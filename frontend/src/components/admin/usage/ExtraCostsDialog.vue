@@ -86,6 +86,9 @@
                     <span v-if="entry.activity_reward_id">{{ t('admin.users.rewardRecordId', { id: entry.activity_reward_id }) }}</span>
                     <span v-if="entry.activity_type">{{ activityTypeLabel(entry.activity_type) }}</span>
                   </p>
+                  <p v-else-if="entry.category === 'admin_gift' && entry.redeem_code_id" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
+                    {{ t('admin.dashboard.extraCostRedeemCodeId', { id: entry.redeem_code_id }) }}
+                  </p>
                 </td>
                 <td class="whitespace-nowrap px-4 py-3 text-right">
                   <span v-if="entry.category === 'activity_reward'" class="text-xs text-gray-400">{{ t('admin.dashboard.extraCostAutomatic') }}</span>
@@ -151,7 +154,8 @@ const typeOptions = computed(() => [
 const filterTypeOptions = computed(() => [
   { value: undefined, label: t('admin.dashboard.extraCostTypes.all') },
   ...typeOptions.value,
-  { value: 'activity_reward', label: t('admin.dashboard.extraCostTypes.activity_reward') }
+  { value: 'activity_reward', label: t('admin.dashboard.extraCostTypes.activity_reward') },
+  { value: 'admin_gift', label: t('admin.dashboard.extraCostTypes.admin_gift') }
 ])
 const canSubmit = computed(() => typeOptions.value.some((option) => option.value === form.category) && String(form.amount).trim() !== '' && Number.isFinite(Number(form.amount)) && Number(form.amount) >= 0)
 

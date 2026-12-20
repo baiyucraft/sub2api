@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -42,6 +43,16 @@ func (RedeemCode) Fields() []ent.Field {
 		field.String("type").
 			MaxLen(20).
 			Default(domain.RedeemTypeBalance),
+		field.String("adjustment_kind").
+			MaxLen(16).
+			Validate(func(value string) error {
+				if value != domain.AdjustmentKindRecharge && value != domain.AdjustmentKindGift && value != domain.AdjustmentKindAdjust {
+					return fmt.Errorf("adjustment_kind must be recharge, gift, or adjustment")
+				}
+				return nil
+			}).
+			Optional().
+			Nillable(),
 		field.Float("value").
 			SchemaType(map[string]string{dialect.Postgres: "decimal(20,8)"}).
 			Default(0),

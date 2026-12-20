@@ -864,6 +864,8 @@ func TestExecuteBalanceFulfillmentBypassesUserRedeemRateLimit(t *testing.T) {
 
 	usedCode := redeemRepo.codesByCode[order.RechargeCode]
 	require.Equal(t, StatusUsed, usedCode.Status)
+	require.NotNil(t, usedCode.AdjustmentKind)
+	require.Equal(t, AdjustmentKindRecharge, *usedCode.AdjustmentKind)
 	require.NotNil(t, usedCode.UsedBy)
 	require.Equal(t, order.UserID, *usedCode.UsedBy)
 	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)

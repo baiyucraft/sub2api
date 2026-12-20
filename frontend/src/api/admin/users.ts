@@ -179,12 +179,14 @@ export async function updateBalance(
   id: number,
   balance: number,
   operation: 'set' | 'add' | 'subtract' = 'set',
-  notes?: string
+  notes?: string,
+  adjustmentKind?: 'recharge' | 'gift' | 'adjustment'
 ): Promise<AdminUser> {
   const { data } = await apiClient.post<AdminUser>(`/admin/users/${id}/balance`, {
     balance,
     operation,
-    notes: notes || ''
+    notes: notes || '',
+    ...(adjustmentKind ? { adjustment_kind: adjustmentKind } : {})
   })
   return data
 }

@@ -24,4 +24,26 @@ describe('balance operation error feedback', () => {
     expect(w.emitted('success')).toBeUndefined(); expect(w.emitted('close')).toBeUndefined()
     expect(w.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
   })
+
+  it.each([
+    ['add', 'recharge'],
+    ['subtract', 'adjustment'],
+  ] as const)('keeps legacy %s payload semantics', async (operation, kind) => {
+    mocks.updateBalance.mockResolvedValueOnce({ id: 1, balance: operation === 'add' ? 6 : 4 })
+    const w = mount(UserBalanceModal, { props: { show: true, operation, user: { id: 1, email: 'a@example.com', balance: 5 } as AdminUser },
+      global: { stubs: { BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' } } } })
+    await w.get('input[type="number"]').setValue('1')
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(mocks.updateBalance).toHaveBeenCalledWith(1, 1, operation, '', kind)
+  })
+
+  it('submits gift as add with explicit kind and reason', async () => {
+    mocks.updateBalance.mockResolvedValueOnce({ id: 1, balance: 6 })
+    const w = mount(UserBalanceModal, { props: { show: true, operation: 'gift', user: { id: 1, email: 'a@example.com', balance: 5 } as AdminUser },
+      global: { stubs: { BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' } } } })
+    await w.get('input[type="number"]').setValue('1')
+    await w.get('textarea').setValue('campaign reward')
+    await w.get('form').trigger('submit'); await flushPromises()
+    expect(mocks.updateBalance).toHaveBeenCalledWith(1, 1, 'add', 'campaign reward', 'gift')
+  })
 })

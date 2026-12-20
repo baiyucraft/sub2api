@@ -83,6 +83,19 @@ type activityAdminRechargeRecord struct {
 	amount float64
 }
 
+type walletLedgerWriterStub struct {
+	entries []WalletLedgerEntry
+	err     error
+}
+
+func (s *walletLedgerWriterStub) Write(_ context.Context, entry WalletLedgerEntry) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.entries = append(s.entries, entry)
+	return nil
+}
+
 func (s *activityAdminRechargeRecorderStub) RecordAdminRecharge(_ context.Context, userID int64, amount float64, _ string, _ time.Time) error {
 	s.calls = append(s.calls, activityAdminRechargeRecord{userID: userID, amount: amount})
 	return nil
@@ -304,4 +317,114 @@ func TestAdminService_UpdateUserBalance_AffiliateFailureDoesNotRollbackRecharge(
 	require.Equal(t, 15.0, user.Balance)
 	require.Equal(t, []adminRechargeAffiliateAccrual{{userID: 7, amount: 5}}, affiliate.calls)
 	require.Len(t, redeemRepo.created, 1)
+}
+
+func TestAdminService_UpdateUserBalanceWithKind_GiftIsSeparatedFromRechargeEffects(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	redeemRepo := &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	activity := &activityAdminRechargeRecorderStub{}
+	affiliate := &adminRechargeAffiliateAccruerStub{}
+	costRepo := &extraCostRepositoryStub{}
+	svc := &adminServiceImpl{
+		userRepo:             &balanceUserRepoStub{userRepoStub: baseRepo},
+		redeemCodeRepo:       redeemRepo,
+		dailyActivityService: activity,
+		affiliateService:     affiliate,
+		settingService:       adminRechargeSettingService(true),
+		extraCostService:     NewExtraCostService(costRepo),
+	}
+
+	user, err := svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "add", "campaign reward", AdjustmentKindGift, 99, "gift-key")
+	require.NoError(t, err)
+	require.Equal(t, 15.0, user.Balance)
+	require.Empty(t, activity.calls)
+	require.Empty(t, affiliate.calls)
+	require.Len(t, redeemRepo.created, 1)
+	require.Equal(t, AdjustmentKindGift, *redeemRepo.created[0].AdjustmentKind)
+	require.Equal(t, ExtraCostCategoryAdminGift, costRepo.created.Category)
+	require.Equal(t, 5.0, costRepo.created.Amount)
+	require.Equal(t, redeemRepo.created[0].ID, *costRepo.created.RedeemCodeID)
+	require.Equal(t, "campaign reward", costRepo.created.Notes)
+}
+
+func TestAdminService_UpdateUserBalanceWithKind_WritesWalletLedgerEntry(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	writer := &walletLedgerWriterStub{}
+	svc := &adminServiceImpl{
+		userRepo:           &balanceUserRepoStub{userRepoStub: baseRepo},
+		redeemCodeRepo:     &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}},
+		walletLedgerWriter: writer,
+	}
+
+	_, err := svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "add", "manual recharge", AdjustmentKindRecharge, 99, "operation-1")
+	require.NoError(t, err)
+	require.Len(t, writer.entries, 1)
+	entry := writer.entries[0]
+	require.Equal(t, int64(7), entry.UserID)
+	require.Equal(t, AdjustmentKindRecharge, entry.EventKind)
+	require.Equal(t, "credit", entry.Direction)
+	require.Equal(t, 5.0, entry.Amount)
+	require.Equal(t, "admin-balance|1:7|3:add|8:recharge|11:operation-1", entry.OperationID)
+	require.Equal(t, 10.0, entry.BalanceBefore)
+	require.Equal(t, 15.0, entry.BalanceAfter)
+}
+
+func TestAdminService_UpdateUserBalanceWithKind_WalletLedgerFailureStopsOperation(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	writer := &walletLedgerWriterStub{err: errors.New("ledger unavailable")}
+	svc := &adminServiceImpl{
+		userRepo:           &balanceUserRepoStub{userRepoStub: baseRepo},
+		redeemCodeRepo:     &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}},
+		walletLedgerWriter: writer,
+	}
+
+	_, err := svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "add", "manual recharge", AdjustmentKindRecharge, 99, "operation-1")
+	require.ErrorContains(t, err, "write wallet ledger")
+}
+
+func TestAdminService_UpdateUserBalanceWithKind_RejectsGiftWithoutReasonOrWrongOperation(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	svc := &adminServiceImpl{
+		userRepo:         &balanceUserRepoStub{userRepoStub: baseRepo},
+		redeemCodeRepo:   &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}},
+		extraCostService: NewExtraCostService(&extraCostRepositoryStub{}),
+	}
+
+	_, err := svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "add", "", AdjustmentKindGift, 0, "")
+	require.ErrorContains(t, err, "gift reason is required")
+	require.Equal(t, 10.0, baseRepo.user.Balance)
+
+	_, err = svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "subtract", "reason", AdjustmentKindGift, 0, "")
+	require.ErrorContains(t, err, "requires add operation")
+	require.Equal(t, 10.0, baseRepo.user.Balance)
+}
+
+func TestAdminService_UpdateUserBalanceWithKind_DefaultsLegacyAddToRecharge(t *testing.T) {
+	redeemRepo := &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	svc := &adminServiceImpl{
+		userRepo:       &balanceUserRepoStub{userRepoStub: &userRepoStub{user: &User{ID: 7, Balance: 10}}},
+		redeemCodeRepo: redeemRepo,
+	}
+
+	_, err := svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "add", "legacy", "", 0, "")
+	require.NoError(t, err)
+	require.Len(t, redeemRepo.created, 1)
+	require.Equal(t, AdjustmentKindRecharge, *redeemRepo.created[0].AdjustmentKind)
+}
+
+func TestAdminService_UpdateUserBalanceWithKind_GiftCostFailureReturnsError(t *testing.T) {
+	baseRepo := &userRepoStub{user: &User{ID: 7, Balance: 10}}
+	redeemRepo := &balanceRedeemRepoStub{redeemRepoStub: &redeemRepoStub{}}
+	costRepo := &extraCostRepositoryStub{createErr: errors.New("cost unavailable")}
+	svc := &adminServiceImpl{
+		userRepo:         &balanceUserRepoStub{userRepoStub: baseRepo},
+		redeemCodeRepo:   redeemRepo,
+		extraCostService: NewExtraCostService(costRepo),
+	}
+
+	user, err := svc.UpdateUserBalanceWithKind(context.Background(), 7, 5, "add", "reason", AdjustmentKindGift, 0, "gift-key")
+	require.ErrorContains(t, err, "create admin gift cost")
+	require.Nil(t, user)
+	require.Len(t, redeemRepo.created, 1)
+	require.Equal(t, 15.0, baseRepo.user.Balance)
 }

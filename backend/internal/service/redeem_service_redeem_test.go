@@ -100,3 +100,11 @@ func TestRedeemRejectsInvitationCodeBeforeTransaction(t *testing.T) {
 	require.Equal(t, StatusUnused, redeemRepo.code.Status)
 	require.Nil(t, redeemRepo.code.UsedBy)
 }
+
+func TestRedeemAdjustmentKindControlsRechargeAccounting(t *testing.T) {
+	recharge := AdjustmentKindRecharge
+	gift := AdjustmentKindGift
+	require.True(t, redeemAdjustmentCountsAsRecharge(&RedeemCode{AdjustmentKind: &recharge}))
+	require.False(t, redeemAdjustmentCountsAsRecharge(&RedeemCode{}), "legacy unclassified codes are excluded from recharge accounting")
+	require.False(t, redeemAdjustmentCountsAsRecharge(&RedeemCode{AdjustmentKind: &gift}))
+}

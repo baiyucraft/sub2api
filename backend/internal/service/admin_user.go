@@ -587,6 +587,55 @@ func (s *adminServiceImpl) BatchUpdateLimits(ctx context.Context, userIDs []int6
 }
 
 func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, balance float64, operation string, notes string) (*User, error) {
+	kind := AdjustmentKindAdjust
+	if operation == "add" {
+		kind = AdjustmentKindRecharge
+	}
+	return s.UpdateUserBalanceWithKind(ctx, userID, balance, operation, notes, kind, 0, "")
+}
+
+func (s *adminServiceImpl) UpdateUserBalanceWithKind(ctx context.Context, userID int64, balance float64, operation, notes, adjustmentKind string, actorAdminID int64, idempotencyKey string) (*User, error) {
+	if math.IsNaN(balance) || math.IsInf(balance, 0) || balance <= 0 {
+		return nil, fmt.Errorf("balance must be a finite positive amount")
+	}
+	adjustmentKind = strings.TrimSpace(adjustmentKind)
+	if adjustmentKind == "" {
+		if operation == "add" {
+			adjustmentKind = AdjustmentKindRecharge
+		} else {
+			adjustmentKind = AdjustmentKindAdjust
+		}
+	}
+	switch adjustmentKind {
+	case AdjustmentKindRecharge, AdjustmentKindGift:
+		if operation != "add" {
+			return nil, fmt.Errorf("adjustment_kind %q requires add operation", adjustmentKind)
+		}
+	case AdjustmentKindAdjust:
+		if operation != "set" && operation != "subtract" {
+			return nil, fmt.Errorf("adjustment_kind adjustment requires set or subtract operation")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported adjustment_kind: %q", adjustmentKind)
+	}
+	if adjustmentKind == AdjustmentKindGift && strings.TrimSpace(notes) == "" {
+		return nil, fmt.Errorf("gift reason is required")
+	}
+
+	opCtx := ctx
+	var tx *dbent.Tx
+	ownTx := false
+	if s.entClient != nil && dbent.TxFromContext(ctx) == nil {
+		var err error
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		opCtx = dbent.NewTxContext(ctx, tx)
+		ownTx = true
+	}
+
 	// 余额调整必须走原子接口：先读后整行写回会把并发的计费扣款覆盖掉。
 	var (
 		change BalanceChange
@@ -594,11 +643,11 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 	)
 	switch operation {
 	case "set":
-		change, err = s.userRepo.SetBalance(ctx, userID, balance)
+		change, err = s.userRepo.SetBalance(opCtx, userID, balance)
 	case "add":
-		change, err = s.userRepo.AdjustBalance(ctx, userID, balance)
+		change, err = s.userRepo.AdjustBalance(opCtx, userID, balance)
 	case "subtract":
-		change, err = s.userRepo.AdjustBalance(ctx, userID, -balance)
+		change, err = s.userRepo.AdjustBalance(opCtx, userID, -balance)
 	default:
 		return nil, fmt.Errorf("unsupported balance operation: %q", operation)
 	}
@@ -609,60 +658,164 @@ func (s *adminServiceImpl) UpdateUserBalance(ctx context.Context, userID int64, 
 		return nil, err
 	}
 
-	user, err := s.userRepo.GetByID(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-
 	balanceDiff := change.New - change.Old
-	if s.authCacheInvalidator != nil && balanceDiff != 0 {
-		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
-	}
-	s.tryAccrueAffiliateRebateForAdminRecharge(ctx, userID, operation, balance)
-
-	if s.billingCacheService != nil {
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
-				logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
-			}
-		}()
-	}
-
 	if balanceDiff != 0 {
 		code, err := GenerateRedeemCode()
 		if err != nil {
-			logger.LegacyPrintf("service.admin", "failed to generate adjustment redeem code: %v", err)
-			return user, nil
+			return nil, fmt.Errorf("generate balance adjustment code: %w", err)
 		}
 
 		adjustmentRecord := &RedeemCode{
-			Code:   code,
-			Type:   AdjustmentTypeAdminBalance,
-			Value:  balanceDiff,
-			Status: StatusUsed,
-			UsedBy: &user.ID,
-			Notes:  notes,
+			Code:           code,
+			Type:           AdjustmentTypeAdminBalance,
+			AdjustmentKind: &adjustmentKind,
+			Value:          balanceDiff,
+			Status:         StatusUsed,
+			UsedBy:         &userID,
+			Notes:          strings.TrimSpace(notes),
 		}
 		now := time.Now()
 		adjustmentRecord.UsedAt = &now
 
-		if err := s.redeemCodeRepo.Create(ctx, adjustmentRecord); err != nil {
-			logger.LegacyPrintf("service.admin", "failed to create balance adjustment redeem code: %v", err)
+		if err := s.redeemCodeRepo.Create(opCtx, adjustmentRecord); err != nil {
+			return nil, fmt.Errorf("create balance adjustment ledger: %w", err)
 		}
-		if operation == "add" && balance > 0 && s.dailyActivityService != nil {
-			if err := s.dailyActivityService.RecordAdminRecharge(ctx, userID, balance, code, now); err != nil {
-				logger.LegacyPrintf("service.admin", "failed to record daily activity admin recharge: user_id=%d amount=%.8f err=%v", userID, balance, err)
+		operationKey := strings.TrimSpace(idempotencyKey)
+		if operationKey == "" {
+			operationKey = "redeem:" + code
+		}
+		operationID := LedgerOperationID(
+			"admin-balance",
+			fmt.Sprintf("%d", userID),
+			operation,
+			adjustmentKind,
+			operationKey,
+		)
+
+		if s.walletLedgerWriter != nil {
+			direction := "credit"
+			if balanceDiff < 0 {
+				direction = "debit"
+			}
+			actorType := ""
+			var actorID *int64
+			if actorAdminID > 0 {
+				actorType = "admin"
+				actorID = &actorAdminID
+			}
+			if err := s.walletLedgerWriter.Write(opCtx, WalletLedgerEntry{
+				UserID:        userID,
+				EventKind:     adjustmentKind,
+				Direction:     direction,
+				Amount:        math.Abs(balanceDiff),
+				EffectiveAt:   now,
+				SourceType:    "admin_balance_adjustment",
+				SourceID:      &adjustmentRecord.ID,
+				OperationID:   operationID,
+				ActorType:     actorType,
+				ActorID:       actorID,
+				Reason:        strings.TrimSpace(notes),
+				BalanceBefore: change.Old,
+				BalanceAfter:  change.New,
+			}); err != nil {
+				return nil, fmt.Errorf("write wallet ledger: %w", err)
 			}
 		}
+
+		if adjustmentKind == AdjustmentKindGift {
+			if s.extraCostService == nil {
+				return nil, fmt.Errorf("extra cost service unavailable for gift")
+			}
+			createdBy := (*int64)(nil)
+			if actorAdminID > 0 {
+				createdBy = &actorAdminID
+			}
+			if _, err := s.extraCostService.CreateInTransaction(opCtx, ExtraCostEntry{
+				Amount:         balance,
+				Category:       ExtraCostCategoryAdminGift,
+				Notes:          strings.TrimSpace(notes),
+				CreatedBy:      createdBy,
+				RedeemCodeID:   &adjustmentRecord.ID,
+				IdempotencyKey: operationID,
+			}); err != nil {
+				return nil, fmt.Errorf("create admin gift cost: %w", err)
+			}
+			if writer, ok := s.walletLedgerWriter.(CostLedgerWriter); ok {
+				user := userID
+				source := adjustmentRecord.ID
+				if err := writer.WriteCost(opCtx, CostLedgerEntry{
+					UserID: &user, Category: ExtraCostCategoryAdminGift, Amount: balance,
+					SourceType: "admin_balance_adjustment", SourceID: &source,
+					OperationID: operationID, EffectiveAt: now,
+				}); err != nil {
+					return nil, fmt.Errorf("write admin gift cost ledger: %w", err)
+				}
+			}
+		} else if adjustmentKind == AdjustmentKindRecharge && balanceDiff > 0 {
+			if err := s.addTotalRecharged(opCtx, userID, balance); err != nil {
+				return nil, fmt.Errorf("update total recharged: %w", err)
+			}
+			if s.dailyActivityService != nil {
+				if recorder, ok := s.dailyActivityService.(activityAdminRechargeEligibilityRecorder); ok {
+					if err := recorder.RecordAdminRechargeEligible(opCtx, userID, balance, code, now); err != nil {
+						return nil, fmt.Errorf("record recharge activity: %w", err)
+					}
+				} else if err := s.dailyActivityService.RecordAdminRecharge(opCtx, userID, balance, code, now); err != nil {
+					return nil, fmt.Errorf("record recharge activity: %w", err)
+				}
+			}
+		}
+	}
+
+	user, err := s.userRepo.GetByID(opCtx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if ownTx {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+
+	if balanceDiff != 0 {
+		if s.authCacheInvalidator != nil {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+		}
+		if s.billingCacheService != nil {
+			go func() {
+				cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := s.billingCacheService.InvalidateUserBalance(cacheCtx, userID); err != nil {
+					logger.LegacyPrintf("service.admin", "invalidate user balance cache failed: user_id=%d err=%v", userID, err)
+				}
+			}()
+		}
+		if adjustmentKind == AdjustmentKindGift && s.extraCostService != nil {
+			s.extraCostService.invalidateDashboardCache()
+		}
+		// Rebate remains a compatibility side effect after the atomic balance
+		// transaction. The handler-level idempotency coordinator prevents normal
+		// request replays from accruing it twice.
+		s.tryAccrueAffiliateRebateForAdminRecharge(ctx, userID, operation, balance, adjustmentKind)
 	}
 
 	return user, nil
 }
 
-func (s *adminServiceImpl) tryAccrueAffiliateRebateForAdminRecharge(ctx context.Context, userID int64, operation string, amount float64) {
-	if operation != "add" || amount <= 0 || s.settingService == nil || s.affiliateService == nil {
+func (s *adminServiceImpl) addTotalRecharged(ctx context.Context, userID int64, amount float64) error {
+	if s.entClient == nil || amount <= 0 {
+		return nil
+	}
+	client := s.entClient
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		client = tx.Client()
+	}
+	_, err := client.User.UpdateOneID(userID).AddTotalRecharged(amount).Save(ctx)
+	return err
+}
+
+func (s *adminServiceImpl) tryAccrueAffiliateRebateForAdminRecharge(ctx context.Context, userID int64, operation string, amount float64, adjustmentKind string) {
+	if operation != "add" || adjustmentKind != AdjustmentKindRecharge || amount <= 0 || s.settingService == nil || s.affiliateService == nil {
 		return
 	}
 	if !s.settingService.IsAffiliateAdminRechargeEnabled(ctx) {

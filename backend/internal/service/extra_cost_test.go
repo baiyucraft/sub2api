@@ -7,9 +7,10 @@ import (
 )
 
 type extraCostRepositoryStub struct {
-	created  ExtraCostEntry
-	original *ExtraCostEntry
-	reversed ExtraCostEntry
+	created   ExtraCostEntry
+	original  *ExtraCostEntry
+	reversed  ExtraCostEntry
+	createErr error
 }
 
 func (r *extraCostRepositoryStub) List(context.Context, ExtraCostFilter) ([]ExtraCostEntry, int64, error) {
@@ -17,6 +18,9 @@ func (r *extraCostRepositoryStub) List(context.Context, ExtraCostFilter) ([]Extr
 }
 
 func (r *extraCostRepositoryStub) Create(_ context.Context, entry ExtraCostEntry) (*ExtraCostEntry, error) {
+	if r.createErr != nil {
+		return nil, r.createErr
+	}
 	r.created = entry
 	return &entry, nil
 }
@@ -160,5 +164,16 @@ func TestExtraCostServiceAllowsActivityRewardListFilter(t *testing.T) {
 	svc := NewExtraCostService(&extraCostRepositoryStub{})
 	if _, _, err := svc.List(context.Background(), ExtraCostFilter{Category: ExtraCostCategoryActivityReward}); err != nil {
 		t.Fatalf("activity reward list filter rejected: %v", err)
+	}
+}
+
+func TestExtraCostServiceRequiresRedeemCodeForAdminGift(t *testing.T) {
+	repo := &extraCostRepositoryStub{}
+	svc := NewExtraCostService(repo)
+	if _, err := svc.Create(context.Background(), ExtraCostEntry{Amount: 1, Category: ExtraCostCategoryAdminGift}); err != ErrExtraCostGiftAssociation {
+		t.Fatalf("admin gift without redeem code error=%v, want %v", err, ErrExtraCostGiftAssociation)
+	}
+	if repo.created.Category != "" {
+		t.Fatal("unassociated admin gift reached repository")
 	}
 }

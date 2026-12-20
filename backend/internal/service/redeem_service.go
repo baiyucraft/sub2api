@@ -139,15 +139,28 @@ type RedeemCodeBatchUpdateResult struct {
 
 // RedeemService 兑换码服务
 type RedeemService struct {
-	redeemRepo           RedeemCodeRepository
-	userRepo             UserRepository
-	redeemUserRepo       RedeemUserAdjustmentRepository
-	subscriptionService  *SubscriptionService
-	cache                RedeemCache
-	billingCacheService  *BillingCacheService
-	entClient            *dbent.Client
-	authCacheInvalidator APIKeyAuthCacheInvalidator
-	affiliateService     *AffiliateService
+	redeemRepo               RedeemCodeRepository
+	userRepo                 UserRepository
+	redeemUserRepo           RedeemUserAdjustmentRepository
+	subscriptionService      *SubscriptionService
+	cache                    RedeemCache
+	billingCacheService      *BillingCacheService
+	entClient                *dbent.Client
+	authCacheInvalidator     APIKeyAuthCacheInvalidator
+	affiliateService         *AffiliateService
+	walletLedgerWriter       WalletLedgerWriter
+	subscriptionLedgerWriter SubscriptionLedgerWriter
+}
+
+// SetWalletLedgerWriter enables staged wallet ledger dual writes for balance
+// redemption. The writer uses the Ent transaction carried by the context.
+func (s *RedeemService) SetWalletLedgerWriter(writer WalletLedgerWriter) {
+	if s != nil {
+		s.walletLedgerWriter = writer
+		if ledgerWriter, ok := writer.(SubscriptionLedgerWriter); ok {
+			s.subscriptionLedgerWriter = ledgerWriter
+		}
+	}
 }
 
 // NewRedeemService 创建兑换码服务实例
@@ -497,8 +510,39 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			if err := s.redeemUserRepo.ApplyRedeemBalanceAdjustment(txCtx, userID, amount); err != nil {
 				return nil, fmt.Errorf("update user balance: %w", err)
 			}
-		} else if err := s.userRepo.UpdateBalance(txCtx, userID, amount); err != nil {
-			return nil, fmt.Errorf("update user balance: %w", err)
+		} else if s.walletLedgerWriter != nil {
+			change, err := s.userRepo.AdjustBalance(txCtx, userID, amount)
+			if err != nil {
+				return nil, fmt.Errorf("update user balance: %w", err)
+			}
+			if redeemAdjustmentCountsAsRecharge(redeemCode) {
+				if _, err := tx.Client().User.UpdateOneID(userID).AddTotalRecharged(amount).Save(txCtx); err != nil {
+					return nil, fmt.Errorf("update total recharged: %w", err)
+				}
+			}
+			eventKind := "redeem_balance"
+			if redeemCode.AdjustmentKind != nil && strings.TrimSpace(*redeemCode.AdjustmentKind) != "" {
+				eventKind = strings.TrimSpace(*redeemCode.AdjustmentKind)
+			}
+			now := time.Now().UTC()
+			if err := s.walletLedgerWriter.Write(txCtx, WalletLedgerEntry{
+				UserID: userID, EventKind: eventKind, Direction: "credit", Amount: amount,
+				EffectiveAt: now, SourceType: "redeem_code", SourceID: &redeemCode.ID,
+				OperationID: fmt.Sprintf("redeem-code:%d", redeemCode.ID), ActorType: "system",
+				Reason: strings.TrimSpace(redeemCode.Notes), BalanceBefore: change.Old, BalanceAfter: change.New,
+			}); err != nil {
+				return nil, fmt.Errorf("write wallet ledger: %w", err)
+			}
+		} else if redeemAdjustmentCountsAsRecharge(redeemCode) {
+			if err := s.userRepo.UpdateBalance(txCtx, userID, amount); err != nil {
+				return nil, fmt.Errorf("update user balance: %w", err)
+			}
+		} else if s.redeemUserRepo != nil {
+			if err := s.redeemUserRepo.ApplyRedeemBalanceAdjustment(txCtx, userID, amount); err != nil {
+				return nil, fmt.Errorf("update user balance: %w", err)
+			}
+		} else {
+			return nil, errors.New("user repository does not support non-recharge balance adjustments")
 		}
 
 	case RedeemTypeConcurrency:
@@ -525,7 +569,7 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			if validityDays == 0 {
 				validityDays = 30
 			}
-			_, _, err := s.subscriptionService.AssignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
+			assignedSubscription, _, err := s.subscriptionService.AssignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
 				UserID:       userID,
 				GroupID:      *redeemCode.GroupID,
 				ValidityDays: validityDays,
@@ -534,6 +578,9 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			})
 			if err != nil {
 				return nil, fmt.Errorf("assign or extend subscription: %w", err)
+			}
+			if err := s.writeSubscriptionRedeemLedger(txCtx, redeemCode, assignedSubscription, validityDays); err != nil {
+				return nil, err
 			}
 		}
 
@@ -561,6 +608,35 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	}
 
 	return redeemCode, nil
+}
+
+func redeemAdjustmentCountsAsRecharge(code *RedeemCode) bool {
+	if code == nil || code.AdjustmentKind == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(*code.AdjustmentKind), AdjustmentKindRecharge)
+}
+
+func redeemInt64Ptr(v int64) *int64 { return &v }
+
+func (s *RedeemService) writeSubscriptionRedeemLedger(ctx context.Context, code *RedeemCode, sub *UserSubscription, validityDays int) error {
+	if s == nil || s.subscriptionLedgerWriter == nil || code == nil || sub == nil {
+		return nil
+	}
+	if code.GroupID == nil {
+		return errors.New("subscription ledger requires group id")
+	}
+	return s.subscriptionLedgerWriter.WriteSubscriptionLedger(ctx, SubscriptionLedgerEntry{
+		UserID:         sub.UserID,
+		SubscriptionID: redeemInt64Ptr(sub.ID),
+		EventKind:      "subscription_redeem",
+		Quantity:       float64(validityDays),
+		SourceType:     "redeem_code",
+		SourceID:       redeemInt64Ptr(code.ID),
+		OperationID:    fmt.Sprintf("redeem-code:%d:subscription", code.ID),
+		EffectiveAt:    time.Now().UTC(),
+		MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"code":%q}`, *code.GroupID, code.Code),
+	})
 }
 
 // invalidateRedeemCaches 失效兑换相关的缓存
@@ -743,6 +819,24 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 	newNotes += notes
 	if err := s.subscriptionService.userSubRepo.UpdateNotes(ctx, sub.ID, newNotes); err != nil {
 		return fmt.Errorf("update subscription notes: %w", err)
+	}
+	if s.subscriptionLedgerWriter != nil {
+		effectiveAt := time.Now().UTC()
+		if !sub.CreatedAt.IsZero() {
+			effectiveAt = sub.CreatedAt
+		}
+		if err := s.subscriptionLedgerWriter.WriteSubscriptionLedger(ctx, SubscriptionLedgerEntry{
+			UserID:         sub.UserID,
+			SubscriptionID: redeemInt64Ptr(sub.ID),
+			EventKind:      "subscription_redeem_reduction",
+			Quantity:       -float64(reduceDays),
+			SourceType:     "redeem_code",
+			OperationID:    fmt.Sprintf("redeem-code:%s:subscription-reduction", code),
+			EffectiveAt:    effectiveAt,
+			MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"code":%q}`, groupID, code),
+		}); err != nil {
+			return fmt.Errorf("write subscription ledger reduction: %w", err)
+		}
 	}
 
 	// 失效缓存

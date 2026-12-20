@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
 )
 
 // activityRewardCostSQL copies the authoritative NUMERIC amount and timestamp
@@ -31,30 +33,67 @@ WHERE extra_cost_entries.amount = EXCLUDED.amount
   AND extra_cost_entries.reversal_of IS NULL
 RETURNING id`
 
-func recordActivityRewardCost(ctx context.Context, tx *sql.Tx, rewardID, userID int64) error {
+func recordActivityRewardCost(ctx context.Context, tx *sql.Tx, rewardID, userID int64, writers ...WalletLedgerWriter) error {
 	var costID int64
 	err := tx.QueryRowContext(ctx, activityRewardCostSQL, rewardID, userID).Scan(&costID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrExtraCostIdempotencyConflict
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if len(writers) > 0 && writers[0] != nil {
+		if writer, ok := writers[0].(CostLedgerSQLWriter); ok {
+			var amount float64
+			var effectiveAt time.Time
+			if err := tx.QueryRowContext(ctx, `SELECT amount, created_at FROM activity_reward_records WHERE id=$1 AND user_id=$2 AND status='credited'`, rewardID, userID).Scan(&amount, &effectiveAt); err != nil {
+				return err
+			}
+			user := userID
+			reward := rewardID
+			if err := writer.WriteCostSQL(ctx, tx, CostLedgerEntry{
+				UserID: &user, Category: ExtraCostCategoryActivityReward, Amount: amount,
+				SourceType: "activity_reward", SourceID: &reward,
+				OperationID: fmt.Sprintf("activity-reward:%d", rewardID), EffectiveAt: effectiveAt.UTC(),
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // creditActivityRewardBalance requires a live recipient. An UPDATE which
 // matched no row must not commit a reward and cost without crediting balance.
-func creditActivityRewardBalance(ctx context.Context, tx *sql.Tx, userID int64, amount float64) error {
-	result, err := tx.ExecContext(ctx, `UPDATE users SET balance=balance+$1,updated_at=NOW() WHERE id=$2 AND deleted_at IS NULL`, amount, userID)
-	if err != nil {
-		return err
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if rows != 1 {
+func creditActivityRewardBalance(ctx context.Context, tx *sql.Tx, userID int64, amount float64, rewardID int64, writer WalletLedgerWriter) error {
+	var before, after float64
+	err := tx.QueryRowContext(ctx, `
+UPDATE users SET balance=balance+$1,updated_at=NOW()
+WHERE id=$2 AND deleted_at IS NULL
+RETURNING balance-$1,balance`, amount, userID).Scan(&before, &after)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrUserNotFound
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if writer == nil {
+		return nil
+	}
+	sqlWriter, ok := writer.(WalletLedgerSQLWriter)
+	if !ok {
+		return fmt.Errorf("activity reward wallet ledger writer does not support SQL transactions")
+	}
+	var effectiveAt time.Time
+	if err := tx.QueryRowContext(ctx, `SELECT created_at FROM activity_reward_records WHERE id=$1 AND user_id=$2 AND status='credited'`, rewardID, userID).Scan(&effectiveAt); err != nil {
+		return err
+	}
+	return sqlWriter.WriteSQL(ctx, tx, WalletLedgerEntry{
+		UserID: userID, EventKind: "activity_reward", Direction: "credit", Amount: amount,
+		EffectiveAt: effectiveAt.UTC(), SourceType: "activity_reward", SourceID: &rewardID,
+		OperationID: fmt.Sprintf("activity-reward:%d", rewardID), ActorType: "system",
+		Reason: "活动奖励", BalanceBefore: before, BalanceAfter: after,
+	})
 }
 
 // BackfillActivityRewardCosts appends missing costs without updating balances.

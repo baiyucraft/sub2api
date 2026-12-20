@@ -771,6 +771,15 @@
                 {{ t('admin.users.deposit') }}
               </button>
 
+              <!-- Gift -->
+              <button
+                @click="handleGift(user); closeActionMenu()"
+                class="flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+              >
+                <Icon name="gift" size="sm" class="text-sky-500" :stroke-width="2" />
+                {{ t('admin.users.gift') }}
+              </button>
+
               <!-- Withdraw -->
               <button
                 @click="handleWithdraw(user); closeActionMenu()"
@@ -1803,7 +1812,7 @@ const showBalanceModal = ref(false)
 const balanceCurrent = ref(false)
 let balanceReadController: AbortController | undefined
 const balanceUser = ref<AdminUser | null>(null)
-const balanceOperation = ref<'add' | 'subtract'>('add')
+const balanceOperation = ref<'add' | 'gift' | 'subtract'>('add')
 
 // Balance History modal state
 const showBalanceHistoryModal = ref(false)
@@ -2080,7 +2089,7 @@ const confirmBulkDelete = async () => {
   bulkDeleting.value = false
 }
 
-const openBalanceModal = async (user: AdminUser, operation: 'add' | 'subtract') => {
+const openBalanceModal = async (user: AdminUser, operation: 'add' | 'gift' | 'subtract') => {
   balanceReadController?.abort()
   const controller = new AbortController()
   balanceReadController = controller
@@ -2104,6 +2113,7 @@ const openBalanceModal = async (user: AdminUser, operation: 'add' | 'subtract') 
 }
 
 const handleDeposit = (user: AdminUser) => openBalanceModal(user, 'add')
+const handleGift = (user: AdminUser) => openBalanceModal(user, 'gift')
 const handleWithdraw = (user: AdminUser) => openBalanceModal(user, 'subtract')
 
 const closeBalanceModal = () => {

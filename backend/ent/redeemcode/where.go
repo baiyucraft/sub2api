@@ -65,6 +65,11 @@ func Type(v string) predicate.RedeemCode {
 	return predicate.RedeemCode(sql.FieldEQ(FieldType, v))
 }
 
+// AdjustmentKind applies equality check predicate on the "adjustment_kind" field. It's identical to AdjustmentKindEQ.
+func AdjustmentKind(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldEQ(FieldAdjustmentKind, v))
+}
+
 // Value applies equality check predicate on the "value" field. It's identical to ValueEQ.
 func Value(v float64) predicate.RedeemCode {
 	return predicate.RedeemCode(sql.FieldEQ(FieldValue, v))
@@ -238,6 +243,81 @@ func TypeEqualFold(v string) predicate.RedeemCode {
 // TypeContainsFold applies the ContainsFold predicate on the "type" field.
 func TypeContainsFold(v string) predicate.RedeemCode {
 	return predicate.RedeemCode(sql.FieldContainsFold(FieldType, v))
+}
+
+// AdjustmentKindEQ applies the EQ predicate on the "adjustment_kind" field.
+func AdjustmentKindEQ(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldEQ(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindNEQ applies the NEQ predicate on the "adjustment_kind" field.
+func AdjustmentKindNEQ(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldNEQ(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindIn applies the In predicate on the "adjustment_kind" field.
+func AdjustmentKindIn(vs ...string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldIn(FieldAdjustmentKind, vs...))
+}
+
+// AdjustmentKindNotIn applies the NotIn predicate on the "adjustment_kind" field.
+func AdjustmentKindNotIn(vs ...string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldNotIn(FieldAdjustmentKind, vs...))
+}
+
+// AdjustmentKindGT applies the GT predicate on the "adjustment_kind" field.
+func AdjustmentKindGT(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldGT(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindGTE applies the GTE predicate on the "adjustment_kind" field.
+func AdjustmentKindGTE(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldGTE(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindLT applies the LT predicate on the "adjustment_kind" field.
+func AdjustmentKindLT(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldLT(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindLTE applies the LTE predicate on the "adjustment_kind" field.
+func AdjustmentKindLTE(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldLTE(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindContains applies the Contains predicate on the "adjustment_kind" field.
+func AdjustmentKindContains(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldContains(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindHasPrefix applies the HasPrefix predicate on the "adjustment_kind" field.
+func AdjustmentKindHasPrefix(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldHasPrefix(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindHasSuffix applies the HasSuffix predicate on the "adjustment_kind" field.
+func AdjustmentKindHasSuffix(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldHasSuffix(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindIsNil applies the IsNil predicate on the "adjustment_kind" field.
+func AdjustmentKindIsNil() predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldIsNull(FieldAdjustmentKind))
+}
+
+// AdjustmentKindNotNil applies the NotNil predicate on the "adjustment_kind" field.
+func AdjustmentKindNotNil() predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldNotNull(FieldAdjustmentKind))
+}
+
+// AdjustmentKindEqualFold applies the EqualFold predicate on the "adjustment_kind" field.
+func AdjustmentKindEqualFold(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldEqualFold(FieldAdjustmentKind, v))
+}
+
+// AdjustmentKindContainsFold applies the ContainsFold predicate on the "adjustment_kind" field.
+func AdjustmentKindContainsFold(v string) predicate.RedeemCode {
+	return predicate.RedeemCode(sql.FieldContainsFold(FieldAdjustmentKind, v))
 }
 
 // ValueEQ applies the EQ predicate on the "value" field.

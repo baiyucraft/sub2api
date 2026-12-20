@@ -9,7 +9,7 @@ import { apiClient } from '../client'
 import type { ActivityRewardType } from './users'
 
 export type ManualExtraCostType = 'account' | 'proxy' | 'server' | 'other' | 'adjustment'
-export type ExtraCostType = ManualExtraCostType | 'activity_reward'
+export type ExtraCostType = ManualExtraCostType | 'activity_reward' | 'admin_gift'
 
 export interface ExtraCostEntry {
   id: number
@@ -23,6 +23,7 @@ export interface ExtraCostEntry {
   activity_reward_id?: number | null
   related_user_id?: number | null
   activity_type?: ActivityRewardType | null
+  redeem_code_id?: number | null
 }
 
 export interface ExtraCostListParams {

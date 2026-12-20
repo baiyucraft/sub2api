@@ -77,6 +77,18 @@ describe('ExtraCostsDialog amount input', () => {
     wrapper.unmount()
   })
 
+  it('shows administrator gift costs with their balance ledger association', async () => {
+    list.mockResolvedValue({
+      items: [{ id: 11, cost_date: '2026-10-08', created_at: '2026-10-08T01:00:00Z', amount: 20, category: 'admin_gift', notes: 'campaign', redeem_code_id: 81 }],
+      total: 1, daily_total: 20, range_total: 20
+    })
+    const { wrapper } = await openDialog()
+    expect(wrapper.find('tbody tr').text()).toContain('admin.dashboard.extraCostTypes.admin_gift')
+    expect(wrapper.find('tbody tr').text()).toContain('admin.dashboard.extraCostRedeemCodeId:81')
+    expect(wrapper.find('tbody tr button').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('rejects an automatic category injected into the manual creation form', async () => {
     const { wrapper } = await openDialog()
     wrapper.findAllComponents({ name: 'Select' })[0].vm.$emit('update:modelValue', 'activity_reward')

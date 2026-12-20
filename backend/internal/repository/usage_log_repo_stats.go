@@ -1538,9 +1538,11 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 
 	stats.TotalAccountCost = &totalAccountCost
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
-	if breakdown != nil && includeOperationalLedger {
-		if err := r.addUsageOperationalLedgerCosts(ctx, filters, breakdown); err != nil {
-			return nil, err
+	if breakdown != nil {
+		if includeOperationalLedger {
+			if err := r.addUsageOperationalLedgerCosts(ctx, filters, breakdown); err != nil {
+				return nil, err
+			}
 		}
 		stats.AccountCostBreakdown = breakdown
 	}

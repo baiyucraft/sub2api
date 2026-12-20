@@ -26,6 +26,22 @@ func TestSplitUsageStatsWindowsPreservesCrossDayBoundaries(t *testing.T) {
 	require.Equal(t, end, windows[2].end)
 }
 
+func TestSplitUsageStatsWindowsPreservesDSTBoundaryAndHalfOpenRange(t *testing.T) {
+	location, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	start := time.Date(2026, 3, 7, 23, 30, 0, 0, location)
+	end := time.Date(2026, 3, 9, 0, 30, 0, 0, location)
+
+	windows := splitUsageStatsWindows(start, end)
+	require.Len(t, windows, 3)
+	require.Equal(t, start, windows[0].start)
+	require.Equal(t, time.Date(2026, 3, 8, 0, 0, 0, 0, location), windows[0].end)
+	require.Equal(t, windows[0].end, windows[1].start)
+	require.Equal(t, time.Date(2026, 3, 9, 0, 0, 0, 0, location), windows[1].end)
+	require.Equal(t, windows[1].end, windows[2].start)
+	require.Equal(t, end, windows[2].end)
+}
+
 func TestMergeUsageStatsCombinesTotalsEndpointsAndWeightedDuration(t *testing.T) {
 	firstAccountCost := 2.5
 	secondAccountCost := 1.5
@@ -65,7 +81,7 @@ func TestGetStatsWithFiltersShortWindowUsesSingleQuery(t *testing.T) {
 	repo := &usageLogRepository{sql: db}
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	end := start.Add(24 * time.Hour)
-	mock.ExpectQuery(`(?s)FROM usage_logs ul.*GROUP BY GROUPING SETS`).
+	mock.ExpectQuery(`GROUP BY GROUPING SETS`).
 		WithArgs(start, end).
 		WillReturnRows(newUsageStatsRows())
 
@@ -82,6 +98,14 @@ func newUsageStatsRows() *sqlmock.Rows {
 	})
 }
 
+func newUsageStatsRowsWithBreakdown() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{
+		"inbound_grouped", "upstream_grouped", "inbound_endpoint", "upstream_endpoint",
+		"requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
+		"cost", "actual_cost", "account_cost", "avg_duration_ms", "business_cost", "operational_cost",
+	})
+}
+
 func TestGetStatsWithFiltersLongWindowPropagatesSegmentQueryFailure(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
@@ -94,5 +118,31 @@ func TestGetStatsWithFiltersLongWindowPropagatesSegmentQueryFailure(t *testing.T
 	_, err := repo.GetStatsWithFilters(context.Background(), usagestats.UsageLogFilters{StartTime: &start, EndTime: &end})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "usage stats segment")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestGetStatsWithFiltersLongWindowAddsOperationalLedgerOnceAfterMerge(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+	mock.MatchExpectationsInOrder(false)
+	mock.ExpectQuery(`GROUP BY GROUPING SETS`).
+		WillReturnRows(newUsageStatsRowsWithBreakdown().AddRow(1, 1, nil, nil, 1, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 1.25, 0.75))
+	mock.ExpectQuery(`GROUP BY GROUPING SETS`).
+		WillReturnRows(newUsageStatsRowsWithBreakdown().AddRow(1, 1, nil, nil, 1, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 2.0, 1.0))
+	mock.ExpectQuery(`(?s)FROM cost_rows`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"business", "operational"}).AddRow(3.5, 1.25))
+
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	stats, err := repo.GetStatsWithFilters(context.Background(), usagestats.UsageLogFilters{
+		StartTime:                   &start,
+		EndTime:                     &end,
+		IncludeAccountCostBreakdown: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, stats.AccountCostBreakdown)
+	require.InDelta(t, 6.75, stats.AccountCostBreakdown.USD.BusinessCost, 1e-9)
+	require.InDelta(t, 3.0, stats.AccountCostBreakdown.USD.OperationalCost, 1e-9)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

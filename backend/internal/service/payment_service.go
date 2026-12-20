@@ -200,6 +200,7 @@ type PaymentService struct {
 	affiliateService         *AffiliateService
 	notificationEmailService *NotificationEmailService
 	dailyActivityService     *DailyActivityService
+	financialLedgerWriter    FinancialLedgerWriter
 }
 
 func NewPaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService) *PaymentService {
@@ -217,6 +218,15 @@ func (s *PaymentService) SetNotificationEmailService(notificationEmailService *N
 func (s *PaymentService) SetDailyActivityService(activityService *DailyActivityService) {
 	if s != nil {
 		s.dailyActivityService = activityService
+	}
+}
+
+// SetFinancialLedgerWriter enables the staged cash, subscription and
+// affiliate projections without changing the payment service constructor used
+// by existing callers and tests.
+func (s *PaymentService) SetFinancialLedgerWriter(writer FinancialLedgerWriter) {
+	if s != nil {
+		s.financialLedgerWriter = writer
 	}
 }
 

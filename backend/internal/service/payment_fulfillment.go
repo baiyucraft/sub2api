@@ -434,10 +434,17 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 		if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 			return err
 		}
+		if err := s.writeCashLedgerForOrder(ctx, o); err != nil {
+			return err
+		}
 		// Code already created and redeemed — just mark completed
 		return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS")
 	case redeemActionCreate:
-		rc := &RedeemCode{Code: o.RechargeCode, Type: RedeemTypeBalance, Value: o.Amount, Status: StatusUnused}
+		adjustmentKind := AdjustmentKindRecharge
+		rc := &RedeemCode{
+			Code: o.RechargeCode, Type: RedeemTypeBalance, AdjustmentKind: &adjustmentKind,
+			Value: o.Amount, Status: StatusUnused,
+		}
 		if err := s.redeemService.CreateCode(ctx, rc); err != nil {
 			return fmt.Errorf("create redeem code: %w", err)
 		}
@@ -450,8 +457,49 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 		return err
 	}
+	if err := s.writeCashLedgerForOrder(ctx, o); err != nil {
+		return err
+	}
 	return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS")
 }
+
+func (s *PaymentService) writeCashLedgerForOrder(ctx context.Context, o *dbent.PaymentOrder) error {
+	if s == nil || s.financialLedgerWriter == nil || o == nil {
+		return nil
+	}
+	if o.ID <= 0 {
+		return errors.New("cash ledger requires a payment order id")
+	}
+	creditedAmount := 0.0
+	if o.OrderType == payment.OrderTypeBalance {
+		creditedAmount = o.Amount
+	}
+	return s.financialLedgerWriter.WriteCashLedger(ctx, CashLedgerEntry{
+		OrderID:        paymentInt64Ptr(o.ID),
+		EventKind:      "payment_settled",
+		PayAmount:      o.PayAmount,
+		CreditedAmount: creditedAmount,
+		RefundAmount:   0,
+		Currency:       PaymentOrderCurrency(o),
+		OperationID:    fmt.Sprintf("payment-order:%d:cash-settlement", o.ID),
+		EffectiveAt:    paymentLedgerEffectiveAt(o),
+		MetadataJSON:   fmt.Sprintf(`{"order_type":%q,"bonus_amount":%.8f}`, o.OrderType, o.BonusAmount),
+	})
+}
+
+func paymentLedgerEffectiveAt(o *dbent.PaymentOrder) time.Time {
+	if o != nil && o.PaidAt != nil && !o.PaidAt.IsZero() {
+		return *o.PaidAt
+	}
+	if o != nil && !o.CreatedAt.IsZero() {
+		return o.CreatedAt
+	}
+	// A zero timestamp keeps retries deterministic for synthetic orders used by
+	// tests and recovery tooling when neither payment nor creation time exists.
+	return time.Time{}
+}
+
+func paymentInt64Ptr(v int64) *int64 { return &v }
 
 func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease, auditAction string) error {
 	if lease == nil {
@@ -614,6 +662,9 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 		return err
 	}
+	if err := s.writeCashLedgerForOrder(ctx, o); err != nil {
+		return err
+	}
 	return s.markCompleted(ctx, o, lease, "SUBSCRIPTION_SUCCESS")
 }
 
@@ -636,23 +687,27 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 	}
 
 	recoveredFromNote := false
+	var assignedSubscription *UserSubscription
 	if !alreadyAssigned {
 		orderNote := paymentSubscriptionOrderNote(o.ID)
 		existing, lookupErr := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
 		switch {
 		case lookupErr == nil && existing != nil && hasPaymentSubscriptionOrderNote(existing.Notes, orderNote):
 			recoveredFromNote = true
+			assignedSubscription = existing
 		case lookupErr != nil && !errors.Is(lookupErr, ErrSubscriptionNotFound):
 			return fmt.Errorf("check existing subscription assignment: %w", lookupErr)
 		default:
-			if _, _, err := s.subscriptionSvc.assignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
+			var assignErr error
+			assignedSubscription, _, assignErr = s.subscriptionSvc.assignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
 				UserID:       o.UserID,
 				GroupID:      groupID,
 				ValidityDays: days,
 				AssignedBy:   0,
 				Notes:        orderNote,
-			}, true); err != nil {
-				return fmt.Errorf("assign subscription: %w", err)
+			}, true)
+			if assignErr != nil {
+				return fmt.Errorf("assign subscription: %w", assignErr)
 			}
 		}
 
@@ -678,6 +733,25 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 		}
 	} else {
 		slog.Info("subscription already assigned for order, skipping", "orderID", o.ID, "groupID", groupID)
+		assignedSubscription, err = s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
+		if err != nil && !errors.Is(err, ErrSubscriptionNotFound) {
+			return fmt.Errorf("load assigned subscription: %w", err)
+		}
+	}
+	if s.financialLedgerWriter != nil && assignedSubscription != nil {
+		if err := s.financialLedgerWriter.WriteSubscriptionLedger(txCtx, SubscriptionLedgerEntry{
+			UserID:         o.UserID,
+			SubscriptionID: paymentInt64Ptr(int64(assignedSubscription.ID)),
+			EventKind:      "subscription_purchase",
+			Quantity:       float64(days),
+			SourceType:     "payment_order",
+			SourceID:       paymentInt64Ptr(o.ID),
+			OperationID:    fmt.Sprintf("payment-order:%d:subscription-assignment", o.ID),
+			EffectiveAt:    paymentLedgerEffectiveAt(o),
+			MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"recovered_from_note":%t}`, groupID, recoveredFromNote),
+		}); err != nil {
+			return fmt.Errorf("write subscription ledger: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -780,7 +854,6 @@ func (s *PaymentService) applyAffiliateRebateForOrder(ctx context.Context, o *db
 		}
 		return nil
 	}
-
 	if err := s.updateClaimedAffiliateRebateAudit(txCtx, tx.Client(), o.ID, "AFFILIATE_REBATE_APPLIED", map[string]any{
 		"baseAmount":   baseAmount,
 		"rebateAmount": rebateAmount,

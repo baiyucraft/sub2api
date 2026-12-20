@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/dailyactivity"
 )
 
@@ -25,6 +26,7 @@ type DailyActivityService struct {
 	billingCache interface {
 		InvalidateUserBalance(context.Context, int64) error
 	}
+	walletLedgerWriter   WalletLedgerWriter
 	invalidateCostCaches []func()
 }
 
@@ -82,6 +84,14 @@ func ValidateDailyActivityConfig(c DailyActivityConfig) error {
 
 func NewDailyActivityService(db *sql.DB, settings *SettingService) *DailyActivityService {
 	return &DailyActivityService{db: db, settings: settings, rateDiscount: NewRateDiscountService(db)}
+}
+
+// SetWalletLedgerWriter enables the staged wallet ledger dual write for
+// activity rewards. The concrete writer must support SQL transactions.
+func (s *DailyActivityService) SetWalletLedgerWriter(writer WalletLedgerWriter) {
+	if s != nil {
+		s.walletLedgerWriter = writer
+	}
 }
 
 func (s *DailyActivityService) RateDiscountSettings(ctx context.Context) (*RateDiscountSettings, error) {
@@ -263,19 +273,42 @@ func (s *DailyActivityService) activityRechargeSourcesSQL(userExpr, startExpr, e
 // accepted by the invitation-rebate switch. sourceKey is generated once per
 // balance adjustment and provides retry-safe deduplication.
 func (s *DailyActivityService) RecordAdminRecharge(ctx context.Context, userID int64, amount float64, sourceKey string, occurredAt time.Time) error {
+	return s.recordAdminRecharge(ctx, userID, amount, sourceKey, occurredAt, true)
+}
+
+// RecordAdminRechargeEligible records a positive administrator recharge for
+// activity qualification. It intentionally ignores the affiliate rebate switch.
+func (s *DailyActivityService) RecordAdminRechargeEligible(ctx context.Context, userID int64, amount float64, sourceKey string, occurredAt time.Time) error {
+	return s.recordAdminRecharge(ctx, userID, amount, sourceKey, occurredAt, false)
+}
+
+func (s *DailyActivityService) recordAdminRecharge(ctx context.Context, userID int64, amount float64, sourceKey string, occurredAt time.Time, requireAffiliateSwitch bool) error {
 	if s == nil || s.db == nil {
 		return errors.New("activity database unavailable")
 	}
 	if userID <= 0 || amount <= 0 || strings.TrimSpace(sourceKey) == "" {
 		return nil
 	}
-	if s.settings == nil || s.settings.settingRepo == nil || !s.settings.IsAffiliateAdminRechargeEnabled(ctx) {
+	if requireAffiliateSwitch && (s.settings == nil || s.settings.settingRepo == nil || !s.settings.IsAffiliateAdminRechargeEnabled(ctx)) {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO activity_recharge_events(user_id,source_type,source_key,amount,occurred_at)
+	executor := activityExecutor(s.db, ctx)
+	_, err := executor.ExecContext(ctx, `INSERT INTO activity_recharge_events(user_id,source_type,source_key,amount,occurred_at)
 		VALUES($1,'admin_balance_add',$2,$3,$4)
 		ON CONFLICT (source_type,source_key) DO NOTHING`, userID, sourceKey, amount, occurredAt)
 	return err
+}
+
+type activitySQLExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func activityExecutor(db *sql.DB, ctx context.Context) activitySQLExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx.Client()
+	}
+	return db
 }
 
 const (
@@ -636,7 +669,7 @@ func (s *DailyActivityService) OpenDailyGift(ctx context.Context, userID int64, 
 		if period.Valid {
 			existing.PeriodDate = &period.String
 		}
-		if replayErr := recordActivityRewardCost(ctx, tx, existing.ID, userID); replayErr != nil {
+		if replayErr := recordActivityRewardCost(ctx, tx, existing.ID, userID, s.walletLedgerWriter); replayErr != nil {
 			return nil, replayErr
 		}
 		if replayErr := tx.Commit(); replayErr != nil {
@@ -675,7 +708,7 @@ func (s *DailyActivityService) OpenDailyGift(ctx context.Context, userID int64, 
 	if err != nil {
 		return nil, err
 	}
-	if err = creditActivityRewardBalance(ctx, tx, userID, float64(cents)/100); err != nil {
+	if err = creditActivityRewardBalance(ctx, tx, userID, float64(cents)/100, id, s.walletLedgerWriter); err != nil {
 		return nil, err
 	}
 	var reward DailyActivityReward
@@ -686,7 +719,7 @@ func (s *DailyActivityService) OpenDailyGift(ctx context.Context, userID int64, 
 	if period.Valid {
 		reward.PeriodDate = &period.String
 	}
-	if err = recordActivityRewardCost(ctx, tx, reward.ID, userID); err != nil {
+	if err = recordActivityRewardCost(ctx, tx, reward.ID, userID, s.walletLedgerWriter); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -764,7 +797,7 @@ func (s *DailyActivityService) Draw(ctx context.Context, userID int64, activityT
 				return nil, err
 			}
 			for _, reward := range existing {
-				if err = recordActivityRewardCost(ctx, tx, reward.ID, userID); err != nil {
+				if err = recordActivityRewardCost(ctx, tx, reward.ID, userID, s.walletLedgerWriter); err != nil {
 					return nil, err
 				}
 			}
@@ -803,7 +836,7 @@ func (s *DailyActivityService) Draw(ctx context.Context, userID int64, activityT
 	if len(ids) < count {
 		return nil, ErrActivityNoCredit
 	}
-	results, err := awardActivityDrawBatch(ctx, tx, userID, activityType, cfg, ids, requestID, keyHash != nil)
+	results, err := awardActivityDrawBatch(ctx, tx, userID, activityType, cfg, ids, requestID, keyHash != nil, s.walletLedgerWriter)
 	if err != nil {
 		return nil, err
 	}

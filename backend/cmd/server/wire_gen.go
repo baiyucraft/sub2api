@@ -221,6 +221,20 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	upstreamConfigService := service.ProvideUpstreamConfigService(upstreamConfigRepository, upstreamAuthSessionRepository, secretEncryptor, proxyRepository, accountRepository, accountTestService, settingService, balanceNotifyService)
 	sub2APIUpstreamRateSyncService := service.ProvideSub2APIUpstreamRateSyncService(accountRepository, upstreamConfigRepository, proxyRepository, upstreamConfigService, configConfig)
 	adminService := service.NewAdminService(configConfig, userRepository, adminGroupRepository, adminAccountRepository, upstreamConfigRepository, proxyRepository, apiKeyRepository, redeemCodeRepository, userGroupRateRepository, userRPMCache, billingCacheService, proxyExitInfoProber, proxyLatencyCache, apiKeyAuthCacheInvalidator, client, settingService, subscriptionService, userSubscriptionRepository, privacyClientFactory, openAIGatewayService, sub2APIUpstreamRateSyncService, affiliateService, dailyActivityService, compositeModelRouteRepository, compositeRouteResolver, channelService, proxyIPGroupRepository, billingService, serviceUserPlatformQuotaRepository)
+	walletLedgerWriter := repository.NewWalletLedgerWriter(client)
+	dailyActivityService.SetWalletLedgerWriter(walletLedgerWriter)
+	redeemService.SetWalletLedgerWriter(walletLedgerWriter)
+	if setter, ok := adminService.(interface {
+		SetExtraCostService(*service.ExtraCostService)
+	}); ok {
+		setter.SetExtraCostService(extraCostService)
+	}
+	if setter, ok := adminService.(interface {
+		SetWalletLedgerWriter(service.WalletLedgerWriter)
+	}); ok {
+		setter.SetWalletLedgerWriter(walletLedgerWriter)
+	}
+	authService.SetSignupAccounting(walletLedgerWriter, extraCostService)
 	adminUserHandler := admin.NewUserHandler(adminService, concurrencyService, serviceUserPlatformQuotaRepository, billingCache, totpService, userService, settingService)
 	groupCapacityService := service.NewGroupCapacityService(accountRepository, groupRepository, concurrencyService, sessionLimitCache, rpmCache)
 	groupHandler := handler.ProvideAdminGroupHandler(adminService, dashboardService, groupCapacityService, configConfig, groupTTFTGuardPolicyService, groupSchedulingProtectionPolicyService)
@@ -265,6 +279,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	registry := payment.ProvideRegistry()
 	defaultLoadBalancer := payment.ProvideDefaultLoadBalancer(client, encryptionKey)
 	paymentService := service.ProvidePaymentService(client, registry, defaultLoadBalancer, redeemService, subscriptionService, paymentConfigService, userRepository, groupRepository, affiliateService, notificationEmailService, dailyActivityService)
+	paymentService.SetFinancialLedgerWriter(walletLedgerWriter)
 	settingHandler := handler.ProvideAdminSettingHandler(settingService, emailService, turnstileService, aliyunCaptchaService, opsService, paymentConfigService, paymentService, userAttributeService, notificationEmailService, totpService, userService)
 	opsHandler := admin.NewOpsHandler(opsService)
 	updateCache := repository.NewUpdateCache(redisClient)

@@ -5,6 +5,8 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -25,6 +27,16 @@ const (
 	apiKeyRateLimitIncrementSQL = `(?s)UPDATE api_keys SET\s+usage_5h = .*WHERE id = \$2 AND deleted_at IS NULL`
 	accountQuotaIncrementSQL    = `(?s)UPDATE accounts SET extra = .*WHERE id = \$2 AND deleted_at IS NULL.*RETURNING`
 )
+
+func expectUsageWalletLedger(mock sqlmock.Sqlmock, userID, apiKeyID int64, requestID string, before, after float64) {
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO wallet_ledger")).
+		WithArgs(
+			userID, "consumption", "debit", 10.0, sqlmock.AnyArg(), "usage_billing", nil,
+			service.LedgerOperationID("usage-billing", strconv.FormatInt(userID, 10), strconv.FormatInt(apiKeyID, 10), requestID),
+			"system", nil, "API 用量扣款", before, after,
+		).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+}
 
 func TestDeductUsageBillingBalance_UsesSufficientBalanceGuard(t *testing.T) {
 	ctx := context.Background()
@@ -88,6 +100,7 @@ func TestApplyUsageBillingEffects_FlagsBalanceOverdraft(t *testing.T) {
 	mock.ExpectQuery(overdraftBalanceDeductSQL).
 		WithArgs(10.0, int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(-5.0))
+	expectUsageWalletLedger(mock, 42, 0, "", 5.0, -5.0)
 	mock.ExpectCommit()
 
 	result := &service.UsageBillingApplyResult{Applied: true}
@@ -115,6 +128,7 @@ func TestApplyUsageBillingEffects_DeletedAPIKeyStillBillsBalance(t *testing.T) {
 	mock.ExpectQuery(conditionalBalanceDeductSQL).
 		WithArgs(10.0, int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(90.0))
+	expectUsageWalletLedger(mock, 42, 7, "", 100.0, 90.0)
 	mock.ExpectQuery(apiKeyQuotaIncrementSQL).
 		WithArgs(10.0, int64(7), service.StatusAPIKeyActive, service.StatusAPIKeyQuotaExhausted).
 		WillReturnError(sql.ErrNoRows)
@@ -151,6 +165,7 @@ func TestApplyUsageBillingEffects_DeletedAccountStillBillsBalance(t *testing.T) 
 	mock.ExpectQuery(conditionalBalanceDeductSQL).
 		WithArgs(10.0, int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow(90.0))
+	expectUsageWalletLedger(mock, 42, 0, "", 100.0, 90.0)
 	mock.ExpectQuery(accountQuotaIncrementSQL).
 		WithArgs(4.0, int64(9)).
 		WillReturnRows(sqlmock.NewRows(accountQuotaStateColumns))

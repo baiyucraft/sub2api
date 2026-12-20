@@ -25,6 +25,13 @@ func extraCostSourceRows() *sqlmock.Rows {
 	})
 }
 
+func extraCostSourceRowsWithRedeemCode() *sqlmock.Rows {
+	return sqlmock.NewRows([]string{
+		"id", "cost_date", "amount", "category", "notes", "created_by", "created_at",
+		"reversal_of", "idempotency_key", "rule_version", "activity_reward_id", "related_user_id", "activity_type", "redeem_code_id",
+	})
+}
+
 func TestExtraCostRepositoryListReturnsRewardAuditSnapshotIncludingZeroCost(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -38,7 +45,7 @@ func TestExtraCostRepositoryListReturnsRewardAuditSnapshotIncludingZeroCost(t *t
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(`SELECT .*activity_reward_id, related_user_id, activity_type.*ORDER BY created_at DESC, id DESC`).
 		WithArgs(service.ExtraCostCategoryActivityReward, 20, 0).
-		WillReturnRows(extraCostSourceRows().AddRow(900, "2026-10-07", "0.00000000", service.ExtraCostCategoryActivityReward, "", nil, createdAt, nil, "activity-reward:81", service.ActivityRewardCostRuleVersion, 81, 7, "daily_gift"))
+		WillReturnRows(extraCostSourceRowsWithRedeemCode().AddRow(900, "2026-10-07", "0.00000000", service.ExtraCostCategoryActivityReward, "", nil, createdAt, nil, "activity-reward:81", service.ActivityRewardCostRuleVersion, 81, 7, "daily_gift", nil))
 	items, total, err := repo.List(context.Background(), service.ExtraCostFilter{Category: service.ExtraCostCategoryActivityReward, Page: 1, PageSize: 20})
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +56,43 @@ func TestExtraCostRepositoryListReturnsRewardAuditSnapshotIncludingZeroCost(t *t
 	row := items[0]
 	if row.Amount != 0 || row.ActivityRewardID == nil || *row.ActivityRewardID != 81 || row.RelatedUserID == nil || *row.RelatedUserID != 7 || row.ActivityType != "daily_gift" {
 		t.Fatalf("lost reward source audit snapshot: %+v", row)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtraCostRepositoryListAndGetByIDReturnRedeemCodeAssociation(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := &extraCostRepository{db: db}
+	createdAt := time.Date(2026, 10, 8, 16, 0, 1, 0, time.UTC)
+
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM extra_cost_entries WHERE 1=1`).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT .*activity_reward_id, related_user_id, activity_type, redeem_code_id.*ORDER BY created_at DESC, id DESC`).
+		WithArgs(20, 0).
+		WillReturnRows(extraCostSourceRowsWithRedeemCode().AddRow(901, "2026-10-08", 20.0, service.ExtraCostCategoryAdminGift, "gift", 7, createdAt, nil, "admin-balance:key", service.ExtraCostRuleVersion, nil, 42, "", 81))
+	items, _, err := repo.List(context.Background(), service.ExtraCostFilter{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].RedeemCodeID == nil || *items[0].RedeemCodeID != 81 {
+		t.Fatalf("List() lost redeem code association: %+v", items)
+	}
+
+	mock.ExpectQuery(`SELECT .*activity_reward_id, related_user_id, activity_type, redeem_code_id FROM extra_cost_entries WHERE id = \$1`).
+		WithArgs(int64(901)).
+		WillReturnRows(extraCostSourceRowsWithRedeemCode().AddRow(901, "2026-10-08", 20.0, service.ExtraCostCategoryAdminGift, "gift", 7, createdAt, nil, "admin-balance:key", service.ExtraCostRuleVersion, nil, 42, "", 81))
+	entry, err := repo.GetByID(context.Background(), 901)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.RedeemCodeID == nil || *entry.RedeemCodeID != 81 {
+		t.Fatalf("GetByID() lost redeem code association: %+v", entry)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -187,6 +231,68 @@ func TestExtraCostRepositoryCreateRejectsChangedRequestForSameIdempotencyKey(t *
 	}
 }
 
+func TestExtraCostRepositoryCreateWritesRedeemCodeAssociation(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := &extraCostRepository{db: db}
+	redeemCodeID := int64(81)
+	entry := service.ExtraCostEntry{
+		CostDate: "2026-09-18", Amount: 2.5, Category: service.ExtraCostCategoryAdminGift,
+		Notes: "gift", RedeemCodeID: &redeemCodeID, IdempotencyKey: "admin-gift:81", RuleVersion: service.ExtraCostRuleVersion,
+	}
+	createdAt := time.Date(2026, 9, 18, 9, 10, 11, 0, time.UTC)
+	rows := sqlmock.NewRows([]string{"id", "cost_date", "amount", "category", "notes", "created_by", "created_at", "reversal_of", "idempotency_key", "rule_version", "redeem_code_id"})
+	rows.AddRow(82, entry.CostDate, entry.Amount, entry.Category, entry.Notes, nil, createdAt, nil, entry.IdempotencyKey, entry.RuleVersion, redeemCodeID)
+	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO extra_cost_entries
+			(cost_date, amount, category, notes, created_by, created_at, reversal_of, idempotency_key, rule_version, redeem_code_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			ON CONFLICT DO NOTHING
+			RETURNING id, cost_date, amount, category, notes, created_by, created_at, reversal_of, idempotency_key, rule_version, redeem_code_id`)).
+		WithArgs(entry.CostDate, entry.Amount, entry.Category, entry.Notes, nil, entry.CreatedAt, nil, entry.IdempotencyKey, entry.RuleVersion, &redeemCodeID).
+		WillReturnRows(rows)
+	created, err := repo.Create(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if created.RedeemCodeID == nil || *created.RedeemCodeID != redeemCodeID {
+		t.Fatalf("RedeemCodeID = %v, want %d", created.RedeemCodeID, redeemCodeID)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExtraCostRepositoryCreateReplaysByRedeemCodeAssociation(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := &extraCostRepository{db: db}
+	redeemCodeID := int64(81)
+	entry := service.ExtraCostEntry{Amount: 2.5, Category: service.ExtraCostCategoryAdminGift, Notes: "gift", RedeemCodeID: &redeemCodeID, IdempotencyKey: "replay-key"}
+	createdAt := time.Date(2026, 9, 18, 9, 10, 11, 0, time.UTC)
+	mock.ExpectQuery("INSERT INTO extra_cost_entries").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`WHERE idempotency_key = \$1`).WithArgs(entry.IdempotencyKey).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(`WHERE redeem_code_id = \$1`).WithArgs(redeemCodeID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "cost_date", "amount", "category", "notes", "created_by", "created_at", "reversal_of", "idempotency_key", "rule_version", "redeem_code_id"}).
+			AddRow(82, "2026-09-18", entry.Amount, entry.Category, entry.Notes, nil, createdAt, nil, "original-key", service.ExtraCostRuleVersion, redeemCodeID))
+
+	created, err := repo.Create(context.Background(), entry)
+	if err != nil {
+		t.Fatalf("Create() association replay error = %v", err)
+	}
+	if created.ID != 82 || created.RedeemCodeID == nil || *created.RedeemCodeID != redeemCodeID {
+		t.Fatalf("replayed entry = %+v, want id 82 linked to %d", created, redeemCodeID)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExtraCostRepositoryListOrdersByOccurrenceTime(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -200,7 +306,7 @@ func TestExtraCostRepositoryListOrdersByOccurrenceTime(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(`ORDER BY created_at DESC, id DESC LIMIT \$1 OFFSET \$2`).
 		WithArgs(20, 0).
-		WillReturnRows(extraCostSourceRows().AddRow(
+		WillReturnRows(extraCostSourceRowsWithRedeemCode().AddRow(
 			37,
 			time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC),
 			[]byte("12.34000000"),
@@ -210,7 +316,7 @@ func TestExtraCostRepositoryListOrdersByOccurrenceTime(t *testing.T) {
 			createdAt,
 			nil,
 			"list-key",
-			service.ExtraCostRuleVersion, nil, nil, nil,
+			service.ExtraCostRuleVersion, nil, nil, nil, nil,
 		))
 
 	items, total, err := repo.List(context.Background(), service.ExtraCostFilter{Page: 1, PageSize: 20})
@@ -259,6 +365,20 @@ func TestExtraCostRepositoryReverseWritesReversalOccurrenceTime(t *testing.T) {
 		RETURNING id, cost_date, amount, category, notes, created_by, created_at, reversal_of, idempotency_key, rule_version`)).
 		WithArgs(adjustment.CostDate, -8.0, adjustment.Notes, nil, reversalAt, int64(42), adjustment.IdempotencyKey, adjustment.RuleVersion).
 		WillReturnRows(extraCostRows().AddRow(43, adjustment.CostDate, -8.0, service.ExtraCostCategoryAdjust, adjustment.Notes, nil, reversalAt, 42, adjustment.IdempotencyKey, adjustment.RuleVersion))
+	mock.ExpectExec(regexp.QuoteMeta(`
+INSERT INTO cost_ledger
+    (user_id, category, amount, source_type, source_id, operation_id, status, effective_at, metadata, reversal_of)
+VALUES (NULL, $1, $2, 'extra_cost_entry', $3, $4, 'posted', $5, '{}'::jsonb, $6)
+ON CONFLICT (operation_id) DO UPDATE SET operation_id = EXCLUDED.operation_id
+WHERE cost_ledger.category IS NOT DISTINCT FROM EXCLUDED.category
+  AND cost_ledger.amount IS NOT DISTINCT FROM EXCLUDED.amount
+  AND cost_ledger.source_type IS NOT DISTINCT FROM EXCLUDED.source_type
+  AND cost_ledger.source_id IS NOT DISTINCT FROM EXCLUDED.source_id
+  AND cost_ledger.status IS NOT DISTINCT FROM EXCLUDED.status
+  AND cost_ledger.effective_at IS NOT DISTINCT FROM EXCLUDED.effective_at
+  AND cost_ledger.reversal_of IS NOT DISTINCT FROM EXCLUDED.reversal_of`)).
+		WithArgs(service.ExtraCostCategoryAdjust, -8.0, int64(43), adjustment.IdempotencyKey, reversalAt, int64(42)).
+		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
 	created, err := repo.Reverse(context.Background(), 42, adjustment)

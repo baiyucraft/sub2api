@@ -58,6 +58,26 @@ func (_u *RedeemCodeUpdate) SetNillableType(v *string) *RedeemCodeUpdate {
 	return _u
 }
 
+// SetAdjustmentKind sets the "adjustment_kind" field.
+func (_u *RedeemCodeUpdate) SetAdjustmentKind(v string) *RedeemCodeUpdate {
+	_u.mutation.SetAdjustmentKind(v)
+	return _u
+}
+
+// SetNillableAdjustmentKind sets the "adjustment_kind" field if the given value is not nil.
+func (_u *RedeemCodeUpdate) SetNillableAdjustmentKind(v *string) *RedeemCodeUpdate {
+	if v != nil {
+		_u.SetAdjustmentKind(*v)
+	}
+	return _u
+}
+
+// ClearAdjustmentKind clears the value of the "adjustment_kind" field.
+func (_u *RedeemCodeUpdate) ClearAdjustmentKind() *RedeemCodeUpdate {
+	_u.mutation.ClearAdjustmentKind()
+	return _u
+}
+
 // SetValue sets the "value" field.
 func (_u *RedeemCodeUpdate) SetValue(v float64) *RedeemCodeUpdate {
 	_u.mutation.ResetValue()
@@ -294,6 +314,11 @@ func (_u *RedeemCodeUpdate) check() error {
 			return &ValidationError{Name: "type", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.type": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.AdjustmentKind(); ok {
+		if err := redeemcode.AdjustmentKindValidator(v); err != nil {
+			return &ValidationError{Name: "adjustment_kind", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.adjustment_kind": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.Status(); ok {
 		if err := redeemcode.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.status": %w`, err)}
@@ -319,6 +344,12 @@ func (_u *RedeemCodeUpdate) sqlSave(ctx context.Context) (_node int, err error) 
 	}
 	if value, ok := _u.mutation.GetType(); ok {
 		_spec.SetField(redeemcode.FieldType, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.AdjustmentKind(); ok {
+		_spec.SetField(redeemcode.FieldAdjustmentKind, field.TypeString, value)
+	}
+	if _u.mutation.AdjustmentKindCleared() {
+		_spec.ClearField(redeemcode.FieldAdjustmentKind, field.TypeString)
 	}
 	if value, ok := _u.mutation.Value(); ok {
 		_spec.SetField(redeemcode.FieldValue, field.TypeFloat64, value)
@@ -456,6 +487,26 @@ func (_u *RedeemCodeUpdateOne) SetNillableType(v *string) *RedeemCodeUpdateOne {
 	if v != nil {
 		_u.SetType(*v)
 	}
+	return _u
+}
+
+// SetAdjustmentKind sets the "adjustment_kind" field.
+func (_u *RedeemCodeUpdateOne) SetAdjustmentKind(v string) *RedeemCodeUpdateOne {
+	_u.mutation.SetAdjustmentKind(v)
+	return _u
+}
+
+// SetNillableAdjustmentKind sets the "adjustment_kind" field if the given value is not nil.
+func (_u *RedeemCodeUpdateOne) SetNillableAdjustmentKind(v *string) *RedeemCodeUpdateOne {
+	if v != nil {
+		_u.SetAdjustmentKind(*v)
+	}
+	return _u
+}
+
+// ClearAdjustmentKind clears the value of the "adjustment_kind" field.
+func (_u *RedeemCodeUpdateOne) ClearAdjustmentKind() *RedeemCodeUpdateOne {
+	_u.mutation.ClearAdjustmentKind()
 	return _u
 }
 
@@ -708,6 +759,11 @@ func (_u *RedeemCodeUpdateOne) check() error {
 			return &ValidationError{Name: "type", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.type": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.AdjustmentKind(); ok {
+		if err := redeemcode.AdjustmentKindValidator(v); err != nil {
+			return &ValidationError{Name: "adjustment_kind", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.adjustment_kind": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.Status(); ok {
 		if err := redeemcode.StatusValidator(v); err != nil {
 			return &ValidationError{Name: "status", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.status": %w`, err)}
@@ -750,6 +806,12 @@ func (_u *RedeemCodeUpdateOne) sqlSave(ctx context.Context) (_node *RedeemCode, 
 	}
 	if value, ok := _u.mutation.GetType(); ok {
 		_spec.SetField(redeemcode.FieldType, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.AdjustmentKind(); ok {
+		_spec.SetField(redeemcode.FieldAdjustmentKind, field.TypeString, value)
+	}
+	if _u.mutation.AdjustmentKindCleared() {
+		_spec.ClearField(redeemcode.FieldAdjustmentKind, field.TypeString)
 	}
 	if value, ok := _u.mutation.Value(); ok {
 		_spec.SetField(redeemcode.FieldValue, field.TypeFloat64, value)

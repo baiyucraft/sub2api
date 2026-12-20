@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -198,12 +200,22 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 	}
 
 	if cmd.BalanceCost > 0 {
-		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
+		oldBalance, newBalance, sufficient, err := deductUsageBillingBalanceWithChange(ctx, tx, cmd.UserID, cmd.BalanceCost)
 		if err != nil {
 			return err
 		}
 		result.NewBalance = &newBalance
 		result.BalanceOverdrafted = !sufficient
+		now := time.Now().UTC()
+		if err := writeWalletLedgerSQL(ctx, tx, service.WalletLedgerEntry{
+			UserID: cmd.UserID, EventKind: "consumption", Direction: "debit", Amount: cmd.BalanceCost,
+			EffectiveAt: now, SourceType: "usage_billing", OperationID: service.LedgerOperationID(
+				"usage-billing", strconv.FormatInt(cmd.UserID, 10), strconv.FormatInt(cmd.APIKeyID, 10), cmd.RequestID,
+			),
+			ActorType: "system", Reason: "API 用量扣款", BalanceBefore: oldBalance, BalanceAfter: newBalance,
+		}); err != nil {
+			return err
+		}
 	}
 
 	// Key 已不存在时跳过其自身的额度/限速计数，其余结算项不受影响。
@@ -262,6 +274,11 @@ func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscrip
 }
 
 func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, amount float64) (float64, bool, error) {
+	_, newBalance, sufficient, err := deductUsageBillingBalanceWithChange(ctx, tx, userID, amount)
+	return newBalance, sufficient, err
+}
+
+func deductUsageBillingBalanceWithChange(ctx context.Context, tx *sql.Tx, userID int64, amount float64) (float64, float64, bool, error) {
 	var newBalance float64
 	err := tx.QueryRowContext(ctx, `
 		UPDATE users
@@ -271,10 +288,10 @@ func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, am
 		RETURNING balance
 	`, amount, userID).Scan(&newBalance)
 	if err == nil {
-		return newBalance, true, nil
+		return newBalance + amount, newBalance, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, false, err
+		return 0, 0, false, err
 	}
 
 	err = tx.QueryRowContext(ctx, `
@@ -285,12 +302,12 @@ func deductUsageBillingBalance(ctx context.Context, tx *sql.Tx, userID int64, am
 		RETURNING balance
 	`, amount, userID).Scan(&newBalance)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, service.ErrUserNotFound
+		return 0, 0, false, service.ErrUserNotFound
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
-	return newBalance, false, nil
+	return newBalance + amount, newBalance, false, nil
 }
 
 func reserveUsageBillingBatchImageBalance(ctx context.Context, tx *sql.Tx, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {

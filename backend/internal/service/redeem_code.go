@@ -4,19 +4,22 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 )
 
 type RedeemCode struct {
-	ID        int64
-	Code      string
-	Type      string
-	Value     float64
-	Status    string
-	UsedBy    *int64
-	UsedAt    *time.Time
-	Notes     string
-	CreatedAt time.Time
-	ExpiresAt *time.Time
+	ID             int64
+	Code           string
+	Type           string
+	AdjustmentKind *string
+	Value          float64
+	Status         string
+	UsedBy         *int64
+	UsedAt         *time.Time
+	Notes          string
+	CreatedAt      time.Time
+	ExpiresAt      *time.Time
 
 	GroupID      *int64
 	ValidityDays int
@@ -24,6 +27,12 @@ type RedeemCode struct {
 	User  *User
 	Group *Group
 }
+
+const (
+	AdjustmentKindRecharge = domain.AdjustmentKindRecharge
+	AdjustmentKindGift     = domain.AdjustmentKindGift
+	AdjustmentKindAdjust   = domain.AdjustmentKindAdjust
+)
 
 func (r *RedeemCode) IsUsed() bool {
 	return r.Status == StatusUsed

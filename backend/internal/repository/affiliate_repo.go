@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -138,19 +140,67 @@ func (r *affiliateRepository) AccrueQuota(ctx context.Context, inviterID, invite
 			return nil
 		}
 
+		var legacyLedgerID int64
 		if freezeHours > 0 {
-			if _, err = txClient.ExecContext(txCtx, `
+			var rows entsql.Rows
+			if err = txClient.Driver().Query(txCtx, `
 INSERT INTO user_affiliate_ledger (user_id, action, amount, source_user_id, source_order_id, frozen_until, created_at, updated_at)
-VALUES ($1, 'accrue', $2, $3, $4, NOW() + make_interval(hours => $5), NOW(), NOW())`,
-				inviterID, amount, inviteeUserID, nullableInt64Arg(sourceOrderID), freezeHours); err != nil {
+VALUES ($1, 'accrue', $2, $3, $4, NOW() + make_interval(hours => $5), NOW(), NOW())
+	RETURNING id`, []any{inviterID, amount, inviteeUserID, nullableInt64Arg(sourceOrderID), freezeHours}, &rows); err != nil {
 				return fmt.Errorf("insert affiliate accrue ledger: %w", err)
+			}
+			if !rows.Next() || rows.Scan(&legacyLedgerID) != nil {
+				_ = rows.Close()
+				return fmt.Errorf("insert affiliate accrue ledger: missing id")
+			}
+			if err := rows.Close(); err != nil {
+				return fmt.Errorf("close affiliate accrue ledger rows: %w", err)
 			}
 		} else {
-			if _, err = txClient.ExecContext(txCtx, `
+			var rows entsql.Rows
+			if err = txClient.Driver().Query(txCtx, `
 INSERT INTO user_affiliate_ledger (user_id, action, amount, source_user_id, source_order_id, created_at, updated_at)
-VALUES ($1, 'accrue', $2, $3, $4, NOW(), NOW())`, inviterID, amount, inviteeUserID, nullableInt64Arg(sourceOrderID)); err != nil {
+VALUES ($1, 'accrue', $2, $3, $4, NOW(), NOW())
+RETURNING id`, []any{inviterID, amount, inviteeUserID, nullableInt64Arg(sourceOrderID)}, &rows); err != nil {
 				return fmt.Errorf("insert affiliate accrue ledger: %w", err)
 			}
+			if !rows.Next() || rows.Scan(&legacyLedgerID) != nil {
+				_ = rows.Close()
+				return fmt.Errorf("insert affiliate accrue ledger: missing id")
+			}
+			if err := rows.Close(); err != nil {
+				return fmt.Errorf("close affiliate accrue ledger rows: %w", err)
+			}
+		}
+
+		operationID := fmt.Sprintf("affiliate-accrue:legacy:%d", legacyLedgerID)
+		projectionSourceID := legacyLedgerID
+		if sourceOrderID != nil && *sourceOrderID > 0 {
+			operationID = fmt.Sprintf("payment-order:%d:affiliate-accrual", *sourceOrderID)
+			projectionSourceID = *sourceOrderID
+		}
+		projection, err := txClient.ExecContext(txCtx, `
+INSERT INTO affiliate_ledger (
+    user_id, event_kind, direction, amount, source_id, operation_id,
+    status, effective_at, metadata
+)
+VALUES ($1, 'rebate_accrual', 'credit', $2, $3, $4, 'posted', NOW(),
+        jsonb_build_object('invitee_user_id', $5, 'source_order_id', $6))
+ON CONFLICT (operation_id) DO UPDATE SET operation_id = EXCLUDED.operation_id
+WHERE affiliate_ledger.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
+  AND affiliate_ledger.event_kind IS NOT DISTINCT FROM EXCLUDED.event_kind
+  AND affiliate_ledger.direction IS NOT DISTINCT FROM EXCLUDED.direction
+  AND affiliate_ledger.amount IS NOT DISTINCT FROM EXCLUDED.amount
+  AND affiliate_ledger.source_id IS NOT DISTINCT FROM EXCLUDED.source_id
+  AND affiliate_ledger.status IS NOT DISTINCT FROM EXCLUDED.status`,
+			inviterID, amount, projectionSourceID, operationID, inviteeUserID, nullableInt64Arg(sourceOrderID))
+		if err != nil {
+			return fmt.Errorf("insert affiliate ledger projection: %w", err)
+		}
+		if rows, rowsErr := projection.RowsAffected(); rowsErr != nil {
+			return fmt.Errorf("inspect affiliate ledger projection: %w", rowsErr)
+		} else if rows == 0 {
+			return fmt.Errorf("affiliate ledger operation id conflict: %s", operationID)
 		}
 
 		applied = true
@@ -289,7 +339,6 @@ FROM cleared`, userID)
 		affected, err := txClient.User.Update().
 			Where(user.IDEQ(userID)).
 			AddBalance(transferred).
-			AddTotalRecharged(transferred).
 			Save(txCtx)
 		if err != nil {
 			return fmt.Errorf("credit user balance by affiliate quota: %w", err)
@@ -308,7 +357,8 @@ FROM cleared`, userID)
 			return err
 		}
 
-		if _, err = txClient.ExecContext(txCtx, `
+		operationID := "affiliate-transfer:" + strconv.FormatInt(userID, 10) + ":" + strconv.FormatFloat(snapshot.HistoryQuotaAfter, 'f', 8, 64)
+		ledgerRows, err := txClient.QueryContext(txCtx, `
 INSERT INTO user_affiliate_ledger (
     user_id,
     action,
@@ -319,17 +369,93 @@ INSERT INTO user_affiliate_ledger (
     aff_frozen_quota_after,
     aff_history_quota_after,
     created_at,
-    updated_at
+    updated_at,
+    operation_id
 )
-VALUES ($1, 'transfer', $2, NULL, $3, $4, $5, $6, NOW(), NOW())`,
+VALUES ($1, 'transfer', $2, NULL, $3, $4, $5, $6, NOW(), NOW(), $7)
+ON CONFLICT (operation_id) DO NOTHING
+RETURNING id`,
 			userID,
 			transferred,
 			snapshot.BalanceAfter,
 			snapshot.AvailableQuotaAfter,
 			snapshot.FrozenQuotaAfter,
 			snapshot.HistoryQuotaAfter,
-		); err != nil {
+			operationID,
+		)
+		if err != nil {
 			return fmt.Errorf("insert affiliate transfer ledger: %w", err)
+		}
+		var affiliateLedgerID int64
+		if !ledgerRows.Next() {
+			_ = ledgerRows.Close()
+			if err := ledgerRows.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("affiliate transfer operation id conflict: %s", operationID)
+		}
+		if err := ledgerRows.Scan(&affiliateLedgerID); err != nil {
+			_ = ledgerRows.Close()
+			return err
+		}
+		if err := ledgerRows.Close(); err != nil {
+			return err
+		}
+
+		// Stage-3 affiliate ledger projection. Keep this in the same transaction
+		// as the quota claim, legacy affiliate history, and wallet credit so a
+		// partial transfer cannot become visible in only one accounting model.
+		affiliateProjection, err := txClient.ExecContext(txCtx, `
+INSERT INTO affiliate_ledger (
+    user_id, event_kind, direction, amount, source_id, operation_id,
+    status, effective_at, metadata
+)
+VALUES ($1, 'quota_transfer', 'credit', $2, $3, $4, 'posted', NOW(), '{}'::jsonb)
+ON CONFLICT (operation_id) DO UPDATE SET operation_id = EXCLUDED.operation_id
+WHERE affiliate_ledger.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
+  AND affiliate_ledger.event_kind IS NOT DISTINCT FROM EXCLUDED.event_kind
+  AND affiliate_ledger.direction IS NOT DISTINCT FROM EXCLUDED.direction
+  AND affiliate_ledger.amount IS NOT DISTINCT FROM EXCLUDED.amount
+  AND affiliate_ledger.source_id IS NOT DISTINCT FROM EXCLUDED.source_id
+  AND affiliate_ledger.status IS NOT DISTINCT FROM EXCLUDED.status`,
+			userID, transferred, affiliateLedgerID, operationID)
+		if err != nil {
+			return fmt.Errorf("insert affiliate ledger projection: %w", err)
+		}
+		if affected, affectedErr := affiliateProjection.RowsAffected(); affectedErr != nil {
+			return fmt.Errorf("inspect affiliate ledger projection: %w", affectedErr)
+		} else if affected == 0 {
+			return fmt.Errorf("affiliate ledger operation id conflict: %s", operationID)
+		}
+
+		walletRows, err := txClient.QueryContext(txCtx, `
+INSERT INTO wallet_ledger (
+    user_id, event_kind, direction, amount, effective_at, source_type, source_id,
+    operation_id, actor_type, reason, balance_before, balance_after
+)
+VALUES ($1, 'affiliate_transfer', 'credit', $2, NOW(), 'affiliate_transfer', $3,
+        $4, 'system', 'affiliate quota transfer', $5, $6)
+ON CONFLICT (operation_id) DO NOTHING
+RETURNING id`,
+			userID,
+			transferred,
+			affiliateLedgerID,
+			operationID,
+			newBalance-transferred,
+			newBalance,
+		)
+		if err != nil {
+			return fmt.Errorf("insert affiliate wallet ledger: %w", err)
+		}
+		if !walletRows.Next() {
+			_ = walletRows.Close()
+			if err := walletRows.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("affiliate wallet operation id conflict: %s", operationID)
+		}
+		if err := walletRows.Close(); err != nil {
+			return err
 		}
 
 		return nil
@@ -410,6 +536,30 @@ WHERE id = $5`,
 			ledgerID,
 		); err != nil {
 			return fmt.Errorf("record affiliate withdraw snapshot: %w", err)
+		}
+
+		projection, err := txClient.ExecContext(txCtx, `
+INSERT INTO affiliate_ledger (
+    user_id, event_kind, direction, amount, source_id, operation_id,
+    status, effective_at, metadata
+)
+VALUES ($1, 'withdraw', 'debit', $2, $3, $4, 'posted', NOW(),
+        jsonb_build_object('legacy_ledger_id', $3))
+ON CONFLICT (operation_id) DO UPDATE SET operation_id = EXCLUDED.operation_id
+WHERE affiliate_ledger.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
+  AND affiliate_ledger.event_kind IS NOT DISTINCT FROM EXCLUDED.event_kind
+  AND affiliate_ledger.direction IS NOT DISTINCT FROM EXCLUDED.direction
+  AND affiliate_ledger.amount IS NOT DISTINCT FROM EXCLUDED.amount
+  AND affiliate_ledger.source_id IS NOT DISTINCT FROM EXCLUDED.source_id
+  AND affiliate_ledger.status IS NOT DISTINCT FROM EXCLUDED.status`,
+			userID, amount, ledgerID, operationID)
+		if err != nil {
+			return fmt.Errorf("insert affiliate withdraw projection: %w", err)
+		}
+		if rows, rowsErr := projection.RowsAffected(); rowsErr != nil {
+			return fmt.Errorf("inspect affiliate withdraw projection: %w", rowsErr)
+		} else if rows == 0 {
+			return fmt.Errorf("affiliate ledger operation id conflict: %s", operationID)
 		}
 
 		result = &service.AffiliateWithdrawResult{

@@ -162,6 +162,8 @@ func (h *ExtraCostHandler) writeError(c *gin.Context, err error) {
 		response.BadRequest(c, err.Error())
 	case errors.Is(err, service.ErrExtraCostAutomaticEntry):
 		response.BadRequest(c, err.Error())
+	case errors.Is(err, service.ErrExtraCostGiftAssociation):
+		response.BadRequest(c, err.Error())
 	case errors.Is(err, service.ErrExtraCostNotFound):
 		response.NotFound(c, err.Error())
 	case errors.Is(err, service.ErrExtraCostAlreadyReversed):

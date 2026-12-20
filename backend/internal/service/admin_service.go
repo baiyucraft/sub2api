@@ -770,6 +770,8 @@ type adminServiceImpl struct {
 	sub2APIRateSync      Sub2APIUpstreamRateSyncTrigger
 	affiliateService     adminRechargeAffiliateAccruer
 	dailyActivityService activityAdminRechargeRecorder
+	extraCostService     *ExtraCostService
+	walletLedgerWriter   WalletLedgerWriter
 	compositeRouteRepo   CompositeModelRouteRepository
 	compositeResolver    *CompositeRouteResolver
 	// B2-③ 保存期无价门禁用：ollama_cloud 账号保存时断言可出站模型名全部可定价。
@@ -818,6 +820,17 @@ type adminRechargeAffiliateAccruer interface {
 
 type activityAdminRechargeRecorder interface {
 	RecordAdminRecharge(ctx context.Context, userID int64, amount float64, sourceKey string, occurredAt time.Time) error
+}
+
+type activityAdminRechargeEligibilityRecorder interface {
+	RecordAdminRechargeEligible(ctx context.Context, userID int64, amount float64, sourceKey string, occurredAt time.Time) error
+}
+
+// AdminBalanceKindUpdater is an optional extension used by the admin handler.
+// Keeping it separate preserves compatibility with older test doubles and
+// internal callers that still implement UpdateUserBalance.
+type AdminBalanceKindUpdater interface {
+	UpdateUserBalanceWithKind(ctx context.Context, userID int64, balance float64, operation, notes, adjustmentKind string, actorAdminID int64, idempotencyKey string) (*User, error)
 }
 
 type userGroupRateBatchReader interface {
@@ -896,4 +909,14 @@ func NewAdminService(
 		channelCacheInvalidator: channelCacheInvalidator,
 		userPlatformQuotaRepo:   userPlatformQuotaRepo,
 	}
+}
+
+func (s *adminServiceImpl) SetExtraCostService(extraCostService *ExtraCostService) {
+	s.extraCostService = extraCostService
+}
+
+// SetWalletLedgerWriter enables the staged wallet ledger dual write without
+// changing the constructor used by existing callers and test doubles.
+func (s *adminServiceImpl) SetWalletLedgerWriter(writer WalletLedgerWriter) {
+	s.walletLedgerWriter = writer
 }

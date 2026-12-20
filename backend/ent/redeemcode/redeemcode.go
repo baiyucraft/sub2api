@@ -18,6 +18,8 @@ const (
 	FieldCode = "code"
 	// FieldType holds the string denoting the type field in the database.
 	FieldType = "type"
+	// FieldAdjustmentKind holds the string denoting the adjustment_kind field in the database.
+	FieldAdjustmentKind = "adjustment_kind"
 	// FieldValue holds the string denoting the value field in the database.
 	FieldValue = "value"
 	// FieldStatus holds the string denoting the status field in the database.
@@ -63,6 +65,7 @@ var Columns = []string{
 	FieldID,
 	FieldCode,
 	FieldType,
+	FieldAdjustmentKind,
 	FieldValue,
 	FieldStatus,
 	FieldUsedBy,
@@ -91,6 +94,8 @@ var (
 	DefaultType string
 	// TypeValidator is a validator for the "type" field. It is called by the builders before save.
 	TypeValidator func(string) error
+	// AdjustmentKindValidator is a validator for the "adjustment_kind" field. It is called by the builders before save.
+	AdjustmentKindValidator func(string) error
 	// DefaultValue holds the default value on creation for the "value" field.
 	DefaultValue float64
 	// DefaultStatus holds the default value on creation for the "status" field.
@@ -119,6 +124,11 @@ func ByCode(opts ...sql.OrderTermOption) OrderOption {
 // ByType orders the results by the type field.
 func ByType(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldType, opts...).ToFunc()
+}
+
+// ByAdjustmentKind orders the results by the adjustment_kind field.
+func ByAdjustmentKind(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAdjustmentKind, opts...).ToFunc()
 }
 
 // ByValue orders the results by the value field.

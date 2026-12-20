@@ -89,6 +89,8 @@ type AuthService struct {
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	authCacheInvalidator  APIKeyAuthCacheInvalidator
 	mcpGrantRevoker       MCPGrantRevoker
+	walletLedgerWriter    WalletLedgerWriter
+	extraCostService      *ExtraCostService
 }
 
 type CaptchaProof struct {
@@ -168,6 +170,17 @@ func (s *AuthService) SetAuthCacheInvalidator(authCacheInvalidator APIKeyAuthCac
 
 func (s *AuthService) SetMCPGrantRevoker(revoker MCPGrantRevoker) {
 	s.mcpGrantRevoker = revoker
+}
+
+// SetSignupAccounting wires the staged accounting writers used for new-user
+// registration grants. They remain optional so unit-only auth fixtures can
+// keep the pre-ledger behavior while production dual-writes both records.
+func (s *AuthService) SetSignupAccounting(walletLedgerWriter WalletLedgerWriter, extraCostService *ExtraCostService) {
+	if s == nil {
+		return
+	}
+	s.walletLedgerWriter = walletLedgerWriter
+	s.extraCostService = extraCostService
 }
 
 // Register 用户注册，返回token和用户
@@ -1332,6 +1345,38 @@ func (s *AuthService) createUserWithRegistrationEmailGuard(ctx context.Context, 
 	if s == nil || s.userRepo == nil {
 		return ErrServiceUnavailable
 	}
+	// New registration grants must be posted with the user row and their
+	// accounting records in one transaction. An outer registration transaction
+	// (for example invitation claiming) is reused by the helper below.
+	if s.entClient != nil && dbent.TxFromContext(ctx) == nil &&
+		(s.walletLedgerWriter != nil || s.extraCostService != nil) {
+		tx, err := s.entClient.Tx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		txCtx := dbent.NewTxContext(ctx, tx)
+		if err := s.createUserWithRegistrationEmailGuardInContext(txCtx, user); err != nil {
+			return err
+		}
+		if err := s.recordSignupGift(txCtx, user); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := s.createUserWithRegistrationEmailGuardInContext(ctx, user); err != nil {
+		return err
+	}
+	if dbent.TxFromContext(ctx) != nil {
+		return s.recordSignupGift(ctx, user)
+	}
+	return nil
+}
+
+func (s *AuthService) createUserWithRegistrationEmailGuardInContext(ctx context.Context, user *User) error {
 	whitelist := []string{}
 	if s.settingService != nil {
 		whitelist = s.settingService.GetRegistrationEmailSuffixWhitelist(ctx)
@@ -1355,6 +1400,67 @@ func (s *AuthService) createUserWithRegistrationEmailGuard(ctx context.Context, 
 		return s.userRepo.CreateWithEmailAliasGuard(ctx, user)
 	}
 	return quotaRepo.CreateWithEmailAliasGuardAndDomainLimit(ctx, user, domain)
+}
+
+// recordSignupGift posts the initial balance as a distinct gift event. It is
+// intentionally excluded from recharge totals and activity qualification by
+// using the dedicated source/category and a stable per-user operation key.
+func (s *AuthService) recordSignupGift(ctx context.Context, user *User) error {
+	if s == nil || user == nil || user.ID <= 0 {
+		return nil
+	}
+	if openingWriter, ok := s.walletLedgerWriter.(WalletLedgerOpeningWriter); ok {
+		if err := openingWriter.EnsureOpeningBalance(ctx, user.ID, 0); err != nil {
+			return err
+		}
+	}
+	if user.Balance <= 0 {
+		return nil
+	}
+	operationID := fmt.Sprintf("signup-gift:%d", user.ID)
+	if s.walletLedgerWriter != nil {
+		sourceID := user.ID
+		if err := s.walletLedgerWriter.Write(ctx, WalletLedgerEntry{
+			UserID:        user.ID,
+			EventKind:     "signup_gift",
+			Direction:     "credit",
+			Amount:        user.Balance,
+			EffectiveAt:   time.Now().UTC(),
+			SourceType:    "signup_gift",
+			SourceID:      &sourceID,
+			OperationID:   operationID,
+			ActorType:     "system",
+			Reason:        "注册赠金",
+			BalanceBefore: 0,
+			BalanceAfter:  user.Balance,
+		}); err != nil {
+			return err
+		}
+	}
+	if s.extraCostService != nil {
+		_, err := s.extraCostService.CreateInTransaction(ctx, ExtraCostEntry{
+			Amount:         user.Balance,
+			Category:       ExtraCostCategorySignupGift,
+			Notes:          "注册赠金",
+			IdempotencyKey: operationID,
+			RuleVersion:    "signup-gift-cost-v1",
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if writer, ok := s.walletLedgerWriter.(CostLedgerWriter); ok {
+		userID := user.ID
+		sourceID := user.ID
+		if err := writer.WriteCost(ctx, CostLedgerEntry{
+			UserID: &userID, Category: ExtraCostCategorySignupGift, Amount: user.Balance,
+			SourceType: "signup_gift", SourceID: &sourceID,
+			OperationID: operationID, EffectiveAt: time.Now().UTC(),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // createUserAndClaimInvitation 原子化完成“用户创建 + 邀请码占用”。

@@ -98,6 +98,13 @@ const (
 	AdjustmentTypeAdminConcurrency = "admin_concurrency" // 管理员调整并发数
 )
 
+// Admin balance adjustment kinds distinguish cash recharge from non-cash gifts.
+const (
+	AdjustmentKindRecharge = "recharge"
+	AdjustmentKindGift     = "gift"
+	AdjustmentKindAdjust   = "adjustment"
+)
+
 // Group subscription type constants
 const (
 	SubscriptionTypeStandard     = "standard"     // 标准计费模式（按余额扣费）

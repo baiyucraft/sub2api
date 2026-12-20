@@ -118,8 +118,11 @@ export default {
         other: 'Other',
         adjustment: 'Adjustment',
         activity_reward: 'Activity reward',
+        admin_gift: 'Administrator gift',
+        signup_gift: 'Signup gift',
         all: 'All types'
       },
+      extraCostRedeemCodeId: 'Balance ledger ID: {id}',
       systemSettings: 'System Settings',
       configureSystem: 'Configure system settings',
       failedToLoad: 'Failed to load dashboard statistics'
@@ -789,8 +792,10 @@ export default {
       selectNewGroup: 'Select target group',
       noOtherGroups: 'No other exclusive groups available',
       deposit: 'Deposit',
+      gift: 'Gift',
       withdraw: 'Withdraw',
       depositAmount: 'Deposit Amount',
+      giftAmount: 'Gift Amount',
       withdrawAmount: 'Withdraw Amount',
       withdrawAll: 'All',
       currentBalance: 'Current Balance',
@@ -799,6 +804,10 @@ export default {
       withdrawNotesPlaceholder:
         'e.g., Service issue refund, incorrect charge reversal, account closure refund, etc.',
       notesOptional: 'Notes are optional but helpful for record keeping',
+      giftReason: 'Gift reason',
+      giftReasonPlaceholder: 'Explain the gift, such as a campaign reward or compensation',
+      giftReasonRequired: 'Please provide a gift reason',
+      giftImpact: 'Gift increases balance and records admin_gift cost. It does not count toward recharge draws, total recharge, or affiliate rebates.',
       amountHint: 'Please enter a positive amount',
       newBalance: 'New Balance',
       depositing: 'Depositing...',

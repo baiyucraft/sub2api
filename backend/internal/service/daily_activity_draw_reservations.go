@@ -180,7 +180,7 @@ ORDER BY credit_index LIMIT $5 FOR UPDATE`, userID, typ, first, last, n)
 	if len(ids) != n {
 		return false, errors.New("reserved activity draw credits unavailable")
 	}
-	if _, err = awardActivityDrawBatch(ctx, tx, userID, typ, cfg, ids, requestID, true); err != nil {
+	if _, err = awardActivityDrawBatch(ctx, tx, userID, typ, cfg, ids, requestID, true, s.walletLedgerWriter); err != nil {
 		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE activity_draw_requests SET settled_count=$1 WHERE id=$2`, settled+n, requestID); err != nil {

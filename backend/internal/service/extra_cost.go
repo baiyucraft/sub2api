@@ -18,6 +18,8 @@ const (
 	ExtraCostCategoryOther          = "other"
 	ExtraCostCategoryAdjust         = "adjustment"
 	ExtraCostCategoryActivityReward = "activity_reward"
+	ExtraCostCategoryAdminGift      = "admin_gift"
+	ExtraCostCategorySignupGift     = "signup_gift"
 	ActivityRewardCostRuleVersion   = "activity-reward-cost-v1"
 	ExtraCostRuleVersion            = "extra-cost-v1"
 	ExtraCostMaxAmount              = 1_000_000_000.0
@@ -35,6 +37,7 @@ var (
 	ErrExtraCostAlreadyReversed     = errors.New("额外成本记录已冲正")
 	ErrExtraCostIdempotencyConflict = errors.New("额外成本幂等键已用于其他操作")
 	ErrExtraCostAutomaticEntry      = errors.New("活动奖励成本由系统记账，不允许手工新增或冲正")
+	ErrExtraCostGiftAssociation     = errors.New("管理员赠送成本必须关联余额流水")
 )
 
 var ExtraCostCategories = []string{
@@ -44,6 +47,8 @@ var ExtraCostCategories = []string{
 	ExtraCostCategoryOther,
 	ExtraCostCategoryAdjust,
 	ExtraCostCategoryActivityReward,
+	ExtraCostCategoryAdminGift,
+	ExtraCostCategorySignupGift,
 }
 
 type ExtraCostEntry struct {
@@ -62,6 +67,7 @@ type ExtraCostEntry struct {
 	ActivityRewardID *int64 `json:"activity_reward_id,omitempty"`
 	RelatedUserID    *int64 `json:"related_user_id,omitempty"`
 	ActivityType     string `json:"activity_type,omitempty"`
+	RedeemCodeID     *int64 `json:"redeem_code_id,omitempty"`
 }
 
 type ExtraCostFilter struct {
@@ -131,6 +137,16 @@ func (s *ExtraCostService) List(ctx context.Context, filter ExtraCostFilter) ([]
 }
 
 func (s *ExtraCostService) Create(ctx context.Context, entry ExtraCostEntry) (*ExtraCostEntry, error) {
+	return s.create(ctx, entry, true)
+}
+
+// CreateInTransaction performs the same validation and write as Create while
+// leaving cache invalidation to the transaction owner after commit.
+func (s *ExtraCostService) CreateInTransaction(ctx context.Context, entry ExtraCostEntry) (*ExtraCostEntry, error) {
+	return s.create(ctx, entry, false)
+}
+
+func (s *ExtraCostService) create(ctx context.Context, entry ExtraCostEntry, invalidate bool) (*ExtraCostEntry, error) {
 	if entry.IsActivityRewardCost() {
 		return nil, ErrExtraCostAutomaticEntry
 	}
@@ -141,6 +157,9 @@ func (s *ExtraCostService) Create(ctx context.Context, entry ExtraCostEntry) (*E
 	entry.Category = strings.TrimSpace(entry.Category)
 	if !IsValidExtraCostCategory(entry.Category) {
 		return nil, ErrExtraCostInvalidCategory
+	}
+	if entry.Category == ExtraCostCategoryAdminGift && entry.RedeemCodeID == nil {
+		return nil, ErrExtraCostGiftAssociation
 	}
 	entry.Notes = strings.TrimSpace(entry.Notes)
 	if len([]rune(entry.Notes)) > ExtraCostMaxNoteLength {
@@ -153,7 +172,7 @@ func (s *ExtraCostService) Create(ctx context.Context, entry ExtraCostEntry) (*E
 	entry.CostDate = occurredAt.Format("2006-01-02")
 	entry.CreatedAt = occurredAt
 	created, err := s.repo.Create(ctx, entry)
-	if err == nil {
+	if err == nil && invalidate {
 		s.invalidateDashboardCache()
 	}
 	return created, err
@@ -244,4 +263,8 @@ func (e ExtraCostEntry) IsActivityRewardCost() bool {
 	return strings.TrimSpace(e.Category) == ExtraCostCategoryActivityReward || e.ActivityRewardID != nil ||
 		e.RelatedUserID != nil || e.ActivityType != "" || e.RuleVersion == ActivityRewardCostRuleVersion ||
 		strings.HasPrefix(strings.TrimSpace(e.IdempotencyKey), "activity-reward:")
+}
+
+func (e ExtraCostEntry) IsAdminGiftCost() bool {
+	return strings.TrimSpace(e.Category) == ExtraCostCategoryAdminGift
 }

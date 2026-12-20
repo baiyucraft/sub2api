@@ -44,6 +44,20 @@ func (_c *RedeemCodeCreate) SetNillableType(v *string) *RedeemCodeCreate {
 	return _c
 }
 
+// SetAdjustmentKind sets the "adjustment_kind" field.
+func (_c *RedeemCodeCreate) SetAdjustmentKind(v string) *RedeemCodeCreate {
+	_c.mutation.SetAdjustmentKind(v)
+	return _c
+}
+
+// SetNillableAdjustmentKind sets the "adjustment_kind" field if the given value is not nil.
+func (_c *RedeemCodeCreate) SetNillableAdjustmentKind(v *string) *RedeemCodeCreate {
+	if v != nil {
+		_c.SetAdjustmentKind(*v)
+	}
+	return _c
+}
+
 // SetValue sets the "value" field.
 func (_c *RedeemCodeCreate) SetValue(v float64) *RedeemCodeCreate {
 	_c.mutation.SetValue(v)
@@ -269,6 +283,11 @@ func (_c *RedeemCodeCreate) check() error {
 			return &ValidationError{Name: "type", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.type": %w`, err)}
 		}
 	}
+	if v, ok := _c.mutation.AdjustmentKind(); ok {
+		if err := redeemcode.AdjustmentKindValidator(v); err != nil {
+			return &ValidationError{Name: "adjustment_kind", err: fmt.Errorf(`ent: validator failed for field "RedeemCode.adjustment_kind": %w`, err)}
+		}
+	}
 	if _, ok := _c.mutation.Value(); !ok {
 		return &ValidationError{Name: "value", err: errors.New(`ent: missing required field "RedeemCode.value"`)}
 	}
@@ -320,6 +339,10 @@ func (_c *RedeemCodeCreate) createSpec() (*RedeemCode, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.GetType(); ok {
 		_spec.SetField(redeemcode.FieldType, field.TypeString, value)
 		_node.Type = value
+	}
+	if value, ok := _c.mutation.AdjustmentKind(); ok {
+		_spec.SetField(redeemcode.FieldAdjustmentKind, field.TypeString, value)
+		_node.AdjustmentKind = &value
 	}
 	if value, ok := _c.mutation.Value(); ok {
 		_spec.SetField(redeemcode.FieldValue, field.TypeFloat64, value)
@@ -456,6 +479,24 @@ func (u *RedeemCodeUpsert) SetType(v string) *RedeemCodeUpsert {
 // UpdateType sets the "type" field to the value that was provided on create.
 func (u *RedeemCodeUpsert) UpdateType() *RedeemCodeUpsert {
 	u.SetExcluded(redeemcode.FieldType)
+	return u
+}
+
+// SetAdjustmentKind sets the "adjustment_kind" field.
+func (u *RedeemCodeUpsert) SetAdjustmentKind(v string) *RedeemCodeUpsert {
+	u.Set(redeemcode.FieldAdjustmentKind, v)
+	return u
+}
+
+// UpdateAdjustmentKind sets the "adjustment_kind" field to the value that was provided on create.
+func (u *RedeemCodeUpsert) UpdateAdjustmentKind() *RedeemCodeUpsert {
+	u.SetExcluded(redeemcode.FieldAdjustmentKind)
+	return u
+}
+
+// ClearAdjustmentKind clears the value of the "adjustment_kind" field.
+func (u *RedeemCodeUpsert) ClearAdjustmentKind() *RedeemCodeUpsert {
+	u.SetNull(redeemcode.FieldAdjustmentKind)
 	return u
 }
 
@@ -667,6 +708,27 @@ func (u *RedeemCodeUpsertOne) SetType(v string) *RedeemCodeUpsertOne {
 func (u *RedeemCodeUpsertOne) UpdateType() *RedeemCodeUpsertOne {
 	return u.Update(func(s *RedeemCodeUpsert) {
 		s.UpdateType()
+	})
+}
+
+// SetAdjustmentKind sets the "adjustment_kind" field.
+func (u *RedeemCodeUpsertOne) SetAdjustmentKind(v string) *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetAdjustmentKind(v)
+	})
+}
+
+// UpdateAdjustmentKind sets the "adjustment_kind" field to the value that was provided on create.
+func (u *RedeemCodeUpsertOne) UpdateAdjustmentKind() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateAdjustmentKind()
+	})
+}
+
+// ClearAdjustmentKind clears the value of the "adjustment_kind" field.
+func (u *RedeemCodeUpsertOne) ClearAdjustmentKind() *RedeemCodeUpsertOne {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearAdjustmentKind()
 	})
 }
 
@@ -1067,6 +1129,27 @@ func (u *RedeemCodeUpsertBulk) SetType(v string) *RedeemCodeUpsertBulk {
 func (u *RedeemCodeUpsertBulk) UpdateType() *RedeemCodeUpsertBulk {
 	return u.Update(func(s *RedeemCodeUpsert) {
 		s.UpdateType()
+	})
+}
+
+// SetAdjustmentKind sets the "adjustment_kind" field.
+func (u *RedeemCodeUpsertBulk) SetAdjustmentKind(v string) *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.SetAdjustmentKind(v)
+	})
+}
+
+// UpdateAdjustmentKind sets the "adjustment_kind" field to the value that was provided on create.
+func (u *RedeemCodeUpsertBulk) UpdateAdjustmentKind() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.UpdateAdjustmentKind()
+	})
+}
+
+// ClearAdjustmentKind clears the value of the "adjustment_kind" field.
+func (u *RedeemCodeUpsertBulk) ClearAdjustmentKind() *RedeemCodeUpsertBulk {
+	return u.Update(func(s *RedeemCodeUpsert) {
+		s.ClearAdjustmentKind()
 	})
 }
 

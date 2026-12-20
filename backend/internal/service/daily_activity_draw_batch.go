@@ -8,11 +8,10 @@ import (
 	"math"
 )
 
-func awardActivityDrawBatch(ctx context.Context, tx *sql.Tx, userID int64, activityType string, cfg DailyActivityConfig, ids []int64, requestID int64, hasKey bool) ([]DailyActivityReward, error) {
+func awardActivityDrawBatch(ctx context.Context, tx *sql.Tx, userID int64, activityType string, cfg DailyActivityConfig, ids []int64, requestID int64, hasKey bool, walletLedgerWriter WalletLedgerWriter) ([]DailyActivityReward, error) {
 	count := len(ids)
 	var err error
 	results := make([]DailyActivityReward, 0, count)
-	var totalCents int64
 	for i := 0; i < count; i++ {
 		var minC, maxC int64
 		source := activityType
@@ -28,7 +27,6 @@ func awardActivityDrawBatch(ctx context.Context, tx *sql.Tx, userID int64, activ
 		if e != nil {
 			return nil, e
 		}
-		totalCents += cents
 		var rewardID int64
 		metadata := `{}`
 		if hasKey {
@@ -52,13 +50,13 @@ func awardActivityDrawBatch(ctx context.Context, tx *sql.Tx, userID int64, activ
 		if err = tx.QueryRowContext(ctx, `SELECT id,activity_type,amount,period_date::text,source,created_at FROM activity_reward_records WHERE id=$1`, rewardID).Scan(&reward.ID, &reward.ActivityType, &reward.Amount, &sql.NullString{}, &reward.Source, &reward.CreatedAt); err != nil {
 			return nil, err
 		}
-		if err = recordActivityRewardCost(ctx, tx, reward.ID, userID); err != nil {
+		if err = recordActivityRewardCost(ctx, tx, reward.ID, userID, walletLedgerWriter); err != nil {
+			return nil, err
+		}
+		if err = creditActivityRewardBalance(ctx, tx, userID, reward.Amount, reward.ID, walletLedgerWriter); err != nil {
 			return nil, err
 		}
 		results = append(results, reward)
-	}
-	if err = creditActivityRewardBalance(ctx, tx, userID, float64(totalCents)/100); err != nil {
-		return nil, err
 	}
 	return results, nil
 }
