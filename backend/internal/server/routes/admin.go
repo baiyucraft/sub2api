@@ -839,6 +839,10 @@ func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		usage.GET("/cleanup-tasks", h.Admin.Usage.ListCleanupTasks)
 		usage.POST("/cleanup-tasks", h.Admin.Usage.CreateCleanupTask)
 		usage.POST("/cleanup-tasks/:id/cancel", h.Admin.Usage.CancelCleanupTask)
+		usage.POST("/exports", h.Admin.Usage.CreateUsageExport)
+		usage.GET("/exports/:id", h.Admin.Usage.GetUsageExport)
+		usage.GET("/exports/:id/download", h.Admin.Usage.DownloadUsageExport)
+		usage.POST("/exports/:id/cancel", h.Admin.Usage.CancelUsageExport)
 	}
 }
 

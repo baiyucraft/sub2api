@@ -22,11 +22,12 @@ import (
 
 // UsageHandler handles admin usage-related requests
 type UsageHandler struct {
-	usageService     *service.UsageService
-	apiKeyService    *service.APIKeyService
-	adminService     service.AdminService
-	cleanupService   *service.UsageCleanupService
-	extraCostService *service.ExtraCostService
+	usageService       *service.UsageService
+	apiKeyService      *service.APIKeyService
+	adminService       service.AdminService
+	cleanupService     *service.UsageCleanupService
+	extraCostService   *service.ExtraCostService
+	usageExportService *service.UsageExportService
 }
 
 // NewUsageHandler creates a new admin usage handler
@@ -570,6 +571,125 @@ func (h *UsageHandler) ListCleanupTasks(c *gin.Context) {
 	}
 	logger.LegacyPrintf("handler.admin.usage", "[UsageCleanup] 返回清理任务列表: operator=%d total=%d items=%d page=%d page_size=%d", operator, result.Total, len(out), page, pageSize)
 	response.Paginated(c, out, result.Total, page, pageSize)
+}
+
+func (h *UsageHandler) SetUsageExportService(s *service.UsageExportService) {
+	h.usageExportService = s
+	if s != nil {
+		s.Start(context.Background())
+	}
+}
+
+type CreateUsageExportRequest struct {
+	Format    string `json:"format"`
+	StartDate string `json:"start_date"`
+	EndDate   string `json:"end_date"`
+	Timezone  string `json:"timezone"`
+	UserID    *int64 `json:"user_id"`
+	APIKeyID  *int64 `json:"api_key_id"`
+	AccountID *int64 `json:"account_id"`
+	GroupID   *int64 `json:"group_id"`
+	Model     string `json:"model"`
+}
+
+func (h *UsageHandler) CreateUsageExport(c *gin.Context) {
+	if h.usageExportService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Usage export service unavailable")
+		return
+	}
+	subject, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok || subject.UserID <= 0 {
+		response.Unauthorized(c, "Unauthorized")
+		return
+	}
+	var req CreateUsageExportRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	start, err := timezone.ParseInUserLocation("2006-01-02", strings.TrimSpace(req.StartDate), req.Timezone)
+	if err != nil {
+		response.BadRequest(c, "Invalid start_date format, use YYYY-MM-DD")
+		return
+	}
+	end, err := timezone.ParseInUserLocation("2006-01-02", strings.TrimSpace(req.EndDate), req.Timezone)
+	if err != nil {
+		response.BadRequest(c, "Invalid end_date format, use YYYY-MM-DD")
+		return
+	}
+	end = end.AddDate(0, 0, 1)
+	filters := map[string]any{}
+	if req.UserID != nil {
+		filters["user_id"] = *req.UserID
+	}
+	if req.APIKeyID != nil {
+		filters["api_key_id"] = *req.APIKeyID
+	}
+	if req.AccountID != nil {
+		filters["account_id"] = *req.AccountID
+	}
+	if req.GroupID != nil {
+		filters["group_id"] = *req.GroupID
+	}
+	if strings.TrimSpace(req.Model) != "" {
+		filters["model"] = strings.TrimSpace(req.Model)
+	}
+	task, err := h.usageExportService.Create(c.Request.Context(), service.UsageExportCreate{CreatedBy: subject.UserID, Format: req.Format, Filters: filters, CoverageStart: &start, CoverageEnd: &end})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Accepted(c, task)
+}
+func (h *UsageHandler) GetUsageExport(c *gin.Context) {
+	if h.usageExportService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Usage export service unavailable")
+		return
+	}
+	id, e := strconv.ParseInt(c.Param("id"), 10, 64)
+	if e != nil || id <= 0 {
+		response.BadRequest(c, "Invalid task id")
+		return
+	}
+	t, e := h.usageExportService.Get(c.Request.Context(), id)
+	if e != nil {
+		response.ErrorFrom(c, e)
+		return
+	}
+	response.Success(c, t)
+}
+func (h *UsageHandler) DownloadUsageExport(c *gin.Context) {
+	if h.usageExportService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Usage export service unavailable")
+		return
+	}
+	id, e := strconv.ParseInt(c.Param("id"), 10, 64)
+	if e != nil || id <= 0 {
+		response.BadRequest(c, "Invalid task id")
+		return
+	}
+	u, e := h.usageExportService.Download(c.Request.Context(), id)
+	if e != nil {
+		response.ErrorFrom(c, e)
+		return
+	}
+	response.Success(c, gin.H{"url": u, "expires_in": 900})
+}
+func (h *UsageHandler) CancelUsageExport(c *gin.Context) {
+	if h.usageExportService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Usage export service unavailable")
+		return
+	}
+	id, e := strconv.ParseInt(c.Param("id"), 10, 64)
+	if e != nil || id <= 0 {
+		response.BadRequest(c, "Invalid task id")
+		return
+	}
+	if e = h.usageExportService.Cancel(c.Request.Context(), id); e != nil {
+		response.ErrorFrom(c, e)
+		return
+	}
+	response.Success(c, gin.H{"id": id, "status": "canceled"})
 }
 
 // CreateCleanupTask handles creating a usage cleanup task

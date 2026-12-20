@@ -1,0 +1,32 @@
+CREATE TABLE IF NOT EXISTS usage_export_tasks (
+    id BIGSERIAL PRIMARY KEY,
+    created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    format VARCHAR(8) NOT NULL DEFAULT 'csv',
+    status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    filters JSONB NOT NULL DEFAULT '{}'::jsonb,
+    coverage_start TIMESTAMPTZ NULL,
+    coverage_end TIMESTAMPTZ NULL,
+    source_watermark BIGINT NULL,
+    total_rows BIGINT NOT NULL DEFAULT 0,
+    processed_rows BIGINT NOT NULL DEFAULT 0,
+    progress SMALLINT NOT NULL DEFAULT 0,
+    object_key TEXT NULL,
+    temp_object_key TEXT NULL,
+    object_sha256 CHAR(64) NULL,
+    object_size BIGINT NULL,
+    lease_owner VARCHAR(128) NULL,
+    lease_until TIMESTAMPTZ NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT NULL,
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
+    started_at TIMESTAMPTZ NULL,
+    finished_at TIMESTAMPTZ NULL,
+    canceled_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT usage_export_tasks_format_check CHECK (format IN ('csv','xlsx')),
+    CONSTRAINT usage_export_tasks_status_check CHECK (status IN ('pending','running','completed','failed','canceled','expired')),
+    CONSTRAINT usage_export_tasks_progress_check CHECK (progress >= 0 AND progress <= 100)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_export_tasks_claim ON usage_export_tasks(status, lease_until, created_at);
+CREATE INDEX IF NOT EXISTS idx_usage_export_tasks_created_by ON usage_export_tasks(created_by, created_at DESC, id DESC);

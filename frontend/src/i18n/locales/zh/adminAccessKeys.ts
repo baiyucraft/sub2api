@@ -222,6 +222,14 @@ export default {
       "label": "读取全站用量明细及用户用量",
       "category": "报表"
     },
+    "usage_dexports_dread": {
+      "label": "读取异步用量导出任务并下载",
+      "category": "报表"
+    },
+    "usage_dexports_dwrite": {
+      "label": "创建和取消异步用量导出",
+      "category": "报表"
+    },
     "payment_dread": {
       "label": "读取全站支付订单与报表",
       "category": "财务"

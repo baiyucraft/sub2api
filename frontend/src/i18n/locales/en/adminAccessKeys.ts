@@ -222,6 +222,14 @@ export default {
       "label": "Read site-wide usage details and user usage",
       "category": "Reports"
     },
+    "usage_dexports_dread": {
+      "label": "Read and download asynchronous usage export tasks",
+      "category": "Reports"
+    },
+    "usage_dexports_dwrite": {
+      "label": "Create and cancel asynchronous usage exports",
+      "category": "Reports"
+    },
     "payment_dread": {
       "label": "Read all payment orders and reports",
       "category": "Finance"

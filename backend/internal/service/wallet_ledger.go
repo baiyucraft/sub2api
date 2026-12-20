@@ -83,6 +83,13 @@ type CostLedgerWriter interface {
 	WriteCost(ctx context.Context, entry CostLedgerEntry) error
 }
 
+// CostLedgerReversalWriter appends reversals for all posted costs attached to
+// one source. Implementations must make the operation deterministic so a
+// refund retry cannot duplicate a reversal.
+type CostLedgerReversalWriter interface {
+	WriteCostReversals(ctx context.Context, sourceType string, sourceID int64, operationID string, effectiveAt time.Time) error
+}
+
 // CostLedgerSQLWriter participates in database/sql transactions.
 type CostLedgerSQLWriter interface {
 	CostLedgerWriter

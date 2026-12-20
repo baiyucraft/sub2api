@@ -763,6 +763,35 @@ func (s *PaymentService) handleGwFail(ctx context.Context, p *RefundPlan, gErr e
 }
 
 func (s *PaymentService) markRefundOk(ctx context.Context, p *RefundPlan) (*RefundResult, error) {
+	// When the staged financial ledger is enabled, finalize the order and its
+	// refund projections in one transaction. The balance deduction happened
+	// before the gateway call to reserve funds. If projection writing fails,
+	// compensate that deduction after rolling the transaction back.
+	if s.financialLedgerWriter != nil {
+		tx, err := s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin refund success finalization: %w", err)
+		}
+		txCtx := dbent.NewTxContext(ctx, tx)
+		result, err := s.markRefundOkTx(txCtx, tx.Client(), p)
+		if err == nil {
+			err = tx.Commit()
+		}
+		if err == nil {
+			if p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0 {
+				s.invalidateRefundBalanceCache(ctx, p.Order.UserID)
+			}
+			return result, nil
+		}
+		_ = tx.Rollback()
+		if (p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0) ||
+			(p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0) {
+			if rollbackErr := s.returnHeldRefundDeduction(ctx, p); rollbackErr != nil {
+				slog.Error("[CRITICAL] refund accounting failed and deduction compensation failed", "orderID", p.OrderID, "error", rollbackErr)
+			}
+		}
+		return nil, fmt.Errorf("finalize refund accounting: %w", err)
+	}
 	fs := OrderStatusRefunded
 	if p.RefundAmount < p.Order.Amount {
 		fs = OrderStatusPartiallyRefunded
@@ -798,7 +827,132 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 		Save(ctx); err != nil {
 		return nil, fmt.Errorf("write refund audit: %w", err)
 	}
+	if err := s.writeRefundLedgersTx(ctx, p); err != nil {
+		return nil, err
+	}
+	if err := s.writeRefundReceivableTx(ctx, client, p); err != nil {
+		return nil, err
+	}
 	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
+}
+
+// refundOperationID is shared by the cash, wallet and optional cost
+// projections for one refund. Each projection table has its own unique
+// operation_id namespace, so using the same value keeps cross-ledger joins
+// deterministic while preserving idempotent retries.
+func refundOperationID(p *RefundPlan) string {
+	if p == nil {
+		return ""
+	}
+	return LedgerOperationID("refund", strconv.FormatInt(p.OrderID, 10), strconv.FormatFloat(p.RefundAmount, 'f', 8, 64))
+}
+
+func (s *PaymentService) writeRefundLedgersTx(ctx context.Context, p *RefundPlan) error {
+	if s == nil || s.financialLedgerWriter == nil || p == nil || p.Order == nil {
+		return nil
+	}
+	if p.OrderID <= 0 {
+		return errors.New("refund ledger requires a payment order id")
+	}
+	op := refundOperationID(p)
+	orderID := p.OrderID
+	effectiveAt := time.Now()
+	if p.Order.RefundAt != nil && !p.Order.RefundAt.IsZero() {
+		effectiveAt = *p.Order.RefundAt
+	} else if !p.Order.CreatedAt.IsZero() {
+		effectiveAt = p.Order.CreatedAt
+	}
+	if p.DeductionType == payment.DeductionTypeBalance && p.BalanceToDeduct > 0 {
+		if s.userRepo == nil {
+			return errors.New("refund ledger requires user repository")
+		}
+		u, err := s.userRepo.GetByID(ctx, p.Order.UserID)
+		if err != nil {
+			return fmt.Errorf("load refund balance snapshot: %w", err)
+		}
+		if err := s.financialLedgerWriter.Write(ctx, WalletLedgerEntry{
+			UserID:        p.Order.UserID,
+			EventKind:     "refund_clawback",
+			Direction:     "debit",
+			Amount:        p.BalanceToDeduct,
+			EffectiveAt:   effectiveAt,
+			SourceType:    "payment_refund",
+			SourceID:      &orderID,
+			OperationID:   op,
+			ActorType:     "system",
+			Reason:        p.Reason,
+			BalanceBefore: u.Balance + p.BalanceToDeduct,
+			BalanceAfter:  u.Balance,
+		}); err != nil {
+			return fmt.Errorf("write refund wallet ledger: %w", err)
+		}
+	}
+	if p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0 {
+		if writer, ok := s.financialLedgerWriter.(SubscriptionLedgerWriter); ok {
+			if err := writer.WriteSubscriptionLedger(ctx, SubscriptionLedgerEntry{
+				UserID:         p.Order.UserID,
+				SubscriptionID: paymentInt64Ptr(p.SubscriptionID),
+				EventKind:      "refund_clawback",
+				Quantity:       -float64(p.SubDaysToDeduct),
+				SourceType:     "payment_refund",
+				SourceID:       &orderID,
+				OperationID:    op,
+				EffectiveAt:    effectiveAt,
+				MetadataJSON:   fmt.Sprintf(`{"reason":%q}`, p.Reason),
+			}); err != nil {
+				return fmt.Errorf("write refund subscription ledger: %w", err)
+			}
+		}
+	}
+	if err := s.financialLedgerWriter.WriteCashLedger(ctx, CashLedgerEntry{
+		OrderID:      &orderID,
+		EventKind:    "payment_refund",
+		RefundAmount: p.RefundAmount,
+		Currency:     PaymentOrderCurrency(p.Order),
+		OperationID:  op,
+		EffectiveAt:  effectiveAt,
+		MetadataJSON: fmt.Sprintf(`{"reason":%q,"force":%t}`, p.Reason, p.Force),
+	}); err != nil {
+		return fmt.Errorf("write refund cash ledger: %w", err)
+	}
+	if reverser, ok := s.financialLedgerWriter.(CostLedgerReversalWriter); ok {
+		if err := reverser.WriteCostReversals(ctx, "payment_order", p.OrderID, op, effectiveAt); err != nil {
+			return fmt.Errorf("write refund cost reversals: %w", err)
+		}
+	}
+	return nil
+}
+
+// writeRefundReceivableTx preserves the part of a wallet refund that could
+// not be clawed back because the user had insufficient available balance.
+// It is idempotent on the same refund operation and intentionally separate
+// from wallet_ledger because it represents an outstanding claim, not a
+// balance movement.
+func (s *PaymentService) writeRefundReceivableTx(ctx context.Context, client *dbent.Client, p *RefundPlan) error {
+	if client == nil || p == nil || p.Order == nil || p.DeductionType != payment.DeductionTypeBalance {
+		return nil
+	}
+	receivable := p.RefundAmount - p.BalanceToDeduct
+	if receivable <= paymentAmountToleranceForCurrency(PaymentOrderCurrency(p.Order)) {
+		return nil
+	}
+	_, err := client.ExecContext(ctx, `
+INSERT INTO refund_receivables
+    (order_id, user_id, operation_id, refund_amount, deducted_amount, receivable_amount, currency, status, metadata)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', $8::jsonb)
+ON CONFLICT (operation_id) DO UPDATE SET operation_id = EXCLUDED.operation_id
+WHERE refund_receivables.order_id = EXCLUDED.order_id
+  AND refund_receivables.user_id = EXCLUDED.user_id
+  AND refund_receivables.refund_amount = EXCLUDED.refund_amount
+  AND refund_receivables.deducted_amount = EXCLUDED.deducted_amount
+  AND refund_receivables.receivable_amount = EXCLUDED.receivable_amount
+  AND refund_receivables.currency = EXCLUDED.currency`,
+		p.OrderID, p.Order.UserID, refundOperationID(p), p.RefundAmount, p.BalanceToDeduct,
+		receivable, PaymentOrderCurrency(p.Order), fmt.Sprintf(`{"reason":%q}`, p.Reason))
+	if err != nil {
+		return fmt.Errorf("write refund receivable: %w", err)
+	}
+	return nil
 }
 
 // markRefundPending 在网关未给出终态时保留已执行的扣减：若此时归还，用户可在 pending 期间

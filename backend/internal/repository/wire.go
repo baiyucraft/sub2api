@@ -86,11 +86,13 @@ var ProviderSet = wire.NewSet(
 	NewAnnouncementRepository,
 	NewAnnouncementReadRepository,
 	NewUsageLogRepository,
-	NewUsageBillingRepository,
+	NewAsyncUsageBillingRepository,
 	NewBatchImageRepository,
 	NewGeminiCachedContentRepository,
 	NewIdempotencyRepository,
 	NewUsageCleanupRepository,
+	NewUsageExportRepository,
+	ProvideUsageExportObjectStore,
 	NewDashboardAggregationRepository,
 	NewExtraCostRepository,
 	NewSettingRepository,
@@ -205,6 +207,29 @@ func ProvideImageStorageFactory() service.ImageStorageFactory {
 	return func(ctx context.Context, cfg *config.ImageStorageConfig) (service.ImageStorage, error) {
 		return NewS3ImageStorage(ctx, cfg)
 	}
+}
+
+// ProvideUsageExportObjectStore reuses the configured S3/R2 credentials for
+// asynchronous usage exports. An unconfigured object store keeps the service
+// injectable while causing export requests to fail with a clear configuration
+// error at runtime.
+func ProvideUsageExportObjectStore(cfg *config.Config) (service.UsageExportObjectStore, error) {
+	if cfg == nil || !cfg.ImageStorage.IsConfigured() {
+		return nil, nil
+	}
+	store, err := NewS3BackupStoreFactory()(context.Background(), &service.BackupS3Config{
+		Endpoint:        cfg.ImageStorage.Endpoint,
+		Region:          cfg.ImageStorage.Region,
+		Bucket:          cfg.ImageStorage.Bucket,
+		AccessKeyID:     cfg.ImageStorage.AccessKeyID,
+		SecretAccessKey: cfg.ImageStorage.SecretAccessKey,
+		Prefix:          cfg.ImageStorage.Prefix,
+		ForcePathStyle:  cfg.ImageStorage.ForcePathStyle,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 // ProvideSQLDB 从 Ent 客户端提取底层的 *sql.DB 连接。

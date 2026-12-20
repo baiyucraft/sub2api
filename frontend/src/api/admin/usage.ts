@@ -239,3 +239,47 @@ export const adminUsageAPI = {
 }
 
 export default adminUsageAPI
+
+export interface UsageExportTask {
+  id: number
+  created_by: number
+  format: 'csv' | 'xlsx'
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'canceled' | 'expired'
+  progress: number
+  processed_rows: number
+  total_rows: number
+  coverage_start?: string
+  coverage_end?: string
+  object_sha256?: string
+  object_size?: number
+  error_message?: string
+  created_at: string
+  updated_at: string
+}
+export interface CreateUsageExportRequest {
+  format?: 'csv' | 'xlsx'
+  start_date: string
+  end_date: string
+  timezone?: string
+  user_id?: number
+  api_key_id?: number
+  account_id?: number
+  group_id?: number
+  model?: string
+}
+export async function createUsageExport(payload: CreateUsageExportRequest): Promise<UsageExportTask> {
+  const { data } = await apiClient.post<UsageExportTask>('/admin/usage/exports', payload)
+  return data
+}
+export async function getUsageExport(id: number): Promise<UsageExportTask> {
+  const { data } = await apiClient.get<UsageExportTask>(`/admin/usage/exports/${id}`)
+  return data
+}
+export async function getUsageExportDownload(id: number): Promise<{ url: string; expires_in: number }> {
+  const { data } = await apiClient.get<{ url: string; expires_in: number }>(`/admin/usage/exports/${id}/download`)
+  return data
+}
+export async function cancelUsageExport(id: number): Promise<{ id: number; status: string }> {
+  const { data } = await apiClient.post<{ id: number; status: string }>(`/admin/usage/exports/${id}/cancel`)
+  return data
+}

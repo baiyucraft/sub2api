@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -52,6 +53,29 @@ func (w *walletLedgerWriter) WriteCostSQL(ctx context.Context, tx *sql.Tx, entry
 		return errors.New("cost ledger transaction is nil")
 	}
 	return writeCostLedgerSQL(ctx, tx, entry)
+}
+
+func (w *walletLedgerWriter) WriteCostReversals(ctx context.Context, sourceType string, sourceID int64, operationID string, effectiveAt time.Time) error {
+	if w == nil || w.client == nil {
+		return errors.New("cost ledger client is nil")
+	}
+	var exec walletLedgerExec = w.client
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		exec = tx.Client()
+	}
+	_, err := exec.ExecContext(ctx, `
+INSERT INTO cost_ledger
+    (user_id, category, amount, source_type, source_id, operation_id, status, effective_at, metadata, reversal_of)
+SELECT user_id, category, -amount, 'payment_refund', $2,
+       $3 || ':cost:' || id::text, 'posted', $4,
+       jsonb_build_object('reversal_of', id, 'refund_operation_id', $3), id
+FROM cost_ledger
+WHERE source_type = $1 AND source_id = $2 AND status = 'posted' AND reversal_of IS NULL
+ON CONFLICT (operation_id) DO NOTHING`, sourceType, sourceID, operationID, effectiveAt)
+	if err != nil {
+		return fmt.Errorf("write cost ledger reversals: %w", err)
+	}
+	return nil
 }
 
 func (w *walletLedgerWriter) WriteCashLedger(ctx context.Context, entry service.CashLedgerEntry) error {
@@ -278,6 +302,7 @@ var _ service.WalletLedgerWriter = (*walletLedgerWriter)(nil)
 var _ service.WalletLedgerOpeningWriter = (*walletLedgerWriter)(nil)
 var _ service.CostLedgerWriter = (*walletLedgerWriter)(nil)
 var _ service.CostLedgerSQLWriter = (*walletLedgerWriter)(nil)
+var _ service.CostLedgerReversalWriter = (*walletLedgerWriter)(nil)
 var _ service.CashLedgerWriter = (*walletLedgerWriter)(nil)
 var _ service.SubscriptionLedgerWriter = (*walletLedgerWriter)(nil)
 var _ service.AffiliateLedgerWriter = (*walletLedgerWriter)(nil)
