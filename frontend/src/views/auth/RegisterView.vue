@@ -1121,6 +1121,9 @@ function buildRegistrationErrorMessage(error: unknown, fallback: string): string
   if (extractApiErrorCode(error) === 'EMAIL_DOMAIN_REGISTRATION_LIMIT') {
     return t('auth.emailDomainRegistrationLimit')
   }
+  if (extractApiErrorCode(error) === 'REGISTRATION_IP_BLOCKED') {
+    return t('auth.errors.REGISTRATION_IP_BLOCKED')
+  }
   if (extractApiErrorCode(error) === 'EMAIL_BLOCKED') {
     return t('auth.errors.EMAIL_BLOCKED')
   }

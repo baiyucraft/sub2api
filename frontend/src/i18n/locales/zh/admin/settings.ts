@@ -201,6 +201,39 @@ export default {
         emailDomainQuota: '非白名单域名限量注册',
         emailDomainQuotaHint:
           '开启后，白名单非空时，其他可注册主域名各限注册一个账户；关闭时非白名单域名直接拒绝注册。白名单为空时本开关无效果',
+        ipBlacklist: {
+          title: '注册 IP 黑名单',
+          hint: '仅限制新账号注册和注册验证码发送，包括第三方首次建号。已有账号仍可登录和使用 API。',
+          count: '已保存 {count} / {max} 条规则',
+          manage: '管理 IP 黑名单',
+          input: '添加 IP 或批量导入',
+          help: '每行一个 IPv4、IPv6 或 CIDR 网段。网段请填写网络地址。有效规则会立即追加并生效，重复和无效行将跳过。',
+          limits: '支持 UTF-8 文本，最多 1 MiB、20,000 行。选择文件后可先检查内容。',
+          file: '选择文本文件',
+          add: '添加有效规则',
+          result: '新增 {added} 条，重复 {duplicates} 条，无效 {invalid} 条',
+          issue: '第 {line} 行 · {reason}',
+          reasons: {
+            duplicate: '与已保存或本次导入的规则重复',
+            invalid_ip: 'IP 地址格式无效',
+            invalid_cidr: '网段地址或前缀长度无效',
+            host_bits: '主机位非零，请核对网段起始地址或移除前缀长度',
+            mapped_prefix: 'IPv4 映射地址的前缀长度不能小于 96',
+            zone: '请去掉 IPv6 区域标识',
+            too_long: '规则超过 64 字节'
+          },
+          saved: '已保存的规则（{count}）',
+          search: '搜索 IP 或网段',
+          empty: '暂无匹配规则',
+          confirm: '确认移除',
+          failed: '操作失败，请重试。',
+          fileError: '无法读取文件，请选择非空的 UTF-8 文本文件。',
+          errors: {
+            REGISTRATION_IP_INPUT_LIMIT: '输入超过 1 MiB 或 20,000 行，请分批导入。',
+            REGISTRATION_IP_FULL: '添加后将超过 20,000 条规则，本次未保存。',
+            REGISTRATION_IP_CONFLICT: '名单已变更，请重新加载后再试。'
+          }
+        },
         emailBlacklist: {
           title: '邮箱黑名单（精确匹配）',
           hint: '禁止名单中的邮箱注册，或绑定为账号邮箱。按收件箱匹配：Gmail 地址里的点号、googlemail.com 域名，以及各邮箱的 + 后缀都视为同一邮箱。已注册的账号不受影响，可用「检查已注册用户」找出后禁用。名单在弹窗里单独保存，不受页面底部保存按钮影响。',

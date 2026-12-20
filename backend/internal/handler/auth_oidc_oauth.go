@@ -691,7 +691,7 @@ func (h *AuthHandler) CompleteOIDCOAuthRegistration(c *gin.Context) {
 		return
 	}
 	tokenPair, user, err := h.authService.LoginOrRegisterOAuthWithTokenPairAndPromoCode(
-		c.Request.Context(),
+		registrationContext(c),
 		email,
 		username,
 		req.InvitationCode,
@@ -1272,7 +1272,7 @@ func (h *AuthHandler) tryOIDCVerifiedEmailFastPath(
 		UpstreamMetadata: upstreamMetadata,
 	}
 	tokenPair, _, err := h.authService.LoginOrRegisterVerifiedEmailOAuthWithSignupCodes(
-		ctx,
+		registrationContext(c),
 		input,
 		"",
 		"",

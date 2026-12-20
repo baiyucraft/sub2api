@@ -133,6 +133,7 @@ vi.mock("@/api", () => ({
       getRectifierSettings,
       getBetaPolicySettings,
       getRegistrationEmailBlacklist: vi.fn().mockResolvedValue({ emails: [], max: 20000 }),
+      getRegistrationIPBlacklist: vi.fn().mockResolvedValue({ entries: [], max: 20000 }),
     },
     accounts: {
       getUpstreamBillingProbeSettings,

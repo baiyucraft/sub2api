@@ -3107,6 +3107,10 @@ type oauthPendingFlowUserRepoOptions struct {
 }
 
 func (r *oauthPendingFlowUserRepo) Create(ctx context.Context, user *service.User) error {
+	// Match userSignupSourceOrDefault for local registration through the shared auth fixture.
+	if user.SignupSource == "" {
+		user.SignupSource = "email"
+	}
 	entity, err := r.client.User.Create().
 		SetEmail(user.Email).
 		SetUsername(user.Username).

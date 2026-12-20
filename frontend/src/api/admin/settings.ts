@@ -1523,6 +1523,41 @@ export async function getOpenAIOAuthModelMismatchRules(): Promise<OpenAIOAuthMod
   return data;
 }
 
+export interface RegistrationIPBlacklist {
+  entries: string[];
+  max: number;
+}
+
+export interface RegistrationIPImport extends RegistrationIPBlacklist {
+  added: number;
+  duplicates: number;
+  invalid: number;
+  issues: { line: number; reason: string }[];
+}
+
+const registrationIPPath = "/admin/settings/registration-ip-blacklist";
+
+export async function getRegistrationIPBlacklist(): Promise<RegistrationIPBlacklist> {
+  const { data } = await apiClient.get<RegistrationIPBlacklist>(registrationIPPath);
+  return data;
+}
+
+export async function importRegistrationIPs(text: string): Promise<RegistrationIPImport> {
+  const { data } = await apiClient.post<RegistrationIPImport>(
+    registrationIPPath + "/import",
+    { text },
+  );
+  return data;
+}
+
+export async function removeRegistrationIP(entry: string): Promise<RegistrationIPBlacklist> {
+  const { data } = await apiClient.post<RegistrationIPBlacklist>(
+    registrationIPPath + "/remove",
+    { entry },
+  );
+  return data;
+}
+
 /** Exact registration email blacklist (matched by inbox identity). */
 export interface RegistrationEmailBlacklist {
   emails: string[];
@@ -1845,6 +1880,9 @@ export const settingsAPI = {
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
   getRegistrationEmailBlacklist,
+  getRegistrationIPBlacklist,
+  importRegistrationIPs,
+  removeRegistrationIP,
   updateRegistrationEmailBlacklist,
   getPanelRateLimitSettings,
   updatePanelRateLimitSettings,

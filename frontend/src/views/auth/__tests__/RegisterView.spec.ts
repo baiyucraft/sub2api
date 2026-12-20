@@ -366,14 +366,17 @@ describe('RegisterView', () => {
     expect(showErrorMock).not.toHaveBeenCalled()
   })
 
-  it('localizes the backend Gmail alias rejection', async () => {
+  it.each([
+    ['GMAIL_ALIAS_NOT_ALLOWED', 'auth.gmailAliasNotAllowed'],
+    ['REGISTRATION_IP_BLOCKED', 'auth.errors.REGISTRATION_IP_BLOCKED']
+  ])('localizes the backend registration rejection %s', async (reason, expected) => {
     getPublicSettingsMock.mockResolvedValueOnce({
       ...publicSettings,
       turnstile_enabled: false,
       registration_email_suffix_whitelist: []
     })
     registerMock.mockRejectedValueOnce({
-      reason: 'GMAIL_ALIAS_NOT_ALLOWED',
+      reason,
       message: 'raw backend message'
     })
 
@@ -385,6 +388,6 @@ describe('RegisterView', () => {
     await wrapper.get('form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(showErrorMock).toHaveBeenCalledWith('auth.gmailAliasNotAllowed')
+    expect(showErrorMock).toHaveBeenCalledWith(expected)
   })
 })

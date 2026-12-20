@@ -39,7 +39,10 @@ func (s *AuthService) SendPendingOAuthVerifyCode(ctx context.Context, email stri
 	if isReservedEmail(email) {
 		return nil, ErrEmailReserved
 	}
-	if s == nil || s.emailService == nil {
+	if err := s.checkRegistrationIP(ctx); err != nil {
+		return nil, err
+	}
+	if s.emailService == nil {
 		return nil, ErrServiceUnavailable
 	}
 	if err := s.validateRegistrationEmailQuota(ctx, email); err != nil {
@@ -120,6 +123,9 @@ func (s *AuthService) RegisterOAuthEmailAccount(
 	email = strings.TrimSpace(strings.ToLower(email))
 	if isReservedEmail(email) {
 		return nil, nil, ErrEmailReserved
+	}
+	if err := s.checkRegistrationIP(ctx); err != nil {
+		return nil, nil, err
 	}
 	if err := s.VerifyOAuthEmailCode(ctx, email, verifyCode); err != nil {
 		slog.Error("oauth email register: verify code failed", "email", email, "error", err.Error())
@@ -211,6 +217,9 @@ func (s *AuthService) RegisterVerifiedOAuthEmailAccount(
 	}
 	if strings.TrimSpace(password) == "" {
 		return nil, nil, infraerrors.BadRequest("PASSWORD_REQUIRED", "password is required")
+	}
+	if err := s.checkRegistrationIP(ctx); err != nil {
+		return nil, nil, err
 	}
 	if _, err := s.validateOAuthRegistrationInvitation(ctx, invitationCode); err != nil {
 		return nil, nil, err

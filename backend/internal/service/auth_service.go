@@ -1266,6 +1266,9 @@ func (s *AuthService) validateRegistrationGmailPolicy(ctx context.Context, email
 }
 
 func (s *AuthService) validateNewRegistrationEmailPolicy(ctx context.Context, email string) error {
+	if err := s.checkRegistrationIP(ctx); err != nil {
+		return err
+	}
 	if err := s.validateRegistrationGmailPolicy(ctx, email); err != nil {
 		return err
 	}

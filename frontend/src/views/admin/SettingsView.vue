@@ -1859,6 +1859,7 @@
 
               <!-- Exact Email Blacklist -->
               <RegistrationEmailBlacklistEditor />
+              <RegistrationIPBlacklistEditor />
 
               <!-- Promo Code -->
               <div
@@ -9662,6 +9663,7 @@ import {
   type RechargeBonusTierDraft,
 } from "@/utils/rechargeBonus";
 import RegistrationEmailBlacklistEditor from "@/components/admin/settings/RegistrationEmailBlacklistEditor.vue";
+import RegistrationIPBlacklistEditor from "@/components/admin/settings/RegistrationIPBlacklistEditor.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import { useClipboard } from "@/composables/useClipboard";
 import {

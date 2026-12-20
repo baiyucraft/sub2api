@@ -718,6 +718,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// 注册邮箱精确黑名单
 		adminSettings.GET("/registration-email-blacklist", h.Admin.Setting.GetRegistrationEmailBlacklist)
 		adminSettings.PUT("/registration-email-blacklist", h.Admin.Setting.UpdateRegistrationEmailBlacklist)
+		adminSettings.GET("/registration-ip-blacklist", h.Admin.Setting.GetRegistrationIPBlacklist)
+		adminSettings.POST("/registration-ip-blacklist/import", middleware.RequestBodyLimit(2<<20), h.Admin.Setting.ImportRegistrationIPs)
+		adminSettings.POST("/registration-ip-blacklist/remove", middleware.RequestBodyLimit(1024), h.Admin.Setting.RemoveRegistrationIP)
 		// 面板 API 限流配置
 		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
 		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)

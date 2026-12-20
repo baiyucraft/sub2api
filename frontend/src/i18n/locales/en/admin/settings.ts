@@ -201,6 +201,39 @@ export default {
         emailDomainQuota: 'Non-allowlist Domain Quota',
         emailDomainQuotaHint:
           'When enabled and the allowlist is not empty, every other registrable domain can register one account. When disabled, non-allowlist domains are rejected. Has no effect while the allowlist is empty',
+        ipBlacklist: {
+          title: 'Registration IP blacklist',
+          hint: 'Only blocks new accounts and sign-up codes, including first-time sign-ups via third-party providers. Existing users can still sign in and use the API.',
+          count: '{count} of {max} rules saved',
+          manage: 'Manage IP blacklist',
+          input: 'Add an IP or import a list',
+          help: 'Enter one IPv4 address, IPv6 address or CIDR network per line. Use the network address for CIDR. Valid rules take effect immediately. Duplicates and invalid lines are skipped.',
+          limits: 'UTF-8 text, up to 1 MiB and 20,000 lines. Review the file contents before adding.',
+          file: 'Choose text file',
+          add: 'Add valid rules',
+          result: '{added} added, {duplicates} duplicates, {invalid} invalid',
+          issue: 'Line {line} · {reason}',
+          reasons: {
+            duplicate: 'Already saved or repeated in this import',
+            invalid_ip: 'Invalid IP address',
+            invalid_cidr: 'Invalid network or prefix length',
+            host_bits: 'Host bits are set. Check the network address or remove the prefix length',
+            mapped_prefix: 'IPv4-mapped prefixes must be at least 96 bits long',
+            zone: 'Remove the IPv6 zone identifier',
+            too_long: 'Rule exceeds 64 bytes'
+          },
+          saved: 'Saved rules ({count})',
+          search: 'Search IPs or networks',
+          empty: 'No matching rules',
+          confirm: 'Confirm removal',
+          failed: 'Action failed. Please try again.',
+          fileError: 'Could not read the file. Select a non-empty UTF-8 text file.',
+          errors: {
+            REGISTRATION_IP_INPUT_LIMIT: 'Input exceeds 1 MiB or 20,000 lines. Split it into smaller imports.',
+            REGISTRATION_IP_FULL: 'This would exceed 20,000 rules. No changes saved.',
+            REGISTRATION_IP_CONFLICT: 'The list changed. Reload and try again.'
+          }
+        },
         emailBlacklist: {
           title: 'Email Blacklist (Exact Match)',
           hint: 'Listed addresses cannot register or be bound as an account email. Matching is per inbox: dots in Gmail addresses, the googlemail.com domain and +suffixes are treated as the same address. Existing accounts are not affected; use Check Registered Users to find and disable them. The list is saved from its own dialog, independent of the Save button at the bottom of this page.',

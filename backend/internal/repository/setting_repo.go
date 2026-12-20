@@ -82,6 +82,22 @@ func (r *settingRepository) Set(ctx context.Context, key, value string) error {
 		Exec(ctx)
 }
 
+// CompareAndSwapRegistrationIPBlacklist prevents concurrent admin edits from
+// overwriting each other across instances. Empty previous means no row existed.
+func (r *settingRepository) CompareAndSwapRegistrationIPBlacklist(ctx context.Context, previous, next string) (bool, error) {
+	const key = service.SettingKeyRegistrationIPBlacklist
+	if previous == "" {
+		err := r.client.Setting.Create().SetKey(key).SetValue(next).SetUpdatedAt(time.Now()).Exec(ctx)
+		if ent.IsConstraintError(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	n, err := r.client.Setting.Update().Where(setting.KeyEQ(key), setting.ValueEQ(previous)).
+		SetValue(next).SetUpdatedAt(time.Now()).Save(ctx)
+	return n == 1, err
+}
+
 // ReplaceExistingAdminAPIKey 原子轮换仍存在的旧版管理员密钥。
 // 受影响行数为零表示密钥已被删除或不存在，绝不能通过 upsert 重新创建。
 func (r *settingRepository) ReplaceExistingAdminAPIKey(ctx context.Context, value string) (bool, error) {

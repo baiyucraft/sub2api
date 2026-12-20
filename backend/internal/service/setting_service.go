@@ -170,6 +170,7 @@ type SettingService struct {
 	registrationEmailBlacklistMu    sync.Mutex
 	registrationEmailBlacklistCache atomic.Value
 	registrationEmailBlacklistSF    singleflight.Group
+	registrationIPCache             atomic.Pointer[registrationIPIndex]
 
 	// openAIQuotaAutoPauseSettingsCache holds the most recently observed quota auto-pause
 	// settings. GetOpenAIQuotaAutoPauseSettings reads this atomic.Value on the request hot
