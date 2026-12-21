@@ -96,6 +96,7 @@ func TestAccountReadableSnapshot_DenylistTripwire(t *testing.T) {
 		"UpstreamKeyName": {}, "UpstreamKeyMasked": {}, "UpstreamImagePricing": {}, "UpstreamVideoPricing": {},
 		"UpstreamLongContext": {}, "UpstreamSchedulingEnabled": {}, "UpstreamConcurrencyLimit": {},
 		"UpstreamConcurrencySource": {}, "UpstreamConcurrencyUsesDefault": {}, "UpstreamConcurrencyUnlimited": {},
+		"UpstreamAdaptiveConcurrency": {},
 		"UpstreamConcurrencyOverride": {}, "UpstreamStalePauseKeyID": {}, "UpstreamStalePausedAt": {},
 		"UpstreamLifecycleOwner": {}, "UpstreamArchiveReason": {}, "ProbeMinInputTokens": {},
 		"UpstreamSourceRateMultiplier": {}, "ProxyIPGroup": {},
@@ -136,10 +137,15 @@ func TestAccountReadableSnapshot_DenylistTripwire(t *testing.T) {
 		Extra:       map[string]any{"opaque": "extra-released"},
 		Proxy:       &Proxy{Host: "host", Port: 1, Username: "user", Password: "pw-released"},
 	}
+	acct.UpstreamAdaptiveConcurrency = AdaptiveConcurrencyPolicy{Ceiling: 8, Start: 3, Revision: 123456789}
 	snap := accountReadableSnapshotJSON(acct)
 	require.NotNil(t, snap)
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(snap, &m))
+	assert.Equal(t, map[string]any{
+		"RateLimitResetAt": nil, "OverloadUntil": nil,
+		"TempUnschedulableUntil": nil, "ExpiresAt": nil,
+	}, m, "plugin metadata must contain only scheduling timestamps, never the adaptive policy")
 	assert.NotContains(t, string(snap), "LEAK-REFRESH", "raw Credentials must never appear in metadata")
 	assert.NotContains(t, string(snap), "extra-released", "Extra must remain host-private")
 	assert.NotContains(t, string(snap), "pw-released", "proxy material must remain host-private")
