@@ -2172,7 +2172,10 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	s.relayOpenAICodexTurnState(c, account, resp.Header)
 
 	contentType := "application/json; charset=utf-8"
-	if !ok {
+	if ok {
+		// The body is now JSON even when the upstream mislabeled its SSE frames.
+		c.Writer.Header().Set("Content-Type", contentType)
+	} else {
 		contentType = resp.Header.Get("Content-Type")
 		if contentType == "" {
 			contentType = "text/event-stream"

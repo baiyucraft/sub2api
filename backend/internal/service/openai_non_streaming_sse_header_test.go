@@ -144,3 +144,38 @@ func TestHandleNonStreamingResponsePassthrough_SSEBodyWithSSEContentTypeUsesSSEB
 	require.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
 	require.Equal(t, "resp_sse_passthrough", gjson.Get(rec.Body.String(), "id").String())
 }
+
+func TestBufferedSSEJSONReplacesMisleadingContentType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	for _, tc := range []struct {
+		name         string
+		accountType  string
+		upstreamType string
+		passthrough  bool
+	}{
+		{"api-key", AccountTypeAPIKey, "text/plain", false},
+		{"oauth", AccountTypeOAuth, "application/octet-stream", false},
+		{"oauth-passthrough", AccountTypeOAuth, "text/plain; charset=utf-8", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			resp := newJSONBodyWithSSEContentTypeResponse("event: response.completed\n" + `data: {"type":"response.completed","response":{"id":"resp_buffered","status":"completed","usage":{"input_tokens":7,"output_tokens":3}}}` + "\n\n")
+			resp.Header.Set("Content-Type", tc.upstreamType)
+			handler := svc.handleNonStreamingResponse
+			if tc.passthrough {
+				handler = svc.handleNonStreamingResponsePassthrough
+			}
+			result, err := handler(c.Request.Context(), resp, c, &Account{ID: 1, Type: tc.accountType}, "gpt-5.4", "gpt-5.4")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, 7, result.InputTokens)
+			require.Equal(t, 3, result.OutputTokens)
+			require.False(t, result.clientDisconnect)
+			require.Equal(t, "resp_buffered", gjson.Get(rec.Body.String(), "id").String())
+			require.Equal(t, "application/json; charset=utf-8", rec.Result().Header.Get("Content-Type"))
+		})
+	}
+}
