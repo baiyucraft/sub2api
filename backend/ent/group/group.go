@@ -74,6 +74,8 @@ const (
 	FieldImagePrice2k = "image_price_2k"
 	// FieldImagePrice4k holds the string denoting the image_price_4k field in the database.
 	FieldImagePrice4k = "image_price_4k"
+	// FieldImagePrice8k holds the string denoting the image_price_8k field in the database.
+	FieldImagePrice8k = "image_price_8k"
 	// FieldImageCostRoutingEnabled holds the string denoting the image_cost_routing_enabled field in the database.
 	FieldImageCostRoutingEnabled = "image_cost_routing_enabled"
 	// FieldImageCostRoutingMode holds the string denoting the image_cost_routing_mode field in the database.
@@ -286,6 +288,7 @@ var Columns = []string{
 	FieldImagePrice1k,
 	FieldImagePrice2k,
 	FieldImagePrice4k,
+	FieldImagePrice8k,
 	FieldImageCostRoutingEnabled,
 	FieldImageCostRoutingMode,
 	FieldImageCostTolerancePercent,
@@ -642,6 +645,11 @@ func ByImagePrice2k(opts ...sql.OrderTermOption) OrderOption {
 // ByImagePrice4k orders the results by the image_price_4k field.
 func ByImagePrice4k(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldImagePrice4k, opts...).ToFunc()
+}
+
+// ByImagePrice8k orders the results by the image_price_8k field.
+func ByImagePrice8k(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldImagePrice8k, opts...).ToFunc()
 }
 
 // ByImageCostRoutingEnabled orders the results by the image_cost_routing_enabled field.

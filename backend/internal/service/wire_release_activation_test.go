@@ -256,3 +256,99 @@ func TestReleaseActivationControllerAsyncPanicRevokesReadiness(t *testing.T) {
 	require.Eventually(t, controller.failed.Load, 2*time.Second, 20*time.Millisecond)
 	require.False(t, controller.ready.Load() && !controller.failed.Load())
 }
+
+func TestReleaseActivationShutdownBeforeMarker(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "slot")
+	c := &releaseActivationController{activationFile: marker, instanceID: "new"}
+	var starts atomic.Int32
+	c.register(func() error { starts.Add(1); return nil })
+	startReleaseController(t, c)
+	c.stopAdmission()
+	require.NoError(t, os.WriteFile(marker, []byte("new"), 0600))
+	c.watch()
+	require.False(t, c.ready.Load())
+	require.False(t, c.permitsMaintenance())
+	require.Zero(t, starts.Load())
+}
+
+func TestReleaseActivationShutdownJoinsInFlightStarts(t *testing.T) {
+	for _, checked := range []bool{true, false} {
+		marker := filepath.Join(t.TempDir(), "slot")
+		c := &releaseActivationController{activationFile: marker, instanceID: "new"}
+		started, release, joined := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var late atomic.Int32
+		c.registerTask(func() error { close(started); <-release; return nil }, checked)
+		if checked {
+			c.registerAsync(func() error { late.Add(1); return nil })
+		}
+		require.NoError(t, os.WriteFile(marker, []byte("new"), 0600))
+		startReleaseController(t, c)
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("start not admitted")
+		}
+		c.stopAdmission()
+		go func() { c.starting.Wait(); close(joined) }()
+		select {
+		case <-joined:
+			t.Fatal("shutdown did not wait for startup")
+		case <-time.After(20 * time.Millisecond):
+		}
+		close(release)
+		select {
+		case <-joined:
+		case <-time.After(3 * time.Second):
+			t.Fatal("startup did not finish")
+		}
+		require.NoError(t, c.runStart(func() error { late.Add(1); return nil }))
+		require.Zero(t, late.Load())
+		require.False(t, c.ready.Load())
+		require.False(t, c.permitsMaintenance())
+	}
+}
+
+func TestReleaseActivationOrdinaryStopIsFinal(t *testing.T) {
+	c := &releaseActivationController{}
+	c.closeRegistration()
+	require.True(t, c.permitsMaintenance())
+	c.stopAdmission()
+	c.registerAsync(func() error { t.Fatal("late start"); return nil })
+	c.closeRegistration()
+	require.False(t, c.ready.Load())
+	require.False(t, c.permitsMaintenance())
+}
+
+func TestReleaseStopWaitsForAsyncImageRequest(t *testing.T) {
+	c := &releaseActivationController{}
+	before := pendingUsageTasks.Load()
+	done := c.beginImageRequest()
+	require.NotNil(t, done)
+	defer done()
+	c.stopAdmission()
+	require.Nil(t, c.beginImageRequest())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, waitReleaseTasks(ctx, &c.images), context.DeadlineExceeded)
+	require.Equal(t, before+1, pendingUsageTasks.Load())
+	done()
+	require.NoError(t, waitReleaseTasks(context.Background(), &c.images))
+	require.Equal(t, before, pendingUsageTasks.Load())
+}
+
+func TestCacheWriteStopDetachesQueueBeforeWorkersExit(t *testing.T) {
+	s := &BillingCacheService{cacheWriteChan: make(chan cacheWriteTask, 1)}
+	s.cacheWriteWg.Add(1)
+	joined := make(chan struct{})
+	go func() { s.Stop(); close(joined) }()
+	require.Eventually(t, func() bool {
+		s.cacheWriteMu.RLock()
+		defer s.cacheWriteMu.RUnlock()
+		return s.cacheWriteChan == nil
+	}, time.Second, time.Millisecond)
+	before := pendingCacheWrites.Load()
+	require.False(t, s.enqueueCacheWrite(cacheWriteTask{}))
+	require.Equal(t, before, pendingCacheWrites.Load())
+	s.cacheWriteWg.Done()
+	<-joined
+}

@@ -232,7 +232,11 @@ func (st *anthropicCompatStream) cacheUsageComplete() bool {
 func finishAnthropicCompatStreamFailure(c *gin.Context, writerSizeBeforeStream int, failure *anthropicCompatStreamFailure, result *ForwardResult, writeFailure func()) (*ForwardResult, error) {
 	var sseErr *sseStreamErrorEventError
 	if errors.As(failure.err, &sseErr) {
-		sseErr.usage = result.Usage.billingUsageTokens()
+		if result != nil && result.Usage.hasObservedTokens() {
+			sseErr.usage = result.Usage.billingUsageTokens()
+			usageCopy := result.Usage
+			sseErr.ObservedUsage = &usageCopy
+		}
 		if c.Writer.Size() != writerSizeBeforeStream {
 			writeFailure()
 		}
@@ -298,6 +302,30 @@ func commitAnthropicCompatStreamFailure(c *gin.Context, failure *anthropicCompat
 	MarkOpsStreamError(c, failure.errType, failure.message, http.StatusBadGateway)
 	MarkResponseCommitted(c)
 	if _, err := io.WriteString(c.Writer, frame); err != nil {
+		return
+	}
+	c.Writer.Flush()
+}
+
+func writePreOutputResponsesFailedSSE(c *gin.Context, statusCode int, code, message string) {
+	MarkOpsStreamError(c, code, message, statusCode)
+	evt := apicompat.ResponsesStreamEvent{
+		Type:           "response.failed",
+		SequenceNumber: 0,
+		Response: &apicompat.ResponsesResponse{
+			ID:        "resp_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+			Object:    "response",
+			CreatedAt: time.Now().Unix(),
+			Status:    "failed",
+			Output:    []apicompat.ResponsesOutput{},
+			Error:     &apicompat.ResponsesError{Code: code, Message: message},
+		},
+	}
+	payload, err := json.Marshal(evt)
+	if err != nil {
+		return
+	}
+	if _, err := fmt.Fprintf(c.Writer, "event: response.failed\ndata: %s\n\n", payload); err != nil {
 		return
 	}
 	c.Writer.Flush()

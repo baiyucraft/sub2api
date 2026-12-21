@@ -81,6 +81,7 @@ type APIKeyAuthGroupSnapshot struct {
 	ImagePrice1K                    *float64                      `json:"image_price_1k,omitempty"`
 	ImagePrice2K                    *float64                      `json:"image_price_2k,omitempty"`
 	ImagePrice4K                    *float64                      `json:"image_price_4k,omitempty"`
+	ImagePrice8K                    *float64                      `json:"image_price_8k,omitempty"`
 	ImageCostRoutingEnabled         bool                          `json:"image_cost_routing_enabled"`
 	ImageCostRoutingMode            string                        `json:"image_cost_routing_mode"`
 	ImageCostTolerancePercent       float64                       `json:"image_cost_tolerance_percent"`

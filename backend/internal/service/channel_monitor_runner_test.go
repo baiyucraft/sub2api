@@ -188,7 +188,7 @@ func TestFire_CancelledTaskDoesNotSubmitWorker(t *testing.T) {
 	taskCtx, cancel := context.WithCancel(context.Background())
 	task := &scheduledMonitor{id: 32, name: "cancelled", interval: time.Minute, cancel: cancel}
 	cancel()
-	r.fire(taskCtx, task)
+	r.fire(taskCtx, task, false)
 	select {
 	case id := <-svc.runCalled:
 		t.Fatalf("cancelled task submitted RunCheck for id=%d", id)

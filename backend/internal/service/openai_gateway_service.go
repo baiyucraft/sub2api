@@ -534,6 +534,7 @@ type OpenAIGatewayService struct {
 	openaiVideoStoreOnce            sync.Once
 	openaiVideoStore                *openaivideo.Store
 	openaiVideoOptInCache           openAIVideoGroupOptInCache
+	openaiVideoToolSupportCache     openAIVideoToolSupportCache
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time

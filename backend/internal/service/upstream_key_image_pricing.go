@@ -33,6 +33,7 @@ type UpstreamKeyImagePricing struct {
 	FinalCost1K             *float64
 	FinalCost2K             *float64
 	FinalCost4K             *float64
+	FinalCost8K             *float64
 	ObservedAt              *time.Time
 	PricingSource           string
 	DefaultedTiers          []string
@@ -72,6 +73,7 @@ type sub2APIImagePricingSnapshot struct {
 	ImagePrice1K         *float64   `json:"image_price_1k"`
 	ImagePrice2K         *float64   `json:"image_price_2k"`
 	ImagePrice4K         *float64   `json:"image_price_4k"`
+	ImagePrice8K         *float64   `json:"image_price_8k"`
 	ObservedAt           *time.Time `json:"observed_at"`
 	Stale                bool       `json:"stale"`
 	PricingSource        string     `json:"pricing_source,omitempty"`
@@ -325,6 +327,7 @@ func deriveUpstreamKeyImagePricing(key *UpstreamKey, config *UpstreamConfig) *Up
 	out.FinalCost1K = multiplyImagePrice(snapshot.ImagePrice1K, normalizedRate)
 	out.FinalCost2K = multiplyImagePrice(snapshot.ImagePrice2K, normalizedRate)
 	out.FinalCost4K = multiplyImagePrice(snapshot.ImagePrice4K, normalizedRate)
+	out.FinalCost8K = multiplyImagePrice(snapshot.ImagePrice8K, normalizedRate)
 	if out.FinalCost1K == nil || out.FinalCost2K == nil || out.FinalCost4K == nil {
 		out.Status = UpstreamKeyImagePricingStatusPartial
 	} else if snapshot.PricingSource != "" && snapshot.PricingSource != "upstream" {

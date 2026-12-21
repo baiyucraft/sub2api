@@ -458,6 +458,7 @@
               :batched-usage-loading="usageBatchLoadingByAccountId[String(row.id)] === true"
               :request-batched-usage="isDesktopViewport ? queueBatchedUsage : null"
               @account-updated="handleAccountUpdated"
+              @account-error="handleAccountError"
               @usage-loaded="handleAccountUsageLoaded(row.id, $event)"
             />
           </template>
@@ -3677,6 +3678,11 @@ const handleManagedModelSyncRefresh = async () => {
     const detail = await loadAccountDetails({ id: editingID })
     if (detail && edAcc.value?.id === editingID) edAcc.value = detail
   }
+}
+
+const handleAccountError = ({ id, message }: { id: number; message: string }) => {
+  const account = accounts.value.find(item => item.id === id)
+  if (account) handleAccountUpdated({ ...account, status: 'error', schedulable: false, error_message: message })
 }
 const syncUpstreamGroup = async (account: AccountListItem) => {
   if (!canSyncAccountUpstreamGroup(account) || syncingUpstreamGroup.has(account.id)) return

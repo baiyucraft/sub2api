@@ -93,9 +93,15 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	// 处理错误响应
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
+		safeguardHit := MarkClaudeSafeguardError(c, claudeAccountPlatform(account), resp.StatusCode, respBody, nil)
+		if safeguardHit {
+			if mark := GetOpsCyberPolicy(c); mark != nil {
+				setOpsUpstreamError(c, resp.StatusCode, mark.Message, truncateString(string(respBody), 2048))
+			}
+		}
 
 		// 429 错误时标记账号限流
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if !safeguardHit && resp.StatusCode == http.StatusTooManyRequests {
 			s.handleUpstreamError(ctx, prefix, account, resp.StatusCode, resp.Header, respBody, originalModel, 0, "", false)
 		}
 
@@ -124,7 +130,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		c.Header("X-Accel-Buffering", "no")
 		c.Status(http.StatusOK)
 
-		streamRes := s.streamUpstreamResponse(c, resp, startTime)
+		streamRes := s.streamUpstreamResponse(c, resp, startTime, account)
 		usage = streamRes.usage
 		firstTokenMs = streamRes.firstTokenMs
 		clientDisconnect = streamRes.clientDisconnect
@@ -139,6 +145,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		// 提取 usage
 		upstreamResponseModelObserverFromContext(c).ObserveAnthropic(respBody)
 		usage = s.extractClaudeUsage(respBody)
+		MarkClaudeRefusalPayload(c, claudeAccountPlatform(account), respBody, usage)
 
 		c.Header("Content-Type", resp.Header.Get("Content-Type"))
 		c.Status(http.StatusOK)
@@ -167,13 +174,17 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 }
 
 // streamUpstreamResponse 透传上游 SSE 流并提取 Claude usage
-func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp *http.Response, startTime time.Time) (result *antigravityStreamResult) {
+func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, accounts ...*Account) (result *antigravityStreamResult) {
 	terminalPending, terminalDelivered, streamFailed := false, false, false
 	defer func() {
 		if result != nil {
 			result.succeeded = terminalDelivered && !streamFailed
 		}
 	}()
+	platform := PlatformAntigravity
+	if len(accounts) > 0 && accounts[0] != nil && strings.TrimSpace(accounts[0].Platform) != "" {
+		platform = strings.TrimSpace(accounts[0].Platform)
+	}
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 
@@ -297,6 +308,16 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 
 			// 尝试从 message_delta 或 message_stop 事件提取 usage
 			s.extractSSEUsage(line, usage)
+			if data, ok := extractAnthropicSSEDataLine(line); ok {
+				trimmedData := []byte(strings.TrimSpace(data))
+				if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(trimmedData, "type").String()), "error") {
+					if MarkClaudeSafeguardError(c, platform, http.StatusOK, trimmedData, usage) {
+						UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+					}
+				} else if MarkClaudeRefusalPayload(c, platform, trimmedData, usage) {
+					UpdateOpsCyberPolicyUsage(c, usage.InputTokens+usage.CacheCreationInputTokens+usage.CacheReadInputTokens, usage.OutputTokens)
+				}
+			}
 
 			// 透传行
 			written := cw.Fprintf("%s\n", line)

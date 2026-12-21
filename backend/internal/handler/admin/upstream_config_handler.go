@@ -1014,6 +1014,7 @@ func sanitizeUpstreamKeyImagePricing(pricing *service.UpstreamKeyImagePricing) g
 		"final_cost_1k": pricing.FinalCost1K,
 		"final_cost_2k": pricing.FinalCost2K,
 		"final_cost_4k": pricing.FinalCost4K,
+		"final_cost_8k": pricing.FinalCost8K,
 		"observed_at":   pricing.ObservedAt,
 	}
 }

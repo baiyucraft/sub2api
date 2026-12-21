@@ -93,8 +93,9 @@ func TestCgroupMemoryLimit(t *testing.T) {
 
 		t.Run("symlink cannot escape the mount", func(t *testing.T) {
 			err := os.Symlink(filepath.Join(parent, "outside"), filepath.Join(root, "link"))
-			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
-				t.Skip("Windows does not grant this process permission to create symlinks")
+			const errorPrivilegeNotHeld syscall.Errno = 1314 // Windows ERROR_PRIVILEGE_NOT_HELD
+			if runtime.GOOS == "windows" && errors.Is(err, errorPrivilegeNotHeld) {
+				t.Skipf("symlink privilege unavailable: %v", err)
 			}
 			require.NoError(t, err)
 			writeFile(t, self, "0::/link\n")

@@ -102,3 +102,20 @@ func TestTypeSafeAccountTestUsesPromptAsState(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &payload))
 	require.Equal(t, "custom state", payload.State)
 }
+
+func TestTypeSafeAccountTestUsesSelectedPublicModel(t *testing.T) {
+	for _, mapped := range []bool{false, true} {
+		svc, repo, requests, c, _ := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"answers":{}}`)
+		repo.account.Extra = map[string]any{"allowed_models": []any{"a", "clef-2"}}
+		want := "clef-2"
+		if mapped {
+			want = "wire"
+			repo.account.Credentials["model_mapping"] = map[string]any{"clef-2": want, "wire": "twice"}
+		}
+		require.NoError(t, svc.TestAccountConnection(c, 31, "clef-2", "", AccountTestModeDefault))
+		require.Len(t, *requests, 1)
+		body, err := io.ReadAll((*requests)[0].Body)
+		require.NoError(t, err)
+		require.Contains(t, string(body), `"model":"`+want+`"`)
+	}
+}

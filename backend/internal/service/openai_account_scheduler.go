@@ -1415,6 +1415,11 @@ func imageCostCandidateMetadata(req OpenAIAccountScheduleRequest, account *Accou
 		return false, 0, stale, statusRank, status
 	}
 	switch req.ImageSizeTier {
+	case "8K":
+		// Older upstreams do not expose this optional tier. Its cost is unknown.
+		if p.FinalCost8K != nil {
+			value, known = *p.FinalCost8K, true
+		}
 	case "1K":
 		if p.FinalCost1K != nil {
 			value, known = *p.FinalCost1K, true

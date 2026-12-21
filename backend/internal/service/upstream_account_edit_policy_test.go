@@ -287,3 +287,13 @@ func TestReconcileUpstreamAccountsDefaultsCNProviderToAdaptiveProtocol(t *testin
 	require.Equal(t, APIProtocolAdaptive, account.Credentials["api_protocol"])
 	require.Equal(t, baseURL, account.Credentials["base_url"])
 }
+
+func TestSystemOneLegacyWhitelistReplacement(t *testing.T) {
+	for _, platform := range []string{PlatformTypeSafe, PlatformOllamaCloud, PlatformOpenAI} {
+		account := &Account{Type: AccountTypeAPIKey, Platform: platform, Extra: map[string]any{"allowed_models": []any{"old"}, "unrelated": true}}
+		clearLegacyModelWhitelist(account)
+		require.Equal(t, true, account.Extra["unrelated"])
+		_, kept := account.Extra["allowed_models"]
+		require.Equal(t, platform == PlatformOpenAI, kept)
+	}
+}

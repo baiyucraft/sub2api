@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
@@ -464,7 +465,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	}
 
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(modelName, body))
+	estimate := tokenInflightEstimate(reqModel, body)
+	if action != "countTokens" && service.IsGeminiImageGenerationIntent(body, urlModel, reqModel, channelMapping.MappedModel) {
+		estimate.Kind = service.InflightEstimateImage
+	}
+	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, estimate)
 	if err != nil {
 		reqLog.Info("gemini.inflight_reservation_rejected", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -595,6 +600,10 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	}
 	fs := NewFailoverState(maxAccountSwitches, hasBoundSession)
 	fs.SetBoundAccountID(sessionBoundAccountID)
+	stickyGuard := newStickySessionRollbackGuard(h.gatewayService, sessionKey)
+	defer func() {
+		stickyGuard.RollbackIfUnserved(c.Request.Context(), reqLog)
+	}()
 
 	// 单账号分组首次 503 就不设模型限流标记，避免设 29s 限流导致后续请求连续快速失败；
 	// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
@@ -658,6 +667,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			}
 		}
 		account := selection.Account
+		stickyGuard.RecordSelection(apiKey.GroupID, selection)
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), googleSecurityAuditError) {
 			return
 		}
@@ -760,9 +770,12 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		// 的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
 		if selection.SchedulingProtectionBindingDeferred() {
 			admissionCtx = h.gatewayService.WithGatewaySchedulingProtectionMigration(admissionCtx, apiKey.GroupID, sessionKey, selection)
-		} else if selection.RequiresStickyAdmissionBinding() || !selection.Acquired {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, apiKey.GroupID, sessionKey, account.ID); err != nil {
+		} else if selection.RequiresStickyAdmissionBinding() || (!selection.Acquired && !selection.AdaptiveTemporary()) {
+			bound, err := h.gatewayService.BindStickySessionAfterProfitAdmissionStatus(admissionCtx, apiKey.GroupID, sessionKey, account.ID)
+			if err != nil {
 				reqLog.Warn("gemini.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			} else {
+				stickyGuard.RecordPostAdmissionBind(apiKey.GroupID, bound, account.ID)
 			}
 		}
 		// 账号槽位/等待计数需要在超时或断开时安全回收
@@ -809,6 +822,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				failoverAction := h.handleGatewayFailoverError(c, fs, account, failoverErr)
 				switch failoverAction {
 				case FailoverContinue:
+					if h.gatewayService.ShouldClearStickyAccount(account, modelName) {
+						stickyGuard.MarkAccountCleared(apiKey.GroupID, account.ID)
+					}
 					continue
 				case FailoverExhausted:
 					if cachedContentBinding != nil {
@@ -886,6 +902,15 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				).Error("gemini.record_usage_failed", zap.Error(err))
 			}
 		})
+		stickyGuard.MarkServed()
+		if !selection.AdaptiveTemporary() && stickyGuard.ShouldRefreshOnSuccess(apiKey.GroupID, account.ID) {
+			bindCtx, cancelBind := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+			replaceable := stickyGuard.ReplaceableAccountIDs(apiKey.GroupID, account.ID, nil)
+			if bindErr := h.gatewayService.BindStickySessionUnlessRebound(bindCtx, apiKey.GroupID, sessionKey, account.ID, replaceable); bindErr != nil {
+				reqLog.Warn("gemini.bind_sticky_session_failed", zap.Int64("account_id", account.ID), zap.Error(bindErr))
+			}
+			cancelBind()
+		}
 		reqLog.Debug("gemini.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", fs.SwitchCount),

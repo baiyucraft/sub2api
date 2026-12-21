@@ -1433,7 +1433,8 @@ func parseSub2APIAvailableGroupImagePricingForPlatform(record map[string]any, pl
 	snapshot.ImagePrice1K, _, _ = sub2APINullableNonNegativeNumberField(record, "image_price_1k", "imagePrice1k")
 	snapshot.ImagePrice2K, _, _ = sub2APINullableNonNegativeNumberField(record, "image_price_2k", "imagePrice2k")
 	snapshot.ImagePrice4K, _, _ = sub2APINullableNonNegativeNumberField(record, "image_price_4k", "imagePrice4k")
-	for _, keys := range [][]string{{"image_price_1k", "imagePrice1k"}, {"image_price_2k", "imagePrice2k"}, {"image_price_4k", "imagePrice4k"}} {
+	snapshot.ImagePrice8K, _, _ = sub2APINullableNonNegativeNumberField(record, "image_price_8k", "imagePrice8k")
+	for _, keys := range [][]string{{"image_price_1k", "imagePrice1k"}, {"image_price_2k", "imagePrice2k"}, {"image_price_4k", "imagePrice4k"}, {"image_price_8k", "imagePrice8k"}} {
 		_, _, fieldValid := sub2APINullableNonNegativeNumberField(record, keys...)
 		valid = valid && fieldValid
 	}

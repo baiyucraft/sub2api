@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
@@ -21,7 +22,7 @@ const (
 // System One request. TypeSafe accounts never speak the Claude protocol, so
 // they must not fall through to testClaudeAccountConnection (which would send
 // the key to /v1/messages and could misclassify the account).
-func (s *AccountTestService) testTypeSafeAccountConnection(c *gin.Context, account *Account, prompt string) error {
+func (s *AccountTestService) testTypeSafeAccountConnection(c *gin.Context, account *Account, modelID, prompt string) error {
 	ctx := c.Request.Context()
 	if account.Type != AccountTypeAPIKey {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Unsupported account type: %s", account.Type))
@@ -39,7 +40,29 @@ func (s *AccountTestService) testTypeSafeAccountConnection(c *gin.Context, accou
 	if state == "" {
 		state = typeSafeTestDefaultState
 	}
-	model := firstNonEmpty(account.GetMappedModel(typesafe.JevLatestModel), typesafe.JevLatestModel)
+	public := strings.TrimSpace(modelID)
+	if public == "" || !account.IsModelSupported(public) {
+		// Legacy callers sometimes provide a Claude default. Never send a model
+		// outside the configured public whitelist.
+		public = typesafe.JevLatestModel
+		if !account.IsModelSupported(public) {
+			var candidates []string
+			for key := range account.GetModelMapping() {
+				if !strings.Contains(key, "*") && account.IsModelSupported(key) {
+					candidates = append(candidates, key)
+				}
+			}
+			if len(candidates) == 0 {
+				candidates = account.GetConfiguredAllowedModels()
+			}
+			if len(candidates) == 0 || !account.IsModelSupported(candidates[0]) {
+				return s.sendErrorAndEnd(c, "No supported TypeSafe model available")
+			}
+			sort.Strings(candidates)
+			public = candidates[0]
+		}
+	}
+	model := firstNonEmpty(account.GetMappedModel(public), public)
 	payload, err := json.Marshal(map[string]any{
 		"model": model,
 		"state": state,

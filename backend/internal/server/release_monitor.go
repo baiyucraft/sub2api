@@ -139,7 +139,7 @@ func (monitor *ReleaseMonitor) snapshot(healthy bool) releaseStatus {
 	failed := service.ReleaseBackgroundActivationFailed()
 	status := releaseStatus{
 		Schema: 1, InstanceID: monitor.instanceID, BootID: monitor.bootID, UptimeSeconds: uptime,
-		Ready: healthy && !monitor.draining && !failed, Draining: monitor.draining,
+		Ready: healthy && !monitor.draining && !failed && !service.ReleaseStopping(), Draining: monitor.draining,
 		BackgroundReady: service.ReleaseBackgroundActivationReady(), BackgroundFailed: failed,
 		InflightHTTP: monitor.http, InflightSSE: monitor.sse, InflightWS: monitor.ws,
 		RequestsTotal: monitor.totals.requests, ErrorsTotal: monitor.totals.failures,
@@ -157,7 +157,7 @@ func (monitor *ReleaseMonitor) snapshot(healthy bool) releaseStatus {
 }
 
 func (monitor *ReleaseMonitor) observe(ctx *gin.Context) {
-	if ctx.Request.Method == http.MethodGet && ctx.Request.URL.Path == "/health" {
+	if (ctx.Request.Method == http.MethodGet || ctx.Request.Method == http.MethodHead) && ctx.Request.URL.Path == "/health" {
 		ctx.Next()
 		return
 	}

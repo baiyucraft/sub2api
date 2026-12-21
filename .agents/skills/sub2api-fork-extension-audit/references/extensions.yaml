@@ -201,24 +201,30 @@
         "compatibility_image": "production_current",
         "migration_source": "database_state"
       }
+    },
+    "300": {
+      "version": "0.2.31-baiyu",
+      "parent": "299",
+      "gate_schema": 2,
+      "new_migrations": [
+        "328_group_image_price_8k.sql",
+        "329_usage_logs_image_billing_size_8k.sql"
+      ],
+      "release_policy": {
+        "compatibility_image": "production_current",
+        "migration_source": "database_state"
+      }
     }
   },
   "current_profile": {
-    "id": "299",
+    "id": "300",
     "status": "pending",
-    "version": "0.2.30-baiyu",
-    "parent": "298",
+    "version": "0.2.31-baiyu",
+    "parent": "299",
     "gate_schema": 2,
     "new_migrations": [
-      "319_activity_draw_reservations.sql",
-      "320_wallet_ledger_foundation.sql",
-      "321_financial_ledgers.sql",
-      "322_admin_balance_adjustments.sql",
-      "323_usage_export_tasks.sql",
-      "324_usage_billing_settlements.sql",
-      "325_usage_cost_ledger.sql",
-      "326_refund_receivables.sql",
-      "327_adaptive_scheduling.sql"
+      "328_group_image_price_8k.sql",
+      "329_usage_logs_image_billing_size_8k.sql"
     ],
     "release_policy": {
       "compatibility_image": "production_current",
@@ -226,6 +232,8 @@
     }
   },
   "migration_contracts": {
+    "329_usage_logs_image_billing_size_8k.sql": "701c0095d007b7a187ad6928c3d87b3b55af0a5204d276e62698576141aea222",
+    "328_group_image_price_8k.sql": "50556891b462e123d40c02d5f1cacc41de52ad07e17b1732cd8834e2b2ea5cec",
     "319_activity_draw_reservations.sql": "354664720f28e3e109e7f4c016b664f09c4f7099b977130411f45a9c05334033",
     "320_wallet_ledger_foundation.sql": "c90972e687fd0479199a9824c40a6fdf0ca9258fdb87343bd779c43d45bd2483",
     "321_financial_ledgers.sql": "186e1b6c78b0156e59aff1d1111fa7477c2e7511879b06eb6a1a783f641fa351",
@@ -341,6 +349,7 @@
     "318_activity_spend_floors.sql": "557b090a5cb5d8a8b95b998292445f31a67a625b55818bab46449577d741b6d3"
   },
   "migration_renames": {
+    "official_253_group_image_price_8k": "328_group_image_price_8k.sql",
     "fork_290_admin_balance_adjustments": "322_admin_balance_adjustments.sql",
     "official_243_ollama_cloud_channel_monitor_provider": "316_ollama_cloud_channel_monitor_provider.sql",
     "official_249_add_usage_logs_api_key_cost_index_notx": "309_add_usage_logs_api_key_cost_index_notx.sql",
@@ -380,6 +389,8 @@
     "official_251_group_usage_rollup_nonblocking_build": "312_group_usage_rollup_nonblocking_build.sql"
   },
   "migration_assertions": {
+    "backend/migrations/329_usage_logs_image_billing_size_8k.sql": ["ADD CONSTRAINT usage_logs_image_billing_size_check", "COALESCE(video_count, 0) > 0", "'8K', 'mixed'", "NOT VALID"],
+    "backend/migrations/328_group_image_price_8k.sql": ["ALTER TABLE groups ADD COLUMN IF NOT EXISTS image_price_8k DECIMAL(20,8)", "COMMENT ON COLUMN groups.image_price_8k"],
     "backend/migrations/319_activity_draw_reservations.sql": [
       "ALTER TABLE activity_draw_requests",
       "ADD COLUMN IF NOT EXISTS first_credit_index BIGINT",
@@ -1657,6 +1668,13 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/handler/gateway_claude_safeguard.go",
+        "backend/internal/service/gateway_upstream_response.go",
+        "backend/internal/service/gemini_image_generation_gate.go",
+        "backend/internal/service/model_pricing_resolver.go",
+        "backend/internal/handler/async_video_billing_test.go",
+        "backend/internal/service/gemini_messages_compat_service_test.go",
+        "backend/internal/service/image_count_billing_switch_test.go",
         "backend/internal/handler/gateway_inflight_reservation.go",
         "backend/internal/handler/gateway_inflight_reservation_test.go",
         "backend/internal/service/billing_inflight_reservation.go",
@@ -1667,17 +1685,22 @@
         "backend/internal/service/gemini_cached_content_fork_billing_test.go",
         "backend/internal/handler/gemini_cached_contents_fork_billing_test.go"
       ],
-      "symbols": ["reserveInflightBalanceCtx", "inflightBillingModelCandidates", "computePeakAwareMultipliersForUser", "reserveGeminiCachedContentCosts", "ReserveFixedChargeCosts", "QuoteUsageCosts", "cacheStoragePrice"],
+      "symbols": [
+        "requestTierPrice","reserveInflightBalanceCtx", "inflightBillingModelCandidates", "computePeakAwareMultipliersForUser", "reserveGeminiCachedContentCosts", "ReserveFixedChargeCosts", "QuoteUsageCosts", "cacheStoragePrice"],
       "api_routes": [],
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/async_video_billing_test.go",
+        "backend/internal/service/gemini_messages_compat_service_test.go",
+        "backend/internal/service/image_count_billing_switch_test.go",
         "backend/internal/handler/gateway_inflight_reservation_test.go",
         "backend/internal/service/billing_inflight_reservation_test.go",
         "backend/internal/service/gemini_cached_content_fork_billing_test.go",
         "backend/internal/handler/gemini_cached_contents_fork_billing_test.go"
       ],
       "invariants": [
+        "8K 显式零价有效，缺档仅允许无标签的上下文区间再兜底。保留异常用量的缓存分项及费率快照，不能把结算成功解释为上游成功。",
         "预留使用渠道定制前的 API Key、订阅和客户端计费模型；目标路由身份不被修改",
         "定制模型没有价格时不得借用渠道或账号映射模型价格，未定价策略仍由官方配置决定",
         "显式用户 0% 同时抑制独立图片倍率预留；隐式零文本倍率不抑制有效独立图片价格",
@@ -1697,23 +1720,35 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/handler/gemini_interactions_handler.go",
+        "backend/internal/service/gemini_interactions_service.go",
+        "backend/internal/handler/gateway_systemone.go",
+        "backend/internal/service/gateway_systemone.go",
+        "backend/internal/handler/gemini_interactions_fork_route_test.go",
+        "backend/internal/handler/gemini_interactions_fork_strict_test.go",
+        "backend/internal/handler/gateway_systemone_settlement_test.go",
         "backend/internal/service/channel_routing_model.go",
         "backend/internal/service/gateway_scheduling.go",
         "backend/internal/service/openai_gateway_service.go",
         "backend/internal/handler/gateway_handler.go",
         "backend/internal/handler/openai_gateway_handler.go"
       ],
-      "symbols": ["WithChannelRoutingModel", "checkChannelPricingRestriction", "IsChannelRoutingOutboundModelAllowed"],
+      "symbols": [
+        "resolveGatewayChannelRoute","WithChannelRoutingModel", "checkChannelPricingRestriction", "IsChannelRoutingOutboundModelAllowed"],
       "api_routes": ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/images/generations", "/v1/images/edits", "/v1/alpha/search"],
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/gemini_interactions_fork_route_test.go",
+        "backend/internal/handler/gemini_interactions_fork_strict_test.go",
+        "backend/internal/handler/gateway_systemone_settlement_test.go",
         "backend/internal/service/channel_routing_model_test.go",
         "backend/internal/handler/gateway_channel_routing_unit_test.go",
         "backend/internal/handler/openai_http_channel_routing_test.go",
         "backend/internal/handler/openai_gateway_ws_channel_routing_test.go"
       ],
       "invariants": [
+        "Interactions 与 System One 按渠道模型选号、按账号映射出站，费率、订阅与异步结算使用认证组。异常残流不得重试后重复计费或回写成功。",
         "渠道 A→B 单次生效，先按 B 过滤账号再应用优先池，账号 B→C 仍决定实际出站模型",
         "渠道定价预检使用映射前模型与渠道目标，按上游定价时使用实际出站模型",
         "回退分组独立解析渠道映射，Claude Code-only 回退扣费归认证分组",
@@ -2130,7 +2165,16 @@
       "invariants": ["认证 Token 和 Cookie 不回写配置 credentials/extra；只允许在 upstream_auth_sessions.secret_ciphertext 加密持久化，API/日志不暴露正文", "保留 Cookie、access_token、user_login 三种认证模式及旧响应数字 code 兼容", "Cookie 或 Token 至少存在一个", "优先按 access_expires_at 或 JWT exp 判断过期，已过期缓存保留刷新材料并优先续期原会话", "refresh Cookie 保留 Path、Domain、Secure 与到期时间，轮转或删除后不得被固定 Cookie 头和旧快照覆盖", "刷新仅同源 POST /api/user/auth/refresh，携带 Origin 和已知 X-Auth-Session，不携带过期 Bearer，跨源重定向拒绝", "刷新后的用户或 SID 变更拒绝；成功刷新后业务再次失败不追加登录；transport、403、409、5xx 禁止登录回退，仅明确 401 或旧版无刷新 Cookie/404/405/501 可回退", "login/refresh 的 409 与业务接口 409 分离；仅白名单 AUTH 错误码可公开，记录结构化 HTTP 状态，禁止原始响应或凭据进入诊断"]
     },
     {
-      "id": "upstream-edit-policy", "title": "上游派生账号编辑白名单", "description": "上游派生账号的身份、Key、URL、代理、倍率和 Priority 受保护，只允许局部运行行为字段。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/upstream_account_edit_policy.go", "backend/internal/service/admin_upstream_account.go", "backend/internal/handler/admin/account_handler.go", "frontend/src/components/account/upstreamAccountEditPolicy.ts", "frontend/src/components/account/EditAccountModal.vue", "backend/internal/service/upstream_account_edit_policy_test.go", "frontend/src/components/account/__tests__/EditAccountModal.spec.ts"], "symbols": ["validateUpstreamAccountEditableUpdate", "upstreamAccountEditableCredentialKeys", "GeminiExplicitCacheUpstreamCredentialKey", "GeminiExplicitCacheUpstreamMaxTTLCredentialKey", "pickUpstreamAccountEditableCredentials", "mergeUpstreamAccountEditableCredentials"], "api_routes": ["/accounts"], "settings_keys": [], "migration_files": [], "required_tests": ["frontend/src/components/account/__tests__/EditAccountModal.spec.ts", "backend/internal/service/upstream_account_edit_policy_test.go"], "invariants": ["普通账号编辑不受影响", "批量编辑不能扩大上游白名单", "Gemini显式缓存本地声明explicit_cache_upstream及explicit_cache_upstream_max_ttl_seconds在前后端派生账号credentials白名单同步准入；关闭时删除这两个本地键，保留继承的api_key/base_url和运行态元数据", "上游编辑payload只提交本地允许字段，不提交派生name/proxy_id/priority/rate_multiplier/concurrency/load_factor或继承Key/URL；身份/来源/代理/成本与能力同步仍由既有上游合同维护", "官方自动重置卡配置仅普通 OpenAI OAuth 母账号可编辑；Spark shadow、上游绑定派生账号及 upstream 模式不展示、不校验不可编辑的历史阈值、不提交三个配置键，运行态 codex_auto_reset_credit_state 始终由后端维护",
+      "id": "upstream-edit-policy", "title": "上游派生账号编辑白名单", "description": "上游派生账号的身份、Key、URL、代理、倍率和 Priority 受保护，只允许局部运行行为字段。", "ownership": "fork", "risk_level": "high", "paths": [
+        "backend/internal/service/codex_video_read_bridge.go",
+        "backend/internal/service/codex_video_read_apikey_relay_test.go",
+        "backend/internal/service/account_test_service_typesafe.go",
+        "frontend/src/components/account/BulkEditAccountModal.vue",
+        "backend/internal/service/account_test_service_typesafe_test.go","backend/internal/service/upstream_account_edit_policy.go", "backend/internal/service/admin_upstream_account.go", "backend/internal/handler/admin/account_handler.go", "frontend/src/components/account/upstreamAccountEditPolicy.ts", "frontend/src/components/account/EditAccountModal.vue", "backend/internal/service/upstream_account_edit_policy_test.go", "frontend/src/components/account/__tests__/EditAccountModal.spec.ts"], "symbols": [
+        "clearLegacyModelWhitelist","validateUpstreamAccountEditableUpdate", "upstreamAccountEditableCredentialKeys", "GeminiExplicitCacheUpstreamCredentialKey", "GeminiExplicitCacheUpstreamMaxTTLCredentialKey", "pickUpstreamAccountEditableCredentials", "mergeUpstreamAccountEditableCredentials"], "api_routes": ["/accounts"], "settings_keys": [], "migration_files": [], "required_tests": [
+        "backend/internal/service/codex_video_read_apikey_relay_test.go",
+        "backend/internal/service/account_test_service_typesafe_test.go","frontend/src/components/account/__tests__/EditAccountModal.spec.ts", "backend/internal/service/upstream_account_edit_policy_test.go"], "invariants": [
+        "TypeSafe 和 Ollama Cloud 受管与批量映射替换同时移除旧 allowed_models，不扩大派生账号编辑权限。","普通账号编辑不受影响", "批量编辑不能扩大上游白名单", "Gemini显式缓存本地声明explicit_cache_upstream及explicit_cache_upstream_max_ttl_seconds在前后端派生账号credentials白名单同步准入；关闭时删除这两个本地键，保留继承的api_key/base_url和运行态元数据", "上游编辑payload只提交本地允许字段，不提交派生name/proxy_id/priority/rate_multiplier/concurrency/load_factor或继承Key/URL；身份/来源/代理/成本与能力同步仍由既有上游合同维护", "官方自动重置卡配置仅普通 OpenAI OAuth 母账号可编辑；Spark shadow、上游绑定派生账号及 upstream 模式不展示、不校验不可编辑的历史阈值、不提交三个配置键，运行态 codex_auto_reset_credit_state 始终由后端维护",
         "官方openai_passthrough_model_filter与openai_passthrough作为本地路由配置同步准入前后端上游编辑白名单；upstream入口可编辑和清除，普通入口的绑定账号高级设置只读，保存其他字段时保留既有配置；继承凭据与运行态字段仍拒绝。"
       ]
     },
@@ -2780,7 +2824,13 @@
       "id": "quality-and-usage-aggregation", "title": "质量遥测与用户累计用量", "description": "基于官方 usage log、用量查询与统计基座，fork 增加账号/分组 1H/24H 质量遥测、缓存率评分，以及用户 hourly/daily 聚合、coverage/backfill 和 raw usage 清理边界；fork 将使用记录输出 TPS 调整为扣除首字等待后的口径。", "ownership": "fork", "risk_level": "medium", "paths": ["backend/internal/service/account_quality.go", "backend/internal/service/usage_log.go", "backend/internal/repository/usage_log_repo_stats.go", "backend/internal/handler/dto/types.go", "backend/internal/handler/dto/mappers.go", "backend/internal/handler/admin/account_handler.go", "backend/internal/handler/admin/group_handler.go", "backend/migrations/209_user_usage_aggregation.sql", "backend/migrations/235_group_usage_daily_rollups.sql", "backend/migrations/236_group_usage_rollup_timezone.sql", "frontend/src/components/account/AccountQualityCell.vue", "frontend/src/components/admin/usage/UsageTable.vue", "frontend/src/utils/latencyHealth.ts", "frontend/src/views/admin/UsageView.vue", "frontend/src/types/index.ts", "frontend/src/i18n/locales/zh/admin/accounts.ts", "frontend/src/i18n/locales/en/admin/accounts.ts", "frontend/src/i18n/locales/zh/dashboard.ts", "frontend/src/i18n/locales/en/dashboard.ts", "frontend/src/components/user/UserUsageStatsMatrix.vue"], "symbols": ["AccountQuality", "AccountQualityWindow", "CacheRateNumerator", "CacheRateDenominator", "accountQualityCacheRate", "applyAccountQualityScore", "coverage", "backfill", "group_usage_daily"], "api_routes": ["/admin/accounts/quality-stats/batch", "/admin/groups/quality-stats/batch", "/dashboard", "/usage"], "settings_keys": [], "migration_files": ["209_user_usage_aggregation.sql", "235_group_usage_daily_rollups.sql", "236_group_usage_rollup_timezone.sql"], "required_tests": ["backend/internal/service/account_quality_test.go", "backend/internal/service/usage_log_test.go", "backend/internal/handler/dto/mappers_usage_test.go", "backend/internal/repository/usage_log_repo_account_quality_test.go", "frontend/src/components/account/__tests__/AccountQualityCell.spec.ts", "frontend/src/components/admin/usage/__tests__/UsageTable.spec.ts", "frontend/src/utils/__tests__/latencyHealth.spec.ts", "frontend/src/views/admin/__tests__/UsageView.spec.ts", "frontend/src/components/user/__tests__/UserUsageStatsMatrix.spec.ts"], "invariants": ["官方拥有 usage log、基础用量查询与总耗时输出 TPS；fork 增加质量评分、缓存率、聚合覆盖与清理扩展，并将使用记录 TPS 展示调整为首字后口径", "质量统计和质量分数只读展示，不参与调度", "缓存率仅统计成功的真实流式 usage_logs，不包含健康/Juice 探针", "1H/24H cache_rate = cache_read_tokens / (input_tokens + cache_creation_tokens + cache_read_tokens) × 100；分母为 0 时返回 null，保留分子/分母字段", "全部指标有效时质量分使用 TTFT/总耗时/缓存率 50/15/35 权重；缺少缓存率时回退旧 TTFT/总耗时 85/15，部分指标按可用权重归一化", "用户端与管理端使用记录共用 formatUsageOutputRate：output_tokens × 1000 / (duration_ms - first_token_ms)，一位小数；首字允许 0，缺失、负数、非有限值或剩余耗时不大于 0 时显示 —，图片及未知请求类型不展示 TPS；Ops 汇总口径独立。数值沿用 text-violet-600/dark:text-violet-400 紫色；fork 首字后输出速率行、管理员 Excel 生成 TPS 列及用量 API 派生 output_tps 字段已移除，无数据库迁移且不修改历史 usage", "用户端与管理端单条使用记录缓存率共用 read/(input+creation+read)；两位小数、零分母显示 —、无命中显示 0.00%；不计输出或重复计入 5m/1h 创建分项，异常 Token 按 0 处理；列表和 Token 明细只展示百分比，图片计费不显示，不改变计费或新增 API 字段", "coverage 未完整前不清理 raw usage", "日聚合时区正确"]
     },
     {
-      "id": "image-cost-routing-and-display", "title": "上游生图能力展示与图片成本优先路由", "description": "依据上游 Key 图片定价快照展示生图能力、倍率来源和 1K/2K/4K 最终成本，并仅对开启生图且显式启用路由的分组按成本分层调度。", "ownership": "fork", "risk_level": "critical", "paths": ["backend/internal/service/upstream_key_image_pricing.go", "backend/internal/service/openai_account_scheduler.go", "backend/internal/handler/openai_images.go", "backend/internal/service/account.go", "backend/internal/service/admin_group.go", "backend/internal/repository/account_repo.go", "backend/internal/repository/api_key_repo.go", "backend/internal/repository/scheduler_cache.go", "backend/internal/repository/group_repo.go", "backend/internal/service/api_key_auth_cache.go", "backend/internal/service/api_key_auth_cache_impl.go", "backend/internal/handler/dto/types.go", "backend/internal/handler/dto/mappers.go", "backend/ent/schema/group.go", "backend/migrations/237_image_cost_routing.sql", "frontend/src/views/admin/AccountsView.vue", "frontend/src/views/admin/GroupsView.vue", "frontend/src/components/account/UpstreamImagePricingSummary.vue", "frontend/src/components/account/UpstreamVideoPricingSummary.vue", "frontend/src/utils/upstreamVideoCapability.ts", "frontend/src/types/index.ts", "frontend/src/i18n/locales/en/admin/accounts.ts", "frontend/src/i18n/locales/zh/admin/accounts.ts", "frontend/src/i18n/locales/en/admin/overview.ts", "frontend/src/i18n/locales/zh/admin/overview.ts", "backend/internal/service/openai_ttft_guard.go"], "symbols": ["UpstreamKeyImagePricing", "UpstreamKeyVideoPricing", "DeriveUpstreamKeyVideoPricingForAccount", "ImageCostRoutingEnabled", "buildImageCostSelectionOrder", "SelectAccountWithSchedulerForImages", "UpstreamImagePricingSummary"], "api_routes": ["/admin/accounts", "/admin/groups", "/v1/images/generations", "/v1/images/edits"], "settings_keys": [], "migration_files": ["237_image_cost_routing.sql"], "required_tests": ["backend/internal/service/upstream_key_image_pricing_test.go", "backend/internal/service/openai_account_scheduler_upstream_cost_test.go", "backend/internal/service/openai_image_cost_routing_test.go", "backend/internal/service/admin_group_image_cost_routing_test.go", "backend/migrations/profile_238_migrations_test.go", "frontend/src/views/admin/__tests__/AccountsView.upstreamManagement.spec.ts", "frontend/src/components/account/__tests__/UpstreamImagePricingSummary.spec.ts"], "recommended_tests": ["frontend/src/views/admin/__tests__/GroupsView.imageCostRouting.spec.ts", "backend/internal/service/api_key_auth_cache_test.go", "backend/internal/repository/scheduler_cache_test.go"], "invariants": ["生图能力只来自 Key 快照", "LCodex专用同步退场后只保留历史lcodex_image_pricing_snapshot解析与API隐藏，不产生新权限同步证据；旧negative/stale negative安全读取继续由openai-image-permission-routing拥有", "普通文本调度不受影响", "未知成本不能当作 0", "用户侧图片计费不改变", "stale/partial/unknown 不得伪装成免费", "图片成本摘要必须结构化展示能力、倍率来源和 1K/2K/4K 成本，不得退化为拼接字符串", "视频运行时只支持 Grok；管理页徽标除了有效 effective video multiplier，还必须有至少一个分辨率价格，不能只凭 allow_video_generation 标记为可用", "prefer_lowest/strict_lowest 不得绕过健康、共享并发、TTFT Guard 或 Priority 约束", "profile 233–238 历史证据不可变"]
+      "id": "image-cost-routing-and-display", "title": "上游生图能力展示与图片成本优先路由", "description": "依据上游 Key 图片定价快照展示生图能力、倍率来源和 1K/2K/4K 最终成本，并仅对开启生图且显式启用路由的分组按成本分层调度。", "ownership": "fork", "risk_level": "critical", "paths": [
+        "frontend/src/utils/imageUsage.ts",
+        "frontend/src/utils/__tests__/imageUsage.spec.ts",
+        "backend/internal/service/openai_image_cost_routing_test.go","backend/internal/service/upstream_key_image_pricing.go", "backend/internal/service/openai_account_scheduler.go", "backend/internal/handler/openai_images.go", "backend/internal/service/account.go", "backend/internal/service/admin_group.go", "backend/internal/repository/account_repo.go", "backend/internal/repository/api_key_repo.go", "backend/internal/repository/scheduler_cache.go", "backend/internal/repository/group_repo.go", "backend/internal/service/api_key_auth_cache.go", "backend/internal/service/api_key_auth_cache_impl.go", "backend/internal/handler/dto/types.go", "backend/internal/handler/dto/mappers.go", "backend/ent/schema/group.go", "backend/migrations/237_image_cost_routing.sql", "frontend/src/views/admin/AccountsView.vue", "frontend/src/views/admin/GroupsView.vue", "frontend/src/components/account/UpstreamImagePricingSummary.vue", "frontend/src/components/account/UpstreamVideoPricingSummary.vue", "frontend/src/utils/upstreamVideoCapability.ts", "frontend/src/types/index.ts", "frontend/src/i18n/locales/en/admin/accounts.ts", "frontend/src/i18n/locales/zh/admin/accounts.ts", "frontend/src/i18n/locales/en/admin/overview.ts", "frontend/src/i18n/locales/zh/admin/overview.ts", "backend/internal/service/openai_ttft_guard.go"], "symbols": [
+        "FinalCost8K","UpstreamKeyImagePricing", "UpstreamKeyVideoPricing", "DeriveUpstreamKeyVideoPricingForAccount", "ImageCostRoutingEnabled", "buildImageCostSelectionOrder", "SelectAccountWithSchedulerForImages", "UpstreamImagePricingSummary"], "api_routes": ["/admin/accounts", "/admin/groups", "/v1/images/generations", "/v1/images/edits"], "settings_keys": [], "migration_files": ["237_image_cost_routing.sql"], "required_tests": [
+        "frontend/src/utils/__tests__/imageUsage.spec.ts","backend/internal/service/upstream_key_image_pricing_test.go", "backend/internal/service/openai_account_scheduler_upstream_cost_test.go", "backend/internal/service/openai_image_cost_routing_test.go", "backend/internal/service/admin_group_image_cost_routing_test.go", "backend/migrations/profile_238_migrations_test.go", "frontend/src/views/admin/__tests__/AccountsView.upstreamManagement.spec.ts", "frontend/src/components/account/__tests__/UpstreamImagePricingSummary.spec.ts"], "recommended_tests": ["frontend/src/views/admin/__tests__/GroupsView.imageCostRouting.spec.ts", "backend/internal/service/api_key_auth_cache_test.go", "backend/internal/repository/scheduler_cache_test.go"], "invariants": [
+        "上游没有提供 8K 成本时保留未知状态，不用 2K 成本参与排序。历史三档账户能力设置保持原语义。","生图能力只来自 Key 快照", "LCodex专用同步退场后只保留历史lcodex_image_pricing_snapshot解析与API隐藏，不产生新权限同步证据；旧negative/stale negative安全读取继续由openai-image-permission-routing拥有", "普通文本调度不受影响", "未知成本不能当作 0", "用户侧图片计费不改变", "stale/partial/unknown 不得伪装成免费", "图片成本摘要必须结构化展示能力、倍率来源和 1K/2K/4K 成本，不得退化为拼接字符串", "视频运行时只支持 Grok；管理页徽标除了有效 effective video multiplier，还必须有至少一个分辨率价格，不能只凭 allow_video_generation 标记为可用", "prefer_lowest/strict_lowest 不得绕过健康、共享并发、TTFT Guard 或 Priority 约束", "profile 233–238 历史证据不可变"]
     },
     {
       "id": "registered-platform-catalog",
@@ -2852,6 +2902,7 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/repository/image_size_8k_native_postgres_test.go",
         ".release/contract.json",
         "backend/migrations/**",
         ".agents/skills/sub2api-production-deploy/scripts/release/profiles.py",
@@ -2902,7 +2953,10 @@
         "backend/migrations/325_usage_cost_ledger.sql",
         "backend/migrations/326_refund_receivables.sql",
         "backend/migrations/327_adaptive_scheduling.sql",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py"
+        "backend/migrations/328_group_image_price_8k.sql",
+        "backend/migrations/329_usage_logs_image_billing_size_8k.sql",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile300_release_contract.py"
       ],
       "symbols": [
         "PROFILES",
@@ -3014,9 +3068,12 @@
         "324_usage_billing_settlements.sql",
         "325_usage_cost_ledger.sql",
         "326_refund_receivables.sql",
-        "327_adaptive_scheduling.sql"
+        "327_adaptive_scheduling.sql",
+        "328_group_image_price_8k.sql",
+        "329_usage_logs_image_billing_size_8k.sql"
       ],
       "required_tests": [
+        "backend/internal/repository/image_size_8k_native_postgres_test.go",
         "backend/migrations/profile_275_migrations_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile275_release_contract.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile273_release_contract.py",
@@ -3104,6 +3161,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_billing_cli.py",
         "backend/migrations/ollama_cloud_platform_migration_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile300_release_contract.py",
         "backend/migrations/wallet_ledger_foundation_migration_test.go",
         "backend/migrations/financial_ledgers_migration_test.go",
         "backend/migrations/admin_balance_adjustments_migration_test.go",
@@ -3118,6 +3176,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_release.py"
       ],
       "invariants": [
+        "300 继承 299，官方 253 按原字节重编号 328，329 补 8K 新写入约束并保留视频例外。按数据库实际状态续办，要求停机，不新增在线模板。",
         "296 到 298 空计划停机仅可显式选择签名绑定的数据库期初。已验 296 发布快照必需，daily 可选。旧历史仍不可独立核实。停写后核对可见增量及交接前后实存值，保留 120 秒、脏数据阻断和原写者恢复。",
         "当前 profile275 为0.2.18-baiyu、parent274，仅新增302；官方246迁移原字节重编号，Gemini/Antigravity存量生图开关开启，composite不在范围内。274及全部旧SQL/profile/checksum冻结；275继承301停旧写者与coordinated_restore约束，未知276拒绝；恢复敏感blob未分类仍阻断正式发布。",
         "官方0.2.16目标固定4d9ac3e482106d2da3a39fe3e546d8d6801f1cc1；仅把官方242_group_i18n/243_gemini_cached_contents/244_channel_usage/245_mutation_lease原字节重编号292–295，293建表先于294/295；历史profile267为0.2.16-baiyu、parent266、new_migrations精确四项，266及更早版本/parent/SQL/checksum不变；当前272,parent271,version0.2.17-baiyu,无新增迁移，未知273拒绝，未增加恢复审阅豁免，本地登记不代表VM或PostgreSQL验证",
@@ -3537,7 +3596,25 @@
       "id": "smtp-recipient-routing", "title": "按收件域名切换 SMTP 发件账号", "description": "保留主 SMTP 作为默认发件账号，按精确或 *.domain 收件规则选择 QQ SMTP；QQ 早期 SMTP 阶段失败回退主 SMTP，DATA 阶段不重复发送。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/email_service.go", "backend/internal/service/domain_constants.go", "backend/internal/service/settings_view.go", "backend/internal/service/setting_parse.go", "backend/internal/service/setting_update.go", "backend/internal/handler/dto/settings.go", "backend/internal/handler/admin/setting_handler.go", "backend/internal/handler/admin/setting_handler_update.go", "backend/internal/handler/admin/setting_handler_email.go", "backend/internal/handler/admin/setting_handler_audit.go", "frontend/src/views/admin/SettingsView.vue", "frontend/src/api/admin/settings.ts", "frontend/src/i18n/locales/zh/admin/settings.ts", "frontend/src/i18n/locales/en/admin/settings.ts"], "symbols": ["EmailService.SendEmail", "GetSMTPRoutingConfig", "normalizeSMTPRecipientDomains", "smtpRecipientDomainMatches", "smtpSendError"], "api_routes": ["/admin/settings", "/admin/settings/test-smtp", "/admin/settings/send-test-email"], "settings_keys": ["smtp_recipient_routing_enabled", "smtp_recipient_routing_domains", "smtp_qq_host", "smtp_qq_port", "smtp_qq_username", "smtp_qq_password", "smtp_qq_from", "smtp_qq_from_name", "smtp_qq_use_tls"], "migration_files": [], "required_tests": ["backend/internal/service/email_service_routing_test.go", "backend/internal/service/email_service_smtp_test.go", "frontend/src/views/admin/__tests__/SettingsView.spec.ts"], "invariants": ["未命中、路由关闭或 QQ 配置不完整时只发送主 SMTP", "精确域名与单层前缀通配符大小写不敏感，非法规则不匹配", "QQ connect/TLS/auth/MAIL/RCPT 阶段失败才允许回退，DATA 已开始时不重复发送", "settings GET 不返回任何 SMTP 密码，空密码更新保留旧值", "所有业务邮件调用方只经过 EmailService 统一获得路由，生产不发送真实邮件"]
     },
     {
-      "id": "channel-monitor-shutdown-guard", "title": "渠道监控停机生命周期保护", "description": "停机前取消 V1 探针。停机发布候选的本站托管探针等待公网身份验真。用户端自动刷新失败时保留最近状态。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/channel_monitor_service.go", "backend/internal/service/channel_monitor_probe_context.go", "backend/internal/service/channel_monitor_runner.go", "backend/internal/service/channel_monitor_const.go", "backend/cmd/server/main.go", "backend/cmd/server/shutdown.go", "frontend/src/views/user/ChannelStatusV1View.vue", "backend/internal/service/channel_monitor_release_ready.go", "backend/internal/service/channel_monitor_manual_run.go", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/compose-contract.sh", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/switch.sh", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/expose.sh"], "symbols": ["persistCheckResultsIfAllowed", "channelMonitorPersistenceTimeout", "ChannelMonitorRunner.Quiesce", "monitorStartupProbeDelay", "PrepareShutdownFunc", "ChannelStatusV1View.reload", "channelMonitorManagedProbeDelay", "write_release_activation_marker"], "api_routes": ["/channel-monitors"], "settings_keys": [], "migration_files": [], "required_tests": ["backend/internal/service/channel_monitor_retry_test.go", "backend/internal/service/channel_monitor_persistence_test.go", "backend/internal/service/channel_monitor_runner_test.go", "frontend/src/views/user/__tests__/ChannelStatusV1View.spec.ts", "backend/internal/service/channel_monitor_release_ready_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_maintenance_shell_guards.py"], "invariants": ["定时和手动后台任务随 runner Quiesce 取消。写库继承父任务取消，已提交历史保留，历史写入失败时不更新 last_checked_at。", "常规启动的存量首轮延迟 5 秒。停机候选通过公网健康及实例身份验真后原子写入就绪文件，本站托管模型探针按监控 ID 在 20 秒内错开首轮。", "自动刷新失败不清空或改写最近一次真实渠道状态，手动刷新仍提示错误"]
+      "id": "channel-monitor-shutdown-guard", "title": "渠道监控停机生命周期保护", "description": "停机前取消 V1 探针。停机发布候选的本站托管探针等待公网身份验真。用户端自动刷新失败时保留最近状态。", "ownership": "fork", "risk_level": "high", "paths": [
+        "backend/cmd/server/wire.go",
+        "backend/internal/server/release_monitor.go",
+        "backend/internal/service/wire.go",
+        "backend/internal/service/billing_cache_service.go",
+        "backend/internal/handler/image_task_handler.go",
+        "deploy/install.sh",
+        "deploy/sub2api.service",
+        "backend/cmd/server/release_runtime_test.go",
+        "backend/internal/server/release_monitor_test.go",
+        "backend/internal/service/wire_release_activation_test.go",
+        "backend/internal/handler/image_task_handler_test.go","backend/internal/service/channel_monitor_service.go", "backend/internal/service/channel_monitor_probe_context.go", "backend/internal/service/channel_monitor_runner.go", "backend/internal/service/channel_monitor_const.go", "backend/cmd/server/main.go", "backend/cmd/server/shutdown.go", "frontend/src/views/user/ChannelStatusV1View.vue", "backend/internal/service/channel_monitor_release_ready.go", "backend/internal/service/channel_monitor_manual_run.go", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/compose-contract.sh", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/switch.sh", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/expose.sh"], "symbols": [
+        "StopReleaseActivation",
+        "BeginAsyncImageRequest","persistCheckResultsIfAllowed", "channelMonitorPersistenceTimeout", "ChannelMonitorRunner.Quiesce", "monitorStartupProbeDelay", "PrepareShutdownFunc", "ChannelStatusV1View.reload", "channelMonitorManagedProbeDelay", "write_release_activation_marker"], "api_routes": ["/channel-monitors"], "settings_keys": [], "migration_files": [], "required_tests": [
+        "backend/cmd/server/release_runtime_test.go",
+        "backend/internal/server/release_monitor_test.go",
+        "backend/internal/service/wire_release_activation_test.go",
+        "backend/internal/handler/image_task_handler_test.go","backend/internal/service/channel_monitor_retry_test.go", "backend/internal/service/channel_monitor_persistence_test.go", "backend/internal/service/channel_monitor_runner_test.go", "frontend/src/views/user/__tests__/ChannelStatusV1View.spec.ts", "backend/internal/service/channel_monitor_release_ready_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_maintenance_shell_guards.py"], "invariants": [
+        "受管与普通进程均保持单写者。终止关闭激活准入，等待已接纳的启动和异步图片任务，先停用量生产者再停计费缓存。可逆槽排空保留恢复能力。","定时和手动后台任务随 runner Quiesce 取消。写库继承父任务取消，已提交历史保留，历史写入失败时不更新 last_checked_at。", "常规启动的存量首轮延迟 5 秒。停机候选通过公网健康及实例身份验真后原子写入就绪文件，本站托管模型探针按监控 ID 在 20 秒内错开首轮。", "自动刷新失败不清空或改写最近一次真实渠道状态，手动刷新仍提示错误"]
     },
     {
       "id": "upstream-global-retry-status-codes", "title": "上游账号统一同账号重试状态码", "description": "同账号重试状态码由 upstream_pool_mode_retry_status_codes 单一系统设置统一控制；所有上游账号（包括新建账号）实时继承，账号凭据中的历史单独字段不再作为上游运行时来源。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/account.go", "backend/internal/service/pool_mode_retry_settings.go", "backend/internal/service/upstream_config.go", "backend/internal/service/wire.go", "backend/internal/handler/admin/upstream_management_handler.go", "frontend/src/api/admin/upstreamManagement.ts", "frontend/src/components/admin/account/UpstreamManagementSettingsDialog.vue", "frontend/src/i18n/locales/zh/admin/upstreamManagement.ts", "frontend/src/i18n/locales/en/admin/upstreamManagement.ts"], "symbols": ["SettingKeyUpstreamPoolModeRetryStatusCodes", "SetGlobalPoolModeRetryStatusCodes", "WarmUpstreamPoolModeRetryStatusCodes", "IsPoolModeRetryableStatus"], "api_routes": ["/admin/upstream-management/settings"], "settings_keys": ["upstream_pool_mode_retry_status_codes"], "migration_files": [], "required_tests": ["backend/internal/service/upstream_management_settings_test.go", "frontend/src/components/admin/account/__tests__/UpstreamManagementSettingsDialog.spec.ts"], "invariants": ["状态码统一存储在系统设置，不再批量写入账号 credentials", "新建和已有上游账号都自动继承当前全局配置", "空值恢复默认 401/403/429", "普通账号仍保留原有账号级语义", "账号凭据中的历史 pool_mode_retry_status_codes 对已安装全局配置的上游账号无效"]

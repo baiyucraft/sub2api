@@ -14,14 +14,13 @@ import (
 func TestAccountListOwnedSnapshotPreservesTypesAndOwnsRelations(t *testing.T) {
 	instant := time.Now()
 	group := &Group{ID: 9, ModelRouting: map[string][]int64{"model": {1, 2}}, VideoModelPrices: map[string]map[string]float64{"video": {"720p": 2}}}
-	account := Account{ID: 1, Credentials: map[string]any{"number": int64(7), "nested": map[string]any{"values": []any{"original"}}}, Extra: map[string]any{"instant": instant}, Groups: []*Group{group}, ProxyIPGroup: &ProxyIPGroup{ProxyIDs: []int64{3}}, modelMappingCacheReady: true, modelMappingCache: map[string]string{"a": "b"}}
+	account := Account{ID: 1, Credentials: map[string]any{"number": int64(7), "nested": map[string]any{"values": []any{"original"}}}, Extra: map[string]any{"instant": instant}, Groups: []*Group{group}, ProxyIPGroup: &ProxyIPGroup{ProxyIDs: []int64{3}}, modelMappingCache: &accountMappingSnapshot{}}
 	group.AccountGroups = []AccountGroup{{Group: group}}
 	original := []Account{account}
 	original[0].Groups[0].AccountGroups[0].Account = &original[0]
 	cloned := cloneAccountListSnapshot(original)
 	require.IsType(t, int64(0), cloned[0].Credentials["number"])
 	require.Equal(t, instant, cloned[0].Extra["instant"])
-	require.False(t, cloned[0].modelMappingCacheReady)
 	require.Nil(t, cloned[0].modelMappingCache)
 	require.Same(t, cloned[0].Groups[0], cloned[0].Groups[0].AccountGroups[0].Group)
 	require.Same(t, &cloned[0], cloned[0].Groups[0].AccountGroups[0].Account)

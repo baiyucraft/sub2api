@@ -108,9 +108,16 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		}
 		return
 	}
+	finish := service.BeginAsyncImageRequest()
+	if finish == nil {
+		cancel()
+		imageTaskError(c, service.ErrImageTaskUnavailable)
+		return
+	}
 	task, err := h.tasks.Create(c.Request.Context(), service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID})
 	if err != nil {
 		cancel()
+		finish()
 		imageTaskError(c, err)
 		return
 	}
@@ -129,7 +136,10 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		"poll_url":   pollURL,
 	})
 
-	go h.run(task.ID, platform, taskCtx, recorder, cancel)
+	go func() {
+		defer finish()
+		h.run(task.ID, platform, taskCtx, recorder, cancel)
+	}()
 }
 
 func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {

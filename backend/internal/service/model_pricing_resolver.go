@@ -467,21 +467,33 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 	return pricing
 }
 
-// GetRequestTierPrice 根据层级标签获取按次价格
-func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
-	for _, tier := range resolved.RequestTiers {
-		if tier.TierLabel == tierLabel && tier.PerRequestPrice != nil {
-			return *tier.PerRequestPrice
+// requestTierPrice keeps explicit zero distinct from an absent dimension.
+// Size-labelled rows must never match an unrelated token range.
+func requestTierPrice(resolved *ResolvedPricing, label string, totalContextTokens int) (float64, bool) {
+	if label != "" {
+		for _, tier := range resolved.RequestTiers {
+			if strings.EqualFold(strings.TrimSpace(tier.TierLabel), label) && tier.PerRequestPrice != nil {
+				return *tier.PerRequestPrice, true
+			}
 		}
 	}
-	return 0
+	for _, tier := range resolved.RequestTiers {
+		if strings.TrimSpace(tier.TierLabel) == "" && tier.PerRequestPrice != nil &&
+			totalContextTokens > tier.MinTokens && (tier.MaxTokens == nil || totalContextTokens <= *tier.MaxTokens) {
+			return *tier.PerRequestPrice, true
+		}
+	}
+	return 0, false
 }
 
-// GetRequestTierPriceByContext 根据 context token 数获取按次价格
+// GetRequestTierPrice returns the price of the named tier.
+func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
+	price, _ := requestTierPrice(resolved, tierLabel, 0)
+	return price
+}
+
+// GetRequestTierPriceByContext returns the price of an unlabelled token interval.
 func (r *ModelPricingResolver) GetRequestTierPriceByContext(resolved *ResolvedPricing, totalContextTokens int) float64 {
-	iv := FindMatchingInterval(resolved.RequestTiers, totalContextTokens)
-	if iv != nil && iv.PerRequestPrice != nil {
-		return *iv.PerRequestPrice
-	}
-	return 0
+	price, _ := requestTierPrice(resolved, "", totalContextTokens)
+	return price
 }

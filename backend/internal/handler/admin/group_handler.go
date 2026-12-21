@@ -288,6 +288,7 @@ type CreateGroupRequest struct {
 	ImagePrice1K                    *float64                      `json:"image_price_1k"`
 	ImagePrice2K                    *float64                      `json:"image_price_2k"`
 	ImagePrice4K                    *float64                      `json:"image_price_4k"`
+	ImagePrice8K                    *float64                      `json:"image_price_8k"`
 	ImageCostRoutingEnabled         bool                          `json:"image_cost_routing_enabled"`
 	ImageCostRoutingMode            string                        `json:"image_cost_routing_mode"`
 	ImageCostTolerancePercent       *float64                      `json:"image_cost_tolerance_percent"`
@@ -371,6 +372,7 @@ type UpdateGroupRequest struct {
 	ImagePrice1K                    *float64                      `json:"image_price_1k"`
 	ImagePrice2K                    *float64                      `json:"image_price_2k"`
 	ImagePrice4K                    *float64                      `json:"image_price_4k"`
+	ImagePrice8K                    *float64                      `json:"image_price_8k"`
 	ImageCostRoutingEnabled         *bool                         `json:"image_cost_routing_enabled"`
 	ImageCostRoutingMode            *string                       `json:"image_cost_routing_mode"`
 	ImageCostTolerancePercent       *float64                      `json:"image_cost_tolerance_percent"`
@@ -871,6 +873,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		ImagePrice1K:                    req.ImagePrice1K,
 		ImagePrice2K:                    req.ImagePrice2K,
 		ImagePrice4K:                    req.ImagePrice4K,
+		ImagePrice8K:                    req.ImagePrice8K,
 		ImageCostRoutingEnabled:         req.ImageCostRoutingEnabled,
 		ImageCostRoutingMode:            req.ImageCostRoutingMode,
 		ImageCostTolerancePercent:       req.ImageCostTolerancePercent,
@@ -1025,6 +1028,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		ImagePrice1K:                    req.ImagePrice1K,
 		ImagePrice2K:                    req.ImagePrice2K,
 		ImagePrice4K:                    req.ImagePrice4K,
+		ImagePrice8K:                    req.ImagePrice8K,
 		ImageCostRoutingEnabled:         req.ImageCostRoutingEnabled,
 		ImageCostRoutingMode:            req.ImageCostRoutingMode,
 		ImageCostTolerancePercent:       req.ImageCostTolerancePercent,

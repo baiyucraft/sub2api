@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,19 @@ func (s *asyncImageMemoryStore) Save(_ context.Context, task *service.ImageTaskR
 	copy.Error = append(json.RawMessage(nil), task.Error...)
 	s.tasks[task.ID] = &copy
 	return nil
+}
+
+func (s *asyncImageMemoryStore) CompareAndSwap(_ context.Context, before, after *service.ImageTaskRecord, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !reflect.DeepEqual(s.tasks[before.ID], before) {
+		return false, nil
+	}
+	next := *after
+	next.Result = append(json.RawMessage(nil), after.Result...)
+	next.Error = append(json.RawMessage(nil), after.Error...)
+	s.tasks[before.ID] = &next
+	return true, nil
 }
 
 func (s *asyncImageMemoryStore) Get(_ context.Context, id string) (*service.ImageTaskRecord, error) {
@@ -70,6 +84,7 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	router.POST("/v1/images/generations/async", h.Submit)
 	router.GET("/v1/images/tasks/:task_id", h.Get)
 
+	before := service.PendingReleaseSettlements().PendingUsageTasks
 	requestCtx, cancelRequest := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations/async", strings.NewReader(`{"model":"gpt-image-1","prompt":"cat"}`)).WithContext(requestCtx)
 	req.Header.Set("Content-Type", "application/json")
@@ -78,6 +93,7 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, w.Code)
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	require.Equal(t, "3", w.Header().Get("Retry-After"))
+	require.Equal(t, before+1, service.PendingReleaseSettlements().PendingUsageTasks)
 
 	var accepted struct {
 		TaskID  string `json:"task_id"`
@@ -95,7 +111,7 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	close(release)
 	require.Eventually(t, func() bool {
 		got, err := tasks.Get(context.Background(), service.ImageTaskOwner{UserID: 7, APIKeyID: 9}, accepted.TaskID)
-		return err == nil && got.Status == service.ImageTaskStatusCompleted
+		return err == nil && got.Status == service.ImageTaskStatusCompleted && service.PendingReleaseSettlements().PendingUsageTasks == before
 	}, time.Second, 10*time.Millisecond)
 
 	pollReq := httptest.NewRequest(http.MethodGet, accepted.PollURL, nil)

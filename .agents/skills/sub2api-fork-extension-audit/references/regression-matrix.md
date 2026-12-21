@@ -2,6 +2,8 @@
 
 | 扩展域 | 最低回归要求 |
 | --- | --- |
+| 单进程与双槽激活 | 普通及受管启动拒绝继承 worker，不宣告热更新能力。分别验证 GET、HEAD 健康与受管排空、终止停机、激活中途终止、后台晚启、图片 202 后挂起、缓存关闭并发写入及额度最终收尾。 |
+| 8K 图片和账号路由 | 核 profile 300 的 328、329 字节与连续续办，隔离 PostgreSQL 验证 image、token、mixed、视频例外及非法尺寸。覆盖零价和缺档、未知上游成本、费率快照、原组订阅、Interactions 与 System One 的单次渠道映射和失败转发结算、受管模型清空及批量门禁。 |
 | 生产归档与灾备中转清理 | 标准 `cleanup-production` 默认扫描各发布状态的候选包、新旧演练镜像导出和加密归档。已收口恢复包须先通过签名 Gate 和原清单校验，再写凭据；终态验真继续核对凭据及其余证据。保护未收口恢复、无可校验副本的密文、挂载和进程引用。覆盖双锁、计划漂移及 dry-run 零删除。见 `test_production_capture_clean.py`、`test_production_space_clean.py`、`test_errexit_family_guards.py`、`test_observation_shell_failures.py`。 |
 | 上游配置与管理 | provider 同步、缺失 Key 对账、派生账号绑定、账号编辑白名单、两个一级菜单、局部运行态刷新；合并时若 upstream/main 变更账号管理/编辑，必须同步对比上游管理后端、编辑 modal、白名单、payload 与回归测试 |
 | 上游 Key 平台冲突与本地账号状态 | 自动平台冲突保留 `accounts.status` 和 `schedulable`，但在普通选号、分组调度、scheduler cache 资格及直接 SQL 容量统计中阻止该 Key 的账号；partial/unresolved 检测继续拦截，权威匹配后解除门禁；不会自动恢复管理员手动禁用账号。`TestApplySyncSnapshotAutoConflictPreservesAccountStatusAndBlocksScheduling` 覆盖冲突、恢复、手动禁用保护和容量 SQL |

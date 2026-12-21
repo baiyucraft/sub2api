@@ -74,7 +74,7 @@ func (s *OpenAIGatewayService) handleForcedResponsesStream(ctx context.Context, 
 		if partial == nil && failover != nil {
 			return nil, failover
 		}
-		return partial, s.writeOpenAINonStreamingProtocolError(&jsonResponse, c, message)
+		return partial, s.writeOpenAINonStreamingProtocolError(&jsonResponse, c, account, stream.terminalPayload, message)
 	}
 
 	if stream.terminalType != "" {
@@ -92,7 +92,7 @@ func (s *OpenAIGatewayService) handleForcedResponsesStream(ctx context.Context, 
 			return result, nil
 		}
 		return stream.partialResult(c),
-			s.writeOpenAINonStreamingProtocolError(&jsonResponse, c, "Unable to assemble upstream Responses JSON")
+			s.writeOpenAINonStreamingProtocolError(&jsonResponse, c, account, stream.terminalPayload, "Unable to assemble upstream Responses JSON")
 	}
 
 	switch {
@@ -101,7 +101,7 @@ func (s *OpenAIGatewayService) handleForcedResponsesStream(ctx context.Context, 
 	case errors.Is(readErr, errForcedResponsesStreamIdle):
 		message = "Upstream Responses stream idle timeout"
 	}
-	return stream.partialResult(c), s.writeOpenAINonStreamingProtocolError(&jsonResponse, c, message)
+	return stream.partialResult(c), s.writeOpenAINonStreamingProtocolError(&jsonResponse, c, account, stream.terminalPayload, message)
 }
 
 type forcedResponsesStream struct {

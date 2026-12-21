@@ -950,6 +950,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	// 保存请求生效前的状态，用于判断是否需要重新校验定价。
 	prevPlatform := account.Platform
 	prevOutboundSet := append([]string(nil), ollamaCloudOutboundModelNames(account)...)
+	_, replacedMapping := input.Credentials["model_mapping"]
+	// Managed credentials replace the editable snapshot. Removing an existing
+	// mapping must also remove its legacy fallback, even for older clients.
+	replacedMapping = replacedMapping || (input.Credentials != nil && len(account.GetModelMapping()) != 0)
 	prevSchedulable := ollamaCloudSchedulableBySave(account)
 	if err := prepareUpstreamModelCustomRuleUpdate(account, input); err != nil {
 		return nil, err
@@ -1365,6 +1369,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				return nil, err
 			}
 		}
+	}
+
+	// Retaining legacy allowed_models would resurrect a cleared whitelist.
+	if account.IsUpstreamBound() && replacedMapping {
+		clearLegacyModelWhitelist(account)
 	}
 
 	// B2-③ 保存期无价门禁：ollama_cloud 账号的可出站模型名必须全部可定价。
@@ -2044,6 +2053,9 @@ func (s *adminServiceImpl) validateOllamaCloudPricingGateForBulkUpdate(accountID
 		next.Extra = mergeMap(nil, current.Extra)
 		for key, value := range updates.Extra {
 			next.Extra[key] = value
+		}
+		if _, changed := updates.Credentials["model_mapping"]; changed {
+			clearLegacyModelWhitelist(&next)
 		}
 		if updates.Status != nil {
 			next.Status = *updates.Status

@@ -601,6 +601,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		clientToolRestorer = apicompat.NewResponsesClientToolStreamRestorer(opts.clientToolMapping)
 	}
 
+	var counters geminiUsageCounters
 	var usage ClaudeUsage
 	finishReason := ""
 	cacheReadFailed := false
@@ -754,7 +755,7 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 						}
 						cacheReadFailed = cacheReadFailed || cacheGuardGeminiResponseFailed(rawBytes)
 						grounding.Observe(geminiResp)
-						if u := extractGeminiUsage(rawBytes); u != nil {
+						if u := counters.observe(rawBytes); u != nil {
 							u.CacheUsageEvidence = observeGeminiCacheUsageEvidence(rawBytes, usage.CacheUsageEvidence)
 							usage = *u
 						}

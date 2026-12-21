@@ -226,3 +226,9 @@ func isAllowedUpstreamAccountBulkCredentialsUpdate(credentials map[string]any) b
 	}
 	return true
 }
+
+func clearLegacyModelWhitelist(account *Account) {
+	if account.IsSystemOneCapable() {
+		delete(account.Extra, OllamaCloudAllowedModelsExtraKey)
+	}
+}

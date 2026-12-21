@@ -131,6 +131,7 @@ type Group struct {
 	ImagePrice1K               *float64 `json:"image_price_1k"`
 	ImagePrice2K               *float64 `json:"image_price_2k"`
 	ImagePrice4K               *float64 `json:"image_price_4k"`
+	ImagePrice8K               *float64 `json:"image_price_8k"`
 	ImageCostRoutingEnabled    bool     `json:"image_cost_routing_enabled"`
 	ImageCostRoutingMode       string   `json:"image_cost_routing_mode"`
 	ImageCostTolerancePercent  float64  `json:"image_cost_tolerance_percent"`
@@ -374,6 +375,7 @@ type UpstreamImagePricing struct {
 	FinalCost1K             *float64   `json:"final_cost_1k,omitempty"`
 	FinalCost2K             *float64   `json:"final_cost_2k,omitempty"`
 	FinalCost4K             *float64   `json:"final_cost_4k,omitempty"`
+	FinalCost8K             *float64   `json:"final_cost_8k,omitempty"`
 	ObservedAt              *time.Time `json:"observed_at,omitempty"`
 	PricingSource           string     `json:"pricing_source,omitempty"`
 	DefaultedTiers          []string   `json:"defaulted_tiers,omitempty"`

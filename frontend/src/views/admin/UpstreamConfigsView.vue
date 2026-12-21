@@ -2006,7 +2006,8 @@ const imagePricingColumns = computed<Column[]>(() => [
 const imagePriceTiers = [
   { key: 'final_cost_1k' as const, label: '1K' },
   { key: 'final_cost_2k' as const, label: '2K' },
-  { key: 'final_cost_4k' as const, label: '4K' }
+  { key: 'final_cost_4k' as const, label: '4K' },
+  { key: 'final_cost_8k' as const, label: '8K' }
 ]
 
 const imagePricingFilterOptions = computed<SelectOption[]>(() => [

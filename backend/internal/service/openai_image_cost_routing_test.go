@@ -73,23 +73,28 @@ func TestBuildImageCostSelectionOrderUsesLowestValueAsToleranceAnchor(t *testing
 }
 
 func TestImageCostCandidateMetadataUsesRequestedTier(t *testing.T) {
-	one, two, four := 0.01, 0.02, 0.04
+	one, two, four, eight := 0.01, 0.02, 0.04, 0.08
 	account := &Account{UpstreamImagePricing: &UpstreamKeyImagePricing{
 		Supported:   true,
 		Status:      UpstreamKeyImagePricingStatusAvailable,
 		FinalCost1K: &one,
 		FinalCost2K: &two,
 		FinalCost4K: &four,
+		FinalCost8K: &eight,
 	}}
 	for _, tc := range []struct {
 		tier string
 		want float64
-	}{{"1K", one}, {"2K", two}, {"4K", four}} {
+	}{{"1K", one}, {"2K", two}, {"4K", four}, {"8K", eight}} {
 		known, value, _, _, status := imageCostCandidateMetadata(OpenAIAccountScheduleRequest{ImageSizeTier: tc.tier}, account)
 		require.True(t, known)
 		require.Equal(t, tc.want, value)
 		require.Equal(t, "available", status)
 	}
+	account.UpstreamImagePricing.FinalCost8K = nil
+	known, _, _, _, status := imageCostCandidateMetadata(OpenAIAccountScheduleRequest{ImageSizeTier: "8K"}, account)
+	require.False(t, known)
+	require.Equal(t, "unknown", status)
 }
 
 func TestBuildImageCostSelectionOrderUnknownFallsBackWithoutTreatingAsFree(t *testing.T) {

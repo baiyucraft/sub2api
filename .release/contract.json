@@ -92,6 +92,15 @@
         "326_refund_receivables.sql",
         "327_adaptive_scheduling.sql"
       ]
+    },
+    {
+      "profile": "300",
+      "parent": "299",
+      "version": "0.2.31-baiyu",
+      "new_migrations": [
+        "328_group_image_price_8k.sql",
+        "329_usage_logs_image_billing_size_8k.sql"
+      ]
     }
   ]
 }

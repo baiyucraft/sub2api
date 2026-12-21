@@ -42,6 +42,7 @@ export interface UpstreamKeyImagePricing {
   final_cost_1k: number | null
   final_cost_2k: number | null
   final_cost_4k: number | null
+  final_cost_8k?: number | null
   observed_at: string | null
 }
 

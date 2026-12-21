@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/sysutil"
+	"github.com/Wei-Shaw/sub2api/internal/server/routes"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -182,4 +184,30 @@ func TestReleaseMonitorTracksHijackUntilClose(t *testing.T) {
 	require.NoError(t, socket.Close())
 	_ = socket.Close()
 	require.Zero(t, monitor.snapshot(true).InflightWS)
+}
+
+func TestReleaseMonitorHealthBypassesOnlyPublicProbes(t *testing.T) {
+	monitor := &ReleaseMonitor{started: time.Now(), instanceID: "green", bootID: "private", draining: true}
+	engine := gin.New()
+	engine.Use(monitor.observe)
+	routes.RegisterCommonRoutes(engine)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(method, "/health", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, sysutil.BootID(), w.Header().Get(sysutil.BootIDHeader))
+		require.NotEqual(t, monitor.bootID, w.Header().Get(sysutil.BootIDHeader))
+	}
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/health", nil),
+		httptest.NewRequest(http.MethodHead, "/health/private", nil),
+	} {
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		require.Empty(t, w.Header().Get(sysutil.BootIDHeader))
+	}
+	require.Zero(t, monitor.totals.requests)
+	require.Zero(t, monitor.http)
+	require.False(t, monitor.snapshot(true).Ready)
 }

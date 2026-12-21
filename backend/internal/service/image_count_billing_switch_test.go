@@ -222,3 +222,34 @@ func TestCalculateRecordUsageCost_ChannelPerRequestContextTierUsesTokens(t *test
 		require.InDelta(t, 0.6, cost.TotalCost, 1e-12, "switch=%v: 应按上下文档 0.3 × 2 张结算", switchOn)
 	}
 }
+
+func TestImageChannelRequestTierPricePrecedence(t *testing.T) {
+	size := PricingInterval{TierLabel:"1K", PerRequestPrice: f64p(0.04)}
+	free := PricingInterval{TierLabel:"8K", PerRequestPrice: f64p(0)}
+	tokenFree := PricingInterval{MinTokens:1000, PerRequestPrice: f64p(0)}
+	paid := PricingInterval{MinTokens:1000, PerRequestPrice: f64p(0.3)}
+	for _, tc := range []struct {
+		name string
+		input int
+		tiers []PricingInterval
+		want float64
+	}{
+		{"explicit free without input",0, []PricingInterval{size,free},0},
+		{"explicit free with input",5000, []PricingInterval{size,free},0},
+		{"free before other tiers",5000, []PricingInterval{free,size,paid},0},
+		{"no tier",5000, []PricingInterval{size},0.25},
+		{"unlabelled zero",5000, []PricingInterval{size,tokenFree},0},
+		{"unlabelled paid",5000, []PricingInterval{size,paid},0.3},
+		{"open lower bound",1000, []PricingInterval{size,paid},0.25},
+		{"zero input",0, []PricingInterval{size,tokenFree},0.25},
+	} {
+		t.Run(tc.name,func(t *testing.T){
+			pricing := &ResolvedPricing{Mode:BillingModeImage,DefaultPerRequestPrice:0.25, RequestTiers:tc.tiers}
+			cost,err:=(&BillingService{}).calculatePerRequestCost(pricing,CostInput{
+				SizeTier:"8K",Tokens:UsageTokens{InputTokens:tc.input},RateMultiplier:1,
+			})
+			require.NoError(t,err)
+			require.Equal(t,tc.want,cost.ActualCost)
+		})
+	}
+}

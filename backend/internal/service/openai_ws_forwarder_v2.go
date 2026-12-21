@@ -771,8 +771,11 @@ readLoop:
 			hasSemanticOutput = true
 		}
 
-		if eventType == "error" || eventType == "response.failed" {
-			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+		switch eventType {
+		case "error", "response.failed":
+			if !markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage) {
+				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
+			}
 			if imageFailure := openAIWSImagePermissionFailure(message, lease.HandshakeHeaders()); imageFailure != nil {
 				imageFailure.OriginAccountID, imageFailure.OriginPlatform = account.ID, account.Platform
 				s.handleOpenAIWSImagePermissionDenied(ctx, account, message)
@@ -793,6 +796,8 @@ readLoop:
 				upstreamTerminalEvent = "response.failed"
 				return resultWithUsage(), &openAIWSImageOutputError{failure: imageFailure}
 			}
+		case "response.incomplete":
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
 		}
 
 		if eventType == "error" {

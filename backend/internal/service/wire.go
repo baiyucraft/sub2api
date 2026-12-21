@@ -25,6 +25,9 @@ import (
 type releaseActivationController struct {
 	mu             sync.Mutex
 	tasks          []releaseActivationTask
+	stopping       atomic.Bool
+	starting       sync.WaitGroup
+	images         sync.WaitGroup
 	watchStarted   bool
 	registrationOK bool
 	activated      bool
@@ -56,7 +59,86 @@ func (c *releaseActivationController) gated() bool {
 }
 
 func (c *releaseActivationController) permitsMaintenance() bool {
-	return !c.gated() || (c.ready.Load() && !c.failed.Load())
+	return !c.stopping.Load() && (!c.gated() || (c.ready.Load() && !c.failed.Load()))
+}
+
+// Fence new starts before stopping any background provider. Admission and
+// WaitGroup.Add share the fence mutex, but the callback may block or re-enter.
+func (c *releaseActivationController) runStart(start func() error) error {
+	c.mu.Lock()
+	if c.stopping.Load() {
+		c.mu.Unlock()
+		return nil
+	}
+	c.starting.Add(1)
+	c.mu.Unlock()
+	defer c.starting.Done()
+	return runReleaseActivationTask(start)
+}
+
+func (c *releaseActivationController) stopAdmission() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stopping.Store(true)
+	c.ready.Store(false)
+}
+
+// StopReleaseActivation is permanent and is called only for process shutdown.
+// The reversible slot drain must not close background activation.
+func StopReleaseActivation() {
+	backgroundReleaseActivation.stopAdmission()
+}
+
+// WaitForReleaseStarts joins callbacks admitted before the shutdown fence.
+func WaitForReleaseStarts(ctx context.Context) error {
+	return waitReleaseTasks(ctx, &backgroundReleaseActivation.starting)
+}
+
+func waitReleaseTasks(ctx context.Context, tasks *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() { tasks.Wait(); close(done) }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return nil
+	}
+}
+
+// ReleaseStopping applies only to final process shutdown, never to a slot drain.
+func ReleaseStopping() bool {
+	return backgroundReleaseActivation.stopping.Load()
+}
+
+// BeginAsyncImageRequest bridges the detached execution gap between HTTP 202
+// and the gateway's usage submission. The request ticket also survives crashes.
+func BeginAsyncImageRequest() func() {
+	return backgroundReleaseActivation.beginImageRequest()
+}
+
+func (c *releaseActivationController) beginImageRequest() func() {
+	c.mu.Lock()
+	if c.stopping.Load() {
+		c.mu.Unlock()
+		return nil
+	}
+	c.images.Add(1)
+	c.mu.Unlock()
+	finish := BeginReleaseRequest()
+	if finish == nil {
+		c.images.Done()
+		return nil
+	}
+	pendingUsageTasks.Add(1)
+	return sync.OnceFunc(func() {
+		finish()
+		pendingUsageTasks.Add(-1)
+		c.images.Done()
+	})
+}
+
+func WaitForAsyncImageRequests(ctx context.Context) error {
+	return waitReleaseTasks(ctx, &backgroundReleaseActivation.images)
 }
 
 func (c *releaseActivationController) register(start func() error) {
@@ -68,7 +150,7 @@ func (c *releaseActivationController) registerAsync(start func() error) {
 }
 
 func (c *releaseActivationController) startBeforeActivation(start func() error) {
-	if err := runReleaseActivationTask(start); err != nil {
+	if err := c.runStart(start); err != nil {
 		c.markFailure("pre_activation_failed")
 		logger.LegacyPrintf("service.release_activation", "Pre-activation background startup failed: %v", err)
 	}
@@ -80,7 +162,7 @@ func (c *releaseActivationController) registerTask(start func() error, checked b
 
 func (c *releaseActivationController) registerTaskNamed(name string, start func() error, checked bool) {
 	if !c.gated() {
-		if err := runReleaseActivationTask(start); err != nil {
+		if err := c.runStart(start); err != nil {
 			c.markFailure(name + "_failed")
 			logger.LegacyPrintf("service.release_activation", "Background activation failed: %v", err)
 		}
@@ -90,7 +172,9 @@ func (c *releaseActivationController) registerTaskNamed(name string, start func(
 		name = "background"
 	}
 	c.mu.Lock()
-	c.tasks = append(c.tasks, releaseActivationTask{start: start, checked: checked, name: name})
+	if !c.stopping.Load() {
+		c.tasks = append(c.tasks, releaseActivationTask{start: start, checked: checked, name: name})
+	}
 	c.mu.Unlock()
 }
 
@@ -103,18 +187,20 @@ func (c *releaseActivationController) markFailure(reason string) {
 }
 
 func (c *releaseActivationController) closeRegistration() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping.Load() {
+		return
+	}
 	if !c.gated() {
 		c.ready.Store(!c.failed.Load())
 		return
 	}
-	c.mu.Lock()
 	c.registrationOK = true
 	if c.watchStarted {
-		c.mu.Unlock()
 		return
 	}
 	c.watchStarted = true
-	c.mu.Unlock()
 	go c.watch()
 }
 
@@ -122,7 +208,7 @@ func (c *releaseActivationController) watch() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if c.failed.Load() {
+		if c.failed.Load() || c.stopping.Load() {
 			return
 		}
 		if c.ownsMarker() {
@@ -132,7 +218,7 @@ func (c *releaseActivationController) watch() {
 				<-ticker.C
 				continue
 			}
-			if c.activated {
+			if c.activated || c.stopping.Load() {
 				c.mu.Unlock()
 				return
 			}
@@ -158,7 +244,7 @@ func (c *releaseActivationController) watch() {
 				if !task.checked {
 					continue
 				}
-				if err := runReleaseActivationTask(task.start); err != nil {
+				if err := c.runStart(task.start); err != nil {
 					c.markFailure(task.name + "_failed")
 					logger.LegacyPrintf("service.release_activation", "Background activation failed for instance %s: %v", c.instanceID, err)
 					return
@@ -169,13 +255,15 @@ func (c *releaseActivationController) watch() {
 					continue
 				}
 				go func(start func() error) {
-					if err := runReleaseActivationTask(start); err != nil {
+					if err := c.runStart(start); err != nil {
 						c.markFailure("background_failed")
 						logger.LegacyPrintf("service.release_activation", "Background activation failed for instance %s: %v", c.instanceID, err)
 					}
 				}(task.start)
 			}
-			c.ready.Store(true)
+			c.mu.Lock()
+			c.ready.Store(!c.failed.Load() && !c.stopping.Load())
+			c.mu.Unlock()
 			return
 		}
 		<-ticker.C
@@ -761,9 +849,16 @@ func ProvideDeferredService(accountRepo AccountRepository, timingWheel *TimingWh
 	return svc
 }
 
+// SkipStartupSlotCleanupEnv is set automatically by the graceful supervisor when
+// spawning a replacement worker while the retiring worker still serves live requests.
+const SkipStartupSlotCleanupEnv = "SUB2API_SKIP_STARTUP_SLOT_CLEANUP"
+
 // ProvideConcurrencyService creates ConcurrencyService and starts slot cleanup worker.
 func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountRepository, cfg *config.Config) *ConcurrencyService {
 	svc := NewConcurrencyService(cache)
+	skipCleanup := (cfg != nil && cfg.Gateway.Scheduling.SkipStartupSlotCleanup) ||
+		os.Getenv(SkipStartupSlotCleanupEnv) == "1" ||
+		strings.TrimSpace(os.Getenv("SUB2API_BACKGROUND_ACTIVATION_FILE")) != ""
 	if cfg != nil {
 		svc.SetAccountLoadBatchCacheTTL(time.Duration(cfg.Gateway.Scheduling.LoadBatchCacheTTLMS) * time.Millisecond)
 	}
@@ -772,7 +867,7 @@ func ProvideConcurrencyService(cache ConcurrencyCache, accountRepo AccountReposi
 		// slots. Never perform process-prefix cleanup in that mode; TTL cleanup
 		// remains safe and starts below. A normal single-process boot retains the
 		// legacy stale-process cleanup.
-		if strings.TrimSpace(os.Getenv("SUB2API_BACKGROUND_ACTIVATION_FILE")) == "" {
+		if !skipCleanup {
 			if err := svc.CleanupStaleProcessSlots(context.Background()); err != nil {
 				logger.LegacyPrintf("service.concurrency", "Warning: startup cleanup stale process slots failed: %v", err)
 			}
@@ -1045,9 +1140,12 @@ func ProvideScheduledTestRunnerService(
 	scheduledSvc *ScheduledTestService,
 	accountTestSvc *AccountTestService,
 	rateLimitSvc *RateLimitService,
+	lockCache LeaderLockCache,
+	db *sql.DB,
 	cfg *config.Config,
 ) *ScheduledTestRunnerService {
 	svc := NewScheduledTestRunnerService(planRepo, scheduledSvc, accountTestSvc, rateLimitSvc, cfg)
+	svc.SetLeaderLock(lockCache, db)
 	startReleaseActivatedTask(svc.Start)
 	return svc
 }
@@ -1097,8 +1195,12 @@ func ProvideImageStorageSettingService(
 // 对象存储是异步图片任务的启用前提：仅当开关打开且凭证齐全时功能才可用，否则整体禁用
 // （handler 返回 404，不创建任务、不写 Redis），从而避免大 base64 结果撑爆 Redis。
 // 启用状态由 settings 服务在运行时解析，因此后台改开关后无需重启即可生效。
-func ProvideImageTaskService(store ImageTaskStore, settings *ImageStorageSettingService) *ImageTaskService {
-	return NewImageTaskServiceWithResolver(store, settings.Resolver(), defaultImageTaskTTL, defaultImageTaskExecutionTimeout)
+func ProvideImageTaskService(store ImageTaskStore, settings *ImageStorageSettingService, cfg *config.Config) *ImageTaskService {
+	resultTTL := defaultImageTaskTTL
+	if cfg.ImageTaskResultTTLSeconds > 0 {
+		resultTTL = time.Duration(cfg.ImageTaskResultTTLSeconds) * time.Second
+	}
+	return NewImageTaskServiceWithResolverAndResultTTL(store, settings.Resolver(), defaultImageTaskTTL, defaultImageTaskExecutionTimeout, resultTTL)
 }
 
 // ProvideBackupService creates and starts BackupService
@@ -1486,8 +1588,10 @@ func ProvideChannelMonitorRunner(
 	svc *ChannelMonitorService,
 	settingService *SettingService,
 	quotaFetcher *ChannelMonitorQuotaFetcher,
+	lockCache LeaderLockCache,
 ) *ChannelMonitorRunner {
 	r := NewChannelMonitorRunner(svc, settingService)
+	r.SetLeaderLock(lockCache)
 	if svc != nil {
 		// Ensure runtime reader is set even if ProvideChannelMonitorService
 		// was constructed without settings (tests / alternate providers).

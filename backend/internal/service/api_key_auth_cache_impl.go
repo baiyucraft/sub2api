@@ -14,7 +14,7 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 30 // v30: preserve managed monitor identity
+const apiKeyAuthSnapshotVersion = 31 // v31: managed monitor identity and group image_price_8k
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -406,6 +406,7 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			ImagePrice1K:                    apiKey.Group.ImagePrice1K,
 			ImagePrice2K:                    apiKey.Group.ImagePrice2K,
 			ImagePrice4K:                    apiKey.Group.ImagePrice4K,
+			ImagePrice8K:                    apiKey.Group.ImagePrice8K,
 			ImageCostRoutingEnabled:         apiKey.Group.ImageCostRoutingEnabled,
 			ImageCostRoutingMode:            apiKey.Group.ImageCostRoutingMode,
 			ImageCostTolerancePercent:       apiKey.Group.ImageCostTolerancePercent,
@@ -519,6 +520,7 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 			ImagePrice1K:                    snapshot.Group.ImagePrice1K,
 			ImagePrice2K:                    snapshot.Group.ImagePrice2K,
 			ImagePrice4K:                    snapshot.Group.ImagePrice4K,
+			ImagePrice8K:                    snapshot.Group.ImagePrice8K,
 			ImageCostRoutingEnabled:         snapshot.Group.ImageCostRoutingEnabled,
 			ImageCostRoutingMode:            snapshot.Group.ImageCostRoutingMode,
 			ImageCostTolerancePercent:       snapshot.Group.ImageCostTolerancePercent,
