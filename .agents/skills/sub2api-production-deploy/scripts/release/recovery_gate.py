@@ -628,7 +628,7 @@ _RECOVERY_RUNTIME_FILES = frozenset(
     {
         "backup-retention-clean.sh", "backup-release-retention-clean.sh",
         "bootstrap_backup_dr_assets.sh", "bootstrap_vm_signer.sh",
-        "production-recovery-retention-clean.sh", "production-space-clean.sh",
+        "production-recovery-retention-clean.sh", "production_recovery_points.py", "production-space-clean.sh",
         "promote-dr-baseline.sh", "sign-dr-evidence.sh", "sign-gate.sh",
         "production-capture-clean.py", "production_capture_evidence.py",
         "vm-only-validate.sh", "vm-validate.sh", "vm-probe-config.py", "vm-space-clean.sh", "vm-build-common.sh", "bootstrap.py", "production_bootstrap.py",
@@ -658,6 +658,7 @@ _RECOVERY_CONTROL_FILES = frozenset({
         "release/plugin_package.py", "release/plugin_state.py", "release/plugin_supervisor.py",
         "release/observer.py", "release/plugin_observer.py",
         "release/worker_errors.py", "release/terminal_receipt.py",
+        "daily/receive.py", "daily/release_transport.py",
         "release/backfill-activity-reward-costs.sh", "release/backup-host-space-clean.sh",
         "logging/release_logging/events.py", "logging/release_logging/redact.py",
         "logging/release_logging/retention.py",

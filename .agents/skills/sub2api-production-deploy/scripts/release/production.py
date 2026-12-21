@@ -18,8 +18,9 @@ from pathlib import Path
 from . import billing_baseline
 from .atomic import atomic_write, canonical_json
 from .backup_maintenance import UPLOAD_RESERVE_BYTES, ensure_backup_capacity
-from .capacity import (check_peak_capacity, dual_instance_budget,
-                       filesystem_peaks, measure, measure_live_capacity, promotion_reserve)
+from .capacity import (allocated, allocation_units, backup_estimates, check_peak_capacity, dual_instance_budget,
+                       filesystem_peaks, measure, measure_live_capacity, promotion_reserve,
+                       release_backup_phases, release_store_phases, release_transport_v2)
 from .environment import DeploymentEnvironment, deployment_role_nodes, load_deployment_environment
 from .gate import verify_gate
 from .manifest import committed_profile_contract, sha256_file, validate_image_id
@@ -266,6 +267,25 @@ def write_stage_bundle(destination: Path, files: dict[str, Path]) -> str:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+TRANSFER_FIELDS = {"backup_transfer_attempt", "recovery_tar_size", "recovery_extract_bytes"}
+TRANSFER_RECONCILE = r'''(cd "$state" &&
+  test ! -e backup-failure && test ! -L backup-failure &&
+  for file in backup-result backup-transfer recovery-point.age recovery-point.tar; do
+    for path in "$file" "$file.sha256"; do
+      test -f "$path" && test ! -L "$path" || exit 1
+      info=$(stat -c '%u:%g:%a:%h' "$path") || exit 1
+      case "$path:$info" in backup-*:0:0:400:1|recovery-point*:0:0:600:1) ;; *) exit 1 ;; esac
+    done
+    digest=$(sha256sum < "$file") || exit 1
+    printf '%s  %s\n' "${digest%% *}" "$file" | cmp -s - "$file.sha256" || exit 1
+  done &&
+  digest=$(sha256sum < recovery-point.age) &&
+  grep -Fxq "artifact_sha256=${digest%% *}" backup-result &&
+  size=$(stat -c %s recovery-point.age) && grep -Fxq "artifact_size=$size" backup-result &&
+  size=$(stat -c %s recovery-point.tar) && grep -Fxq "recovery_tar_size=$size" backup-transfer &&
+  cat backup-transfer)'''
 
 
 BACKUP_FIELDS = {
@@ -1402,7 +1422,85 @@ printf 'phase=%s\\n' "$phase"
             raise RuntimeError("frozen application differs from signed baseline")
         self.stage("release_state_captured", values)
 
-    def _generate_backup(self, attempt: int) -> dict[str, str]:
+    def _transport_budget(self) -> tuple[int, int]:
+        report = getattr(self, 'capacity_report', None)
+        estimates = report.get('estimates') if isinstance(report, dict) else None
+        if (not isinstance(estimates, dict) or report.get('status') != 'verified'
+                or report.get('release_id') != self.release_id or self.manifest.get('release_id') != self.release_id
+                or estimates.get('release_transport') != 'release-v2'
+                or self.manifest.get('deployment_mode') != self.deployment_mode
+                or (self.deployment_mode != 'downtime' and not self.blue_green)):
+            raise RuntimeError('unproven release-v2 capacity report')
+        daily = estimates.get('next_daily_bytes')
+        floor = self.profile.get('minimum_backup_free_bytes')
+        rack_floor = self.profile.get('minimum_rack_free_bytes')
+        if (type(daily) is not int or not 0 < daily < 10 ** 18
+                or type(rack_floor) is not int or not 10 * 1024 ** 3 <= rack_floor < 10 ** 18
+                or type(floor) is not int or not 5 * 1024 ** 3 <= floor < 10 ** 18 - UPLOAD_RESERVE_BYTES):
+            raise RuntimeError('invalid release-v2 daily reserve')
+        candidate = report.get('candidate')
+        if (not isinstance(candidate, dict)
+                or any(type(candidate.get(key)) is not int or candidate[key] <= 0
+                       for key in ('candidate_size', 'unpacked_bytes'))
+                or type(estimates.get('encrypted_bytes')) is not int or not 0 < estimates['encrypted_bytes'] <= daily
+                or type(estimates.get('migration_bytes')) is not int or estimates['migration_bytes'] < 0
+                or estimates.get('migration_kind') not in ('none', 'empty_table', 'unknown')):
+            raise RuntimeError('invalid release-v2 production estimates')
+        for role in ('racknerd', 'backup'):
+            node = report.get('nodes', {}).get(role, {})
+            measurements = node.get('measurements', {})
+            allocation_units(role, measurements)
+            if node.get('sufficient') is not True:
+                raise RuntimeError('unproven release-v2 storage identity')
+        return floor + UPLOAD_RESERVE_BYTES, daily
+
+    def _check_release_storage(self, *, sealed: bool, actual: int = 0, plain: int = 0,
+                               capture_daily: int = 0, extract: int = 0) -> tuple[int, int]:
+        """Recheck both devices without cleanup. Installed images are already on disk."""
+        floor, daily = self._transport_budget()
+        report = self.capacity_report
+        estimates = report['estimates']
+        previous = report['nodes']
+        current = {}
+        for role, node in (('racknerd', self.environment.direct_route['target_node']),
+                           ('backup', self.environment.deployment['backup_upload']['node'])):
+            self.environment.assert_current()
+            self.runner.assert_configuration_current()
+            observed = measure(self.runner, node, role, release_id=self.release_id)
+            if any(observed[key] != value for key, value in previous[role]['measurements'].items()
+                   if key.endswith(('_device', '_allocation_unit'))):
+                raise RuntimeError('release-v2 storage identity changed')
+            current[role] = observed
+        rack = current['racknerd']
+        encrypted = max(estimates['encrypted_bytes'], actual, plain)
+        daily = max(daily, actual, capture_daily)
+        if not sealed:
+            # A growing log can change the estimate between preflight and capture.
+            # Raise both budgets without mutating the original report.
+            fresh = backup_estimates(rack, current['backup'])
+            encrypted = max(encrypted, fresh['encrypted_bytes'])
+            daily = max(daily, fresh['next_daily_bytes'])
+        migration = estimates['migration_bytes']
+        if estimates['migration_kind'] == 'unknown':
+            migration = max(migration, rack['database_bytes'])
+        costs = release_backup_phases(rack, encrypted, daily, migration, sealed=sealed, extract=extract)
+        dual = report.get('dual_instance', {})
+        for phase in costs.values():
+            for name, amount in dual.get('additional_disk_bytes', {}).items():
+                phase[name] = phase.get(name, 0) + allocated(amount, rack[name + '_allocation_unit'])
+        production = filesystem_peaks('racknerd', rack, costs, self.profile['minimum_rack_free_bytes'],
+                                      inode_costs=dual.get('additional_disk_inodes'))
+        pending = release_store_phases(current['backup'], encrypted, daily, sealed=sealed)
+        backup = filesystem_peaks('backup', current['backup'], pending, floor)
+        if not all(device['sufficient'] for device in production + backup):
+            raise RuntimeError('insufficient release-v2 capture or promotion capacity')
+        if not sealed:
+            return next(device['peak_write_bytes'] for device in production if 'state' in device['paths']), daily
+        # After promotion the profile directory also exists. Do not charge it twice.
+        releases = next(device for device in backup if 'releases' in device['paths'])
+        return releases['required_bytes'] - pending['promotion']['releases'], daily
+
+    def _generate_backup(self, attempt: int, *, capture_daily: int = 0, capture_bytes: int = 0) -> dict[str, str]:
         attempt_id = f"{self.release_id}-{attempt}"
         backup_values = {"RELEASE_DIR": self.release_dir, "BACKUP_ATTEMPT_ID": attempt_id}
         upload = self.environment.deployment["backup_upload"]
@@ -1414,6 +1512,20 @@ printf 'phase=%s\\n' "$phase"
         })
         if self.manifest.get("recovery_gate", {}).get("schema") == 2:
             backup_values["AGE_RECIPIENT_FILE"] = f"{self.release_dir}/backup-recipient.txt"
+        v2 = release_transport_v2(self.manifest)
+        if v2:
+            if attempt != 1:
+                raise RuntimeError('release-v2 must not recapture')
+            minimum, daily = self._transport_budget()
+            if (type(capture_daily) is not int or not daily <= capture_daily < 10 ** 18
+                    or type(capture_bytes) is not int or not 0 < capture_bytes < 10 ** 18):
+                raise RuntimeError('unverified release-v2 capture reserve')
+            rack = self.capacity_report['nodes']['racknerd']['measurements']
+            backup_values.update(RELEASE_TRANSPORT_V2=1, RELEASE_MINIMUM_FREE_BYTES=minimum,
+                                 RELEASE_NEXT_DAILY_BYTES=capture_daily,
+                                 RELEASE_PRODUCTION_FLOOR=self.profile['minimum_rack_free_bytes'],
+                                 RELEASE_CAPTURE_BYTES=capture_bytes, RELEASE_STATE_DEVICE=rack['state_device'],
+                                 RELEASE_STATE_UNIT=rack['state_allocation_unit'])
         backup_env = quoted_env(backup_values)
         fields = BACKUP_FIELDS
         if getattr(self, "deployment_mode", None) == "downtime" or self.blue_green:
@@ -1422,7 +1534,7 @@ printf 'phase=%s\\n' "$phase"
             return self.run_remote(
                 "racknerd",
                 f"RELEASE_LOCK_HELD=false {backup_env} {self.active_assets}/backup.sh",
-                fields,
+                fields.union(TRANSFER_FIELDS) if v2 else fields,
                 timeout=2400,
             )
         except BaseException as backup_error:
@@ -1444,6 +1556,18 @@ printf 'phase=%s\\n' "$phase"
                         "cat \"$state/backup-result\"",
                         fields,
                     )
+                    if v2:
+                        # Bind the second read to the exact result bytes already received.
+                        ordered = online_receipt(self.release_id, values)
+                        raw = ''.join(f'{k}={v}\n' for k, v in ordered.items()).encode()
+                        digest = hashlib.sha256(raw).hexdigest()
+                        values.update(self.run_remote(
+                            "racknerd",
+                            f"set -Eeuo pipefail; state={shlex.quote(self.state_dir)}; "
+                            f"cd \"$state\" && printf '%s  backup-result\\n' {digest} | sha256sum -c --status - && "
+                            + TRANSFER_RECONCILE,
+                            TRANSFER_FIELDS,
+                        ))
                     self.stage("backup_result_reconciled", {"backup_result_reconciled": "true"})
                     reconciled = True
                     break
@@ -1473,14 +1597,29 @@ printf 'phase=%s\\n' "$phase"
         return values
 
     def backup(self) -> None:
+        manifest = getattr(self, 'manifest', {})
+        v2 = release_transport_v2(manifest)
+        capacity = getattr(self, 'capacity_report', None)
+        if v2:
+            capture_bytes, capture_daily = self._check_release_storage(sealed=False)
+        elif ((capacity or {}).get('estimates', {}).get('release_transport') == 'release-v2'
+              or manifest.get('schema') == 2 and manifest.get('release_asset_sha256', {}).get(
+                  '.agents/skills/sub2api-production-deploy/scripts/maintenance/release/backup.sh')):
+            # Never execute a signed historical backup with different local assets.
+            raise RuntimeError('release backup assets do not match the signed contract')
+        # The 600s history entry is a progress hint. The SSH command and
+        # the non-renewable clock in backup.sh both have a 2400s ceiling.
         self.stage("backup", timeout=600)
         values: dict[str, str] | None = None
-        generation_delays = (0, *BACKUP_GENERATION_UPLOAD_RETRY_DELAYS)
+        generation_delays = (0,) if v2 else (0, *BACKUP_GENERATION_UPLOAD_RETRY_DELAYS)
         for attempt, delay in enumerate(generation_delays, start=1):
             if delay:
                 time.sleep(delay)
             try:
-                values = self._generate_backup(attempt)
+                if v2:
+                    values = self._generate_backup(attempt, capture_daily=capture_daily, capture_bytes=capture_bytes)
+                else:
+                    values = self._generate_backup(attempt)
                 break
             except BackupGenerationFailure as error:
                 failure = error.failure
@@ -1494,6 +1633,17 @@ printf 'phase=%s\\n' "$phase"
                     raise
         if values is None:
             raise RuntimeError("production backup did not produce a result")
+        if v2:
+            values = dict(values)
+            transfers = values.pop('backup_transfer_attempt', '')
+            tar_size = values.pop('recovery_tar_size', '')
+            extract = values.pop('recovery_extract_bytes', '')
+            name = re.fullmatch(r'sub2api-([0-9]{8}T[0-9]{6}Z)\.tar\.age', values.get('transport_artifact', ''))
+            if (transfers not in ('1', '2', '3') or not re.fullmatch(r'[1-9][0-9]{0,17}', tar_size)
+                    or not re.fullmatch(r'[1-9][0-9]{0,17}', extract)
+                    or not name or values.get('artifact') != f'sub2api-{self.release_id}-{name[1]}.tar.age'
+                    or name[1] > values.get('redis_started_at', '')):
+                raise RuntimeError('release-v2 transfer evidence is invalid')
         self.backup_values = values
         if values.get("local_restore_point_ready") != "true":
             raise RuntimeError("local coordinated restore point is not ready")
@@ -1503,12 +1653,21 @@ printf 'phase=%s\\n' "$phase"
         artifact_size = values.get("artifact_size", "")
         if not isinstance(artifact_size, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", artifact_size):
             raise RuntimeError("backup artifact size is invalid")
-        # The transport copy is already uploaded. Promotion writes another
-        # complete encrypted copy, so reserve its exact size before proceeding.
-        capacity = getattr(self, 'capacity_report', None)
-        daily_reserve = promotion_reserve(capacity, int(artifact_size)) if capacity is not None else 0
+        # Legacy transports copy at promotion. V2 has already charged the one
+        # payload to releases, including on an idempotent promotion retry.
+        if not v2:
+            daily_reserve = promotion_reserve(capacity, int(artifact_size)) if capacity is not None else 0
         minimum_free = self.profile['minimum_backup_free_bytes'] + (UPLOAD_RESERVE_BYTES if capacity is not None else 0)
-        if getattr(self, 'before_claim_guard', None) is not None:
+        if v2:
+            if int(artifact_size) >= 10 ** 18:
+                raise RuntimeError('release-v2 backup artifact size is invalid')
+            minimum_after_copy, daily_reserve = self._check_release_storage(
+                sealed=True, actual=int(artifact_size), plain=int(tar_size), capture_daily=capture_daily, extract=int(extract),
+            )
+            self.stage("backup_transfer_verified", {"backup_transfer_attempt": transfers,
+                                                    "backup_attempt_id": values["backup_attempt_id"],
+                                                    "recovery_tar_size": tar_size, "recovery_extract_bytes": extract})
+        elif getattr(self, 'before_claim_guard', None) is not None:
             from .capacity import filesystem_peaks, measure
 
             if capacity is None:
@@ -1527,9 +1686,10 @@ printf 'phase=%s\\n' "$phase"
                 self.runner, self.environment, self.profile["minimum_backup_free_bytes"],
                 self.gate_dir.parent, self.release_id, pending_write_bytes=int(artifact_size), next_daily_bytes=daily_reserve,
             )
-        minimum_after_copy = minimum_free
-        if capacity is not None:
-            minimum_after_copy = max(minimum_free, storage_check['last_required_free_bytes'] - int(artifact_size))
+        if not v2:
+            minimum_after_copy = minimum_free
+            if capacity is not None:
+                minimum_after_copy = max(minimum_free, storage_check['last_required_free_bytes'] - int(artifact_size))
         promotion_script = MAINTENANCE_ROOT / "promote-backup.sh"
         temp_dir: str | None = None
         staging_error: BaseException | None = None
@@ -1556,6 +1716,7 @@ printf 'phase=%s\\n' "$phase"
                     "ARTIFACT_SHA256": values["artifact_sha256"],
                     "MINIMUM_FREE_BYTES": minimum_free,
                     "NEXT_DAILY_BYTES": daily_reserve,
+                    **({"ARTIFACT_SIZE": artifact_size, "RELEASE_TRANSPORT_V2": 1} if v2 else {}),
                 }
             )
             promoted = None

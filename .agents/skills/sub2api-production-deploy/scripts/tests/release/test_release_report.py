@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from release import cli, observer, production, recovery_bundle, recovery_evidence, release_report as reports, supervisor
-from release.worker_errors import ReleaseChildFailure, run_release_child
+from release.worker_errors import ReleaseChildFailure, diagnostic, run_release_child
 from test_recovery_bundle import materialize
 
 
@@ -74,6 +74,28 @@ def test_report_uses_signed_pending_not_profile_delta_and_distinguishes_reopen(r
         drain_to_routes_verified=30, finalize=10)
     assert "direct_streaming" in report["outstanding"] and report["checks"]["dmit_route_health"] == "pass"
     assert PRIVATE not in json.dumps(report)
+
+
+@pytest.mark.parametrize("stage, reported, failed", [
+    ("backup_transfer_verified", "backup_transfer_verified", "backup_transfer_verified"),
+    ("backup_transfer_verified_" + PRIVATE, "unknown", "runner"),
+])
+def test_transfer_stage_preserves_failure_without_proving_promotion(run_dir, stage, reported, failed):
+    history = [dict(stage="backup", at=15), dict(stage=stage, at=28, evidence=dict(
+        backup_transfer_attempt="2", backup_attempt_id=IDENTIFIER + "-1", recovery_tar_size="1024"))]
+    write(run_dir, "gate/production-result.json", dict(release_id=IDENTIFIER, status="failed",
+                                                       stage=stage, history=history))
+    details = diagnostic(stage, production.RemoteCommandFailed(PRIVATE, 41))
+    error = ReleaseChildFailure("production_release", subprocess.CalledProcessError(
+        1, [PRIVATE], stderr=json.dumps(details).encode()))
+    reports.publish_report(run_dir, error=error)
+    report = json.loads((run_dir / reports.REPORT).read_bytes())
+    assert report["production_stage"] == reported
+    assert report["failure"]["stage"] == failed and report["failure"]["remote_exit_code"] == 41
+    assert report["backup"] == dict(promotion="unknown", artifact_sha256=None, bytes=None)
+    assert report["duration_seconds"]["backup"] is None and report["verification"] == "unproven"
+    summary = reports.summary(run_dir)
+    assert failed in summary and PRIVATE not in summary and PRIVATE not in json.dumps(report)
 
 
 def test_downtime_prefers_utc_receipt_and_measures_v2_preflight(run_dir):

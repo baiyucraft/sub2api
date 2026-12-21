@@ -17,9 +17,11 @@
 python -IB .agents/skills/sub2api-production-deploy/scripts/release/bluegreen_isolated.py --proof <已核对的构建证明或manifest.json> --bundle .tmp/<唯一名称>.tar
 ```
 
+`daily/` 下仅纳入 `daily/release_transport.py`。打包和复核清单时均须有该助手和对应测试文件，任一文件变化都要重新冻结。新增用例只在本轮临时目录用合成目录和锁文件验证挂载 ID、`renameat2(RENAME_NOREPLACE)` 的冲突拒绝及成功改名、目录 `fsync` 和非阻塞 `flock` 互斥。它不调用接收或晋升入口，不访问真实备份。
+
 1. 使用部署工具的 `RunLock`、`vm_guard`、`VMLease` 和专用 `local_vm` 连接。核对当前租约、启动归属及来宾 `boot_id`，独占来宾 `/usr/local/libexec/.sub2api-release-unit.lock`。锁、归属、启动代际任一无法证明就停止操作。留足 Docker、构建缓存和临时目录的共盘空间，脚本的 8 GiB 下限不能预测构建峰值。
 2. 以受管连接传入归档并核验原始字节 SHA-256。只在新建的 `/opt/sub2api-deploy/bg-lab-<16位小写十六进制>/` 展开，得到 `source/`、`dependencies.json`、`legacy-aggregation.go`。不更新 VM 展示服务或其 Git checkout。在 `source/` 使用 `/opt/sub2api-deploy/bluegreen-venv/bin/python3 -IB` 运行同路径 `bluegreen_isolated.py --inventory`，要求输出与本地 `inventory_sha256` 相等。
-3. 同一受管会话继承已独占的文件描述符 8，以 root 使用同一解释器运行 `bluegreen_isolated.py --frozen-sha256 <inventory_sha256> --boot-id <本次租约的来宾启动ID> --scenario <场景>`。先跑 `linux`，保存 `linux-checks/pytest.log`、`pytest.xml` 和 `results.json`。要求 41 项全部通过，包括 6 项真实 `flock`、符号链接父目录命中 `unsafe state`、日志符号链接及三项探针 inode 检查。按模块、类和用例名核验，不接受跳过。另跑下述非 root PostgreSQL 用例。
+3. 同一受管会话继承已独占的文件描述符 8，以 root 使用同一解释器运行 `bluegreen_isolated.py --frozen-sha256 <inventory_sha256> --boot-id <本次租约的来宾启动ID> --scenario <场景>`。先跑 `linux`，保存 `linux-checks/pytest.log`、`pytest.xml` 和 `results.json`。保留原 41 项顺序，包括 6 项保留锁并发检查、符号链接父目录命中 `unsafe state`、日志符号链接及三项探针 inode 检查。末尾追加 `tests/release/test_release_transport.py::test_linux_kernel_primitives_on_synthetic_files_only`。按模块、类和用例名核验，要求清单中的 42 项各通过一次，缺项、额外、重复、替代、跳过或失败均拒绝。另跑下述非 root PostgreSQL 用例。
 4. 依次跑 `empty`、`expand`、`prefix`、`complete`。分别覆盖空计划、两步扩展、A 已提交待 B、两步均已提交。仅在临时构建目录追加合成 SQL。每轮先用原版 296 镜像核实业务健康、内部探针缺失、历史不变且未切流，确认明确暂停后才停止它并启动兼容应用。正向演练另起空库。保存每轮 `observed-<场景>.json`、报告摘要和退出码，核对开跑与结束的源树摘要。任何输入改变均重新冻结，勿沿用旧证据。
 5. 运行下述独立专项，保存各自证据。仅清理本轮拥有的容器、网络、数据目录与临时标签。按租约归属收尾并核对电源、清理、释放状态。应用容器内 `boot_id` 证明进程重启。宿主重启需要另行受管编排、重新核验来宾代际和锁，不能跨重启沿用已打开的文件描述符。
 

@@ -169,11 +169,9 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-recovery-points --mode apply --plan-sha256 <plan_sha256> --cutoff-epoch <cutoff_epoch>
 ```
 
-该入口只处理 `${PRODUCTION_ROOT}/backups/release-state` 中结构完整、checksum 通过、已进入
-`consumed` 或 `recovered` 终态的历史恢复点。默认保留最近 3 天全部有效恢复点；窗口内不足
-3 个时补足最近 3 个。当前/上一发布、reconciliation、状态不明以及活动 claim 始终保护。
-dry-run 生成候选 ID、容量、`cutoff_epoch` 和 `plan_sha256`；apply 必须携带同一 cutoff 和 checksum，候选漂移即停止。
-它不会删除 PostgreSQL、Redis、release 目录、candidate、Gate 或 Docker 镜像。
+`release/production_recovery_retention.py`、`production-recovery-retention-clean.sh` 和 `production_recovery_points.py` 只轮换生产 `backups/release-state`。旧版常规保留 3 天且至少 3 份，新策略跨 profile 全局保留最新一个证据完整的有效点，再保留当前、上一发布和不能排除的前驱、未决、未知、失败、回退、占用、引用及最后恢复依据。按历史三件或五件合同核对原签名、终态、实包、回执、完整性和时间。受阻点原样保护，不计作替代。只有能证明在服稳定、受阻仅影响自身、无全局未决或交叉依赖时，才可轮换其他独立已收口点。
+
+完整性通过不能证明同包真实恢复。已有同包签名审阅须完整复验，冲突即停。先用 `maintenance/release/slot-identity.sh` 核实在服身份。核对 `retention_limit` 和 `restore_status`，v4 计划绑定盘点摘要 `inventory_sha256`。`plan_restore_ids` 记录盘点时的同包还原实证点，`restore_ids` 记录仍留存的实证点。`exception_ids` 包含可列名的 `unknown_ids`，另计 `unlisted_unknown_count`，有无法列名的点时禁止清理。最新点仅通过完整性核验时，明示还原性未验证，另保留最近已实还原的有效点及终态不早于其采集的其他实证点。常规轮换无须为在服点另签同包 Full DR。仅将明确更早且无依赖的旧点列入候选。apply 按同一 `plan_sha256` 和 `cutoff_epoch` 在锁内重算、逐点留凭和复验，漂移即停。实际释放以 `df` 差值为准。先清理后部署时须先验证修复，再完成核准清理及留存复核，之后按原发布门禁继续。详见[生产恢复点保留合同](../../references/backup-and-restore.md#生产恢复点-retention)。
 
 备份机历史 release bundle 清理也必须先 dry-run，再用同一 `plan_sha256` 和逐个明确批准的 release ID apply：
 
@@ -190,7 +188,11 @@ dry-run 生成候选 ID、容量、`cutoff_epoch` 和 `plan_sha256`；apply 必�
 
 发布过程只验证 `.ssh.local.deployment.health_routes.direct` 与 `.ssh.local.deployment.health_routes.relay` 指定的 HTTPS `/health` 路由，以及候选容器自身健康；不读取账号池或 Canary 凭据，不发送模型或管理 API 请求，也不生成 usage attribution。流式响应与 usage attribution 明确记录为 `not_checked`。worker 在 doctor 到最终收口期间持有同一把 OS 锁；调用端关闭 stdout 或超时不会中止 runner。
 
-发布恢复点仅在受限上传阶段明确失败时，才以新的 transport 名称重新生成并重试最多两次；数据库、Redis、配置、归档或加密阶段失败仍立即停止。每次失败的阶段、退出码和尝试次数进入 `production-result.json`，协调恢复不得抹去该诊断证据。
+签名维护资产选择 `release-v2`。先在备份机安装并验真 `daily/release_transport.py`，限定受限账号只能无参数调用，更新 `daily/receive.py` 强制入口，最后启用匹配的发布脚本。`check release-v2` 握手须在生产采集前成功。握手和每次发送须用 `RELEASE_TRANSFER_TIMEOUT_SECONDS` 把 SSH 限制在剩余预算内。单次打包加密后仅 `upload release-v2` 可携同名、同长度、同 SHA-256 原密文重试两次。受信端核对前缀后续写，四文件验真并在 `releases` 同一挂载内无覆盖改名晋升。禁止降级，旧 `upload daily` 仍按复制路径独立核算。见[协议及安装顺序](../../references/backup-and-restore.md#受限接收与原子晋升)。
+
+`capacity.py` 按设备核算生产备份、回退、迁移、镜像及下次日备并存峰值，保持至少 10 GiB 生产余量和独立异地副本。备份机按最低余量加 512 MiB、一份密文和下次日备预留核算。已落盘字节不重复计入同挂载晋升，日备按估计与实包较大值预留。采集前和封存后重测。接收时应逐块复核各盘预算，外部写入仍有并发窗口，空间不足或设备漂移即停。
+
+`backup_transfer_verified` 仅记录已验传输，失败诊断与发布报告保留此阶段，未知阶段继续脱敏。报告仅从 `backup_verified` 取正式晋升证据和备份结束时间。未取得晋升回执前不得据传输阶段认定备份或发布成功。
 
 迁移与候选启动阶段使用不含凭据的原子 stage marker。`switch.sh` 失败时，runner 必须在协调恢复前把最后完成的阶段写入 `production-result.json`；恢复仍按原合同清理远端明文 marker，不因诊断而保留额外敏感状态。
 

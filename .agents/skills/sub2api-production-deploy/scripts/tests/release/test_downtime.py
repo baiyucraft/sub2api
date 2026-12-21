@@ -535,7 +535,7 @@ def test_online_dump_and_verified_point_before_stop_and_migration():
     assert backup.index('pg_advisory_lock(') < backup.index('redis_command --rdb')
     assert backup.index('pg_export_snapshot') < backup.index('pg_advisory_unlock(') < backup.index('--snapshot=')
     assert backup.index('redis_command --rdb') < backup.index('pg_export_snapshot') < backup.index('--snapshot=')
-    assert backup.index('backup_stage=encrypt') < backup.index('backup_stage=local_restore_point') < backup.rindex('then upload_backup;')
+    assert backup.index('backup_stage=encrypt') < backup.index('backup_stage=local_restore_point') < backup.index('if backup_upload_send_release ')
     stop = (ASSETS / 'stop-downtime.sh').read_text()
     assert stop.index('assert_online_backup_receipt') < stop.index('drain_downtime_ingress') < stop.index('stop_downtime_application old')
     assert 'assert_downtime_point' not in stop

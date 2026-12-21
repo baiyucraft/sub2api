@@ -40,7 +40,7 @@ _STAGES = frozenset("""
     production_preflight_v2 production_preflight_verified production_preflight_v2_verified
     production_preflight_failed pre_switch_public_health_preflight pre_switch_public_health_failed
     pre_switch_public_health_verified freeze release_state_captured backup backup_result_reconciled
-    backup_generation_failed backup_verified downtime_draining downtime_command_failed downtime_stopped
+    backup_generation_failed backup_transfer_verified backup_verified downtime_draining downtime_command_failed downtime_stopped
     downtime_waiting_for_requests downtime_requests_checked resume_before_claim_blocked
     migration_preflight_context_verified nginx_ingress_apply nginx_ingress_applied migration_and_switch
     migration_switch_failed candidate_started candidate_healthy public_route_verification nginx_reloaded

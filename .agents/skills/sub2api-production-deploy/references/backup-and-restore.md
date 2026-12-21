@@ -84,11 +84,11 @@ ${deployment.backup_upload.node}
 4. 发出 `upload scheduled <name> <sha256> <size>`。上传成功后复验本地 SHA-256 和在线状态，再发出 `confirm scheduled <name> <sha256> <size>`。确认返回后再次核对在线状态。两份收据都必须匹配文件名、摘要和字节数，且备份机至少有 5 GiB 可用空间。
 5. 确认通过后，仅轮换 `sub2api-YYYYMMDDTHHMMSSZ.tar.age` 格式的生产包，保留最新两份。带 release ID 的资产在轮换范围之外。上传或确认失败时保留生产副本和旧包，输出失败阶段。
 
-备份机唯一受限入口为 `/usr/local/sbin/sub2api-backup-receiver`，脚本来源是 `scripts/daily/receive.py`。只有 `upload baseline` 转交既有的 `/usr/local/libexec/sub2api-backup-receiver-legacy`。发布 transport 继续使用 `upload daily` 接收，收据兼容旧调用，接收过程不触发轮换。
+备份机唯一受限入口为 `/usr/local/sbin/sub2api-backup-receiver`，脚本来源是 `scripts/daily/receive.py`。只有 `upload baseline` 转交既有的 `/usr/local/libexec/sub2api-backup-receiver-legacy`。历史发布 transport 兼容 `upload daily`，新发布使用[受限 release-v2 接收](#受限接收与原子晋升)。两者均不触发 daily 轮换。
 
 scheduled 模式在 retention 锁下验真。上传时核对空间、密文头、字节数和 SHA-256，再发布成对的密文与 `.sha256`。确认时重新读取同一对文件并核验内容，随后调用由 `release/backup-retention-clean.sh` 安装的 `/usr/local/libexec/sub2api-daily-retention`。清理计划绑定本次名称与摘要，确认该包为最新一组后，同一 `plan_sha256` 才允许 apply。备份机保留该组，旧包按[备份机容量清理合同](#备份机容量清理合同)处理。
 
-接收端使用 Python 3.11 或更高版本。调度清理按顺序独占晋升锁和 retention 锁，二者均由 root 持有，单链接。对 `.release-promotion.lock` 仅给受限上传用户添加读取 ACL，权限显示为 `0640`，所属组无读取权。`.backup-retention.lock` 使用 `0644`。正式发布从上传到晋升全程冻结定时备份，避免尚待晋升的 transport 进入清理候选。
+接收端使用 Python 3.11 或更高版本。调度清理按顺序独占晋升锁和 retention 锁，二者均由 root 持有，单链接。对 `.release-promotion.lock` 仅给受限上传用户添加读取 ACL，权限显示为 `0640`，所属组无读取权。`.backup-retention.lock` 使用 `0644`。正式发布期间继续冻结生产定时备份。新发布的暂存目录位于 `releases`，与 `daily` 隔离。
 
 手工触发时记录起始时间，先确认 service 未运行且 timer 未正在激活。服务成功后，核对新包 mtime 晚于起始时间、异地同名密文与校验文件存在、本地及异地 SHA-256 相同。结果只记名称、字节数、mtime、摘要及状态。若 `/etc/sub2api-backup.env` 未配置 Healthchecks URL，报告 `backup completed, external alerting incomplete`。
 
@@ -102,7 +102,7 @@ scheduled 模式在 retention 锁下验真。上传时核对空间、密文头�
 
 1. `freeze` 仅冻结备份任务并保存旧槽位、容器、镜像、配置及迁移清单。业务保持在线。只用已验证不会重启服务的备份入口。
 2. 采集前取得调度器的 `scheduler_outbox_cleanup` 清理锁，允许业务写入和消费，防止待重放事件被提前删除。先取 Redis RDB，记录 `redis_started_at` 和采集前后调度水位。再由 PostgreSQL 只读事务导出快照，立即释放清理锁，记录 `postgres_snapshot_at`。`pg_dump --snapshot`、核心表计数和内容摘要、迁移与数据库元数据共用该快照。集群 globals 独立读取，序列只作水位上界。配置与 data 在线复制并记录 `files_copied_at`。跨存储没有原子快照，回执应为 `backup_capture=online`、`cross_store_writes_frozen=false`、`traffic_preserved=true`。
-3. 加密并在 root-only release state 校验 tar、age 的 checksum 和 tar 可读性，再上传密文并记录 `backup_completed_at`。仅上传失败可按现有次数重新采集，回包丢失核对本次 attempt 的完整回执。异地晋升必须验证 release、checksum 与剩余空间。失败保持旧服务在线、恢复备份任务并收口，证据不明保留 claim。
+3. 按签名资产选择备份协议。`release-v2` 在采集前完成受限握手。校验并封存本地 tar 和 age 后上传同一密文，只有密文发送可以在采集脚本内重试。收到精确回执后记录 `backup_completed_at`。主控失联先核对本次完整回执，禁止重跑采集。异地晋升必须验证 release、checksum 与剩余空间。失败时保持旧服务在线，按原合同恢复备份任务并收口，证据不明保留 claim。
 4. `backup_verified` 后核对回执与本地恢复点，记录 `drain_started_at`。持久化本次排空意图后只发一次 Nginx QUIT。入口在 600 秒内须确认 `inactive`、无残留 Nginx 进程、排空中的 worker 和已建立的应用连接均为零。追平 outbox 后重验入口和写者，记录容器 ID、镜像和启动时间。按完整容器 ID 优雅停止，Docker 不设强杀倒计时，客户端最多等 65 秒。确认正常退出，无其他应用写者、PostgreSQL 客户端或预备事务及额外 Redis 客户端，复核调度水位，记录 `stopped_at` 与 `writes_frozen=true`。超时或观测不明停止发布。
 5. 迁移前在锁内重验同一容器、退出证据、槽位、配置、镜像、迁移清单、停写状态和晋升回执对应的本地 tar、age。生产数据计划基于停写时的实时数据。正常升级与应用回退均保留 PostgreSQL、Redis 和 data。
 
@@ -163,15 +163,33 @@ redis_restored_expiring_keys <= redis_backup_expiring_keys
 
 ## 受限接收与原子晋升
 
-受限上传 receiver 的 transport 命名规则与发布恢复点的语义名称是两层协议，不能混为一个字段：
+签名 manifest schema 2 中 `maintenance/release/backup.sh`、`backup-upload.sh`、`promote-backup.sh` 的 SHA-256 与本地实字节和协议标记共同决定是否使用 `release-v2`。只凭 profile 不可切换协议。混用资产或握手失败即停，禁止回退 `upload daily`。旧闭包留用原工具和原容量预算。
+
+`daily/receive.py`、`daily/release_transport.py` 和 `release/production_recovery_points.py` 各自独立变更均属恢复敏感变更，要求 `full`、独立恢复演练和签名审阅。手工指定 `full` 不能代替审阅。
+
+### 接收端准备顺序
+
+1. 先核对备份机 Linux、Python 3.11+、`/proc/self/fdinfo` 和 `renameat2(RENAME_NOREPLACE)` 支持。`/srv/sub2api-backups` 及 `releases` 由 root 所有，组和其他用户不可写。`daily` 仍归非 root 受限上传用户，权限 `0700`。预置[两把锁及其权限](#每日备份)，保留既有 scheduled、daily 和 baseline 入口。
+2. 将同一受审版本的 `scripts/daily/release_transport.py` 安装为 `/usr/local/libexec/sub2api-release-transport-v2`，`root:root 0755`、普通单链接，父路径由 root 控制，禁止符号链接。从受信完整提交读取助手的 Git blob 原字节计算 SHA-256，不经文本管道或换行转换。将结果与同提交 `receive.py` 的 `RELEASE_HELPER_SHA256`、`backup-upload.sh` 和 `promote-backup.sh` 的 `helper_sha256` 逐一核对。安装后对目标文件复算同一摘要，任一不符即停。只给 `daily` 的属主通过 `/usr/bin/sudo -n -- /usr/local/libexec/sub2api-release-transport-v2` 无参数、非交互调用的权限。sudoers 必须显式限定空参数 `""`，不得准许任意参数、`--promote`、解释器或 shell。保留 `SUDO_UID` 并保证标准输入字节透明。
+3. 再用 `scripts/daily/receive.py` 更新唯一强制命令 `/usr/local/sbin/sub2api-backup-receiver`，核对受限账号、无参数授权和旧协议兼容。最后启用匹配的签名发布资产。助手和接收器需单独安装核验，仓库登记不会更新远端。回退前先核对未决上传和晋升结果，禁止用旧流程接管新暂存目录。
+
+### 一次生成与传输
+
+`backup_upload_init` 在全局备份锁内、采集前完成下列握手。`minimum` 为备份机最低余量加 512 MiB，`next_daily` 为下次日备预留，容量均用十进制字节。以下为受限 SSH 的协议帧，响应必须精确匹配、仅一个末尾换行且退出码为零。
+
+启用前核对发送端与受限上传脚本的超时约定。握手和每次发送前都须从同一截止时刻计算剩余秒数，以 `RELEASE_TRANSFER_TIMEOUT_SECONDS` 约束整次 SSH 调用。等待和重试消耗同一预算，不能只限制连接时间或重置整段时限。预算耗尽、字段无效或回执不明时不得推断成功。该值只在发送端使用，不增加远端协议字段。
 
 ```text
-生产生成 encrypted artifact
-  -> receiver 接受标准 transport name
-  -> 校验 transport checksum
-  -> 备份机映射 immutable release name
-  -> exact-content bundle 原子晋升
+check release-v2 <release_id> <minimum> <next_daily>
+READY release-v2 <release_id> <helper_sha256>
+upload release-v2 <release_id> <name> <sha256> <size> <minimum> <next_daily>
+OK <name> <sha256>
 ```
+
+- 停机或蓝绿在线备份的采集标识固定为 `<release_id>-1`。在 `backups/release-state/<release_id>` 私有目录中只生成一次 tar。源文件校验、tar 内容及成员双向比较、同步落盘和校验通过后才能移除采集工作目录。仅对这份 `recovery-point.tar` 加密一次，发布 `recovery-point.age` 和各自校验文件。生产不另写 `automated` 发布副本。`artifact` 是 `sub2api-<release_id>-<UTC>.tar.age` 语义名，`transport_artifact` 是 `sub2api-YYYYMMDDTHHMMSSZ.tar.age`，两者对应同一密文。
+- 采集脚本只允许在同一锁和执行预算内重试上传，首次失败后依次等待 5 秒、15 秒，合计最多三次。每次复核文件身份、摘要、recipient、快照元数据和在线状态，从头发送同名、同长度、同 SHA-256 的原密文。回包丢失不重新采集、打包、加密或换名。主控失联后核对 `backup-result`、`backup-transfer` 及校验文件。正常返回或对账成功后，传输次数和 tar 长度单记 `backup_transfer_verified`，不扩展长期五件集合。
+- 受限入口校验助手身份后只转交标准输入。助手再验调用 UID、帧、age 头、长度、EOF 和摘要，依次独占晋升锁及保留锁。在 `releases/.upload-<release_id>` 内写入私有临时文件。未完成时按原请求核对已落盘前缀，仅续写余量。已完整接收或已晋升的重传仍须读完输入并复验现存四件。拒绝冲突、异常链接、跨挂载或暂存与目标并存。残留目录需对账，不得手工覆盖或先删后试。
+- 另由受信 root 晋升脚本核对助手并调用 `--promote <release_id> <name> <sha256> <size> <minimum> <next_daily>`，标准输入为空。锁内复验后在同一挂载上无覆盖改名为 `releases/<profile>/<release_id>`，同步父目录并回读文件身份、摘要及实余空间。已有完全相同目标只复验。禁止向上传账号授权晋升。独立异地加密副本和本地协调恢复点都必须保留，晋升成功仅证明收存完整。
 
 执行要求：
 
@@ -180,7 +198,7 @@ redis_restored_expiring_keys <= redis_backup_expiring_keys
 - maintenance/release recovery point bundle 必须精确包含 `artifact.tar.age`、`artifact.tar.age.sha256`、`manifest` 和 `bundle.sha256`；其中 `bundle.sha256` 固定三行，按该顺序逐项校验。
 - 版本基线 candidate 使用独立合同：bundle 必须精确包含 `artifact.tar.age`、`candidate.tar.gz`、`gate.json`、`gate.sig`、`manifest`、`SHA256SUMS` 和 `bundle.sha256`；其中 `bundle.sha256` 固定六行，按前六个文件的顺序逐项校验。
 - 两类合同都必须逐行校验精确 basename、64 位小写十六进制和实际文件 SHA-256，并拒绝额外文件、重复字段、symlink 和路径穿越；禁止把三行与六行合同互换，也不能简化为只校验 artifact 的单行 sidecar。
-- artifact、checksum 和 manifest 全部在同父目录 staging 中验证后，用一次目录 rename 原子提交；禁止逐个移动 artifact/checksum。
+- artifact、checksum 和 manifest 全部在 staging 中验证后，在同一挂载用一次目录 rename 原子提交，禁止逐个移动 artifact/checksum。
 - 已存在目标只有在 exact-content 校验完全一致时才视为幂等成功；冲突目标立即停止。
 - 原子提交后，stdout 断开等报告错误不能把已经提交的状态伪装成未提交；最终报告从现场重新核验 bundle。
 
@@ -188,7 +206,7 @@ redis_restored_expiring_keys <= redis_backup_expiring_keys
 
 - 测试 candidate 必须用 `install` 显式设置 root owner、目录 `0700`、敏感文件 `0600/0400`，并保留真实六行 bundle；`cp -a` 产生的权限或 link count 不得作为生产合同。
 - 集成测试必须同时覆盖所测资产对应的三行或六行 bundle 逐项匹配、锁 symlink 拒绝、candidate/verified 冲突、失败保留旧 verified、成功重放和临时文件清理。文件集合排序必须固定 `LC_ALL=C`（二进制安全路径使用 `LC_ALL=C sort -z`），避免不同 locale 造成真实晋升成功后的测试误报。
-- 结构化 SSH runner 的 stderr、stdout 和字段集合是接口合同。失败诊断只能在临时测试根启用，不能把原始远端日志、环境或 secret 带入报告；不得因 stderr 被隐藏就重复执行可能已提交的晋升。
+- 结构化 SSH runner 的 stderr、stdout 和字段集合是接口合同。失败诊断只能在临时测试根启用，不能把原始远端日志、环境或 secret 带入报告；只允许按原身份执行有界幂等复验，禁止因 stderr 被隐藏就重新生成或覆盖资产。
 
 ## 备份 Unit 维护模式
 
@@ -336,23 +354,47 @@ next_full_drill_due_at: ISO-8601 with timezone | not_defined
 
 ### 生产恢复点 retention
 
-生产 `${PRODUCTION_ROOT}/backups/release-state` 的恢复点不再无限期保留。只能使用版本化入口：
+旧版 `164cdfc48` 对生产 `/opt/sub2api/backups/release-state` 保留最近 3 天全部有效点，至少 3 个，另保护当前、上一发布及未决点。新版只调整这里的常规数量，跨 profile 全局保留时间上唯一最新、证据完整且可验证的一份有效点，另保留下列保护项。`retention_days=0`、`minimum_keep=1`，实际保留数量可以超过一份。
+
+对要求先清理再发布的批次，修复和验证通过后先审阅 dry-run。获准执行时原样带回两个值，核实清理收据、留存点和真实余量后再继续发布。无法判定影响、清理结果不明或余量不足时停止，不得靠缩减保护集放行。
 
 ```text
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-recovery-points --mode dry-run
-python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-recovery-points --mode apply --plan-sha256 <plan_sha256>
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-recovery-points --mode apply --plan-sha256 <plan_sha256> --cutoff-epoch <cutoff_epoch>
 ```
 
-固定策略：
+1. `release/production_recovery_retention.py` 与版本化清理器、`release/production_recovery_points.py` 在本地运行锁和生产发布、全局备份锁下核对现场。入口同步上传并校验 `production-recovery-retention-clean.sh`、`production_recovery_points.py` 和 `maintenance/release/slot-identity.sh`，三件摘要与信任根一并纳入计划。先证明无活动 claim、发布、构建、备份或其他全局未完成操作。核对受管 Nginx 唯一目标和活动槽记录，用 `bg_slot_identity` 验证容器、端口和镜像。核对内部就绪探针、槽端口和指定 HTTPS 直连入口的实例身份及后台就绪状态，再查启动时间、消费标记和前序。当前和上一发布始终保护。同刻的前驱或无法排除的前驱一并保护。
+2. 按该版本原始合同核对 `.consumed` 或 `.recovered` 终态、原 Gate 与受信 Ed25519 签名、清单、切换前镜像、实包、备份与晋升回执、明文清理凭据和时间。签名资产要求终态见证时复核原 runner、发布状态及收据。历史三件为 `recovery-point.age`、`recovery-point.age.sha256`、`pre-image-id`，以原签名清理器和当时的字段约定识别。五件另验 `backup-result` 和 `backup-result.sha256`。禁止给旧点补写新字段、虚构验证时间或把缺失的五件降为三件。路径、文件集合、单链接、属主、权限、字节数或摘要不符时保护原件。
+3. 未决、未知、失败、回退、对账、占用、显式引用及检查点依赖均保护。历史受阻记录原样保留，禁止补写终态。只有能独立证明受阻仅影响自身、在服稳定、无全局未完成操作及跨点依赖，才在其余独立且已收口的完整点中选最新有效点。未知或受阻点不充抵有效名额。仅允许证据充分、严格更早且无依赖的点进入候选。不得凭 mtime、profile 或名称打破时序歧义。在服身份、时序、替代能力、未决影响或引用无法界定时，停止受影响的清理并说明原因。
+4. **完整性可验证**依赖原签名、终态、实物与清单及回执一致。常规轮换沿用这一依据，不要求先为在服包补签一次 Full DR。**同包实际还原已验证**另需该密文真实隔离恢复及独立签名审阅。只有前一类证据时，明确记录还原性未验证，按下表保留最近已证实还原的有效点和最后恢复依据。受信签名或同包证据有冲突时阻断，禁止当作缺失忽略。异地同摘要、晋升成功、普通 VM 验真或同号另包 DR 均不能证明同包实际还原。
+5. 同时检查工作区 `.tmp` 和发布记录父目录下的 `full-dr-*` 审阅目录，覆盖 `SUB2API_RUN_ROOT` 时仍须检查两处。逐份复核原始 Full DR 签名、审阅范围、来源和运行目录的独立副本，任一证据冲突即停。对 schema 2 `sub2api-full-recovery-review`，校验 `source.release_id`、声明与实测及归档清单中的密文 SHA-256、字节数、解密证明、切换前镜像、Compose 旧镜像和恢复完成、审阅批准、截止时刻的先后关系。清理入口不代办还原、签发或放行新发布。
+6. dry-run 核对截止 `cutoff_epoch`、计划 `plan_sha256`、最新有效点、保护和未知数量、候选 `candidate_ids` 和 `candidate_bytes`，按下表区分完整性与同包还原证据。apply 须以同一截止和摘要在锁内重新盘点，逐点复核保留点、候选、文件身份、引用及凭据。每次写入退役意图后，在删除第一个文件前复验所有关联点和历次退役意图及回执的原始字节与文件身份。只处理已批准的具名文件和空点目录。新回执引用包含末尾换行的意图摘要，原有 v3 回执仍按原约定校验。任一漂移或中断即停并保留现场对账。按收据报告实际结果和根文件系统 `df` 前后差值，禁止按逻辑大小推断释放量。
 
-- 最近 3 天内的全部有效恢复点保留；若窗口内不足 3 个，补足最近 3 个有效恢复点；
-- 当前发布、上一发布、活动 claim、reconciliation、未进入 `consumed`/`recovered` 终态以及任何状态不明的目录始终保护；
-- 只接受非 symlink、单硬链接、恢复包 checksum 通过且目录结构完整的恢复点；
-- dry-run 输出候选 release ID、容量和 `plan_sha256`；apply 必须携带同一 checksum，候选漂移立即停止；
-- apply 只删除恢复点目录内的恢复包及其发布元数据，不删除 release 目录、Gate、candidate、镜像、PostgreSQL、Redis 或其他备份资产；
-- 清理前后必须记录根文件系统可用空间差值，不能把逻辑文件大小当作实际释放量。
+| 计划字段 | 审阅方法 |
+| --- | --- |
+| `latest_id`、`restore_status` | `same_package_verified` 表示最新有效点通过同包实还原证据复核。`integrity_only` 表示最新点仅通过完整性核验，同包还原性未验证。`no_replacement` 表示本次未选出替代点，`latest_id` 为空，具体原因看 `retention_limit`。 |
+| `inventory_sha256` | 盘点快照摘要。v4 的 `plan_sha256` 同时绑定快照、截止秒、候选及字节数、最新点、限制原因、保护集合与还原证据。 |
+| `plan_restore_ids` | 盘点时通过同包还原审阅的发布 ID，可能包含较早的候选点。 |
+| `restore_ids` | 预演时与 `plan_restore_ids` 相同。执行成功后只列仍保留的实证点，应等于盘点集合扣除已退役点。 |
+| `unknown_ids`、`unlisted_unknown_count` | 前者列出能按发布 ID 标识的未知点，均属于 `exception_ids`。其数量与无法列名的未知点数之和须等于 `unknown_count`。有无法列名的点时禁止清理。 |
+| `exception_ids` | 除 `latest_id` 外受保护且符合发布 ID 格式的编号，与候选互斥。异常名称仍受保护，结合 `protected_count` 和 `unknown_count` 核对，不能仅凭该列确定所有未知项。 |
 
-恢复点 retention 不能替代 daily 备份或异地基线。生产恢复点没有异地同名副本时，仍按上述时间/数量规则清理，但必须在报告中标明历史恢复能力已缩短。
+若最新点仅通过完整性核验，在有效且已证实同包还原的点中，按完成时间选最近一个。另保留该点以及终态时间不早于该点采集时间的其他实证点。若最新点自身已有同包实证，或另有时间上明确更新的实证点，较早实证点仍须逐一排除其他保护条件才可入候选。没有实证时如实记录缺口，不得把完整性核验当成还原通过。
+
+`retention_limit=none` 表示已选定替代点，候选仍可为空。以下任一限制均使本次计划没有替代点和候选。该字段只报告一项限制，仍须核对其余保护条件。
+
+| `retention_limit` | 阻断条件 |
+| --- | --- |
+| `active_unproven` | 在服点的模式、消费终态或有效性不符。只接受已核实的停机受阻例外，原记录须为 `blocked_reconciliation` 且阶段为 `downtime_exposure_requires_reconciliation`，仍不充抵有效点。 |
+| `scope_unproven` | 存在无法取得完整证据及包摘要的库存点，影响范围无法界定。 |
+| `reference_unproven` | 对账、待回退、恢复检查点或重启动作尚未收口，或切换前镜像归属、前序及计费基线引用无法闭合。 |
+| `restore_conflict` | 同包审阅归属、摘要、签名、来源或时间等验证冲突。其他有效审阅不能抵消冲突。 |
+| `no_replacement` | 找不到完整有效的替代点。 |
+| `order_unproven` | 无法证明其他点的终态严格早于最新有效点的采集。仅允许已独立界定、确已消费且采集严格晚于该有效点终态的受阻例外。 |
+
+若锁、在服运行身份、路由、占用、证据归属或未完成退役意图等前置检查直接报错，可能没有上述字段。停止清理并对账，缺少输出不能解释为没有候选或已完成。
+
+生产已消费 candidate 归档仍保留最近 3 天且至少 3 份，已恢复候选包另按原有[归档保留与凭据规则](release-doctor-and-recovery.md)处理。日备、备份机 release、独立异地基线及其密钥各走原策略。本入口不删 release 目录、Gate、镜像、数据库或 Redis。演练、计费、签名、恢复分类及部署验证要求继续独立执行。
 
 ### 备份机容量清理合同
 
@@ -446,9 +488,13 @@ backup-host-space-clean.sh dry-run
 
 自动维护同时保护本次任务和当前在服 release。较新 profile 的备份可能已晋升但发布随后回退。清理计划预计能补足容量时，执行前在生产直连节点只读核对 `active-app`、运行镜像、健康状态、实例 ID、`.consumed/marker` 和已签名 Gate，排除 `.recovered`。将核实的 `active_release_id` 记入收据。身份不明、配置漂移或候选包含该 ID 时整份计划阻断，不改写候选集合或重新规划。需另行补足空间并对账。
 
-上传前先轻量检查 `/srv/sub2api-backups` 的实际余量；达到 profile 的最小容量加 512 MiB 时不扫描或删除历史包。transport 上传后，release 晋升仍需复制一份密文；晋升前按该包准确的 `artifact_size` 要求可用空间至少为“profile 最小容量 + 512 MiB + 待复制字节”，不能把上传前的固定预留当作整次备份的容量保证。晋升脚本在复制前独立检查待写字节，复制后重新读取实际余量；该脚本发现已有相同目标包时只验真并复查最小余量，不重复预留复制空间。余量不足时只运行既有 `backup-release-retention-clean.sh`：先 dry-run，严格核对策略、计划摘要、唯一候选 ID、数量和容量，再用原样计划摘要和该确切 ID 集合 apply 一次。当前 release 不能进入候选，所有指针、恢复标记及完整性保护继续优先。
+上传前轻量检查 `/srv/sub2api-backups` 实际余量，达到 profile 最低容量加 512 MiB 时跳过历史扫描。自动维护只运行既有 `backup-release-retention-clean.sh`，先 dry-run，严格核对策略、计划摘要、唯一候选 ID、数量和容量，再用原样摘要和确切 ID 集合 apply 一次。当前 release 不能进入候选，所有指针、恢复标记及完整性保护继续优先。
 
-每个 release 的本地运行目录保存 `backup-maintenance.json`，先记录计划和 apply 意图，再保存清理收据与实际容量复核；兼容既有固定最低容量身份，另记本次待写字节和实际要求。多入口复查保留既有 plan/apply 证据：此前未清理时可按准确待写量执行首次清理，已经清理成功则只复核容量，不追加第二次删除；`planned`、`applying` 或 `blocked` 收据必须先对账，不能自动重跑。候选不足、计划变化、配置变化、删除结果不明或清理后仍未达当前待写余量时在生产切换前阻断，禁止循环清理、放宽容量门槛或改删 daily/journal。
+- `release/capacity.py` 从近 48 小时有效日备及新旧位置的发布密文估算，结合数据、日志、Redis 和增长量。缺可信样本时保守使用数据库等物理量及各端已知大包。发布估计 `E = base + growth`，下次日备 `D = max(E, daily + 2 × growth)`。按设备合并同阶段并存项，再取各阶段峰值，保留 inode 和配置余量。
+- `release-v2` 生产至少保留 10 GiB，在线工作目录与 tar 或 tar 与密文按两份发布载荷计算，回退解包按三份计算。`release_backup_phases` 将各盘载荷按分配粒度向上取整，再计工作目录、清单、收据和校验文件。另核镜像、候选、Redis、迁移和双实例开销。明文尚未清理时还要容纳下次日备的工作目录和两份日备载荷。采集前重测设备与余量，用新旧估计较大者提高预算。封存后再次核验，按原估计、实测 tar 和密文较大值复核后续开销，已落盘部分不重复扣减。
+- 备份机各盘保留 profile 最低容量加 512 MiB，最低为 5 GiB 加 512 MiB。`release_store_phases` 在 `releases` 计一份向上取整的密文、暂存目录与三个元数据文件，另计可能缺少的 profile 目录。封存后只为尚缺的目录留空间，接收端按剩余写入量独立复核。`daily` 所在设备另留 `max(初始 D, 采集前重估 D, artifact_size)`。同盘相加、分盘各验。写入前须逐盘按文件分配粒度核算，覆盖非整块密文、部分续传和日备预留，临界不足时应在落盘前拒绝。接收实现须在续传前缀比较后及后续每块追加前复查各盘余量、剩余分配及日备预留。双锁仅协调遵守同一锁的任务，外部写入仍可能在复查与写入之间抢占空间。发现不足或写入失败即停，保留已有数据对账，不得确认成功。晋升前后复查实际余量，无覆盖改名不再预留第二份密文。旧 `upload daily` 复制晋升仍另计准确 `artifact_size`，完全相同目标重验时不重复预留。新协议复测失败直接阻断，不在接收或晋升中追加清理。
+
+每个 release 的本地运行目录保存 `backup-maintenance.json`，先记录计划和 apply 意图，再保存清理收据与实际容量复核；兼容既有固定最低容量身份，另记本次待写字节和实际要求。多入口复查保留既有 plan/apply 证据：旧复制路径此前未清理时可按准确待写量执行首次清理，已经清理成功则只复核容量，不追加第二次删除；`planned`、`applying` 或 `blocked` 收据必须先对账，不能自动重跑。候选不足、计划变化、配置变化、删除结果不明或清理后仍未达当前待写余量时在生产切换前阻断，禁止循环清理、放宽容量门槛或改删 daily/journal。
 
 ## 密钥与告警
 

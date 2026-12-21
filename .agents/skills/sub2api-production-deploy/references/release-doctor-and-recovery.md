@@ -260,7 +260,7 @@ profile 232 使用版本 `0.1.173-baiyu`，在 profile 215 后追加 216–232�
 3. 从以下 JSON 仅投影白名单字段，不原样输出文件：
    - `state.json`：VM Gate 状态；`stage=vm_validate,status=verified` 只证明 VM Gate 完成。
    - `release-state.json`：本地编排状态；`stage=production_release,status=running` 表示已进入生产 runner，不表示已切换成功。
-   - `gate/production-result.json` 按 `history[].stage` 区分 `freeze` 保存基线、`backup_verified` 在线晋升、`downtime_draining` 排空、`downtime_stopped` 停写和 `migration_and_switch`。最终结论读取顶层 `stage/status`。
+   - `gate/production-result.json` 按 `history[].stage` 区分 `freeze` 保存基线、`backup_transfer_verified` 核实 release-v2 传输、`backup_verified` 核实异地晋升、`downtime_draining` 排空、`downtime_stopped` 停写和 `migration_and_switch`。最终结论读取顶层 `stage/status`。
 4. 子进程为 `release.vm_validate` 时，只能报告 VM Gate 进行中；子进程为 `release.production` 时，只能报告生产 runner 进行中。具体是否停写、迁移或公开流量必须由 `production-result.json` 的阶段证据确认。
 5. 状态文件持续推进时继续等待原进程。完整 VM build 可以持续十余分钟，远程命令执行期间状态文件可能只在阶段边界更新；只要父子进程仍存活且没有明确错误，就不能根据状态文件时间判定卡死。
 6. 诊断轮询保持低频，只投影阶段、状态、错误码、候选镜像 ID 和状态文件时间等固定字段。禁止输出完整命令行、原始 JSON 或远端日志，也禁止在原进程存活时并发运行第二个 `deploy` 或 `doctor`。

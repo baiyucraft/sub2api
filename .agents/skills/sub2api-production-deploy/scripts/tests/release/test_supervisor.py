@@ -296,9 +296,24 @@ class SupervisorTest(unittest.TestCase):
         lease.complete.side_effect = lambda: calls.append("vm_complete")
         doctor = mock.Mock()
         doctor.run.side_effect = lambda *a, **kw: calls.append("local" if a else "postdoctor")
-        with mock.patch.object(supervisor, "_process_token", return_value="token"), mock.patch.object(supervisor, "RunLock"), mock.patch.object(supervisor, "VMLease", return_value=lease), mock.patch("release.doctor.ReleaseDoctor", return_value=doctor), mock.patch("release.cli.deploy", side_effect=lambda *a, **kw: calls.append("deploy")), mock.patch.object(supervisor, "_verified_evidence_view", side_effect=lambda *a: calls.append("verify")):
+
+        def verify_evidence(identifier):
+            runner = json.loads((run_dir / "runner.json").read_bytes())
+            calls.append(("verify", identifier, runner["status"], runner["exit_code"]))
+
+        with (
+            mock.patch.object(supervisor, "_process_token", return_value="token"),
+            mock.patch.object(supervisor, "RunLock"),
+            mock.patch.object(supervisor, "VMLease", return_value=lease),
+            mock.patch("release.doctor.ReleaseDoctor", return_value=doctor),
+            mock.patch("release.cli.deploy", side_effect=lambda *a, **kw: calls.append("deploy")),
+            mock.patch.object(supervisor, "_verified_evidence_view", side_effect=verify_evidence),
+        ):
             supervisor.worker(args)
-        self.assertEqual(calls, ["local", "vm_ready", "deploy", "verify", "postdoctor", "vm_complete"])
+        self.assertEqual(calls, [
+            "local", "vm_ready", "deploy", ("verify", run_dir.name, "running", None),
+            "postdoctor", "vm_complete", ("verify", run_dir.name, "verified", 0),
+        ])
         self.assertEqual(json.loads((run_dir / "runner.json").read_text())["status"], "verified")
 
     def test_owned_vm_retained_when_deploy_or_final_checks_fail(self) -> None:

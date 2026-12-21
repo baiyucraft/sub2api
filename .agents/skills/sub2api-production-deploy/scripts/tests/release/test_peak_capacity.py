@@ -35,7 +35,9 @@ def sample(node, script, fields, timeout):
     assert timeout == 120 and node in {'prod', 'store', 'local_vm'}
     values = {name: '1' for name in fields}
     for name in fields:
-        if name.endswith('_free_bytes'):
+        if name.endswith('_allocation_unit'):
+            values[name] = '4096'
+        elif name.endswith('_free_bytes'):
             values[name] = str(100 * GIB)
         elif name.endswith('_bytes'):
             values[name] = str(GIB)
@@ -234,11 +236,25 @@ def test_recent_inventory_selects_daily_and_release_separately(tmp_path):
         path = tmp_path / f'sub2api-{name}.tar.age'
         path.write_bytes(b'x' * size)
     os.utime(path, (1_600_000_000, 1_600_000_000))
-    inventory = capacity.PROBES['racknerd'].split('find /opt/sub2api/backups/automated ', 1)[1]
-    script = 'set -Eeuo pipefail\nfind . ' + inventory.split(capacity.DOCKER_PROBE, 1)[0]
+    state = tmp_path / 'state'
+    state.mkdir()
+    stale = state / RELEASE
+    stale.mkdir()
+    (stale / 'recovery-point.age').write_bytes(b'x' * 2010)
+    os.utime(stale / 'recovery-point.age', (1_600_000_000, 1_600_000_000))
+    inventory = capacity.PROBES['racknerd'].split('\n{\nfind /opt/sub2api/backups/automated ', 1)[1]
+    script = 'set -Eeuo pipefail\n{\nfind . ' + inventory.split(capacity.DOCKER_PROBE, 1)[0]
+    script = script.replace('/opt/sub2api/backups/release-state', 'state')
     result = subprocess.run([executable, '--noprofile', '--norc'], input=script, text=True, cwd=tmp_path,
                             check=True, capture_output=True, timeout=20)
     assert result.stdout.splitlines() == ['latest_daily_bytes=100', 'previous_daily_bytes=75', 'recent_release_bytes=150']
+    current = state / V2_RELEASE
+    current.mkdir()
+    (current / 'recovery-point.age').write_bytes(b'x' * 215)
+    (current / 'recovery-point.age.tmp').write_bytes(b'x' * 2011)
+    result = subprocess.run([executable, '--noprofile', '--norc'], input=script, text=True, cwd=tmp_path,
+                            check=True, capture_output=True, timeout=20)
+    assert result.stdout.splitlines() == ['latest_daily_bytes=100', 'previous_daily_bytes=75', 'recent_release_bytes=215']
 
 
 def test_migration_allowance_requires_matching_plan_and_exact_sql(tmp_path):
@@ -476,3 +492,345 @@ def test_online_work_only_moves_verified_replay_hooks():
     assert release.run_remote.call_count == 1 and 'MIGRATION_STATUS=verified' in release.run_remote.call_args.args[1]
     release.migration_preflight()
     assert release.run_remote.call_count == 2 and 'MIGRATION_STATUS=absent' in release.run_remote.call_args.args[1]
+
+
+V2_RELEASE = '299-aaaaaaaaaaaa-1-bbbbbbbb'
+
+
+def v2_manifest():
+    files = ('backup.sh', 'backup-upload.sh', 'promote-backup.sh')
+    return dict(schema=2, release_id=V2_RELEASE, profile='299', deployment_mode='downtime',
+                release_asset_sha256={capacity.skill_asset_path('maintenance/release/' + name):
+                                      hashlib.sha256((production.MAINTENANCE_ROOT / name).read_bytes()).hexdigest()
+                                      for name in files})
+
+
+def test_release_v2_requires_bound_assets_and_keeps_legacy_prices(doctor, tmp_path):
+    manifest = v2_manifest()
+    assert capacity.release_transport_v2(manifest)
+    (tmp_path / 'manifest.json').write_text(json.dumps(manifest))
+    report = doctor.check_peak_capacity(tmp_path, V2_RELEASE, 'full')
+    assert report['estimates']['release_transport'] == 'release-v2'
+    assert report['estimates']['migration_kind'] == 'unknown'
+    signed = manifest['release_asset_sha256']
+    signed.pop(next(iter(signed)))
+    with pytest.raises(RuntimeError, match='transport assets'):
+        capacity.release_transport_v2(manifest)
+    assert not capacity.release_transport_v2(signed_downtime())
+    assert not capacity.release_transport_v2({'release_asset_sha256': dict.fromkeys(signed, 'e' * 64)})
+
+
+@pytest.mark.parametrize('separate', [True, False])
+def test_release_v2_physical_peaks_and_headroom(doctor, separate):
+    observed = {role: capacity.measure(doctor.runner, node, role, release_id=V2_RELEASE)
+                for role, node in [('racknerd', 'prod'), ('backup', 'store')]}
+    rack, store = observed['racknerd'], observed['backup']
+    if separate:
+        rack.update(state_device=2, automated_device=3)
+        store.update(daily_device=4, releases_device=5)
+    candidate = dict(candidate_size=GIB, unpacked_bytes=GIB)
+    def plan():
+        return capacity.plan_capacity(PROFILE, observed, 'full', candidate, transport_v2=True)
+    report = plan()
+    assert report['status'] == 'verified'
+    e, d = (report['estimates'][k] for k in ('encrypted_bytes', 'next_daily_bytes'))
+    assert report['estimates']['migration_bytes'] == rack['database_bytes']
+    def phases(role, path):
+        return next(group['phase_bytes'] for group in report['nodes'][role]['filesystems'] if path in group['paths'])
+    state = phases('racknerd', 'state')
+    destination = phases('backup', 'releases')
+    assert destination['promotion'] == e + 5 * 4096
+    assert destination['next_daily'] == e + 5 * 4096 + (0 if separate else d)
+    assert state['online_backup'] == 2 * e + 14 * 4096 + (0 if separate else 3 * GIB)
+    assert state['migration'] == 2 * e + 6 * 4096 + (0 if separate else 4 * GIB)
+    assert state['rollback_extract'] == 3 * e + 19 * 4096 + (0 if separate else 4 * GIB)
+    assert state['next_daily'] == e + 3 * 4096 + (0 if separate else 4 * GIB + 2 * d + 11 * 4096)
+    assert state['pending_cleanup_daily'] == state['next_daily'] + e + 3 * 4096
+    if separate:
+        automated = phases('racknerd', 'automated')
+        assert automated['online_backup'] == automated['rollback_extract'] == 0
+        assert automated['next_daily'] == 2 * d + 11 * 4096
+        assert phases('backup', 'daily') == {'promotion': 0, 'next_daily': d}
+    for role, node in report['nodes'].items():
+        for device in node['filesystems']:
+            path = device['paths'][0]
+            space = observed[role]
+            space[path + '_free_bytes'] = device['required_bytes']
+            assert plan()['status'] == 'verified'
+            space[path + '_free_bytes'] -= 1
+            assert plan()['status'] == 'insufficient'
+            space[path + '_free_bytes'] += 1
+            space[path + '_free_inodes'] = 0
+            assert plan()['status'] == 'insufficient'
+            space[path + '_free_inodes'] = 1
+
+
+@pytest.fixture
+def v2_release(doctor, tmp_path, monkeypatch):
+    obj = production.ProductionRelease.__new__(production.ProductionRelease)
+    obj.runner, obj.environment = doctor.runner, doctor.environment
+    obj.environment.servers = {'store': {'host': 'fixture.invalid'}}
+    obj.environment.deployment['backup_upload'].update(user='fixture', key_path='/fixture', port=22)
+    obj.profile, obj.manifest, obj.deployment_mode = PROFILE, v2_manifest(), 'downtime'
+    obj.stage, obj.run_remote = Mock(), Mock()
+    obj.gate_dir, obj.release_id = tmp_path / 'gate', V2_RELEASE
+    obj.release_dir, obj.active_assets, obj.state_dir = '/opt/sub2api/releases/' + V2_RELEASE, '/assets', '/state'
+    obj.runner.create_temp_dir.return_value = '/tmp/fixture'
+    observed = {role: capacity.measure(doctor.runner, node, role, release_id=V2_RELEASE)
+                for role, node in [('racknerd', 'prod'), ('backup', 'store')]}
+    candidate = dict(candidate_size=GIB, unpacked_bytes=GIB)
+    obj.capacity_report = dict(capacity.plan_capacity(PROFILE, observed, 'full', candidate, transport_v2=True),
+                               release_id=V2_RELEASE, candidate=candidate)
+    obj.runner.reset_mock()
+    monkeypatch.setattr(production, 'ensure_backup_capacity', Mock(side_effect=AssertionError('no cleanup')))
+    monkeypatch.setattr(production.time, 'sleep', Mock())
+    return obj
+
+
+@pytest.mark.parametrize('problem', ['absent', 'wrong_release', 'not_verified', 'legacy', 'missing',
+                                     'no_candidate', 'device', 'floor', 'no_estimate',
+                                     0, -1, True, '123', 10 ** 18])
+def test_v2_unproven_capacity_never_starts_capture(v2_release, problem):
+    obj = v2_release
+    report = obj.capacity_report
+    if problem == 'absent':
+        del obj.capacity_report
+    elif problem == 'no_candidate':
+        report['candidate'] = None
+    elif problem == 'device':
+        del report['nodes']['racknerd']['measurements']['state_device']
+    elif problem == 'floor':
+        obj.profile = dict(PROFILE, minimum_rack_free_bytes=10 * GIB - 1)
+    elif problem == 'no_estimate':
+        del report['estimates']['encrypted_bytes']
+    elif problem == 'wrong_release':
+        report['release_id'] = RELEASE
+    elif problem == 'not_verified':
+        report['status'] = 'insufficient'
+    elif problem == 'legacy':
+        report['estimates'].pop('release_transport')
+    elif problem == 'missing':
+        report['estimates'].pop('next_daily_bytes')
+    else:
+        report['estimates']['next_daily_bytes'] = problem
+    with pytest.raises(RuntimeError, match='release-v2'):
+        obj.backup()
+    obj.runner.run.assert_not_called()
+    obj.run_remote.assert_not_called()
+    obj.stage.assert_not_called()
+
+
+def transfer_values():
+    stamp = '20261221T100000Z'
+    return dict(artifact=f'sub2api-{V2_RELEASE}-{stamp}.tar.age', transport_artifact=f'sub2api-{stamp}.tar.age',
+                artifact_sha256='a' * 64, artifact_size=str(3 * GIB), recovery_tar_size=str(3 * GIB - 100),
+                recovery_extract_bytes=str(3 * GIB), backup_attempt_id=V2_RELEASE + '-1', backup_transfer_attempt='2', traffic_preserved='true',
+                redis_backup_mode='rdb', no_restart_path_proven='true', local_restore_point_ready='true',
+                **production.ONLINE_METADATA, **dict.fromkeys(production.ONLINE_TIMES, stamp))
+
+
+@pytest.mark.parametrize('case', ['normal', 'lost_reply', 'upload_failed', 'bad_transfer', 'old_capture',
+                                  'stale_name', 'post_short', 'promotion_retry'])
+def test_v2_one_capture_and_exact_promotion(v2_release, case):
+    obj = v2_release
+    values = transfer_values()
+    floor = 5 * GIB + capacity.UPLOAD_RESERVE_BYTES
+    promotion = dict(backup_promotion='verified', release_artifact=V2_RELEASE, release_sha256='a' * 64,
+                     release_free_bytes=str(floor + 3 * GIB - int(case == 'post_short')))
+    if case == 'bad_transfer':
+        values['backup_transfer_attempt'] = '4'
+    if case == 'old_capture':
+        values['backup_attempt_id'] = V2_RELEASE + '-2'
+    if case == 'stale_name':
+        values['artifact'] = 'other.tar.age'
+    obj.run_remote.side_effect = [
+        *([RuntimeError('lost')] if case == 'lost_reply' else []),
+        *([RuntimeError('failed'), RuntimeError('absent'),
+           {'backup_failure_stage': 'upload', 'backup_failure_exit_code': '1'}] if case == 'upload_failed' else []),
+        *([{k: v for k, v in values.items() if k not in production.TRANSFER_FIELDS},
+           {k: values[k] for k in production.TRANSFER_FIELDS}] if case == 'lost_reply' else [values]),
+        *([RuntimeError('ack lost')] if case == 'promotion_retry' else []), promotion, {'cleanup': 'true'}]
+    if case in {'normal', 'lost_reply', 'promotion_retry'}:
+        obj.backup()
+        assert obj.stage.call_args.args[0] == 'backup_verified'
+        assert 'backup_transfer_attempt' not in obj.backup_values
+        assert obj.backup_values['backup_attempt_id'] == V2_RELEASE + '-1'
+        assert production.promoted_receipt_sha(V2_RELEASE, obj.backup_values)
+        promotions = [c.args[1] for c in obj.run_remote.call_args_list if c.args[1].endswith('promote-backup.sh')]
+        assert len(promotions) == (2 if case == 'promotion_retry' else 1) and len(set(promotions)) == 1
+        for value in ('RELEASE_TRANSPORT_V2=1', f'ARTIFACT_SIZE={3 * GIB}',
+                      f'MINIMUM_FREE_BYTES={floor}', f'NEXT_DAILY_BYTES={3 * GIB}'):
+            assert value in promotions[0]
+    else:
+        with pytest.raises(RuntimeError):
+            obj.backup()
+        assert all(c.args[0] != 'backup_verified' for c in obj.stage.call_args_list)
+        if case != 'post_short':
+            obj.runner.create_temp_dir.assert_not_called()
+    captures = [c.args[1] for c in obj.run_remote.call_args_list if c.args[1].endswith('/backup.sh')]
+    assert len(captures) == 1
+    assert next(c.kwargs['timeout'] for c in obj.run_remote.call_args_list
+                if c.args[1].endswith('/backup.sh')) == 2400
+    assert obj.stage.call_args_list[0].kwargs['timeout'] == 600
+    assert 'RELEASE_STATE_UNIT=4096' in captures[0] and 'RELEASE_STATE_DEVICE=1' in captures[0]
+    assert 'RELEASE_CAPTURE_BYTES=' in captures[0]
+    assert 'RELEASE_TRANSPORT_V2=1' in captures[0] and f'RELEASE_MINIMUM_FREE_BYTES={floor}' in captures[0]
+    assert f"RELEASE_NEXT_DAILY_BYTES={obj.capacity_report['estimates']['next_daily_bytes']}" in captures[0]
+
+
+def test_v2_uses_larger_daily_on_refresh_without_rewriting_verified_report(v2_release):
+    obj = v2_release
+    original = json.dumps(obj.capacity_report, sort_keys=True)
+
+    def change(node, *args, **kwargs):
+        result = sample(node, *args, **kwargs)
+        if node == 'prod':
+            result.values['recent_release_bytes'] = str(7 * GIB)
+        return result
+
+    obj.runner.run.side_effect = change
+    obj.run_remote.side_effect = [
+        transfer_values(),
+        dict(backup_promotion='verified', release_artifact=V2_RELEASE, release_sha256='a' * 64,
+             release_free_bytes=str(20 * GIB)), {'cleanup': 'true'}]
+    obj.backup()
+    daily = 7 * GIB + capacity.ARCHIVE_MARGIN
+    assert f'RELEASE_NEXT_DAILY_BYTES={daily}' in obj.run_remote.call_args_list[0].args[1]
+    assert f'NEXT_DAILY_BYTES={daily}' in obj.run_remote.call_args_list[1].args[1]
+    assert json.dumps(obj.capacity_report, sort_keys=True) == original
+
+
+@pytest.mark.parametrize('where', ['before', 'production', 'backup', 'device', 'growth'])
+def test_v2_drift_and_actual_sizes_precede_promotion(v2_release, where):
+    obj = v2_release
+    obj.run_remote.return_value = transfer_values()
+    calls = 0
+    def change(node, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        result = sample(node, *args, **kwargs)
+        if where == 'growth' and node == 'prod':
+            result.values['recent_release_bytes'] = str(7 * GIB)
+        if where == 'growth' and node == 'store':
+            result.values['releases_free_bytes'] = str(15 * GIB)
+        if where == 'before' and node == 'store':
+            result.values['releases_free_bytes'] = '1'
+        if calls > 2 and node == 'prod':
+            if where == 'device':
+                result.values['state_device'] = '2'
+            if where == 'production':
+                # The tar and age already exist. No credit for a pending cleanup.
+                result.values['state_free_bytes'] = str(10 * GIB + GIB + 2 * 3 * GIB - 1)
+        if calls > 2 and node == 'store' and where == 'backup':
+            result.values['daily_free_bytes'] = str(5 * GIB + capacity.UPLOAD_RESERVE_BYTES + 3 * GIB - 1)
+        return result
+    obj.runner.run.side_effect = change
+    with pytest.raises(RuntimeError, match='storage identity changed|insufficient release-v2'):
+        obj.backup()
+    assert obj.run_remote.call_count == int(where not in ('before', 'growth'))
+    obj.runner.create_temp_dir.assert_not_called()
+
+
+@pytest.mark.parametrize('missing', [None, 1, 0])
+def test_release_store_odd_sizes_charge_each_file_before_grouping(doctor, missing):
+    observed = capacity.measure(doctor.runner, 'store', 'backup', release_id=V2_RELEASE)
+    if missing is None:
+        observed.pop('release_profile_missing')
+    else:
+        observed['release_profile_missing'] = missing
+    floor = 5905580032
+    release, daily = 1048577, 1052671
+    directory = 0 if missing == 0 else 4096
+    required = 5907701760 + directory
+
+    def check(free, sealed=False):
+        observed['releases_free_bytes'] = free
+        phases = capacity.release_store_phases(observed, release, daily, sealed=sealed)
+        return capacity.filesystem_peaks('backup', observed, phases, floor)[0]
+
+    assert check(required)['required_bytes'] == required
+    assert check(required)['sufficient']
+    assert check(required - 1)['shortfall_bytes'] == 1
+    assert check(5907701760)['shortfall_bytes'] == directory
+    assert check(floor + 1052672 + directory, True)['sufficient']
+    assert check(floor + 1052672 + directory - 1, True)['shortfall_bytes'] == 1
+
+
+def test_release_store_heterogeneous_devices_and_sealed_resume(doctor):
+    store = capacity.measure(doctor.runner, 'store', 'backup', release_id=V2_RELEASE)
+    store.update(daily_device=2, daily_allocation_unit=16384, releases_device=3, releases_allocation_unit=1024)
+    floor = 5905580032
+    phases = capacity.release_store_phases(store, 1048577, 1052671)
+    assert phases['next_daily'] == {'daily': 65 * 16384, 'releases': (1025 + 5) * 1024}
+    for path, amount in phases['next_daily'].items():
+        store[path + '_free_bytes'] = floor + amount - 1
+        result = capacity.filesystem_peaks('backup', store, phases, floor)
+        assert [item['paths'] for item in result if not item['sufficient']] == [[path]]
+        store[path + '_free_bytes'] += 1
+        assert all(item['sufficient'] for item in capacity.filesystem_peaks('backup', store, phases, floor))
+    assert capacity.release_store_phases(store, 1048577, 1052671, sealed=True)['next_daily']['releases'] == 1024
+    store['release_profile_missing'] = 0
+    assert capacity.release_store_phases(store, 1048577, 1052671, sealed=True)['next_daily']['releases'] == 0
+
+
+@pytest.mark.parametrize('unit', [None, 0, 511, True, 8192])
+def test_v2_unit_missing_invalid_or_conflicting_alias_fails_before_capture(v2_release, unit):
+    observed = v2_release.capacity_report['nodes']['racknerd']['measurements']
+    observed['state_allocation_unit'] = unit
+    with pytest.raises(RuntimeError, match='allocation unit'):
+        v2_release.backup()
+    v2_release.run_remote.assert_not_called()
+    v2_release.stage.assert_not_called()
+
+
+def test_release_state_tar_and_age_round_separately_from_daily_and_extract(doctor):
+    rack = capacity.measure(doctor.runner, 'prod', 'racknerd', release_id=V2_RELEASE)
+    rack.update(state_device=2, state_allocation_unit=1024, automated_device=3, automated_allocation_unit=8192)
+    costs = capacity.release_backup_phases(rack, 1025, 8193, 17)
+    assert costs['migration'] == {'state': 2 * 2048 + 7 * 1024, 'database': 4096}
+    assert costs['pending_cleanup_daily']['automated'] == 2 * 16384 + 11 * 8192
+    sealed = capacity.release_backup_phases(rack, 1025, 8193, 17, sealed=True, extract=32769)
+    assert sealed['migration']['state'] == 0
+    assert sealed['rollback_extract']['state'] == 33792
+
+
+@pytest.mark.parametrize('delta', [0, -1])
+def test_v2_post_promotion_uses_rounded_daily_without_paid_profile(v2_release, delta):
+    values = dict(transfer_values(), artifact_size=str(3 * GIB + 1))
+    floor = 5905580032
+    v2_release.run_remote.side_effect = [
+        values, dict(backup_promotion='verified', release_artifact=V2_RELEASE, release_sha256='a' * 64,
+                     release_free_bytes=str(floor + 3 * GIB + 4096 + delta)), {'cleanup': 'true'}]
+    if delta:
+        with pytest.raises(RuntimeError, match='insufficient backup capacity'):
+            v2_release.backup()
+    else:
+        v2_release.backup()
+    command = v2_release.run_remote.call_args_list[1].args[1]
+    assert f'ARTIFACT_SIZE={3 * GIB + 1}' in command and f'NEXT_DAILY_BYTES={3 * GIB + 1}' in command
+
+
+@pytest.mark.parametrize('change', ['unknown', 'unit', 'device', 'profile'])
+def test_v2_probe_and_fresh_capacity_identity(v2_release, change):
+    obj = v2_release
+    def observed(node, script, fields, timeout):
+        assert script.startswith('release_profile=299\n')
+        assert 'stat -f -c %S' in script
+        result = sample(node, script, fields, timeout)
+        if node == 'store':
+            if change == 'unknown':
+                result.values.pop('daily_allocation_unit')
+            elif change == 'unit':
+                for k in fields:
+                    if k.endswith('_allocation_unit'):
+                        result.values[k] = '8192'
+            elif change == 'device':
+                result.values['daily_device'] = str(10 ** 18)
+            else:
+                result.values['release_profile_missing'] = '2'
+        return result
+    obj.runner.run.side_effect = observed
+    with pytest.raises(RuntimeError, match='capacity measurement invalid|identity changed|profile directory'):
+        obj.backup()
+    obj.run_remote.assert_not_called()
+    obj.stage.assert_not_called()

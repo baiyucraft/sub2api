@@ -99,7 +99,7 @@ class ProfileContractRecoveryGateTest(unittest.TestCase):
     def commit_contract(self, raw: str) -> str:
         path = self.root / ".release/contract.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(raw, encoding="utf-8")
+        path.write_bytes(raw.encode("utf-8"))
         self.git("add", "-A")
         self.git("commit", "-m", "update release contract")
         return self.git("rev-parse", "HEAD")

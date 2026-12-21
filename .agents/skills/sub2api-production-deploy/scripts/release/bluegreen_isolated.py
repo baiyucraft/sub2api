@@ -41,7 +41,8 @@ EXPANSIONS = {"990001_vm_expand_a.sql": b"ALTER TABLE redeem_codes ADD COLUMN vm
 SOURCES = ("Dockerfile", ".dockerignore", "deploy/docker-entrypoint.sh", "backend", "frontend", "docs/legal")
 SCRIPT_DIRS = ("release/", "logging/", "maintenance/release/", "tests/release/")
 CHECK_INPUTS = ("release.py", "postrelease_business.py", "release/postrelease_business.sql", "release/trust/vm-gate-ed25519.pub",
-                "release/sub2api-version-watchdog.service", "release/sub2api-version-watchdog.timer")
+                "release/sub2api-version-watchdog.service", "release/sub2api-version-watchdog.timer",
+                "daily/release_transport.py")
 LINUX_CASES = (
     "tests/release/test_backup_keys.py::BackupKeyBoundaryTest::test_unix_tool_mode_retains_owner_execute",
     "tests/release/test_backup_release_retention_concurrency.py::ReleaseRetentionConcurrencyTest::test_busy_retention_or_promotion_lock_blocks_before_deletion",
@@ -84,6 +85,7 @@ LINUX_CASES = (
     "tests/release/test_vm_probe_config.py::test_symlinked_authority_or_destination_is_rejected[output_parent]",
     "tests/release/test_supervisor.py::SupervisorTest::test_symlinked_parent_is_rejected",
     "logging/tests/test_release_logging.py::EventLoggerTest::test_symlink_log_is_rejected",
+    "tests/release/test_release_transport.py::test_linux_kernel_primitives_on_synthetic_files_only",
 )
 POSTGRES_CASES = (
     "tests/release/test_postrelease_business.py::BusinessPostgresTests::test_cursor_and_eligibility",

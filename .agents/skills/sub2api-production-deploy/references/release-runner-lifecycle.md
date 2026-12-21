@@ -246,6 +246,8 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recove
 
 `duration_seconds` 记录本地各阶段和生产里程碑耗时。`doctor` 扣除与构建依赖检查和 `postdoctor` 重叠的时间，缺少独立后验事件时 `postdoctor` 为 `null`。生产预检统计对应版本开始至验真完成的时间。
 
+`backup_transfer_verified` 表明 release-v2 传输已验。若此后晋升失败，查 `failure.stage` 定位首次失败，`production_stage` 记录当前阶段。陌生阶段仍脱敏。仅有传输事件时 `backup.promotion` 为 `unknown`，`duration_seconds.backup` 为 `null`。须取得 `backup_verified` 才有正式晋升证据和备份结束时间。
+
 `downtime_seconds` 单列请求等待、排空与停写、切换前检查、迁移与启动、重开入口、双路验真和收尾。`drain_to_reopen` 和 `stopped_to_reopen` 优先从停写回执中的 UTC `drain_started_at` 和 `stopped_at` 分别算至 `nginx_reloaded`，`downtime_timing_source` 为 `utc_receipt`。回执缺失或无效时用 `downtime_draining` 和 `downtime_stopped` 的阶段时间估算，明确标为 `stage_estimate`。生产历史按秒记录，零秒表示两个事件处于同一秒，区间端点缺失或倒序返回 `null`。这些区间有重叠，不能相加估算公网中断时间。
 
 `migrations.profile_new` 与 `migrations.gate_pending` 分别列出版本增量与本次候选迁移计划。`verification` 只有在现有验真入口及镜像、claim 证据一致时才标为 `verified`。`outstanding` 记录未验项目，发布后 DR 基线另行核对。报告只用于复盘，验收仍需原始签名和收据。

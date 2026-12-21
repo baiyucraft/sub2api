@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import re
 import time
@@ -12,6 +13,7 @@ from .bluegreen_peak import validate_peak
 from .environment import DeploymentEnvironment
 from .migration_planner import plan_migrations
 from .production_snapshot import snapshot_sha256
+from .paths import MAINTENANCE_ROOT, skill_asset_path
 from .profiles import requires_profile
 from .ssh import SSHRunner
 
@@ -38,11 +40,17 @@ MEASUREMENTS = {
 STORAGE_PROBE = r'''set -Eeuo pipefail
 export LC_ALL=C
 storage() {
-  local name=$1 path=$2 device free inodes
+  local name=$1 path=$2 device free inodes unit checked
   [[ -d $path && ! -L $path ]]
   device=$(stat -Lc %d -- "$path")
   free=$(df -PB1 -- "$path" | awk 'NR==2 {print $4}')
   inodes=$(df -Pi -- "$path" | awk 'NR==2 {print $4}')
+  if [[ -n ${release_profile:-} ]]; then
+    unit=$(stat -f -c %S -- "$path")
+    checked=$(stat -Lc %d -- "$path")
+    [[ $device == "$checked" ]]
+    printf '%s_allocation_unit=%s\n' "$name" "$unit"
+  fi
   printf '%s_device=%s\n%s_free_bytes=%s\n%s_free_inodes=%s\n' "$name" "$device" "$name" "$free" "$name" "$inodes"
 }
 inventory() {
@@ -147,8 +155,13 @@ storage state /opt/sub2api/backups/release-state
 storage data /opt/sub2api/data
 inventory archives /opt/sub2api/releases 2 candidate.tar.gz 1
 inventory automated /opt/sub2api/backups/automated 1 'sub2api-*.tar.age' 2
+{
 find /opt/sub2api/backups/automated -xdev -maxdepth 1 -type f -links 1 -mmin -2880 ! -newermt now \
-  -name 'sub2api-*.tar.age' -printf '%f %s\n' | awk '
+  -name 'sub2api-*.tar.age' -printf '%f %s\n' || exit 1
+find /opt/sub2api/backups/release-state -xdev -mindepth 2 -maxdepth 2 -type f -links 1 -mmin -2880 ! -newermt now \
+  -name recovery-point.age -printf '%P %s\n'
+} | awk '
+  /^[1-9][0-9]*-[0-9a-f]+-[0-9]+-[0-9a-f]+\/recovery-point\.age / {if ($2>release) release=$2}
   /^sub2api-[0-9]+-[0-9a-f]+-[0-9]+-[0-9a-f]+-[0-9]+T[0-9]+Z\.tar\.age / {if ($2>release) release=$2}
   /^sub2api-[0-9]+T[0-9]+Z\.tar\.age / && length($1)==32 {
     if ($1>latest) {prior=latest; previous=size; latest=$1; size=$2}
@@ -162,8 +175,21 @@ inventory daily /srv/sub2api-backups/daily 1 'sub2api-*.tar.age' 1
 releases=/srv/sub2api-backups/releases
 if [[ -e $releases || -L $releases ]]; then
   storage releases "$releases"
+  if [[ -n ${release_profile:-} ]]; then
+    profile_dir="$releases/$release_profile"
+    missing=1
+    if [[ -e $profile_dir || -L $profile_dir ]]; then
+      [[ -d $profile_dir && ! -L $profile_dir ]]
+      parent_device=$(stat -Lc %d -- "$releases")
+      profile_device=$(stat -Lc %d -- "$profile_dir")
+      [[ $profile_device == "$parent_device" ]]
+      missing=0
+    fi
+    printf 'release_profile_missing=%s\n' "$missing"
+  fi
   inventory releases "$releases" 3 artifact.tar.age 1
 else
+  [[ -z ${release_profile:-} ]]
   storage releases /srv/sub2api-backups
   printf 'releases_count=0\nreleases_bytes=0\nreleases_largest_bytes=0\nreleases_older_bytes=0\n'
 fi
@@ -171,11 +197,20 @@ fi
 }
 
 
-def measure(runner: SSHRunner, node: str, role: str) -> dict[str, int]:
+def measure(runner: SSHRunner, node: str, role: str, *, release_id: str | None = None) -> dict[str, int]:
     fields = {f'{name}_{field}' for name in FILESYSTEMS[role] for field in ('device', 'free_bytes', 'free_inodes')}
     fields.update(f'{name}_{field}' for name in INVENTORIES[role] for field in ('count', 'bytes', 'largest_bytes', 'older_bytes'))
     fields.update(MEASUREMENTS[role])
-    values = runner.run(node, PROBES[role], fields, timeout=120).values
+    profile = ''
+    if release_id is not None:
+        if role not in ('racknerd', 'backup') or not RELEASE_ID.fullmatch(release_id):
+            raise RuntimeError('invalid capacity measurement identity')
+        profile = release_id.split('-')[0]
+        fields.update(f'{name}_allocation_unit' for name in FILESYSTEMS[role])
+        if role == 'backup':
+            fields.add('release_profile_missing')
+    script = f'release_profile={profile}\n' + PROBES[role] if profile else PROBES[role]
+    values = runner.run(node, script, fields, timeout=120).values
     if set(values) != fields or any(not isinstance(value, str) or not re.fullmatch(r'0|[1-9][0-9]{0,17}', value)
                                     for value in values.values()):
         raise RuntimeError(f'{role} capacity measurement invalid')
@@ -186,7 +221,27 @@ def measure(runner: SSHRunner, node: str, role: str) -> dict[str, int]:
         if not (result[f'{name}_older_bytes'] <= result[f'{name}_bytes'] and
                 result[f'{name}_largest_bytes'] <= result[f'{name}_bytes']):
             raise RuntimeError(f'{role} inventory inconsistent')
+    if release_id is not None:
+        allocation_units(role, result)
     return result
+
+
+def allocation_units(role: str, observed: dict) -> dict[str, int]:
+    """GNU stat -f %S is statvfs.f_frsize, not the preferred I/O size."""
+    units = {}
+    devices = {}
+    for name in FILESYSTEMS[role]:
+        device = observed.get(name + '_device')
+        unit = observed.get(name + '_allocation_unit')
+        if (type(device) is not int or not 0 <= device < 10 ** 18 or type(unit) is not int
+                or not 512 <= unit < 10 ** 18 or devices.setdefault(device, unit) != unit):
+            raise RuntimeError('unproven release-v2 storage allocation unit')
+        units[name] = unit
+    return units
+
+
+def allocated(size: int, unit: int) -> int:
+    return (size + unit - 1) // unit * unit
 
 
 def filesystem_peaks(role: str, observed: dict, phases: dict, reserve: int, vm_floor: int = 0,
@@ -307,8 +362,74 @@ def dual_instance_budget(peak: dict, live: dict) -> dict:
             'additional_disk_bytes': disk, 'additional_disk_inodes': inodes, 'sufficient': not any(shortfall.values())}
 
 
+def release_transport_v2(manifest: dict) -> bool:
+    """The signed helper closure selects the protocol, never the profile alone."""
+    assets = manifest.get('release_asset_sha256', {})
+    names = ('backup.sh', 'backup-upload.sh', 'promote-backup.sh')
+    signed = [assets.get(skill_asset_path('maintenance/release/' + name)) for name in names]
+    if not any(signed):
+        return False
+    scripts = [(MAINTENANCE_ROOT / name).read_bytes() for name in names]
+    matches = [hashlib.sha256(script).hexdigest() == digest for script, digest in zip(scripts, signed)]
+    if not any(matches):
+        # An older signed closure must still use its original, larger budget.
+        return False
+    if (not all(matches) or manifest.get('schema') != 2 or b'backup_upload_send_release ' not in scripts[0]
+            or b'backup_upload_send_release()' not in scripts[1] or b'RELEASE_TRANSPORT_V2' not in scripts[2]):
+        raise RuntimeError('inconsistent release backup transport assets')
+    return True
+
+
+def release_store_phases(observed: dict, encrypted: int, daily: int, *, sealed: bool = False) -> dict:
+    units = allocation_units('backup', observed)
+    block = units['releases']
+    # Staging becomes the final directory. The profile can still be absent
+    # after upload, but the payload and three sidecars are already paid.
+    missing = observed.get('release_profile_missing', 1)
+    if type(missing) is not int or missing not in (0, 1):
+        raise RuntimeError('unproven release-v2 profile directory')
+    pending = missing * block
+    if not sealed:
+        pending += allocated(encrypted, block) + 4 * block
+    return {'promotion': {'releases': pending},
+            'next_daily': {'releases': pending, 'daily': allocated(daily, units['daily'])}}
+
+
+def release_backup_phases(rack: dict, encrypted: int, daily: int, migration: int, *,
+                          sealed: bool = False, extract: int = 0) -> dict[str, dict[str, int]]:
+    units = allocation_units('racknerd', rack)
+    block = units['state']
+    point = allocated(encrypted, block)
+    dump = allocated(daily, units['automated'])
+    redis = allocated(rack['redis_bytes'], units['docker'])
+    # Two point checksums, two receipts (result can exceed one small block)
+    # and both receipt checksums. Retain only age + result and their checksums
+    # after successful cleanup. No credit for such cleanup in the peak.
+    receipts = allocated(2048, block) + 5 * block
+    retained = 0 if sealed else point + receipts - 3 * block
+    both = 0 if sealed else 2 * point + receipts
+    # Payload estimates include members. Count the fixed work directories
+    # separately, including the root, and a block for the source listing.
+    capture_dirs = 13 * block
+    daily_tree = dump + 11 * units['automated']  # temp, active-app, payload and subdirectories
+    costs = {'database': allocated(migration, units['database'])}
+    return {
+        **({} if sealed else {
+            'redis_capture': {'docker': redis, 'state': point + capture_dirs},
+            'online_backup': {'state': max(both, 2 * point + capture_dirs + block)},
+        }),
+        'migration': {**costs, 'state': both},
+        'rollback_extract': {**costs, 'state': both + max(point + capture_dirs, allocated(extract, block))},
+        'daily_redis': {**costs, 'state': retained, 'docker': redis, 'automated': daily_tree},
+        'next_daily': {**costs, 'state': retained, 'automated': daily_tree + dump},
+        'pending_cleanup_redis': {**costs, 'state': both, 'docker': redis, 'automated': daily_tree},
+        'pending_cleanup_daily': {**costs, 'state': both, 'automated': daily_tree + dump},
+    }
+
+
 def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict | None = None,
-                  migration: str = 'unknown', dual_instance: dict | None = None) -> dict:
+                  migration: str = 'unknown', dual_instance: dict | None = None, *,
+                  transport_v2: bool = False) -> dict:
     rack = observations['racknerd']
     estimates = backup_estimates(rack, observations['backup'])
     encrypted, daily = estimates['encrypted_bytes'], estimates['next_daily_bytes']
@@ -320,25 +441,36 @@ def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict 
         image = max(image, archive, candidate['unpacked_bytes'])
     estimates.update(image_bytes=image, archive_bytes=archive, migration_kind=migration, migration_bytes=migration_bytes)
     installed = {'release': archive, 'docker': image, 'containerd': image}
-    retained = {**installed, 'automated': encrypted, 'state': encrypted, 'database': migration_bytes}
     rack_phases = {
         'upload': {'release': 2 * archive},
         'image_import': {**installed, 'temporary': image},
-        'redis_capture': {**installed, 'docker': image + rack['redis_bytes'], 'automated': encrypted},
-        'online_backup': {**installed, 'automated': 3 * encrypted, 'state': 2 * encrypted},
-        'migration': {**retained, 'state': 2 * encrypted},
-        'rollback_extract': {**retained, 'state': 3 * encrypted},
-        'daily_redis': {**retained, 'docker': image + rack['redis_bytes'], 'automated': encrypted + daily},
-        'next_daily': {**retained, 'automated': encrypted + 2 * daily},
     }
+    if transport_v2:
+        estimates['release_transport'] = 'release-v2'
+        units = allocation_units('racknerd', rack)
+        installed = {name: allocated(size, units[name]) for name, size in installed.items()}
+        rack_phases['upload'] = {'release': 2 * installed['release']}
+        rack_phases['image_import'] = {**installed, 'temporary': allocated(image, units['temporary'])}
+        for phase, costs in release_backup_phases(rack, encrypted, daily, migration_bytes).items():
+            rack_phases[phase] = {**installed, **costs, 'docker': installed['docker'] + costs.get('docker', 0)}
+        backup_phases = release_store_phases(observations['backup'], encrypted, daily)
+    else:
+        retained = {**installed, 'automated': encrypted, 'state': encrypted, 'database': migration_bytes}
+        rack_phases.update({
+            'redis_capture': {**installed, 'docker': image + rack['redis_bytes'], 'automated': encrypted},
+            'online_backup': {**installed, 'automated': 3 * encrypted, 'state': 2 * encrypted},
+            'migration': {**retained, 'state': 2 * encrypted},
+            'rollback_extract': {**retained, 'state': 3 * encrypted},
+            'daily_redis': {**retained, 'docker': image + rack['redis_bytes'], 'automated': encrypted + daily},
+            'next_daily': {**retained, 'automated': encrypted + 2 * daily},
+        })
+        backup_phases = {'promotion': {'daily': encrypted, 'releases': encrypted},
+                         'next_daily': {'daily': encrypted + daily, 'releases': encrypted}}
     if dual_instance is not None:
         for costs in rack_phases.values():
             for path, growth in dual_instance['additional_disk_bytes'].items():
-                costs[path] = costs.get(path, 0) + growth
-    phases = {'racknerd': rack_phases, 'backup': {
-        'promotion': {'daily': encrypted, 'releases': encrypted},
-        'next_daily': {'daily': encrypted + daily, 'releases': encrypted},
-    }}
+                costs[path] = costs.get(path, 0) + (allocated(growth, units[path]) if transport_v2 else growth)
+    phases = {'racknerd': rack_phases, 'backup': backup_phases}
     reserves = {'racknerd': profile['minimum_rack_free_bytes'],
                 'backup': profile['minimum_backup_free_bytes'] + UPLOAD_RESERVE_BYTES}
     vm_floor = 0
@@ -364,6 +496,11 @@ def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict 
         if restore:
             rack_phases['snapshot_redis'] = {'release': snapshot, 'docker': rack['redis_bytes']}
             rack_phases['snapshot'] = {'release': 2 * snapshot + compatibility}
+            if transport_v2:
+                snapshot_cost = 2 * allocated(encrypted, units['release'])
+                rack_phases['snapshot_redis'] = {'release': snapshot_cost,
+                                                 'docker': allocated(rack['redis_bytes'], units['docker'])}
+                rack_phases['snapshot'] = {'release': 2 * snapshot_cost + allocated(compatibility, units['release'])}
             phases['vm']['load_compatibility'] = {'input': snapshot + compatibility, 'docker': compatibility,
                                                   'temporary': compatibility, 'containerd': compatibility}
             phases['vm']['extract'] = {**built, 'input': snapshot, 'gates': snapshot}
@@ -401,12 +538,14 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
     try:
         candidate = None
         peak = None
+        transport_v2 = False
         if requires_profile(release_id.split('-')[0], 297):
             manifest = gate_manifest if candidate_size is not None else json.loads(read_replaceable_text(run_dir / 'manifest.json'))
             if (not isinstance(manifest, dict) or manifest.get('release_id') != release_id
                     or manifest.get('profile') != release_id.split('-')[0]
                     or manifest.get('deployment_mode') not in ('blue-green', 'downtime')):
                 raise RuntimeError('unproven capacity deployment identity')
+            transport_v2 = release_transport_v2(manifest)
             if manifest['deployment_mode'] == 'blue-green':
                 if candidate_size is None:
                     report['dual_instance'] = {'status': 'pending_vm_peak'}
@@ -437,14 +576,16 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
         for role, node in nodes.items():
             environment.assert_current()
             runner.assert_configuration_current()
-            observed[role] = measure(runner, node, role)
+            observed[role] = (measure(runner, node, role, release_id=release_id)
+                              if transport_v2 and role != 'vm' else measure(runner, node, role))
         dual = None
         if peak is not None:
             environment.assert_current()
             runner.assert_configuration_current()
             dual = dual_instance_budget(peak, measure_live_capacity(runner, nodes['racknerd']))
             report['dual_instance'] = dual
-        report.update(plan_capacity(profile, observed, mode, candidate, migration_kind(run_dir, release_id), dual))
+        report.update(plan_capacity(profile, observed, mode, candidate, migration_kind(run_dir, release_id), dual,
+                                    transport_v2=transport_v2))
     except Exception as error:
         report['error_type'] = type(error).__name__
         atomic_write(path, canonical_json(report) + b'\n', 0o600)

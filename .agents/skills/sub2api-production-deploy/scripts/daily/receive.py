@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Receive daily backups and release transports under the same retention lock."""
+"""Forced SSH command for daily backups and isolated release transports."""
 import fcntl
 import hashlib
 import os
@@ -16,6 +16,15 @@ from pathlib import Path
 ROOT = Path("/srv/sub2api-backups")
 CLEANER = "/usr/local/libexec/sub2api-daily-retention"
 LEGACY = "/usr/local/libexec/sub2api-backup-receiver-legacy"
+RELEASE_HELPER = Path("/usr/local/libexec/sub2api-release-transport-v2")
+RELEASE_HELPER_SHA256 = "8a32becd90172d17b8911d518986600d9e49ed8f46b92f832076d09f3754b07e"
+RELEASE_ID = r"[1-9][0-9]{2,8}-[0-9a-f]{12}-[0-9]{1,18}-[0-9a-f]{8}"
+RELEASE_BUDGET = r" [1-9][0-9]{0,17} [1-9][0-9]{0,17}"
+RELEASE_CHECK = re.compile(rf"check release-v2 ({RELEASE_ID})" + RELEASE_BUDGET)
+RELEASE_UPLOAD = re.compile(
+    rf"upload release-v2 {RELEASE_ID} (sub2api-[0-9]{{8}}T[0-9]{{6}}Z\.tar\.age) ([0-9a-f]{{64}}) ([1-9][0-9]{{0,17}})"
+    + RELEASE_BUDGET
+)
 FLOOR = 5 * 1024**3
 AGE_HEADER = b"age-encryption.org/v1\n"
 TRANSPORT = re.compile(r"upload daily (sub2api-(\d{8}T\d{6}Z)\.tar\.age) ([0-9a-f]{64})", re.ASCII)
@@ -117,7 +126,50 @@ def rotate(name, digest):
         require(plan[key] == receipt[key])
 
 
+def check_helper():
+    require(os.geteuid() != 0 and RELEASE_HELPER.resolve(strict=True) == RELEASE_HELPER)
+    for path in RELEASE_HELPER.parents:
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022)
+    info = RELEASE_HELPER.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0 and info.st_nlink == 1)
+    require(stat.S_IMODE(info.st_mode) == 0o755 and info.st_size < 1024 * 1024)
+    require(hashlib.sha256(RELEASE_HELPER.read_bytes()).hexdigest() == RELEASE_HELPER_SHA256)
+
+
+def release_request(command, source):
+    probe = RELEASE_CHECK.fullmatch(command)
+    if probe:
+        length = 0
+        expected = f"READY release-v2 {probe[1]}"
+    else:
+        upload = RELEASE_UPLOAD.fullmatch(command)
+        require(upload)
+        name, digest, size = upload.groups()
+        length = int(size)
+        expected = f"OK {name} {digest}"
+    check_helper()
+    # No shell, argv, path or environment chosen by the sender. The helper
+    # independently parses the frame and checks the invoking uid and EOF.
+    with subprocess.Popen(
+        ["/usr/bin/sudo", "-n", "--", str(RELEASE_HELPER)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, cwd="/",
+    ) as process:
+        process.stdin.write(command.encode("ascii") + b"\n")
+        remaining = length + 1
+        while remaining and (block := source.read(min(remaining, 1024 * 1024))):
+            process.stdin.write(block)
+            remaining -= len(block)
+        process.stdin.close()
+        reply = process.stdout.read(512)
+        require(remaining == 1 and reply == (expected + "\n").encode("ascii") and process.wait() == 0)
+    return f"{expected} {RELEASE_HELPER_SHA256}" if probe else expected
+
+
 def handle(command, source):
+    if command.startswith(("check release-v2 ", "upload release-v2 ")):
+        return release_request(command, source)
     if BASELINE.fullmatch(command):
         os.execl(LEGACY, LEGACY)
     transport = TRANSPORT.fullmatch(command)

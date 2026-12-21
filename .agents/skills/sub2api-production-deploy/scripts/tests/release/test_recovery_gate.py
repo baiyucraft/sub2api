@@ -145,7 +145,8 @@ class RecoveryGateTest(unittest.TestCase):
 
     def test_control_registration_has_no_directory_or_self_policy_expansion(self) -> None:
         target = self.commit_change("README.md")
-        for suffix in ("release/README.md", "logging/release_logging/query.py", "windows/run-bash.ps1", "release/unknown.py"):
+        for suffix in ("release/README.md", "logging/release_logging/query.py", "windows/run-bash.ps1",
+                       "release/unknown.py", "daily/unknown.py"):
             with self.subTest(path=suffix), mock.patch.object(recovery_gate, "_changed_paths", return_value=[SCRIPTS_PREFIX + suffix]):
                 self.assertEqual(classify(self.root, self.base, target)["mode"], "fast")
         with mock.patch.object(recovery_gate, "_changed_paths", return_value=[SCRIPTS_PREFIX + "release/recovery_gate.py"]):
@@ -245,6 +246,25 @@ class RecoveryGateTest(unittest.TestCase):
             ["recovery_change_requires_review", "release_state_machine_changed"],
         )
         self.assertEqual(report["estimated_extra_seconds"], 2400)
+
+    def test_release_backup_helpers_individually_require_full_review(self) -> None:
+        for suffix in ("release/production_recovery_points.py", "daily/release_transport.py", "daily/receive.py"):
+            relative = SCRIPTS_PREFIX + suffix
+            before = self.git("rev-parse", "HEAD")
+            for operation in ("add", "edit"):
+                with self.subTest(path=relative, operation=operation):
+                    self.write(relative, operation + "\n")
+                    self.git("add", relative)
+                    self.git("commit", "-m", operation)
+                    target = self.git("rev-parse", "HEAD")
+                    report = classify(self.root, before, target)
+                    self.assertEqual(report["changed_paths_sha256"], changed_paths_sha256([relative]))
+                    self.assertEqual(report["mode"], "full")
+                    self.assertEqual(report["reason_codes"], ["recovery_change_requires_review", "release_state_machine_changed"])
+                    for actual in (report, require_full(report)):
+                        with self.assertRaisesRegex(RuntimeError, "recovery changes require review"):
+                            recovery_gate.assert_release_allowed(actual)
+                before = target
 
     def test_backup_maintenance_addition_and_edit_require_review(self) -> None:
         relative = SCRIPTS_PREFIX + "release/backup_maintenance.py"

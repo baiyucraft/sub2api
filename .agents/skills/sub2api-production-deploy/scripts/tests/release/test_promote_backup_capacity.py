@@ -33,7 +33,8 @@ def promoter(tmp_path):
     sentinel.write_bytes(b"preserved")
     target = root / "releases/284" / RELEASE_ID
 
-    def run(free=(1128, 1000), *, fail_df=0, fail_stat=False, fail_install=False, next_daily=0, daily=None):
+    def run(free=(1128, 1000), *, fail_df=0, fail_stat=False, fail_install=False, next_daily=0, daily=None,
+            extra_env=None):
         # Only measurements and locking are simulated. The production script
         # performs real checksums, copies, verification, rename and cleanup.
         # Git Bash has no flock and cannot set Unix install modes on NTFS.
@@ -86,7 +87,7 @@ source "$1"
                  "NEXT_DAILY_BYTES": str(next_daily), "DAILY_FIRST": str(daily[0]) if daily else '',
                  "DAILY_LATER": str(daily[1]) if daily else '',
                  "FAIL_DF": str(fail_df), "FAIL_STAT": str(fail_stat).lower(),
-                 "FAIL_INSTALL": str(fail_install).lower()},
+                 "FAIL_INSTALL": str(fail_install).lower(), **(extra_env or {})},
             capture_output=True, text=True, encoding="utf-8", timeout=20,
         )
         assert artifact.read_bytes() == b"x" * ARTIFACT_BYTES
@@ -199,3 +200,24 @@ def test_replay_still_rejects_tampered_bundle(promoter):
     assert result.returncode != 0
     assert "backup_promotion=verified" not in result.stdout
     assert (target / "artifact.tar.age").read_bytes() == b"tampered"
+
+
+@pytest.mark.parametrize("env", [
+    {"RELEASE_TRANSPORT_V2": "0"}, {"RELEASE_TRANSPORT_V2": ""}, {"ARTIFACT_SIZE": "128"},
+    {"RELEASE_TRANSPORT_V2": "1"}, {"RELEASE_TRANSPORT_V2": "1", "ARTIFACT_SIZE": "00128"},
+    {"RELEASE_TRANSPORT_V2": "1", "ARTIFACT_SIZE": "128", "NEXT_DAILY_BYTES": "128"},
+])
+def test_unsupported_v2_or_incomplete_request_never_copies_matching_daily(promoter, env):
+    run, target = promoter
+    result = run(free=(2000, 2000), extra_env=env)
+    assert result.returncode != 0 and "backup_promotion=verified" not in result.stdout
+    assert not target.exists()
+
+
+def test_legacy_promotion_refuses_outstanding_v2_claim(promoter):
+    run, target = promoter
+    stage = target.parent.parent / (".upload-" + RELEASE_ID)
+    stage.mkdir(parents=True)
+    result = run()
+    assert result.returncode != 0 and "backup_promotion=verified" not in result.stdout
+    assert stage.is_dir() and not target.exists()

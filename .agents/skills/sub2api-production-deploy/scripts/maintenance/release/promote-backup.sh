@@ -15,6 +15,24 @@ if (( ${release_id%%-*} <= 286 )); then
 fi
 [[ $transport_name =~ ^sub2api-[0-9]{8}T[0-9]{6}Z\.tar\.age$ ]]
 [[ $artifact_sha =~ ^[0-9a-f]{64}$ ]]
+if [[ ${RELEASE_TRANSPORT_V2+x} || ${ARTIFACT_SIZE+x} ]]; then
+  # A V2 upload is never looked up under daily, even when a legacy name matches.
+  [[ ${RELEASE_TRANSPORT_V2:-} == 1 && ${ARTIFACT_SIZE:-} =~ ^[1-9][0-9]{0,17}$ ]]
+  [[ ${MINIMUM_FREE_BYTES:-} =~ ^[1-9][0-9]{0,17}$ && ${NEXT_DAILY_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]]
+  [[ $backup_root == /srv/sub2api-backups && $EUID == 0 ]]
+  helper=/usr/local/libexec/sub2api-release-transport-v2
+  helper_sha256=8a32becd90172d17b8911d518986600d9e49ed8f46b92f832076d09f3754b07e
+  [[ -f $helper && ! -L $helper && $(realpath -e -- "$helper") == "$helper" ]]
+  [[ $(stat -c '%u:%g:%a:%h' -- "$helper") == 0:0:755:1 ]]
+  for dir in /usr /usr/local /usr/local/libexec; do
+    [[ $(stat -c '%u' -- "$dir") == 0 ]]
+    permissions=$(stat -c '%a' -- "$dir")
+    (( (8#$permissions & 022) == 0 ))
+  done
+  printf '%s  %s\n' "$helper_sha256" "$helper" | sha256sum -c --status -
+  exec "$helper" --promote "$release_id" "$transport_name" "$artifact_sha" "$ARTIFACT_SIZE" \
+    "$minimum_free_bytes" "$next_daily_bytes" </dev/null
+fi
 [[ -d $backup_root && ! -L $backup_root ]]
 _required_1=$(realpath -e -- "$backup_root")
 [[ ${_required_1} == "$backup_root" ]]
@@ -23,6 +41,8 @@ lock_file="$backup_root/.release-promotion.lock"
 exec 9>"$lock_file"
 [[ -f $lock_file && ! -L $lock_file ]]
 flock -n 9
+# Legacy replay must never bypass a pending release-v2 claim.
+[[ ! -e "$backup_root/releases/.upload-$release_id" && ! -L "$backup_root/releases/.upload-$release_id" ]]
 source_inventory=$(find "$backup_root" -path "$backup_root/releases" -prune -o -type f -name "$transport_name" -print)
 sources=()
 if [[ -n $source_inventory ]]; then mapfile -t sources <<<"$source_inventory"; fi

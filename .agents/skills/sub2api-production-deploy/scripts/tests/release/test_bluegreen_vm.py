@@ -779,12 +779,14 @@ def test_isolated_bundle_exact_check_inputs(tmp_path, monkeypatch, capsys):
     (root / ".tmp").mkdir(parents=True)
     (root / isolated.OVERLAY).parent.mkdir(parents=True)
     (root / isolated.OVERLAY).write_bytes(b"candidate")
+    helper = "daily/release_transport.py"
     inputs = {"release.py", "postrelease_business.py", "release/postrelease_business.sql", "release/trust/vm-gate-ed25519.pub",
-              "release/sub2api-version-watchdog.service", "release/sub2api-version-watchdog.timer"}
+              "release/sub2api-version-watchdog.service", "release/sub2api-version-watchdog.timer", helper}
     assert set(isolated.CHECK_INPUTS) == inputs
     extras = {"other.py", "release/trust/other.pub", "release/other.sql", "release/trust/key.pem", "release/trust/other.py",
               "release/other.service", "release/other.timer", "release/sub2api-version-watchdog.env",
-              "release/deploy.local.json", "release/.env", "release/blind.key"}
+              "release/deploy.local.json", "release/.env", "release/blind.key",
+              "daily/receive.py", "daily/backup.sh", "daily/release_transport.py.bak", "daily/debug.py"}
     required = inputs | set(vm.DRILL_ASSETS) | {"release/bluegreen_isolated.py", "release/migration_planner.py", "release/__init__.py"}
     required.update(case.split("::")[0] for case in (*isolated.LINUX_CASES, *isolated.POSTGRES_CASES))
     for name in required | extras:
@@ -816,8 +818,13 @@ def test_isolated_bundle_exact_check_inputs(tmp_path, monkeypatch, capsys):
             "source/" + isolated.OVERLAY, "dependencies.json", "legacy-aggregation.go"}
     for name in extras:
         (scripts / name).unlink()
-    assert vm.digest(isolated.inventory(root)) == summary["inventory_sha256"]
-    for name in inputs:
+    frozen = isolated.inventory(root)
+    assert vm.digest(frozen) == summary["inventory_sha256"]
+    assert frozen["assets"][vm.SCRIPTS + helper] == isolated.sha(helper.encode())
+    (scripts / helper).write_bytes(b"changed")
+    assert vm.digest(isolated.inventory(root)) != summary["inventory_sha256"]
+    (scripts / helper).write_bytes(helper.encode())
+    for name in inputs | {"tests/release/test_release_transport.py"}:
         (scripts / name).unlink()
         with pytest.raises(RuntimeError, match="incomplete script bundle"):
             isolated.package(proof, root / ".tmp" / f"missing-{Path(name).name}.tar")
@@ -862,18 +869,34 @@ def test_linux_checks_preserve_module_and_archive_failures(tmp_path, monkeypatch
 
 
 def test_linux_exact_cases_and_no_skips(tmp_path):
-    assert len(set(isolated.LINUX_CASES)) == len(isolated.LINUX_CASES) == 41
+    # Preserve the previously reviewed --case-list order and node IDs (LF).
+    def list_digest(cases):
+        return hashlib.sha256("".join(vm.SCRIPTS + case + "\n" for case in cases).encode()).hexdigest()
+
+    assert len(set(isolated.LINUX_CASES)) == len(isolated.LINUX_CASES) == 42
+    assert list_digest(isolated.LINUX_CASES[:-1]) == "e31e0b3cbce0b6a5a53b7fb95aabf4af79c88570ffc610cca8af679d4187a271"
+    assert isolated.LINUX_CASES[-1] == (
+        "tests/release/test_release_transport.py::test_linux_kernel_primitives_on_synthetic_files_only"
+    )
     assert len(set(isolated.POSTGRES_CASES)) == len(isolated.POSTGRES_CASES) == 3
+    assert list_digest(isolated.POSTGRES_CASES) == "740404a341c0210298b25adfd52cc6fbee3cbed84df513173701db04c92a184c"
     assert sum("ReleaseRetentionConcurrencyTest" in case for case in isolated.LINUX_CASES) == 6
     assert not set(isolated.LINUX_CASES).intersection(isolated.POSTGRES_CASES)
-    names = [case.replace(".py::", "::").replace("/", ".").replace("::", ".").rsplit(".", 1) for case in isolated.LINUX_CASES]
+    names = [tuple(case.replace(".py::", "::").replace("/", ".").replace("::", ".").rsplit(".", 1))
+             for case in isolated.LINUX_CASES]
     path = tmp_path / "result.xml"
+    module, name = names[-1]
     for tests, child, ok in ((names, "", True), (names[:3], "", False), (names + names, "", False),
-                             (names, "<skipped/>", False), (names, "<failure/>", False),
+                             (names[:-1], "", False),
+                             (names + [("other_module", "extra")], "", False), (names + [names[-1]], "", False),
+                             (names[:-1] + [names[0]], "", False), (names[:-1] + [("other_module", name)], "", False),
+                             (names[:-1] + [(module, name + "_other")], "", False),
+                             (names, "<skipped/>", False), (names, "<failure/>", False), (names, "<error/>", False),
                              ([("other_module", names[0][1]), *names[1:]], "", False)):
-        rows = "".join(f'<testcase classname="{module}" name="{name}">{child}</testcase>' for module, name in tests)
+        rows = "".join(f'<testcase classname="{m}" name="{n}">{child if (m, n) == names[-1] else ""}</testcase>'
+                       for m, n in tests)
         path.write_text("<testsuite>" + rows + "</testsuite>")
-        assert isolated.linux_passed(path) == ok
+        assert isolated.linux_passed(path) == ok, (tests[-1], child, len(tests))
 
 
 @pytest.mark.skipif(not shutil.which("jq"), reason="jq required for the signer filter")

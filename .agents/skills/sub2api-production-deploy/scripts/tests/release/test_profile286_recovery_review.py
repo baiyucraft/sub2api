@@ -106,7 +106,7 @@ def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
         "_RELEASE_STATE_MACHINE_FILES": {PREFIX + "release/vm_pre_gate_preserve.py"},
         "_RECOVERY_RUNTIME_FILES": {
             "full_recovery_cleanup.py", "full_recovery_session.py",
-            "production-capture-clean.py", "production_capture_evidence.py",
+            "production-capture-clean.py", "production_capture_evidence.py", "production_recovery_points.py",
         },
     }
     retained, removed = [], set()
@@ -122,6 +122,7 @@ def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
             additions = {
                 "release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py",
                 "release/release_report.py", "release/billing_baseline.py",
+                "daily/receive.py", "daily/release_transport.py",
             }
             roles = node.value.args[0].generators[0].iter.elts
             added = [role for role in roles if isinstance(role, ast.Constant) and role.value in additions]

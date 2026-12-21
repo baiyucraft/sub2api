@@ -222,6 +222,58 @@ class DailyReceiveTest(unittest.TestCase):
                 receive.handle(command + " extra", io.BytesIO(PAYLOAD))
             execute.assert_called_once_with(receive.LEGACY, receive.LEGACY)
 
+    def test_release_helper_digest_matches_installed_contract(self):
+        digest = hashlib.sha256(SCRIPT.with_name("release_transport.py").read_bytes()).hexdigest()
+        self.assertEqual(digest, receive.RELEASE_HELPER_SHA256)
+        promote = (SCRIPT.parents[1] / "maintenance/release/promote-backup.sh").read_text()
+        sender = (SCRIPT.parents[1] / "maintenance/release/backup-upload.sh").read_text()
+        self.assertIn("helper_sha256=" + digest + "\n", promote)
+        self.assertIn("helper_sha256=" + digest + "\n", sender)
+        self.assertIn("helper=" + str(receive.RELEASE_HELPER).replace("\\", "/") + "\n", promote)
+
+    def test_release_uses_fixed_argumentless_helper_and_no_daily_action(self):
+        rid = "299-164cdfc48a8d-1797829201-00000000"
+        budget = "5905580032 8192"
+        for command, body, reply in (
+            (f"check release-v2 {rid} {budget}", b"", "READY release-v2 " + rid),
+            (f"upload release-v2 {rid} {NAME} {DIGEST} {len(PAYLOAD)} {budget}", PAYLOAD, f"OK {NAME} {DIGEST}"),
+        ):
+            with self.subTest(command=command), mock.patch.object(receive, "check_helper"), \
+                    mock.patch.object(receive.subprocess, "Popen") as start, mock.patch.object(receive, "rotate") as rotate:
+                proc = start.return_value.__enter__.return_value
+                proc.stdout = io.BytesIO((reply + "\n").encode())
+                proc.wait.return_value = 0
+                expected = reply if body else reply + " " + receive.RELEASE_HELPER_SHA256
+                self.assertEqual(receive.handle(command, io.BytesIO(body)), expected)
+                self.assertEqual(start.call_args.args[0], ["/usr/bin/sudo", "-n", "--", str(receive.RELEASE_HELPER)])
+                self.assertEqual(start.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                self.assertEqual(b"".join(call.args[0] for call in proc.stdin.write.call_args_list),
+                                 (command + "\n").encode() + body)
+                self.assertFalse(list(self.folder.iterdir()))
+                rotate.assert_not_called()
+
+    def test_release_does_not_accept_helper_failures_or_legacy_fallback(self):
+        rid = "299-164cdfc48a8d-1797829201-00000000"
+        command = f"check release-v2 {rid} 5905580032 8192"
+        reply = f"READY release-v2 {rid}\n".encode()
+        with mock.patch.object(receive.subprocess, "Popen") as start, mock.patch.object(receive.os, "execl") as legacy:
+            with mock.patch.object(receive, "check_helper", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    receive.handle(command, io.BytesIO())
+            for invalid in (command + " extra", command.replace("check", "promote"),
+                            command.replace(rid, "/tmp/x"), "upload release-v2 --promote", command + "\n"):
+                with self.assertRaises(ValueError):
+                    receive.handle(invalid, io.BytesIO())
+            start.assert_not_called()
+            with mock.patch.object(receive, "check_helper"):
+                for output, code, body in [(reply, 1, b""), (reply + b"\n", 0, b""), (reply, 0, b"!"), (b"", 0, b"")]:
+                    proc = start.return_value.__enter__.return_value
+                    proc.stdout = io.BytesIO(output)
+                    proc.wait.return_value = code
+                    with self.assertRaises(ValueError):
+                        receive.handle(command, io.BytesIO(body))
+            legacy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

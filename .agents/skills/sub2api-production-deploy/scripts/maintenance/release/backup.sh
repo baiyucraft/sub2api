@@ -1,17 +1,41 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Match the production SSH command limit, including handshake and capture.
+# Keep the last minute for termination, local evidence and returning the result.
+transfer_clock() {
+  python3 -I -B -c 'import time; print(time.monotonic_ns() // 1000000)'
+}
+transfer_start=$(transfer_clock)
+[[ $transfer_start =~ ^(0|[1-9][0-9]{0,16})$ ]]
+readonly transfer_start
+transfer_last=$transfer_start
+transfer_budget() {
+  local now seconds
+  now=$(transfer_clock) || return 124
+  [[ $now =~ ^(0|[1-9][0-9]{0,16})$ && $now -ge $transfer_last ]] || return 124
+  transfer_last=$now
+  seconds=$(( (transfer_start + 2400000 - now - 60000) / 1000 ))
+  (( seconds > ${1:-0} )) || return 124
+  export RELEASE_TRANSFER_TIMEOUT_SECONDS=$seconds
+}
+
 deploy_dir=${DEPLOY_DIR:-/opt/sub2api}
 release_dir=${RELEASE_DIR:?RELEASE_DIR is required}
 backup_attempt_id=${BACKUP_ATTEMPT_ID:?BACKUP_ATTEMPT_ID is required}
-source /opt/sub2api/releases/.active-release/assets/backup-upload.sh
-backup_upload_init
 source /opt/sub2api/releases/.active-release/assets/context.sh
+source "$assets_dir/backup-upload.sh"
 source "$assets_dir/nginx-ingress-contract.sh"
 source "$assets_dir/recovery-compose.sh"
-[[ $backup_attempt_id == "$release_id-1" || $backup_attempt_id == "$release_id-2" || $backup_attempt_id == "$release_id-3" ]]
-backup_root=${BACKUP_ROOT:-$deploy_dir/backups/automated}
+# A release is captured exactly once. Only the transport below can be retried.
+[[ ${RELEASE_TRANSPORT_V2:-} == 1 && $manifest_schema == 2 && $backup_attempt_id == "$release_id-1" ]]
+[[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]
+declare -F backup_upload_send_release >/dev/null
+[[ ${RELEASE_PRODUCTION_FLOOR:-} =~ ^[1-9][0-9]{0,17}$ && $RELEASE_PRODUCTION_FLOOR -ge 10737418240 ]]
+[[ ${RELEASE_NEXT_DAILY_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]]
 recipient_file=${AGE_RECIPIENT_FILE:-/root/.config/sub2api-backup/age-recipient.txt}
+[[ -f $recipient_file && ! -L $recipient_file ]]
+recipient_sha=$(sha256sum < "$recipient_file")
 review_schema=$(jq -er '.manifest.recovery_gate.schema // 1' "$release_dir/gate.json")
 if [[ $review_schema == 2 ]]; then
   # The current full review proves possession and actual recovery with this
@@ -33,19 +57,69 @@ PY
 )
   [[ $observed_recipient == "$approved_recipient" ]]
 fi
-timestamp=$(date -u +%Y%m%dT%H%M%SZ)
 umask 077
-work="$backup_root/.release-$release_id-$timestamp"
-plain="$backup_root/sub2api-$release_id-$timestamp.tar"
-encrypted="$plain.age"
-transport="sub2api-$timestamp.tar.age"
+work="$state_dir/.backup-work"
+plain="$state_dir/recovery-point.tar"
+encrypted="$state_dir/recovery-point.age"
 backup_stage=initializing
 result_file="$state_dir/backup-result"
 result_checksum="$state_dir/backup-result.sha256"
 failure_file="$state_dir/backup-failure"
+transfer_file="$state_dir/backup-transfer"
+
+# No trap may touch another capture's point, RDB or failure evidence.
+if [[ ${RELEASE_LOCK_HELD:-false} != true ]]; then
+  exec 9>/run/lock/sub2api-backup-global.lock
+  flock -n 9
+fi
+state_path=$(realpath -e -- "$state_dir")
+state_permissions=$(stat -c '%u:%g:%a' "$state_dir")
+[[ -d $state_dir && ! -L $state_dir && $state_path == "$state_dir" && $state_permissions == 0:0:700 ]]
+for file in "$work" "$plain" "$plain.sha256" "$encrypted" "$encrypted.sha256" "$result_file" \
+            "$result_checksum" "$failure_file" "$transfer_file" "$transfer_file.sha256" "$state_dir/archive-source"; do
+  [[ ! -e $file && ! -L $file && ! -e $file.tmp && ! -L $file.tmp ]]
+done
+(cd "$state_dir" && sha256sum -c SHA256SUMS >/dev/null)
+[[ ${RELEASE_STATE_DEVICE:-} =~ ^(0|[1-9][0-9]{0,17})$ &&
+   ${RELEASE_STATE_UNIT:-} =~ ^[1-9][0-9]{0,17}$ && $RELEASE_STATE_UNIT -ge 512 ]]
+check_state_space() {
+  local available device unit pending
+  device=$(stat -Lc %d -- "$state_dir")
+  unit=$(stat -f -c %S -- "$state_dir")
+  [[ $device == "$RELEASE_STATE_DEVICE" && $unit == "$RELEASE_STATE_UNIT" ]]
+  local blocks=$(( ($1 + unit - 1) / unit + ${2:-0} ))
+  (( blocks <= (999999999999999999 - RELEASE_PRODUCTION_FLOOR) / unit ))
+  pending=$(( blocks * unit ))
+  available=$(df -PB1 -- "$state_dir" | awk 'NR==2 {print $4}')
+  [[ $available =~ ^[0-9]{1,18}$ && $available -ge $(( RELEASE_PRODUCTION_FLOOR + pending )) ]]
+}
+check_recipient() {
+  local current
+  current=$(sha256sum < "$recipient_file")
+  [[ $current == "$recipient_sha" ]]
+}
+[[ ${RELEASE_CAPTURE_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]]
+check_state_space "$RELEASE_CAPTURE_BYTES"
+transfer_budget
+backup_upload_init
+transfer_budget
+check_recipient
+timestamp=$(date -u +%Y%m%dT%H%M%SZ)
+transport="sub2api-$timestamp.tar.age"
+artifact="sub2api-$release_id-$timestamp.tar.age"
 redis_password=$(release_redis_password)
 [[ -n $redis_password ]]
+mkdir -m 700 -- "$work"
 
+# The temporary and final names always share a private directory and filesystem.
+publish_file() {
+  local dest=$1
+  [[ -f $dest.tmp && ! -L $dest.tmp && ! -e $dest && ! -L $dest ]]
+  sync -- "$dest.tmp"
+  mv -nT -- "$dest.tmp" "$dest"
+  [[ ! -e $dest.tmp && ! -L $dest.tmp ]]
+  sync -- "$state_dir"
+}
 snapshot_in=
 snapshot_pid=
 cleanup() {
@@ -58,16 +132,16 @@ cleanup() {
   if (( code != 0 )); then
     printf 'attempt_id=%s\nstage=%s\nexit_code=%s\n' "$backup_attempt_id" "$backup_stage" "$code" > "$failure_file.tmp"
     chmod 400 "$failure_file.tmp"
-    mv -f "$failure_file.tmp" "$failure_file"
+    publish_file "$failure_file"
   fi
-  docker exec sub2api-redis rm -f /tmp/sub2api-release.rdb >/dev/null 2>&1 || true
-  rm -rf "$work" "$plain"
+  if [[ $backup_stage == redis ]]; then
+    docker exec sub2api-redis rm -f /tmp/sub2api-release.rdb >/dev/null 2>&1 || true
+  fi
+  # On failure preserve the state for the signed recovery/cleanup path.
   exit "$code"
 }
 trap cleanup EXIT
 backup_stage=preflight
-[[ -d $state_dir && ! -L $state_dir ]]
-(cd "$state_dir" && sha256sum -c SHA256SUMS >/dev/null)
 cd "$deploy_dir"
 load_release_compose_files "$deploy_dir"
 traffic_field=traffic_preserved
@@ -96,11 +170,6 @@ compose_image=$(_recovery_compose_config "$deploy_dir" "${release_compose_args[@
 [[ -n $compose_image ]]
 _required_11=$(docker image inspect -f '{{.Id}}' "$compose_image")
 [[ ${_required_11} == "$(<"$state_dir/pre-image-id")" ]]
-if [[ ${RELEASE_LOCK_HELD:-false} != true ]]; then
-  exec 9>/run/lock/sub2api-backup-global.lock
-  flock -n 9
-fi
-rm -f "$result_file" "$result_checksum" "$failure_file" "$failure_file.tmp"
 install -d -m 700 "$work/database" "$work/redis" "$work/config/app" "$work/config/nginx" "$work/config/certbot" "$work/metadata"
 if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   assert_downtime_online
@@ -271,53 +340,143 @@ if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
   online_snapshot_metadata >> "$work/metadata/manifest.txt"
   assert_downtime_online
 fi
-(cd "$work" && find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
+(cd "$work" && find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
 backup_stage=archive
-tar -C "$work" -cf "$plain" .
+# Every extracted member can need its own allocation unit, even when many
+# small files share one tar block. Include directory and link entries.
+extract_size=$(find "$work" -printf '%y %s\n' | awk -v u="$RELEASE_STATE_UNIT" '
+  { n=int(($2+u-1)/u); total+=(n ? n : 1)*u }
+  END {printf "%.0f\n", total}')
+[[ $extract_size =~ ^[1-9][0-9]{0,17}$ ]]
+# Include tar headers, long path/link records, end markers and record padding.
+archive_size=$(cd "$work" && LC_ALL=C find . -printf '%s %p %l\n' | LC_ALL=C awk '
+  { total+=512*(4+int(($1+511)/512)+int((length($0)+511)/512)) }
+  END {printf "%.0f\n", total+10240}')
+[[ $archive_size =~ ^[1-9][0-9]{0,17}$ ]]
+listing_size=$(cd "$work" && LC_ALL=C find . -printf '%p\n' | wc -c)
+[[ $listing_size =~ ^[1-9][0-9]{0,17}$ ]]
+check_state_space "$archive_size" "$(( (listing_size + RELEASE_STATE_UNIT - 1) / RELEASE_STATE_UNIT + 1 ))"
+(set -C; tar -C "$work" -cf - . > "$plain.tmp")
+# Compare both directions. tar --compare alone misses an omitted member, and
+# listing headers alone would not detect damage to the payload.
+(
+  cd "$work"
+  unusual=$(find . -name $'*\n*' -print -quit)
+  [[ -z $unusual ]]
+  sha256sum --strict -c SHA256SUMS >/dev/null
+  tar --compare -f "$plain.tmp" >/dev/null
+  set -C
+  LC_ALL=C find . -printf '%p\n' | LC_ALL=C sort > "$state_dir/archive-source"
+  tar --quoting-style=literal -tf "$plain.tmp" | sed 's:/$::' | LC_ALL=C sort | cmp -s - "$state_dir/archive-source"
+)
+rm -- "$state_dir/archive-source"
+plain_sha=$(sha256sum < "$plain.tmp")
+plain_sha=${plain_sha%% *}
+plain_size=$(stat -c %s "$plain.tmp")
+[[ $plain_sha =~ ^[0-9a-f]{64}$ && $plain_size =~ ^[1-9][0-9]{0,17}$ ]]
+printf '%s  recovery-point.tar\n' "$plain_sha" > "$plain.sha256.tmp"
+publish_file "$plain"
+publish_file "$plain.sha256"
+(cd "$state_dir" && sha256sum --strict -c recovery-point.tar.sha256 >/dev/null)
+snapshot_metadata=$(online_snapshot_metadata)
+outbox_metadata=$(tar -xOf "$plain" ./metadata/outbox.txt)
+[[ $outbox_metadata == "$watermark_before|$watermark_after|${bounds%%|*}" ]]
+point_manifest=$(tar -xOf "$plain" ./metadata/manifest.txt)
+expected_manifest=$(printf 'release_id=%s\ncandidate_image_id=%s\npre_switch_image_id=%s\ntraffic_preserved=true\nredis_backup_mode=rdb\n%s\n' \
+  "$release_id" "$candidate_image_id" "$(<"$state_dir/pre-image-id")" "$snapshot_metadata")
+[[ $point_manifest == "$expected_manifest" ]]
+# Only a complete, durable, readable tar may replace the reconstructible work tree.
+rm -rf -- "$work"
+[[ ! -e $work && ! -L $work ]]
+
 backup_stage=encrypt
-age -R "$recipient_file" -o "$encrypted" "$plain"
-artifact_sha=$(sha256sum "$encrypted" | awk '{print $1}')
-upload_backup() {
-  backup_stage=upload
-  remote_result=$(backup_upload_send "$transport" "$artifact_sha" < "$encrypted")
-  grep -Fq "OK $transport $artifact_sha" <<<"$remote_result"
-}
-if [[ $deployment_mode != downtime && ${blue_green_v1:-false} != true ]]; then upload_backup; fi
+check_recipient
+# One age authentication tag per 64 KiB chunk, with a header allowance.
+age_budget=$(( plain_size + ((plain_size + 65535) / 65536) * 16 + 65536 ))
+receipt_blocks=$(( (2048 + RELEASE_STATE_UNIT - 1) / RELEASE_STATE_UNIT + 4 ))
+check_state_space "$age_budget" "$receipt_blocks"
+(set -C; age -R "$recipient_file" "$plain" > "$encrypted.tmp")
+check_recipient
+artifact_sha=$(sha256sum < "$encrypted.tmp")
+artifact_sha=${artifact_sha%% *}
+artifact_size=$(stat -c %s "$encrypted.tmp")
+[[ $artifact_sha =~ ^[0-9a-f]{64}$ && $artifact_size =~ ^[1-9][0-9]{0,17}$ ]]
+if (( RELEASE_NEXT_DAILY_BYTES < artifact_size )); then RELEASE_NEXT_DAILY_BYTES=$artifact_size; fi
+export RELEASE_NEXT_DAILY_BYTES
 backup_stage=local_restore_point
-install -m 600 "$encrypted" "$state_dir/recovery-point.age.tmp"
-printf '%s  recovery-point.age\n' "$artifact_sha" > "$state_dir/recovery-point.age.sha256.tmp"
-mv -T "$state_dir/recovery-point.age.tmp" "$state_dir/recovery-point.age"
-mv -T "$state_dir/recovery-point.age.sha256.tmp" "$state_dir/recovery-point.age.sha256"
-(cd "$state_dir" && sha256sum -c recovery-point.age.sha256 >/dev/null)
-install -m 600 "$plain" "$state_dir/recovery-point.tar"
-plain_sha=$(sha256sum "$plain" | awk '{print $1}')
-printf '%s  recovery-point.tar\n' "$plain_sha" > "$state_dir/recovery-point.tar.sha256"
-(cd "$state_dir" && sha256sum -c recovery-point.tar.sha256 >/dev/null)
-tar -tf "$state_dir/recovery-point.tar" >/dev/null
-if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then upload_backup; fi
-backup_stage=commit_result
-if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
+printf '%s  recovery-point.age\n' "$artifact_sha" > "$encrypted.sha256.tmp"
+publish_file "$encrypted"
+publish_file "$encrypted.sha256"
+point_identity=$(stat -c '%d:%i:%s:%u:%g:%a:%h' "$plain" "$encrypted")
+verify_capture() {
+  local current metadata file
+  check_state_space 0 "$(( receipt_blocks - 1 ))"
+  check_recipient
+  current=$(stat -c '%d:%i:%s:%u:%g:%a:%h' "$plain" "$encrypted")
+  [[ $current == "$point_identity" && ! -L $plain && ! -L $encrypted ]]
+  for file in "$plain" "$encrypted"; do
+    metadata=$(stat -c '%u:%g:%a:%h' "$file")
+    [[ $metadata == 0:0:600:1 ]]
+  done
+  [[ $(<"$plain.sha256") == "$plain_sha  recovery-point.tar" &&
+     $(<"$encrypted.sha256") == "$artifact_sha  recovery-point.age" ]]
+  (cd "$state_dir" && sha256sum --strict -c recovery-point.tar.sha256 recovery-point.age.sha256 >/dev/null)
+  metadata=$(online_snapshot_metadata)
+  [[ $metadata == "$snapshot_metadata" ]]
   assert_downtime_online
-else
-  _required_23=$(docker inspect -f '{{.State.Health.Status}}' "$active_container")
-  [[ ${_required_23} == healthy ]]
-fi
-result_tmp="$result_file.tmp"
-_required_arg_4=$(basename "$encrypted")
-_required_arg_3=$(stat -c %s "$encrypted")
+}
+
+# Keep one lock, one snapshot, one approved recipient and one deadline. A
+# missing acknowledgement may mean the peer already holds this exact file.
+transfer_attempt=0
+for delay in 0 5 15; do
+  transfer_budget "$delay"
+  if (( delay )); then
+    sleep "$delay"
+    transfer_budget
+  fi
+  backup_stage=local_restore_point
+  verify_capture
+  transfer_budget
+  backup_stage=upload
+  (( ++transfer_attempt ))
+  printf 'capture=%s transfer=%s transport=%s size=%s sha256=%s\n' \
+    "$backup_attempt_id" "$transfer_attempt" "$transport" "$artifact_size" "$artifact_sha" >&2
+  if backup_upload_send_release "$transport" "$artifact_sha" "$artifact_size" "$release_id" < "$encrypted" |
+      cmp -s - <(printf 'OK %s %s\n' "$transport" "$artifact_sha"); then
+    transfer_budget
+    break
+  else
+    # An empty or malformed ACK can fail cmp too. Preserve the sender's
+    # timeout instead of retrying on the last nonzero pipeline status.
+    status=("${PIPESTATUS[@]}")
+    upload_code=${status[0]}
+    if (( upload_code == 124 || upload_code == 137 )); then exit "$upload_code"; fi
+    transfer_budget
+    if (( ! upload_code )); then upload_code=${status[1]}; fi
+    if (( transfer_attempt == 3 )); then exit "$upload_code"; fi
+  fi
+done
+backup_stage=commit_result
+verify_capture
+transfer_budget
+backup_completed_at=$(date -u +%Y%m%dT%H%M%SZ)
+# Keep the signed stop, billing, restore and finalization receipt byte-compatible.
 printf 'artifact=%s\ntransport_artifact=%s\nartifact_size=%s\nartifact_sha256=%s\n%s=true\nredis_backup_mode=rdb\nno_restart_path_proven=true\nlocal_restore_point_ready=true\n' \
-  "${_required_arg_4}" "$transport" "${_required_arg_3}" "$artifact_sha" "$traffic_field" > "$result_tmp"
-if [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]; then
-  online_snapshot_metadata >> "$result_tmp"
-  backup_completed_at=$(date -u +%Y%m%dT%H%M%SZ)
-  printf 'backup_completed_at=%s\nbackup_attempt_id=%s\n' "$backup_completed_at" "$backup_attempt_id" >> "$result_tmp"
-fi
-chmod 400 "$result_tmp"
-mv -f "$result_tmp" "$result_file"
-(cd "$state_dir" && sha256sum backup-result > backup-result.sha256.tmp)
-chmod 400 "$result_checksum.tmp"
-mv -f "$result_checksum.tmp" "$result_checksum"
-rm -f "$failure_file"
-cat "$result_file"
+  "$artifact" "$transport" "$artifact_size" "$artifact_sha" "$traffic_field" > "$result_file.tmp"
+printf '%s\nbackup_completed_at=%s\nbackup_attempt_id=%s\n' "$snapshot_metadata" "$backup_completed_at" "$backup_attempt_id" >> "$result_file.tmp"
+chmod 400 "$result_file.tmp"
+publish_file "$result_file"
+result_sha=$(sha256sum < "$result_file")
+printf '%s  backup-result\n' "${result_sha%% *}" > "$result_checksum.tmp"
+printf 'backup_transfer_attempt=%s\nrecovery_tar_size=%s\nrecovery_extract_bytes=%s\n' "$transfer_attempt" "$plain_size" "$extract_size" > "$transfer_file.tmp"
+chmod 400 "$transfer_file.tmp"
+publish_file "$transfer_file"
+transfer_sha=$(sha256sum < "$transfer_file")
+printf '%s  backup-transfer\n' "${transfer_sha%% *}" > "$transfer_file.sha256.tmp"
+chmod 400 "$transfer_file.sha256.tmp" "$result_checksum.tmp"
+publish_file "$transfer_file.sha256"
+transfer_budget
+publish_file "$result_checksum"
 trap - EXIT
-rm -rf "$work" "$plain"
+cat "$result_file" "$transfer_file"
