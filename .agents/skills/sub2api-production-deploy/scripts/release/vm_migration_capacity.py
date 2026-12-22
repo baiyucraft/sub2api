@@ -22,6 +22,7 @@ MAX_RUN_SECONDS = 1800
 SQL_TIMEOUT = 30
 stop_requested = False
 WORKLOAD_TABLES = ("activity_draw_requests", "extra_cost_entries", "redeem_codes", "users")
+GROWTH_ROWS = {"activity_draw_requests": 4096, "extra_cost_entries": 1024, "redeem_codes": 1024, "users": 1024}
 NEW_TABLES = (
     "affiliate_ledger", "cash_ledger", "cost_ledger", "refund_receivables", "subscription_ledger",
     "usage_billing_settlements", "usage_cost_ledger_revisions", "usage_export_tasks",
@@ -113,16 +114,21 @@ SELECT jsonb_build_object(
 """
 
 
-def workload_counts(container: str, database: str) -> dict[str, int]:
+def workload_count_sql() -> str:
+    items = ",".join(f"'{name}', (SELECT count(*) FROM public.{name})" for name in WORKLOAD_TABLES)
+    return f"jsonb_build_object({items})"
+
+
+def workload_counts(container: str, database: str, *, migrated: bool = False) -> dict[str, int]:
     names = ",".join(f"'{name}'" for name in (*WORKLOAD_TABLES, *NEW_TABLES))
     present = query(container, database, f"""
         SELECT coalesce(jsonb_object_agg(relname, relkind), '{{}}'::jsonb) FROM pg_class
         JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
         WHERE nspname = 'public' AND relname IN ({names})
     """)
-    require(present == dict.fromkeys(WORKLOAD_TABLES, "r"), "unexpected workload tables")
-    items = ",".join(f"'{name}', (SELECT count(*) FROM public.{name})" for name in WORKLOAD_TABLES)
-    return query(container, database, f"SELECT jsonb_build_object({items})")
+    expected = (*WORKLOAD_TABLES, *NEW_TABLES) if migrated else WORKLOAD_TABLES
+    require(present == dict.fromkeys(expected, "r"), "unexpected workload tables")
+    return query(container, database, f"SELECT {workload_count_sql()}")
 
 
 def absolute_path(value: str) -> PurePosixPath:
@@ -291,29 +297,132 @@ def assess(before: dict, after: dict, old: dict, applied: dict) -> None:
             "VM PostgreSQL migration history differs")
 
 
-def measure(args: argparse.Namespace) -> dict:
+def require_workload(rows: dict) -> None:
+    require(isinstance(rows, dict) and rows.keys() == set(WORKLOAD_TABLES)
+            and all(type(value) is int and value >= 0 for value in rows.values()), "invalid VM workload count")
+
+
+def prepare_growth(container: str, database: str, owner: str, oid: int, old: dict, baseline: dict) -> dict:
+    """Populate the new probe under its existing application role in one transaction."""
+    require(re.fullmatch(r"sub2api_v2_[0-9a-f]{24}", database) is not None and 0 < oid < 2 ** 32
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", owner) is not None, "invalid VM growth probe identity")
+    require_workload(baseline)
+    require(workload_counts(container, database) == baseline, "VM restored workload differs")
+    expected = {name: baseline[name] + increment for name, increment in GROWTH_ROWS.items()}
+    # The name and role are validated identifiers. Migration history values
+    # bind the seed transaction; no restored row values are used to seed it.
+    history = canonical(old).decode().replace("'", "''")
+    require("$growth$" not in history, "invalid VM migration history for seed transaction")
+    prefix = f"m301-{database[-16:]}"
+    sql = f"""
+BEGIN;
+SET LOCAL search_path = pg_catalog, public;
+SET LOCAL standard_conforming_strings = on;
+SET LOCAL ROLE "{owner}";
+LOCK TABLE public.schema_migrations, public.users, public.extra_cost_entries,
+    public.activity_draw_requests, public.redeem_codes IN SHARE ROW EXCLUSIVE MODE;
+DO $growth$
+BEGIN
+    IF current_database() <> '{database}' OR NOT EXISTS (
+        SELECT FROM pg_database WHERE datname = current_database()
+          AND oid = {oid} AND pg_get_userbyid(datdba) = current_user
+    ) THEN RAISE EXCEPTION 'growth probe identity changed'; END IF;
+    IF (SELECT jsonb_object_agg(filename, checksum) FROM public.schema_migrations)
+        IS DISTINCT FROM '{history}'::jsonb OR
+        {workload_count_sql()} IS DISTINCT FROM '{canonical(baseline).decode()}'::jsonb
+    THEN RAISE EXCEPTION 'growth restored baseline changed'; END IF;
+
+    WITH added_users AS (
+        INSERT INTO public.users (email, password_hash, balance, status)
+        SELECT '{prefix}-' || n || '@example.invalid', '!disabled', 999999999999.99999999, 'disabled'
+        FROM generate_series(1, 1024) AS n
+        RETURNING id
+    ), added_draws AS (
+        INSERT INTO public.activity_draw_requests (user_id, activity_type, idempotency_key_hash, count)
+        SELECT id, 'recharge_draw', encode(sha256(convert_to('{prefix}:' || id || ':' || n, 'UTF8')), 'hex'), 1
+        FROM added_users CROSS JOIN generate_series(1, 4) AS n
+    )
+    INSERT INTO public.extra_cost_entries (cost_date, amount, category, created_by, idempotency_key)
+    SELECT CURRENT_DATE, 1.25000000, 'account', id, '{prefix}:' || id FROM added_users;
+
+    INSERT INTO public.redeem_codes (code, value)
+    SELECT '{prefix}-' || n, 1.25000000 FROM generate_series(1, 1024) AS n;
+
+    IF {workload_count_sql()} IS DISTINCT FROM '{canonical(expected).decode()}'::jsonb
+    THEN RAISE EXCEPTION 'growth workload counts changed'; END IF;
+END
+$growth$;
+COMMIT;
+"""
+    command("docker", "exec", "-e", "PGOPTIONS=-c default_transaction_read_only=off -c statement_timeout=20000",
+            container, "sh", "-c", 'exec psql -XwAt -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$1" -c "$2"',
+            "vm-migration-growth", database, sql)
+    require(workload_counts(container, database) == expected, "VM seeded workload differs")
+    return expected
+
+
+def load_context(args: argparse.Namespace) -> tuple[dict, dict, dict, dict, dict, list]:
     require(sys.platform.startswith("linux") and os.geteuid() == 0, "VM Linux root measurement required")
     state = args.state
     require(state.resolve(strict=True) == state and state.is_dir() and stat.S_IMODE(state.stat().st_mode) == 0o700
             and state.stat().st_uid == 0, "invalid VM measurement directory")
-    ready, finish = state / "migration-capacity-ready", state / "migration-capacity-finish"
-    output = state / "migration-capacity.json"
-    require(not any(os.path.lexists(path) for path in (ready, finish, output)), "VM measurement files already present")
     require(re.fullmatch(r"sub2api_v2_[0-9a-f]{24}", args.database) is not None
             and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (args.archive_sha, args.dump_sha)),
             "invalid VM migration source identity")
     manifest, snapshot, plan = (read_object(path) for path in (args.manifest, args.snapshot, args.plan))
     old, applied, pending = bind(manifest, snapshot, plan, args.candidate)
+    return manifest, snapshot, plan, old, applied, pending
+
+
+def resolve_container(expected: str | None = None) -> str:
     container = command("docker", "inspect", "-f", "{{.Id}}", PG_CONTAINER).decode().strip()
     require(re.fullmatch(r"[0-9a-f]{64}", container) is not None, "invalid VM PostgreSQL container")
+    require(expected is None or expected == container, "VM PostgreSQL container differs")
+    return container
+
+
+def load_growth_baseline(args: argparse.Namespace, manifest: dict, plan: dict, pending: list) -> dict:
+    require(args.container is not None and args.probe_oid is not None and args.original_oid is not None
+            and args.probe_oid > 0 and args.original_oid > 0 and args.probe_oid != args.original_oid,
+            "VM growth requires a distinct probe database")
+    baseline = read_object(args.growth_base)
+    bindings = {"schema": 1, "completed": True, "measurement_source": "isolated_production_restore",
+                "production_snapshot_sha256": manifest["production_snapshot_sha256"],
+                "catalog_sha256": plan["catalog_sha256"], "checksum_policy_sha256": plan["checksum_policy_sha256"],
+                "candidate_image_id": args.candidate, "pending": pending,
+                "recovery_archive_sha256": args.archive_sha, "postgres_dump_sha256": args.dump_sha,
+                "existing_count": 369, "applied_count": 380, "replay_verified": True}
+    require(all(baseline.get(key) == value for key, value in bindings.items()) and "growth_trial" not in baseline,
+            "VM growth baseline differs")
+    require_workload(baseline["workload_rows_before"])
+    return baseline
+
+
+def measure(args: argparse.Namespace) -> dict:
+    manifest, snapshot, plan, old, applied, pending = load_context(args)
+    state = args.state
+    ready, finish = state / "migration-capacity-ready", state / "migration-capacity-finish"
+    output = state / "migration-capacity.json"
+    require(not any(os.path.lexists(path) for path in (ready, finish, output)), "VM measurement files already present")
+    container = resolve_container(args.container)
     rows = workload_counts(container, args.database)
-    require(rows.keys() == set(WORKLOAD_TABLES) and all(type(value) is int and value >= 0 for value in rows.values()),
-            "invalid VM workload count")
+    require_workload(rows)
     before, paths = observe(container, args.database)
     require(migration_rows(before["migrations"]) == old, "unexpected pre-migration VM history")
+    require(args.probe_oid is None or before["database_oid"] == args.probe_oid, "VM migration database OID differs")
+    measurement_source = "isolated_production_restore"
+    earliest_start = manifest["created_at"]
+    if args.growth_base is not None:
+        baseline = load_growth_baseline(args, manifest, plan, pending)
+        expected = {name: baseline["workload_rows_before"][name] + increment for name, increment in GROWTH_ROWS.items()}
+        require(rows == expected and settings_digest(before) == baseline["postgres_settings_sha256"],
+                "VM growth workload or PostgreSQL settings differ")
+        measurement_source = "isolated_production_restore_with_growth"
+        earliest_start = baseline["completed_at"]
     sampler = Sampler(paths)
     started = int(time.time())
-    require(manifest["created_at"] <= started < manifest["expires_at"], "VM migration measurement time window")
+    require(manifest["created_at"] <= earliest_start <= started < manifest["expires_at"],
+            "VM migration measurement time window")
     deadline = time.monotonic() + MAX_RUN_SECONDS
     sampler.sample()
     ready.touch(mode=0o400, exist_ok=False)
@@ -328,11 +437,13 @@ def measure(args: argparse.Namespace) -> dict:
     require(after_paths == paths and {role: directory_identity(path) for role, path in paths.items()} == sampler.identities,
             "VM PostgreSQL path mapping changed")
     assess(before, after, old, applied)
+    if args.growth_base is not None:
+        require(workload_counts(container, args.database, migrated=True) == rows, "VM migrated growth workload differs")
     require((manifest, snapshot, plan) == tuple(read_object(path) for path in (args.manifest, args.snapshot, args.plan)),
             "VM migration inputs changed while measuring")
     require(started <= completed < manifest["expires_at"] and sampler.count >= 3, "incomplete VM migration measurement")
     return {
-        "schema": 1, "measurement_source": "isolated_production_restore", "completed": True,
+        "schema": 1, "measurement_source": measurement_source, "completed": True,
         "production_snapshot_sha256": manifest["production_snapshot_sha256"], "catalog_sha256": plan["catalog_sha256"],
         "checksum_policy_sha256": plan["checksum_policy_sha256"], "candidate_image_id": args.candidate, "pending": pending,
         "recovery_archive_sha256": args.archive_sha, "postgres_dump_sha256": args.dump_sha,
@@ -355,6 +466,11 @@ def main() -> int:
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("database", "candidate", "archive-sha", "dump-sha"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--container")
+    parser.add_argument("--probe-oid", type=int)
+    parser.add_argument("--original-oid", type=int)
+    parser.add_argument("--growth-base", type=Path)
+    parser.add_argument("--prepare-growth", metavar="OWNER")
     args = parser.parse_args()
 
     def stop(_signal, _frame):
@@ -364,6 +480,13 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, stop)
     try:
+        if args.prepare_growth is not None:
+            require(args.growth_base is not None, "missing VM growth baseline")
+            manifest, _, plan, old, _, pending = load_context(args)
+            baseline = load_growth_baseline(args, manifest, plan, pending)
+            container = resolve_container(args.container)
+            prepare_growth(container, args.database, args.prepare_growth, args.probe_oid, old, baseline["workload_rows_before"])
+            return 0
         result = measure(args)
         path = args.state / "migration-capacity.json"
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o400)

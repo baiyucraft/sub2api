@@ -404,7 +404,7 @@ import json
 from pathlib import Path
 import sys
 
-pin = "48398fd673542b59fc15643afee1677508ab9d15bc11654a90e3f7e980f87e67"
+pin = "2d89ba4a922c0ff5fe5507ed9dbe81e6091e69299d373bb6e50318b573fe9618"
 relative = ".agents/skills/sub2api-production-deploy/scripts/release/migration_capacity_evidence.py"
 source = Path("/opt/sub2api-src") / relative
 gate = json.loads(Path(sys.argv[1]).read_bytes())

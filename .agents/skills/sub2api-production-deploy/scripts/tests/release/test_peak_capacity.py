@@ -659,6 +659,55 @@ def migration_capacity_inputs(doctor, tmp_path, profile_300_migration_inputs):
     return manifest, snapshot, evidence
 
 
+def add_growth_trial(evidence):
+    original = evidence['migration_capacity']
+    trial = deepcopy(original)
+    trial.update(measurement_source='isolated_production_restore_with_growth',
+                 started_at=original['completed_at'] + 1, completed_at=original['completed_at'] + 4,
+                 workload_rows_before={'users': 1524, 'extra_cost_entries': 1524,
+                                       'redeem_codes': 1524, 'activity_draw_requests': 4596})
+    original['growth_trial'] = trial
+    return trial
+
+
+@pytest.mark.parametrize('change', ['empty', 'nested', 'order', 'too_few', 'too_many', 'malformed',
+                                    'source', 'image', 'archive', 'dump', 'settings', 'replay',
+                                    'coverage', 'filenode', 'wal', 'temp', 'peak', 'original'])
+def test_signed_growth_trial_requires_two_independent_measurements(migration_capacity_inputs, change):
+    manifest, _, evidence = migration_capacity_inputs
+    original = evidence['migration_capacity']
+    trial = add_growth_trial(evidence)
+    # Exactly 256 MiB is acceptable, an additional byte in any component is not.
+    trial.update(peak_data_growth_bytes=128 * 1024**2, wal_generated_bytes=128 * 1024**2)
+    assert verify_migration_capacity_evidence(manifest, evidence) == original
+    if change == 'empty':
+        original['growth_trial'] = None
+    elif change == 'nested':
+        trial['growth_trial'] = deepcopy(trial)
+    elif change == 'order':
+        trial['started_at'] -= 2
+        trial['completed_at'] -= 2
+    elif change in ('too_few', 'too_many', 'malformed'):
+        trial['workload_rows_before']['users'] = {'too_few': 1523, 'too_many': 1525, 'malformed': 1524.0}[change]
+    elif change == 'original':
+        original['wal_generated_bytes'] = 256 * 1024**2
+    else:
+        key, value = {
+            'source': ('measurement_source', 'isolated_production_restore'),
+            'image': ('candidate_image_id', 'sha256:' + '1' * 64),
+            'archive': ('recovery_archive_sha256', '9' * 64),
+            'dump': ('postgres_dump_sha256', '9' * 64),
+            'settings': ('postgres_settings_sha256', '9' * 64),
+            'replay': ('replay_verified', False), 'coverage': ('largest_sample_gap_ms', 2001),
+            'filenode': ('usage_logs_filenode_unchanged', False),
+            'wal': ('wal_generated_bytes', 128 * 1024**2 + 1), 'temp': ('temp_generated_bytes', 1),
+            'peak': ('peak_data_growth_bytes', 128 * 1024**2 + 1),
+        }[change]
+        trial[key] = value
+    with pytest.raises(ValueError, match='migration capacity evidence'):
+        verify_migration_capacity_evidence(manifest, evidence)
+
+
 def test_vm_signer_checks_the_pinned_validator_and_the_measurement(tmp_path, migration_capacity_inputs):
     manifest, _, evidence = migration_capacity_inputs
     directory = Path(capacity.__file__).parent
@@ -680,6 +729,10 @@ def test_vm_signer_checks_the_pinned_validator_and_the_measurement(tmp_path, mig
 
     assert check_signer() == 0
     valid = deepcopy(evidence["migration_capacity"])
+    trial = add_growth_trial(evidence)
+    assert check_signer() == 0
+    trial['postgres_dump_sha256'] = '8' * 64
+    assert check_signer() != 0
     for overrides in ({"wal_generated_bytes": 256 * 1024**2}, {"replay_verified": False},
                       {"sample_count": True}, {"claimed": True}, {"candidate_image_id": "sha256:" + "4" * 64}):
         evidence["migration_capacity"] = {**valid, **overrides}
@@ -787,6 +840,41 @@ def test_signed_vm_measurements_select_or_fall_back_to_whole_database(doctor, tm
     report['migration_capacity']['authority'] = 'vm_measurement_pending'
     with pytest.raises(RuntimeError, match='does not match the signed VM Gate'):
         release._transport_budget()
+
+
+@pytest.mark.parametrize('table', sorted(WORKLOAD_TABLES))
+def test_verified_growth_bound_before_backup_and_after_drain(doctor, tmp_path, monkeypatch,
+                                                           migration_capacity_inputs, table):
+    manifest, snapshot, evidence = migration_capacity_inputs
+    measured = evidence['migration_capacity']
+    trial = add_growth_trial(evidence)
+    monkeypatch.setattr(gate, 'verify_gate', Mock(return_value=dict(manifest=manifest, evidence=evidence)))
+    monkeypatch.setattr(recovery_evidence, 'verify_reviewed_report', Mock())
+    live = dict(migration_database_device='1', migration_settings_sha256=measured['postgres_settings_sha256'],
+                migration_history_sha256=hashlib.sha256(capacity.canonical_json(snapshot['schema_migrations'])).hexdigest(),
+                migration_workload=json.dumps(dict(measured['workload_rows_before'], users=507, extra_cost_entries=501)))
+    doctor.runner.run_with_sensitive_input.return_value = SimpleNamespace(values=live)
+    args = doctor.runner, doctor.environment, PROFILE, tmp_path, manifest['release_id'], 'full', evidence['candidate_size']
+    kwargs = dict(gate_manifest=manifest, gate_evidence=evidence, signed_gate_dir=tmp_path / 'gate')
+    report = capacity.check_peak_capacity(*args, **kwargs)
+    assert report['estimates']['migration_kind'] == capacity.SIGNED_MIGRATION_CAPACITY
+    release = production.ProductionRelease.__new__(production.ProductionRelease)
+    release.runner, release.environment, release.profile = doctor.runner, doctor.environment, PROFILE
+    release.deployment_mode, release.release_id, release.production_snapshot = 'downtime', manifest['release_id'], snapshot
+    release.manifest, release.evidence, release.capacity_report = manifest, evidence, report
+    limit = trial['workload_rows_before'].copy()
+    live['migration_workload'] = json.dumps(limit)
+    release._check_release_storage(sealed=False)
+    release._check_release_storage(sealed=True)
+    limit[table] += 1
+    live['migration_workload'] = json.dumps(limit)
+    with pytest.raises(RuntimeError, match='insufficient release-v2 capture or promotion capacity'):
+        release._check_release_storage(sealed=True)
+    with pytest.raises(RuntimeError, match='insufficient release peak capacity on racknerd'):
+        capacity.check_peak_capacity(*args, **kwargs)
+    trial['workload_rows_before'][table] += 1
+    with pytest.raises(ValueError, match='growth workload differs'):
+        release._check_release_storage(sealed=True)
 
 
 @pytest.mark.parametrize('split_volume', [False, True])

@@ -416,11 +416,14 @@ def migration_capacity_covers_production(runner: SSHRunner, node: str, database_
     except (KeyError, OSError, RuntimeError, ValueError):
         return False
     history_sha = hashlib.sha256(canonical_json(snapshot['schema_migrations'])).hexdigest()
+    # Both callers verify the complete signed observation before this live probe.
+    # A historical single-run Gate covers only the original restored row counts.
+    limits = measured.get('growth_trial', measured)['workload_rows_before']
     return (set(values) == allowed and values['migration_database_device'] == str(database_device)
             and values['migration_history_sha256'] == history_sha
             and values['migration_settings_sha256'] == measured['postgres_settings_sha256']
             and isinstance(workload, dict) and workload.keys() == WORKLOAD_TABLES
-            and all(type(count) is int and 0 <= count <= measured['workload_rows_before'][table]
+            and all(type(count) is int and 0 <= count <= limits[table]
                     for table, count in workload.items()))
 
 

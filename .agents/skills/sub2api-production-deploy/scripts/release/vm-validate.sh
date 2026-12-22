@@ -112,10 +112,44 @@ assert_probe_database_user() {
 }
 
 restore_probe_database() {
-  local database=$1 owner=$2
+  local database=$1 owner=$2 container=${3:-sub2api-postgres}
   [[ $database =~ ^sub2api_(v2|probe)_[A-Za-z0-9_]+$ && $owner =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
-  docker exec -i -e DB_OWNER="$owner" sub2api-postgres /bin/sh -lc \
+  docker exec -i -e DB_OWNER="$owner" "$container" /bin/sh -lc \
     'exec pg_restore --exit-on-error --no-owner --role "$DB_OWNER" -U "${POSTGRES_USER:-postgres}" -d "$1"' sh "$database"
+}
+
+capacity_probe_psql() {
+  [[ $capacity_pg_container =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker exec -i -e 'PGOPTIONS=-c statement_timeout=30000 -c lock_timeout=10000' "$capacity_pg_container" sh -c \
+    'exec psql -XwAt -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "$1"' sh "$1"
+}
+
+capacity_probe_identity() {
+  [[ $probe_db =~ ^sub2api_v2_[0-9a-f]{24}$ && $database_owner =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  capacity_probe_psql "$probe_db" <<SQL
+SELECT oid FROM pg_database WHERE datname = current_database()
+  AND datname = '$probe_db' AND pg_get_userbyid(datdba) = '$database_owner'
+  AND NOT datistemplate AND NOT pg_is_in_recovery();
+SQL
+}
+
+drop_capacity_probe_database() {
+  local oid=$1 absent
+  [[ $probe_db =~ ^sub2api_v2_[0-9a-f]{24}$ && $oid =~ ^[1-9][0-9]{0,9}$ &&
+    $database_owner =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  # DROP's own database lock refuses late connections. Never terminate an
+  # unrelated backend or act on a name that no longer matches the owned OID.
+  absent=$(capacity_probe_psql postgres <<SQL
+SELECT format('DROP DATABASE %I', datname) FROM pg_database
+  WHERE datname = '$probe_db' AND oid = $oid AND pg_get_userbyid(datdba) = '$database_owner'
+    AND NOT datistemplate AND NOT pg_is_in_recovery()
+    AND NOT EXISTS (SELECT FROM pg_stat_activity WHERE datid = $oid)
+    AND NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE database = '$probe_db')
+\gexec
+SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname = '$probe_db' OR oid = $oid);
+SQL
+  ) || return 1
+  [[ ${absent##*$'\n'} == t ]]
 }
 
 # All images and commands consume the same temporary DB/Redis authority.
@@ -814,6 +848,10 @@ if [[ "$manifest_schema" == 2 ]]; then
   old_probe_app_id=
   migration_capacity_pid=
   migration_capacity_evidence=/dev/null
+  capacity_pg_container=
+  probe_database_oid=
+  probe_database_identity_required=false
+  growth_probe_started=false
   record_capacity_disposition() {
     (umask 077; set -o noclobber; printf '%s\n' "$1" > "$state_dir/migration-capacity-disposition")
   }
@@ -828,7 +866,13 @@ if [[ "$manifest_schema" == 2 ]]; then
     if [[ $probe_postgres_connected == true ]]; then docker network disconnect "$probe_network" sub2api-postgres >/dev/null 2>&1 || true; fi
     if [[ $probe_network_created == true ]]; then docker network rm "$probe_network" >/dev/null 2>&1 || true; fi
     if [[ $probe_database_created == true ]]; then
-      docker exec sub2api-postgres sh -lc "dropdb --if-exists -U \"\${POSTGRES_USER:-postgres}\" $probe_db" >/dev/null 2>&1 || true
+      if [[ ${probe_database_identity_required:-false} == true ]]; then
+        if ! drop_capacity_probe_database "$probe_database_oid"; then
+          printf 'Manual cleanup required for capacity probe %s (OID %s)\n' "$probe_db" "$probe_database_oid" >&2
+        fi
+      else
+        docker exec sub2api-postgres sh -lc "dropdb --if-exists -U \"\${POSTGRES_USER:-postgres}\" $probe_db" >/dev/null 2>&1 || true
+      fi
     fi
     rm -rf "$probe_dir" "$recovery_dir" "$probe_redis_data" "$state_dir/probe-connection" "$state_dir/probe-vm-environment.json"
     if [[ ${bluegreen_drill:-false} == true ]]; then rm -rf "$state_dir/probe-online"; fi
@@ -862,8 +906,15 @@ if [[ "$manifest_schema" == 2 ]]; then
   prepare_probe_connection
   database_owner=$probe_role
   if [[ $recovery_gate_mode == fast ]]; then mark_v2_stage fast_probe; else mark_v2_stage restore_probe; fi
+  if [[ ${profile:-} == 301 && $recovery_gate_mode == full && $release_mode == downtime ]]; then
+    capacity_pg_container=$(docker inspect -f '{{.Id}}' sub2api-postgres) || capacity_pg_container=
+    [[ $capacity_pg_container =~ ^[0-9a-f]{64}$ ]] || capacity_pg_container=
+  fi
   docker exec sub2api-postgres sh -lc "createdb -U \"\${POSTGRES_USER:-postgres}\" -O \"$database_owner\" $probe_db"
   probe_database_created=true
+  if [[ -n ${capacity_pg_container:-} && $(docker inspect -f '{{.Id}}' sub2api-postgres) == "$capacity_pg_container" ]]; then
+    probe_database_oid=$(capacity_probe_identity) || probe_database_oid=
+  fi
   # GRANT cannot authorize ALTER TABLE or CREATE OR REPLACE FUNCTION. Restore
   # every object under the application role in this disposable database only.
   if [[ "$recovery_gate_mode" == fast ]]; then
@@ -1149,9 +1200,13 @@ if [[ "$manifest_schema" == 2 ]]; then
       [[ ${capacity_actual%% *} == "$capacity_expected" ]]
       capacity_dump=$(awk '$2 == "./database/sub2api.dump" { print $1 }' "$recovery_dir/SHA256SUMS")
       [[ $capacity_dump =~ ^[0-9a-f]{64}$ ]]
+      capacity_identity_args=()
+      if [[ $probe_database_oid =~ ^[1-9][0-9]{0,9}$ ]]; then
+        capacity_identity_args=(--container "$capacity_pg_container" --probe-oid "$probe_database_oid")
+      fi
       python3 -IB "$capacity_helper" --manifest "$manifest" --snapshot "$plan_snapshot" --plan "$plan_apply" \
         --state "$state_dir" --database "$probe_db" --candidate "$candidate_image_id" \
-        --archive-sha "$recovery_sha" --dump-sha "$capacity_dump" >"$state_dir/migration-capacity.log" 2>&1 &
+        --archive-sha "$recovery_sha" --dump-sha "$capacity_dump" "${capacity_identity_args[@]}" >"$state_dir/migration-capacity.log" 2>&1 &
       migration_capacity_pid=$!
       for _ in $(seq 1 360); do
         [[ ! -f $state_dir/migration-capacity-ready ]] || break
@@ -1410,11 +1465,12 @@ if [[ "$manifest_schema" == 2 ]]; then
       capacity_observation="$state_dir/migration-capacity.json"
       [[ -f $capacity_observation && ! -L $capacity_observation ]]
       [[ $(stat -c '%u:%g:%a:%h' "$capacity_observation") == 0:0:400:1 ]]
-      capacity_within_budget=$(jq -er '
+      capacity_budget_predicate='
         (([.peak_data_growth_bytes, (.database_bytes_after - .database_bytes_before)] | max) +
          ([.peak_wal_growth_bytes, .wal_generated_bytes] | max) +
          ([.peak_temp_growth_bytes, .temp_generated_bytes] | max)) <= 268435456 | tostring
-        ' "$capacity_observation")
+        '
+      capacity_within_budget=$(jq -er "$capacity_budget_predicate" "$capacity_observation")
       if [[ $capacity_within_budget == true ]]; then
         migration_capacity_evidence=$capacity_observation
       else
@@ -1431,6 +1487,156 @@ if [[ "$manifest_schema" == 2 ]]; then
   if [[ "$recovery_gate_mode" != fast ]]; then
     vm_restore_verified=true
     restore_points_verified=true
+  fi
+  start_growth_candidate() {
+    local status image port http attempt
+    # No second copy of the database or application runs concurrently. Use
+    # the same health-only settings and disposable connection as round one.
+    probe_app_id=$(docker create --pull=never --name "$probe_app" --network="$probe_network" \
+      --env-file "$probe_connection_env" "${candidate_probe_options[@]}" \
+      -e SERVER_HOST=0.0.0.0 -e SERVER_PORT=8080 -e UPSTREAM_SYNC_AUTO_ENABLED=false \
+      -p 127.0.0.1::8080 -v "$probe_dir:/app/data" \
+      --health-cmd 'wget -q -T 5 -O /dev/null http://127.0.0.1:8080/health || exit 1' \
+      --health-interval 5s --health-timeout 5s --health-start-period 5s --health-retries 12 \
+      "$candidate_image_id") || return 1
+    [[ $probe_app_id =~ ^[0-9a-f]{64}$ ]] || return 1
+    probe_app_created=true
+    image=$(docker inspect -f '{{.Image}}' "$probe_app_id") || return 1
+    [[ $image == "$candidate_image_id" ]] || return 1
+    docker start "$probe_app_id" >/dev/null || return 1
+    for ((attempt=0; attempt<90; attempt++)); do
+      status=$(docker inspect -f '{{.State.Health.Status}}' "$probe_app_id") || return 1
+      [[ $status == healthy ]] && break
+      [[ $status == starting ]] || return 1
+      sleep 2 || return 1
+    done
+    [[ $status == healthy ]] || return 1
+    port=$(docker port "$probe_app_id" 8080/tcp) || return 1
+    [[ $port =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || return 1
+    http=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${BASH_REMATCH[1]}/health") || return 1
+    [[ $http == 200 ]]
+  }
+  run_capacity_growth_trial() {
+    local growth_state=$state_dir/migration-capacity-growth
+    local dump=$recovery_dir/database/sub2api.dump
+    local original_oid=$probe_database_oid observed_oid random_oid growth_oid dump_digest expires
+    local growth_within_budget
+    local -a growth_args candidate_command
+    [[ $original_oid =~ ^[1-9][0-9]{0,9}$ && $probe_db == "sub2api_v2_${probe_suffix:0:24}" &&
+      $database_owner == "$probe_role" &&
+      $old_probe_app_created == false && $probe_app_created == true &&
+      $old_probe_app_id =~ ^[0-9a-f]{64}$ && $probe_app_id =~ ^[0-9a-f]{64}$ &&
+      -f $dump && ! -L $dump ]] || return 1
+    expires=$(jq -er .expires_at "$manifest") || return 1
+    [[ $expires =~ ^[1-9][0-9]+$ ]] && (( $(date +%s) < expires )) || return 1
+    dump_digest=$(sha256sum "$dump") || return 1
+    [[ ${dump_digest%% *} == "$capacity_dump" ]] || return 1
+    observed_oid=$(capacity_probe_identity) || return 1
+    [[ $observed_oid == "$original_oid" ]] || return 1
+    random_oid=$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]') || return 1
+    [[ $random_oid =~ ^[0-9]{1,10}$ ]] || return 1
+    growth_oid=$(( (random_oid & 1073741823) | 2147483648 ))
+    [[ $growth_oid != "$original_oid" ]] || return 1
+    mkdir -m 700 "$growth_state" || return 1
+    docker stop --time 45 "$probe_app_id" >"$growth_state/app-stop.log" 2>&1 || return 1
+    docker rm -v "$probe_app_id" >"$growth_state/app-remove.log" 2>&1 || return 1
+    probe_app_created=false
+
+    probe_database_identity_required=true
+    drop_capacity_probe_database "$original_oid" >"$growth_state/database-drop.log" 2>&1 || return 1
+    # Preassign the new OID so an interrupted CREATE or restore can still
+    # identify the owned database. Never reuse an existing database.
+    probe_database_oid=$growth_oid
+    growth_probe_started=true
+    capacity_probe_psql postgres >"$growth_state/database-create.log" 2>&1 <<SQL || return 1
+CREATE DATABASE "$probe_db" WITH OWNER "$database_owner" OID $growth_oid;
+SQL
+    observed_oid=$(capacity_probe_identity) || return 1
+    [[ $observed_oid == "$growth_oid" ]] || return 1
+    restore_probe_database "$probe_db" "$probe_role" "$capacity_pg_container" <"$dump" \
+      >"$growth_state/database-restore.log" 2>&1 || return 1
+
+    growth_args=(--manifest "$manifest" --snapshot "$plan_snapshot" --state "$growth_state" --database "$probe_db"
+      --candidate "$candidate_image_id" --archive-sha "$recovery_sha" --dump-sha "$capacity_dump"
+      --container "$capacity_pg_container" --probe-oid "$growth_oid" --original-oid "$original_oid"
+      --growth-base "$capacity_observation")
+    python3 -IB "$capacity_helper" "${growth_args[@]}" --plan "$plan_apply" --prepare-growth "$database_owner" \
+      >"$growth_state/prepare.log" 2>&1 || return 1
+    candidate_command=(docker run --rm --pull never --network="$probe_network" --env-file "$probe_connection_env"
+      -v "$probe_dir:/app/data")
+    "${candidate_command[@]}" "$candidate_image_id" /app/sub2api --migration-plan-json \
+      >"$growth_state/plan-before.json" 2>"$growth_state/plan-before.log" || return 1
+    jq -es 'length == 2 and .[0] == .[1]' "$plan_apply" "$growth_state/plan-before.json" >/dev/null || return 1
+    chmod 444 "$growth_state/plan-before.json" || return 1
+
+    python3 -IB "$capacity_helper" "${growth_args[@]}" --plan "$growth_state/plan-before.json" \
+      >"$growth_state/migration-capacity.log" 2>&1 &
+    migration_capacity_pid=$!
+    for _ in $(seq 1 360); do
+      [[ ! -f $growth_state/migration-capacity-ready ]] || break
+      kill -0 "$migration_capacity_pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    [[ -f $growth_state/migration-capacity-ready ]] && kill -0 "$migration_capacity_pid" 2>/dev/null || return 1
+    "${candidate_command[@]}" -v "$growth_state/plan-before.json:/input/migration-plan.json:ro" "$candidate_image_id" \
+      /app/sub2api --migration-apply-plan-json /input/migration-plan.json >"$growth_state/migrate.log" 2>&1 || return 1
+    "${candidate_command[@]}" "$candidate_image_id" /app/sub2api --migration-plan-json \
+      >"$growth_state/plan-after.json" 2>"$growth_state/plan-after.log" || return 1
+    jq -es 'length == 2 and .[0] == .[1] and .[1].pending == [] and (.[1].existing | length) == 380' \
+      "$state_dir/plan-after.json" "$growth_state/plan-after.json" >/dev/null || return 1
+    chmod 444 "$growth_state/plan-after.json" || return 1
+    "${candidate_command[@]}" -v "$growth_state/plan-after.json:/input/migration-plan.json:ro" "$candidate_image_id" \
+      /app/sub2api --migration-apply-plan-json /input/migration-plan.json >"$growth_state/replay.log" 2>&1 || return 1
+    start_growth_candidate >"$growth_state/app-health.log" 2>&1 || return 3
+    (umask 077; set -o noclobber; : >"$growth_state/migration-capacity-finish") || return 1
+    if ! wait "$migration_capacity_pid"; then
+      migration_capacity_pid=
+      return 1
+    fi
+    migration_capacity_pid=
+    local growth=$growth_state/migration-capacity.json
+    [[ -f $growth && ! -L $growth && $(stat -c '%u:%g:%a:%h' "$growth") == 0:0:400:1 ]] || return 1
+    growth_within_budget=$(jq -er "$capacity_budget_predicate" "$growth") || return 1
+    [[ $growth_within_budget == true ]] || return 2
+    (umask 077; set -o noclobber; jq -e --slurpfile growth "$growth" '
+      if ($growth | length) == 1 then . + {growth_trial:$growth[0]} else error("invalid growth trial") end
+      ' "$capacity_observation" >"$growth_state/combined.json") || return 1
+    chmod 400 "$growth_state/combined.json" || return 1
+    migration_capacity_evidence=$growth_state/combined.json
+  }
+  if [[ $migration_capacity_evidence != /dev/null ]]; then
+    mark_v2_stage migration_capacity_growth
+    growth_disposition=verified
+    if run_capacity_growth_trial; then
+      :
+    else
+      case $? in
+        2) growth_disposition=exceeds_256_mib ;;
+        3) growth_disposition=candidate_unhealthy ;;
+        *) growth_disposition=measurement_unavailable ;;
+      esac
+    fi
+    if [[ -n $migration_capacity_pid ]]; then
+      kill "$migration_capacity_pid" 2>/dev/null || true
+      wait "$migration_capacity_pid" 2>/dev/null || true
+      migration_capacity_pid=
+    fi
+    (umask 077; set -o noclobber; printf '%s\n' "$growth_disposition" >"$state_dir/migration-capacity-growth-disposition")
+    if [[ $growth_probe_started == true && $probe_app_created == true ]]; then
+      docker stop --time 45 "$probe_app_id" >/dev/null
+      docker rm -v "$probe_app_id" >/dev/null
+      probe_app_created=false
+    fi
+    [[ $growth_disposition != candidate_unhealthy ]] || exit 1
+    if [[ $probe_database_identity_required == true ]]; then
+      if drop_capacity_probe_database "$probe_database_oid"; then
+        probe_database_created=false
+      elif [[ $growth_probe_started == true ]]; then
+        # Let the EXIT trap try again and report the owned database if it
+        # remains. Do not emit new evidence over a failed growth cleanup.
+        exit 1
+      fi
+    fi
   fi
   mark_v2_stage candidate_archive
   if [[ "$recovery_gate_mode" != fast ]]; then

@@ -14,6 +14,8 @@ CATALOG_SHA256 = '927fdf230c9b62719488167a92e3a88959903aa4c49085055767c467749d05
 CHECKSUM_POLICY_SHA256 = 'a1e348b06388a8efb2e1d4d39690c578f323ced5392174b5709bc43340edce6f'
 # Existing relations used by the 319 index, 320 backfill and 322 indexes/constraints.
 WORKLOAD_TABLES = frozenset({'activity_draw_requests', 'extra_cost_entries', 'redeem_codes', 'users'})
+# Extra rows must actually be present in the second restore before migration.
+GROWTH_ROWS = {'activity_draw_requests': 4096, 'extra_cost_entries': 1024, 'redeem_codes': 1024, 'users': 1024}
 _TRUE_FIELDS = {
     'completed', 'usage_logs_filenode_unchanged', 'replay_verified', 'pgdata_wal_same_filesystem',
 }
@@ -83,10 +85,24 @@ def verify_migration_capacity_evidence(manifest: dict, evidence: dict, *, now: i
     """Validate the claim inside a Gate. The caller verifies its signature and the Full DR signature."""
     pending = migration_capacity_contract(manifest)
     measured = evidence.get('migration_capacity')
-    _require(isinstance(measured, dict) and set(measured) == _FIELDS, 'shape differs')
-    migration = evidence.get('migration_evidence')
+    _require(isinstance(measured, dict) and set(measured) in (_FIELDS, _FIELDS | {'growth_trial'}), 'shape differs')
     current = int(time.time()) if now is None else now
-    _require(_integer(measured['schema'], 1, 1) and measured['measurement_source'] == 'isolated_production_restore'
+    _verify_observation(manifest, evidence, measured, pending, current, 'isolated_production_restore')
+    if 'growth_trial' in measured:
+        trial = measured['growth_trial']
+        _require(isinstance(trial, dict) and set(trial) == _FIELDS, 'growth shape differs')
+        _verify_observation(manifest, evidence, trial, pending, current, 'isolated_production_restore_with_growth')
+        _require(measured['completed_at'] <= trial['started_at']
+                 and all(measured[key] == trial[key] for key in _DIGEST_FIELDS), 'growth source or timing differs')
+        expected = {table: measured['workload_rows_before'][table] + delta for table, delta in GROWTH_ROWS.items()}
+        _require(trial['workload_rows_before'] == expected, 'growth workload differs')
+    return measured
+
+
+def _verify_observation(manifest: dict, evidence: dict, measured: dict, pending: list[dict],
+                        current: int, source: str) -> None:
+    migration = evidence.get('migration_evidence')
+    _require(_integer(measured['schema'], 1, 1) and measured['measurement_source'] == source
              and all(measured[field] is True for field in _TRUE_FIELDS)
              and evidence.get('vm_restore_verified') is True and evidence.get('vm_database_boundary') is True,
              'isolated production restore not verified')
@@ -119,4 +135,3 @@ def verify_migration_capacity_evidence(manifest: dict, evidence: dict, *, now: i
     wal = max(measured['peak_wal_growth_bytes'], measured['wal_generated_bytes'])
     temp = max(measured['peak_temp_growth_bytes'], measured['temp_generated_bytes'])
     _require(peak + wal + temp <= MIGRATION_319_329_BUDGET_BYTES, 'exceeds 256 MiB')
-    return measured

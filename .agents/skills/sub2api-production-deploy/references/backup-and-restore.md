@@ -373,6 +373,10 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 
 生产采用 256 MiB 前，验签器要求同次 Gate 的 `evidence.migration_capacity` 绑定来源、镜像、迁移顺序、计数与完整采样窗口。数据峰值、WAL 和临时文件三个分量相加，后两者各取观测增长与累计生成量的较大值。实测超额时保留原始观测并按整库预留。签入无效字段会拒绝 Gate。缺少该字段或生产侧复核不匹配时按整库计算。复核包括迁移历史、存储设备、PostgreSQL 参数、待新建表不存在，以及 users、activity_draw_requests、extra_cost_entries 和 redeem_codes 的行数没有超出演练范围。停旧后执行迁移前再次核对。历史 Gate 和蓝绿模式不能借用这份预算。
 
+在线快照采集后仍可能有新注册、抽奖和记账。为验证这部分增量，演练机在第一轮应用健康检查和容量采样结束后，停止本次应用探针并释放本轮临时库。再次校验同一备份摘要，串行恢复到新的隔离库，核对原始四表行数与迁移历史。仅向新隔离库的 users、extra_cost_entries、redeem_codes 各加入 1,024 行，向 activity_draw_requests 加入 4,096 行。用同一候选镜像实跑相同迁移和空计划复放，继续采样至增长库上的候选容器健康且本机 /health 返回 200。候选启动或健康检查失败时拒绝签发。第二轮准备时的临时库和造数占用计入演练机空间。
+
+签名中的 `migration_capacity.growth_trial` 保留第二轮实测，原始行数和采样保持不变。两轮必须分别符合 256 MiB 上限，并匹配备份、数据库转储、参数、迁移顺序和候选镜像。领取前和停旧后的生产复核都逐表比较实际行数。仅在第二轮已验签时使用该轮实测行数，超出任意一表就恢复整库预留。没有第二轮时只使用原始实测，不推算每行占用。
+
 仅在与本轮来源匹配、已完成旧库恢复的独立 Linux 演练环境运行测量器。通过受管驱动提供四个阶段 `migration`、`postflight`、`startup` 和 `retry`，并限定在演练库和同一候选镜像上。参数与示例如下。
 
 ```text
