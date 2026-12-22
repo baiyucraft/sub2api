@@ -106,6 +106,7 @@ def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
         "_RELEASE_STATE_MACHINE_FILES": {PREFIX + "release/vm_pre_gate_preserve.py"},
         "_RECOVERY_RUNTIME_FILES": {
             "full_recovery_cleanup.py", "full_recovery_session.py",
+            "production_duplicate_backups.py", "production_duplicate_cleanup.py", "migration_peak.py",
             "production-capture-clean.py", "production_capture_evidence.py", "production_recovery_points.py",
         },
     }
