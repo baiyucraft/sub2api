@@ -44,15 +44,48 @@ _recovery_compose_config() (
     --env-file "$root/.env" "$@" config --format json 2>/dev/null
 )
 
+# A managed restart bind uses the release's absolute path even when Compose
+# reads a private copy. Validate its complete identity before normalizing it
+# to the same value as the live /opt/sub2api render. Other paths still use
+# the supplied root, so an unrelated absolute reference cannot be hidden.
+_recovery_compose_model() (
+  set -Eeuo pipefail
+  local root=$1 view=$2
+  shift 2
+  _recovery_compose_config "$root" "$@" |
+    jq -ecS --arg root "$root" --arg view "$view" '
+      def normalize:
+        walk(if type == "string" and startswith($root + "/")
+             then "<COMPOSE_ROOT>" + .[($root | length):] else . end);
+      def restart: .target == "/run/sub2api-rollback" or
+        (.target | startswith("/run/sub2api-rollback/"));
+      .services.sub2api as $app |
+      ($app.environment.SUB2API_INSTANCE_ID // "") as $instance |
+      ($instance | sub("-(active|candidate)$"; "")) as $release |
+      ("/releases/" + $release + "/restart-input") as $path |
+      ([$app.volumes[]? | select(restart)]) as $mounts |
+      (if ($instance | test("^[1-9][0-9]{2,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}-(active|candidate)$"))
+       then ($release | split("-")[0] | tonumber) >= 297 else false end) as $managed |
+      if ($mounts | length) == 0 and ($managed | not) then
+        if $view == "identity" then "" else normalize end
+      elif $managed and
+           (($instance == ($release + "-active") and $app.container_name == "sub2api") or
+            ($instance == ($release + "-candidate") and $app.container_name == ("sub2api-candidate-" + $release))) and
+           $app.command == ["/bin/sh","/run/sub2api-rollback/start.sh"] and
+           ($mounts | length) == 1 and
+           ($mounts[0] | .target == "/run/sub2api-rollback" and .type == "bind" and
+            .source == ("/opt/sub2api" + $path) and .read_only == true and .bind.create_host_path == false)
+      then
+        if $view == "identity" then $instance
+        else normalize | (.services.sub2api.volumes[] | select(restart) | .source) = ("<COMPOSE_ROOT>" + $path) end
+      else error("invalid recovery restart binding") end'
+)
+
 _recovery_compose_render_sha256() (
   set -Eeuo pipefail
   local root=$1
   shift
-  _recovery_compose_config "$root" "$@" |
-    jq -ecS --arg root "$root" '
-      walk(if type == "string" and startswith($root + "/")
-           then "<COMPOSE_ROOT>" + .[($root | length):] else . end)' |
-    sha256sum | awk '{print $1}'
+  _recovery_compose_model "$root" render "$@" | sha256sum | awk '{print $1}'
 )
 
 _recovery_compose_dependencies() (

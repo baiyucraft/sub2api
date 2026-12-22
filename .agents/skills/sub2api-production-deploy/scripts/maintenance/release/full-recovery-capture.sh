@@ -165,6 +165,42 @@ cp -a "$deploy_dir/data" "$work/config/app/data"
 [[ -d $work/config/app/data && ! -L $work/config/app/data ]]
 chmod 700 "$work/config/app/data"
 (cd "$work/config/app/data" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$work/metadata/data.sha256")
+# Keep the three validated, read-only launcher inputs for the isolated Guest.
+# An in-progress successor or rollback is a different recovery state.
+capture_restart_input() (
+  set -Eeuo pipefail
+  local root=$1 snapshot=$2 dest=$3 container=$4 image=$5
+  local release instance rendered directory item entries active_image
+  release=$(sed -n 's/^release_id=//p' "$root/active-app") || return 1
+  instance=$(sed -n 's/^instance_id=//p' "$root/active-app") || return 1
+  load_release_compose_files "$snapshot" || return 1
+  rendered=$(_recovery_compose_model "$snapshot" identity "${release_compose_args[@]}" | jq -er 'select(type=="string")') || return 1
+  if [[ -z $rendered ]]; then
+    [[ -z $release || ( $release =~ ^[1-9][0-9]{0,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ && ${release%%-*} -lt 297 ) ]] || return 1
+    return 0
+  fi
+  [[ $rendered == "$instance" && ${instance%-*} == "$release" ]] || return 1
+  [[ ( $instance == "$release-active" && $container == sub2api ) ||
+     ( $instance == "$release-candidate" && $container == "sub2api-candidate-$release" ) ]] || return 1
+  active_image=$(sed -n 's/^image_id=//p' "$root/active-app") || return 1
+  [[ $active_image == "$image" ]] || return 1
+  directory="$root/releases/$release/restart-input"
+  [[ $root == /opt/sub2api && ! -e $dest && ! -L $dest ]] || return 1
+  source "$assets_dir/rollback-input.sh" || return 1
+  bg_restart_mount "$container" "$directory" "$instance" "$image" || return 1
+  entries=$(find "$directory" -mindepth 1 -maxdepth 1 -printf x) || return 1
+  [[ $entries == xxx ]] || return 1
+  install -d -m 755 "$dest" || return 1
+  for item in start.sh instance image; do
+    install -m 444 -- "$directory/$item" "$dest/$item" || return 1
+  done
+  bg_restart_files "$dest" "$instance" "$image" || return 1
+  bg_restart_files "$directory" "$instance" "$image" || return 1
+  entries=$(find "$directory" -mindepth 1 -maxdepth 1 -printf x) || return 1
+  [[ $entries == xxx ]] || return 1
+)
+capture_stage=restart_input
+capture_restart_input "$deploy_dir" "$compose_root" "$work/metadata/restart-input" "$active_container" "$pre_image_id"
 capture_stage=nginx_snapshot
 nginx -T > "$work/config/nginx/nginx-T.txt" 2>&1
 install -d -m 700 "$work/config/nginx/sites-enabled" "$work/config/nginx/conf.d" "$work/config/nginx/snippets" "$work/config/nginx/release-backups" "$work/config/nginx/logrotate"

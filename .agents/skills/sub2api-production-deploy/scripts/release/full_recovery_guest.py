@@ -446,8 +446,72 @@ def write_private(path,data,mode=0o400):
     path.chmod(mode)
 
 
+def restart_input_directory(path: Path, *, mode: int | None = None) -> None:
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and path.resolve() == path.absolute()
+            and info.st_uid == 0 and info.st_gid == 0 and not (info.st_mode & 0o022),
+            "unsafe Guest restart input directory")
+    require(mode is None or stat.S_IMODE(info.st_mode) == mode, "Guest restart input directory mode")
+
+
+def prepare_restart_input(manifest, inventory, releases, helpers, env, raw) -> None:
+    """Install the captured cold-start inputs for the release that owns the old slot."""
+    slot = manifest["active_app"]
+    owner, instance, container = slot["release_id"], slot["instance_id"], slot["container"]
+    source = inventory / "metadata/restart-input"
+    profiles = (value.partition("-")[0] for value in (owner, instance))
+    managed = any(re.fullmatch(r"[0-9]{3,9}", profile) and int(profile) >= 297 for profile in profiles)
+    if not managed:
+        require(not os.path.lexists(source), "unexpected Guest restart input for legacy slot")
+        return
+
+    require(re.fullmatch(r"[1-9][0-9]{2,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}", owner) is not None
+            and int(owner.partition("-")[0]) >= 297, "invalid managed Guest restart release")
+    require((container == "sub2api" and instance == owner + "-active")
+            or (container == "sub2api-candidate-" + owner and instance == owner + "-candidate"),
+            "managed Guest restart slot identity differs")
+    image = manifest["pre_image_id"]
+    require(IMAGE.fullmatch(image) is not None, "managed Guest restart image differs")
+    require(os.path.lexists(source), "managed Guest restart input missing")
+    names = {"start.sh", "instance", "image"}
+
+    def verify(directory: Path) -> None:
+        restart_input_directory(directory, mode=0o755)
+        require({entry.name for entry in directory.iterdir()} == names, "Guest restart input inventory differs")
+        for name in names:
+            regular(directory / name, mode=0o444)
+            require(0 < (directory / name).stat().st_size <= 8192, "Guest restart input size differs")
+        # The helper bundle was verified by the signed Guest authorization.
+        # bg_restart_files compares the three files without executing start.sh.
+        validator = helpers / "rollback-input.sh"
+        regular(validator)
+        command(["bash", "-c", 'set -Eeuo pipefail; source "$1"; bg_restart_files "$2" "$3" "$4"',
+                 "guest-restart-input", str(validator), str(directory), instance, image], raw, env)
+
+    restart_input_directory(inventory)
+    restart_input_directory(source.parent)
+    verify(source)
+    restart_input_directory(releases)
+    owner_directory = releases / owner
+    if owner == manifest["release_id"]:
+        # Postrelease recovery already has the signed helper bundle in this release directory.
+        restart_input_directory(owner_directory)
+    else:
+        require(not os.path.lexists(owner_directory), "Guest restart owner directory already exists")
+        owner_directory.mkdir(mode=0o700)
+    target = owner_directory / "restart-input"
+    require(not os.path.lexists(target), "Guest restart input target already exists")
+    target.mkdir(mode=0o700)
+    for name in sorted(names):
+        write_private(target / name, (source / name).read_bytes(), 0o444)
+    target.chmod(0o755)
+    verify(target)
+
+
 def prepare_source(manifest,approval,inventory,source,helpers,env,raw,*,stage):
     deploy=Path('/opt/sub2api')
+    releases=deploy/'releases'
+    prepare_restart_input(manifest,inventory,releases,helpers,env,raw)
     archive=inventory/'config/app'
     for item in archive.iterdir():
         target=deploy/item.name
@@ -469,9 +533,9 @@ def prepare_source(manifest,approval,inventory,source,helpers,env,raw,*,stage):
     else: write_private(state/'pre-migrations.tsv',migration_file.read_bytes(),0o600)
     files=sorted(p for p in state.iterdir() if p.is_file())
     write_private(state/'SHA256SUMS',''.join(digest(p)+'  '+p.name+'\n' for p in files).encode(),0o600)
-    release = Path("/opt/sub2api/releases") / manifest["release_id"]
+    release = releases / manifest["release_id"]
     write_private(release/'.prepared',(f"release_id={manifest['release_id']}\ncandidate_image_id={manifest['pre_image_id']}\n").encode())
-    claim = Path("/opt/sub2api/releases") / ".active-release"
+    claim = releases / ".active-release"
     require(not claim.exists() and not claim.is_symlink(), "recovery claim already exists")
     claim.mkdir(mode=0o700)
     write_private(claim/'drill-metadata.json',json.dumps(approval['drill_context'],sort_keys=True,separators=(',',':')).encode())
