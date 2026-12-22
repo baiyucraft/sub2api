@@ -14,12 +14,17 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from release.backup_maintenance import ACTIVE_RELEASE_PROBE, APPLY_FIELDS, PLAN_FIELDS, UPLOAD_RESERVE_BYTES, ensure_backup_capacity
+from release.backup_maintenance import (
+    ACTIVE_FIELDS, ACTIVE_RELEASE_PROBE, APPLY_FIELDS, PLAN_FIELDS, UPLOAD_RESERVE_BYTES, ensure_backup_capacity,
+)
 
 
 CURRENT = "283-aaaaaaaaaaaa-1000-aaaaaaaa"
 OLD = "282-bbbbbbbbbbbb-900-bbbbbbbb"
 ACTIVE = "294-cccccccccccc-1100-cccccccc"
+CONSUMER = "283-dddddddddddd-980-dddddddd"
+SOURCE = "b" * 40
+BILLING_REPORT = "e" * 64
 MINIMUM = 5 * 1024 ** 3
 REQUIRED = MINIMUM + UPLOAD_RESERVE_BYTES
 
@@ -49,11 +54,15 @@ def storage(free, *, daily=None, root=None):
     })
 
 
+def active_evidence(references=""):
+    return SimpleNamespace(values={"active_release_id": ACTIVE, "billing_baseline_references": references})
+
+
 def context(free=MINIMUM - 1):
     runner = mock.Mock()
     runner.assert_configuration_current = mock.Mock()
     runner.run.side_effect = [storage(free),
-                              SimpleNamespace(values={"active_release_id": ACTIVE}),
+                              active_evidence(),
                               storage(REQUIRED + 50)]
     runner.run_with_input.side_effect = [SimpleNamespace(values=plan()), SimpleNamespace(values=applied())]
     environment = SimpleNamespace(assert_current=mock.Mock(), direct_route={"target_node": "synthetic-production"},
@@ -94,10 +103,11 @@ def test_low_space_applies_exact_plan_and_checks_capacity(tmp_path):
     assert result["status"] == "verified"
     assert intents == ["none", "applying"]
     assert runner.run.call_count == 3
-    assert runner.run.call_args_list[1] == mock.call("synthetic-production", ACTIVE_RELEASE_PROBE, {"active_release_id"}, timeout=30)
+    assert runner.run.call_args_list[1] == mock.call("synthetic-production", ACTIVE_RELEASE_PROBE, ACTIVE_FIELDS, timeout=30)
     assert environment.assert_current.call_count == 5
     assert runner.assert_configuration_current.call_count == 5
     assert receipt(tmp_path)["active_release_id"] == ACTIVE
+    assert receipt(tmp_path)["billing_baseline_references"] == {}
     assert receipt(tmp_path)["apply"]["deleted_count"] == "1"
 
 
@@ -125,7 +135,10 @@ def test_protects_exact_serving_release_not_an_entire_profile(tmp_path):
     assert runner.run_with_input.call_args.args[1].endswith(' ' + prior)
 
 
-@pytest.mark.parametrize("result", [{}, {"active_release_id": "unknown"}, {"active_release_id": ACTIVE, "extra": ""}, None])
+@pytest.mark.parametrize("result", [
+    {}, {"active_release_id": ACTIVE}, {"active_release_id": "unknown", "billing_baseline_references": ""},
+    dict(active_evidence().values, extra=""), None,
+])
 def test_unproven_active_release_blocks_entire_plan(tmp_path, result):
     runner, environment = context()
     runner.run.side_effect = [storage(1),
@@ -136,8 +149,56 @@ def test_unproven_active_release_blocks_entire_plan(tmp_path, result):
     assert runner.run_with_input.call_count == 1
 
 
-@pytest.mark.parametrize("fault", ["none", "signature", "recovered", "wrong_image", "wrong_id", "runtime", "changed_slot",
-                                  "candidate", "wrong_mode", "wrong_instance", "wrong_container"])
+@pytest.mark.parametrize("consumer, candidates, protected", [
+    (ACTIVE, [OLD], [OLD]),
+    (CONSUMER, [CONSUMER], [CONSUMER]),
+    (CONSUMER, [OLD, CONSUMER], [OLD, CONSUMER]),
+    (CONSUMER, ["281-bbbbbbbbbbbb-800-eeeeeeee", "282-ffffffffffff-900-bbbbbbbb"], ["281-bbbbbbbbbbbb-800-eeeeeeee"]),
+])
+def test_signed_billing_baseline_protects_sources_and_consumers(tmp_path, consumer, candidates, protected):
+    runner, environment = context()
+    runner.run.side_effect = [storage(1), active_evidence(f"{consumer}:{SOURCE}:{BILLING_REPORT}")]
+    values = dict(plan(), candidate_release_ids=",".join(candidates), candidate_count=str(len(candidates)))
+    runner.run_with_input.side_effect = [SimpleNamespace(values=values)]
+    with pytest.raises(RuntimeError, match="includes a signed billing baseline release"):
+        call(tmp_path, runner, environment)
+    saved = receipt(tmp_path)
+    assert saved["status"] == "blocked" and saved["protected_billing_release_ids"] == protected
+    assert saved["billing_baseline_references"] == {consumer: {"source_commit": SOURCE, "report_sha256": BILLING_REPORT}}
+    assert saved["plan"] == values and "apply" not in saved
+    assert runner.run_with_input.call_count == 1
+
+
+def test_unreferenced_bundle_at_source_profile_can_be_cleaned(tmp_path):
+    runner, environment = context()
+    runner.run.side_effect = [storage(1), active_evidence(f"{CONSUMER}:{SOURCE}:{BILLING_REPORT}"), storage(REQUIRED + 50)]
+    other = "282-ffffffffffff-900-bbbbbbbb"
+    runner.run_with_input.side_effect = [SimpleNamespace(values=dict(plan(), candidate_release_ids=other)),
+                                         SimpleNamespace(values=applied())]
+    assert call(tmp_path, runner, environment)["status"] == "verified"
+    assert runner.run_with_input.call_args.args[1].endswith(" " + other)
+
+
+@pytest.mark.parametrize("references", [
+    "missing fields", f"{CONSUMER}:bbbbbbbbbbbb:{BILLING_REPORT}",
+    f"{CONSUMER}:{SOURCE}:short", f"{CONSUMER}:{SOURCE}:{BILLING_REPORT},{CONSUMER}:{SOURCE}:{BILLING_REPORT}", None,
+])
+def test_unproven_billing_references_never_apply(tmp_path, references):
+    runner, environment = context()
+    runner.run.side_effect = [storage(1), active_evidence(references)]
+    with pytest.raises(RuntimeError, match="cannot prove billing baseline references"):
+        call(tmp_path, runner, environment)
+    assert receipt(tmp_path)["status"] == "blocked"
+    assert runner.run_with_input.call_count == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "signature", "recovered", "wrong_image", "wrong_id", "runtime", "changed_slot",
+    "candidate", "wrong_mode", "wrong_instance", "wrong_container", "active_baseline",
+    "historical_consumed", "historical_recovered", "pending_baseline", "legacy",
+    "historical_bad_signature", "historical_no_signature", "historical_no_gate", "historical_no_marker",
+    "historical_wrong_target", "historical_null_report", "historical_missing_terminal", "changed_inventory", "changed_trust",
+])
 def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_path, fault):
     git_bash = Path('C:/Program Files/Git/bin/bash.exe')
     bash = str(git_bash) if git_bash.is_file() else shutil.which('bash')
@@ -157,7 +218,8 @@ def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_pat
     if fault == 'wrong_container':
         slot = slot.replace(container, 'sub2api-candidate-' + OLD)
     (tmp_path / 'active-app').write_bytes(slot.encode())
-    (claim / 'marker').write_bytes(f'release_id={identifier}\ncandidate_image_id={image}\nconsumed_at=fixture\n'.encode())
+    stamp = '2026-10-17T00:00:00Z'
+    (claim / 'marker').write_bytes(f'release_id={identifier}\ncandidate_image_id={image}\nconsumed_at={stamp}\n'.encode())
     if fault == 'recovered':
         (claim.parent / '.recovered').mkdir()
     key = Ed25519PrivateKey.generate()
@@ -166,10 +228,51 @@ def test_active_probe_requires_signed_consumed_slot_and_matching_runtime(tmp_pat
     manifest = {'schema': 2, 'profile': identifier[:3], 'release_id': OLD if fault == 'wrong_id' else identifier}
     if blue_green:
         manifest['deployment_mode'] = 'downtime' if fault == 'wrong_mode' else 'blue-green'
+
+    def billing(rid):
+        commit = rid.split('-')[1] + '0' * 28
+        return {'commit_sha': commit, 'billing_database_baseline_sha256': BILLING_REPORT,
+                'recovery_gate': {'base_commit': SOURCE, 'target_commit': commit}}
+
+    expected_reference = ''
+    if fault == 'active_baseline':
+        manifest.update(billing(identifier))
+        expected_reference = f'{identifier}:{SOURCE}:{BILLING_REPORT}'
     gate = json.dumps({'manifest': manifest,
                        'evidence': {'candidate_image_id': 'other' if fault == 'wrong_image' else image}}).encode()
     (claim / 'gate.json').write_bytes(gate)
     (claim / 'gate.sig').write_bytes(key.sign(gate + b'!' if fault == 'signature' else gate))
+    if fault.startswith('historical_') or fault in {'legacy', 'pending_baseline'}:
+        parent = tmp_path / 'releases' / CONSUMER
+        parent.mkdir()
+        (parent / '.prepared').write_bytes(b'prepared\n')
+        if fault != 'historical_missing_terminal':
+            terminal = 'recovered' if fault == 'historical_recovered' else 'consumed'
+            historical = parent / f'.{terminal}' if fault != 'pending_baseline' else parent.parent / '.active-release'
+            historical.mkdir()
+            historical_manifest = {'schema': 1 if fault == 'legacy' else 2,
+                                   'profile': CONSUMER.split('-')[0], 'release_id': CONSUMER}
+            if fault != 'legacy':
+                historical_manifest.update(billing(CONSUMER))
+                expected_reference = f'{CONSUMER}:{SOURCE}:{BILLING_REPORT}'
+            if fault == 'historical_wrong_target':
+                historical_manifest['recovery_gate']['target_commit'] = SOURCE
+            if fault == 'historical_null_report':
+                historical_manifest['billing_database_baseline_sha256'] = None
+            historical_gate = json.dumps({'manifest': historical_manifest,
+                                          'evidence': {'candidate_image_id': image}}).encode()
+            if fault != 'historical_no_gate':
+                (historical / 'gate.json').write_bytes(historical_gate)
+            if fault != 'historical_no_signature':
+                signed = historical_gate + (b'!' if fault == 'historical_bad_signature' else b'')
+                (historical / 'gate.sig').write_bytes(key.sign(signed))
+            if fault == 'pending_baseline':
+                (historical / 'release_id').write_bytes(f'release_id={CONSUMER}\n'.encode())
+            elif fault != 'historical_no_marker':
+                marker = f'release_id={CONSUMER}\n{terminal}_at={stamp}\n'
+                if terminal == 'consumed':
+                    marker += f'candidate_image_id={image}\n'
+                (historical / 'marker').write_bytes(marker.encode())
     script = ACTIVE_RELEASE_PROBE.replace('/opt/sub2api-release-trust/vm-gate-ed25519.pub', 'trust.pub').replace('/opt/sub2api/', './')
     stub = r'''
 openssl() { "$FIXTURE_OPENSSL" "$@"; }
@@ -179,6 +282,8 @@ docker() {
     *Health.Status*) printf '%s running healthy\n' "$image"; [[ $fault != runtime ]] ;;
     *Config.Env*)
       if [[ $fault == changed_slot ]]; then echo 'release_id=other' >> active-app; fi
+      if [[ $fault == changed_inventory ]]; then mkdir releases/drift; fi
+      if [[ $fault == changed_trust ]]; then echo 'unexpected trust change' >> trust.pub; fi
       printf 'SUB2API_INSTANCE_ID=%s\n' "$fixture_instance" ;;
     *) return 81 ;;
   esac
@@ -189,9 +294,10 @@ docker() {
                fixture_instance='wrong' if fault == 'wrong_instance' else instance)
     result = subprocess.run([bash, '--noprofile', '--norc', '-s'], input=stub + script, cwd=tmp_path,
                             capture_output=True, text=True, timeout=30, env=env)
-    success = fault in {'none', 'candidate'}
+    success = fault in {'none', 'candidate', 'active_baseline', 'historical_consumed', 'historical_recovered',
+                        'pending_baseline', 'legacy'}
     assert (result.returncode == 0) == success, result.stderr
-    assert result.stdout == (f'active_release_id={identifier}\n' if success else '')
+    assert result.stdout == (f'active_release_id={identifier}\nbilling_baseline_references={expected_reference}\n' if success else '')
 
 
 @pytest.mark.parametrize("field,value", [
@@ -260,7 +366,7 @@ def test_environment_drift_stops_before_apply(tmp_path):
 def test_post_cleanup_drift_blocks_success(tmp_path):
     runner, environment = context()
     runner.run.side_effect = [storage(MINIMUM - 1),
-                              SimpleNamespace(values={"active_release_id": ACTIVE}),
+                              active_evidence(),
                               storage(1)]
     with pytest.raises(RuntimeError, match="drifted"):
         call(tmp_path, runner, environment)
@@ -351,7 +457,7 @@ def test_uploaded_transport_requires_space_for_promotion_copy(tmp_path):
     result_values = applied(); result_values["free_after"] = str(required + 100)
     runner2.run.side_effect = [
         storage(MINIMUM - 1),
-        SimpleNamespace(values={"active_release_id": ACTIVE}),
+        active_evidence(),
         storage(required + 50),
     ]
     runner2.run_with_input.side_effect = [SimpleNamespace(values=plan()), SimpleNamespace(values=result_values)]
@@ -433,7 +539,7 @@ def test_insufficient_separate_device_never_cleans_release_storage(tmp_path, dai
 def test_retention_measures_release_device_before_and_after_cleanup(tmp_path):
     runner, environment = context()
     runner.run.side_effect = [storage(MINIMUM - 1, daily=REQUIRED, root=REQUIRED),
-                              SimpleNamespace(values={'active_release_id': ACTIVE}),
+                              active_evidence(),
                               storage(REQUIRED + 50, daily=REQUIRED, root=REQUIRED)]
     result = call(tmp_path, runner, environment)
     assert result['status'] == 'verified' and result['free_after'] == REQUIRED + 50

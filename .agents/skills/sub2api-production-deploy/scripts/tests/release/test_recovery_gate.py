@@ -248,7 +248,11 @@ class RecoveryGateTest(unittest.TestCase):
         self.assertEqual(report["estimated_extra_seconds"], 2400)
 
     def test_release_backup_helpers_individually_require_full_review(self) -> None:
-        for suffix in ("release/production_recovery_points.py", "daily/release_transport.py", "daily/receive.py"):
+        for suffix in (
+            "release/production_recovery_points.py", "daily/release_transport.py", "daily/receive.py",
+            "release/production_duplicate_backups.py", "release/production_duplicate_cleanup.py",
+            "release/migration_peak.py",
+        ):
             relative = SCRIPTS_PREFIX + suffix
             before = self.git("rev-parse", "HEAD")
             for operation in ("add", "edit"):

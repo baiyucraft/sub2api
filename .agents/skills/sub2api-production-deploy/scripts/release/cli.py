@@ -844,6 +844,13 @@ def production_cleanup(args: argparse.Namespace) -> None:
     print(" ".join(f"{key}={value}" for key, value in sorted(evidence.items())))
 
 
+def production_duplicate_cleanup(args: argparse.Namespace) -> None:
+    from .production_duplicate_cleanup import cleanup_production_duplicates
+
+    evidence = cleanup_production_duplicates(args.mode, args.plan_sha256, args.cutoff_epoch)
+    print(" ".join(f"{key}={value}" for key, value in sorted(evidence.items())))
+
+
 def production_recovery_retention_cleanup(args: argparse.Namespace) -> None:
     from .production_recovery_retention import cleanup_production_recovery_points
 
@@ -1089,6 +1096,11 @@ def main() -> None:
     cleanup_parser.add_argument("--capture-session", type=Path, action="append", default=[],
                                 help="completed Full DR session with verified local copies (repeatable)")
     cleanup_parser.set_defaults(requires_deployment_environment=True, handler=production_cleanup)
+    duplicate_parser = subparsers.add_parser("cleanup-production-duplicate-backups", allow_abbrev=False)
+    duplicate_parser.add_argument("--mode", choices=("dry-run", "apply"), default="dry-run")
+    duplicate_parser.add_argument("--plan-sha256")
+    duplicate_parser.add_argument("--cutoff-epoch", type=int)
+    duplicate_parser.set_defaults(requires_deployment_environment=True, handler=production_duplicate_cleanup)
     recovery_retention_parser = subparsers.add_parser("cleanup-production-recovery-points")
     recovery_retention_parser.add_argument("--mode", choices=("dry-run", "apply"), default="dry-run")
     recovery_retention_parser.add_argument("--plan-sha256")

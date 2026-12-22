@@ -25,6 +25,7 @@ APPLY_FIELDS = frozenset({
     "free_before", "free_after",
 })
 SPACE_FIELDS = {'backup_free_bytes', 'daily_free_bytes', 'root_free_bytes', 'daily_device', 'release_device', 'root_device'}
+ACTIVE_FIELDS = {"active_release_id", "billing_baseline_references"}
 SPACE_PROBE = r"""set -Eeuo pipefail
 root=/srv/sub2api-backups
 test -d "$root"; test ! -L "$root"; test -w "$root"
@@ -48,20 +49,87 @@ printf 'daily_device=%s\nrelease_device=%s\nroot_device=%s\n' "$daily_device" "$
 ACTIVE_RELEASE_PROBE = r"""set -Eeuo pipefail
 slot=/opt/sub2api/active-app
 trust=/opt/sub2api-release-trust/vm-gate-ed25519.pub
+root=/opt/sub2api/releases
+release_pattern='^[1-9][0-9]*-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$'
 [[ -f $slot && ! -L $slot && -f $trust && ! -L $trust ]]
+[[ -d $root && ! -L $root && -r $root && -x $root ]]
+root_identity=$(stat -Lc '%d:%i:%y:%z' -- "$root")
+trust_identity=$(stat -Lc '%d:%i:%s:%y:%z' -- "$trust")
 release=$(sed -n 's/^release_id=//p' "$slot")
 image=$(sed -n 's/^image_id=//p' "$slot")
 port=$(sed -n 's/^port=//p' "$slot")
 container=$(sed -n 's/^container=//p' "$slot")
-[[ $release =~ ^[1-9][0-9]*-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$ && $image =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ $release =~ $release_pattern && $image =~ ^sha256:[0-9a-f]{64}$ ]]
 [[ $port == 18080 || $port == 18081 ]]
-parent=/opt/sub2api/releases/$release
+parent=$root/$release
 claim=$parent/.consumed
 [[ -d $parent && ! -L $parent && -d $claim && ! -L $claim && ! -e $parent/.recovered && ! -L $parent/.recovered ]]
-for file in marker gate.json gate.sig; do [[ -f $claim/$file && ! -L $claim/$file ]]; done
-grep -Fxq "release_id=$release" "$claim/marker"
-grep -Fxq "candidate_image_id=$image" "$claim/marker"
-openssl pkeyutl -verify -pubin -inkey "$trust" -rawin -in "$claim/gate.json" -sigfile "$claim/gate.sig" >/dev/null 2>&1
+
+# Expired original Gates still attest to historical billing dependencies.
+# Include a live claim during legacy backup promotion as well as terminal claims.
+present() { [[ -e $1 || -L $1 ]]; }
+signed_reference() {
+  local directory=$1 rid=$2 terminal=$3 signed_image file
+  [[ -d $directory && ! -L $directory ]] || return 1
+  for file in gate.json gate.sig; do
+    [[ -f $directory/$file && ! -L $directory/$file && -s $directory/$file ]] || return 1
+  done
+  openssl pkeyutl -verify -pubin -inkey "$trust" -rawin \
+    -in "$directory/gate.json" -sigfile "$directory/gate.sig" >/dev/null 2>&1 || return 1
+  if [[ $terminal ]]; then
+    [[ -f $directory/marker && ! -L $directory/marker ]] || return 1
+    [[ $(sed -n 's/^release_id=//p' "$directory/marker") == "$rid" ]] || return 1
+    [[ $(sed -n "s/^${terminal}_at=//p" "$directory/marker") =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+    if [[ $terminal == consumed ]]; then
+      signed_image=$(jq -er '.evidence.candidate_image_id | select(test("^sha256:[0-9a-f]{64}$"))' "$directory/gate.json" 2>/dev/null) || return 1
+      [[ $(sed -n 's/^candidate_image_id=//p' "$directory/marker") == "$signed_image" ]] || return 1
+    fi
+  fi
+  jq -ser --arg rid "$rid" '
+    if length != 1 then error("invalid Gate document") else .[0].manifest end |
+    select((.schema == 1 or .schema == 2) and .release_id == $rid and
+      .profile == ($rid | split("-")[0])) |
+    if has("billing_database_baseline_sha256") then
+      .commit_sha as $commit | .recovery_gate.base_commit as $source | .billing_database_baseline_sha256 as $report |
+      select(.schema == 2 and ($commit | test("^[0-9a-f]{40}$")) and
+        ($commit[0:12] == ($rid | split("-")[1])) and
+        .recovery_gate.target_commit == $commit and ($source | test("^[0-9a-f]{40}$")) and
+        $source != $commit and ($report | test("^[0-9a-f]{64}$"))) |
+      [$rid, $source, $report] | join(":")
+    else "" end
+  ' "$directory/gate.json" 2>/dev/null
+}
+references=()
+pending=
+verified_active=false
+if present "$root/.active-release"; then
+  pending_claim=$root/.active-release
+  [[ -d $pending_claim && ! -L $pending_claim && -f $pending_claim/release_id && ! -L $pending_claim/release_id ]]
+  pending=$(sed -n 's/^release_id=//p' "$pending_claim/release_id")
+  [[ $pending =~ $release_pattern && -d $root/$pending && ! -L $root/$pending ]]
+  entry=$(signed_reference "$pending_claim" "$pending" '')
+  if [[ $entry ]]; then references+=("$entry"); fi
+fi
+for directory in "$root"/*; do
+  rid=${directory##*/}
+  [[ $rid =~ $release_pattern ]] || continue
+  [[ -d $directory && ! -L $directory && -r $directory && -x $directory ]]
+  terminal=
+  for kind in consumed recovered; do
+    if present "$directory/.$kind"; then
+      [[ -z $terminal && $rid != "$pending" ]]
+      terminal=$kind
+    fi
+  done
+  if present "$directory/.prepared"; then
+    [[ -f $directory/.prepared && ! -L $directory/.prepared && ( $terminal || $rid == "$pending" ) ]]
+  fi
+  [[ $terminal ]] || continue
+  entry=$(signed_reference "$directory/.$terminal" "$rid" "$terminal")
+  if [[ $entry ]]; then references+=("$entry"); fi
+  if [[ $rid == "$release" && $terminal == consumed ]]; then verified_active=true; fi
+done
+[[ $verified_active == true ]]
 jq -e --arg release "$release" --arg image "$image" --arg container "$container" '
   .manifest.schema == 2 and .manifest.release_id == $release and
   .manifest.profile == ($release | split("-")[0]) and .evidence.candidate_image_id == $image and
@@ -77,7 +145,11 @@ runtime=$(docker inspect -f '{{.Image}} {{.State.Status}} {{.State.Health.Status
 instance=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$container" | sed -n 's/^SUB2API_INSTANCE_ID=//p')
 [[ $instance == "$expected" && -f $slot && ! -L $slot ]]
 printf 'container=%s\nport=%s\nimage_id=%s\nrelease_id=%s\ninstance_id=%s\n' "$container" "$port" "$image" "$release" "$instance" | cmp -s - "$slot"
+[[ ! -L $root && ! -L $trust && -d $claim && ! -L $claim ]]
+[[ $(stat -Lc '%d:%i:%y:%z' -- "$root") == "$root_identity" ]]
+[[ $(stat -Lc '%d:%i:%s:%y:%z' -- "$trust") == "$trust_identity" ]]
 printf 'active_release_id=%s\n' "$release"
+(IFS=,; printf 'billing_baseline_references=%s\n' "${references[*]}")
 """
 
 
@@ -122,6 +194,18 @@ def _verified_apply(applied: dict[str, str], plan: dict[str, str], ids: list[str
         raise RuntimeError("backup cleanup receipt differs from the approved plan")
     _number(applied, "free_before")
     _number(applied, "free_after")
+
+
+def _billing_references(value: str) -> dict[str, dict[str, str]]:
+    if not isinstance(value, str) or len(value) > 192 * 1024:
+        raise RuntimeError("backup maintenance cannot prove billing baseline references")
+    references = {}
+    for entry in value.split(",") if value else []:
+        match = re.fullmatch(rf"({RELEASE_ID.pattern}):([0-9a-f]{{40}}):([0-9a-f]{{64}})", entry)
+        if not match or match[1] in references:
+            raise RuntimeError("backup maintenance cannot prove billing baseline references")
+        references[match[1]] = {"source_commit": match[2], "report_sha256": match[3]}
+    return references
 
 
 def ensure_backup_capacity(
@@ -228,13 +312,20 @@ def ensure_backup_capacity(
             raise RuntimeError("eligible backup bundles cannot provide the required upload reserve")
         current()
         active = runner.run(environment.direct_route["target_node"], ACTIVE_RELEASE_PROBE,
-                            {"active_release_id"}, timeout=30).values
-        if (set(active) != {"active_release_id"} or not isinstance(active["active_release_id"], str)
+                            ACTIVE_FIELDS, timeout=30).values
+        if (not isinstance(active, dict) or set(active) != ACTIVE_FIELDS or not isinstance(active["active_release_id"], str)
                 or not RELEASE_ID.fullmatch(active["active_release_id"])):
             raise RuntimeError("backup maintenance cannot prove the active release")
         receipt["active_release_id"] = active["active_release_id"]
         if receipt["active_release_id"] in ids:
             raise RuntimeError("backup retention plan includes the active release")
+        references = _billing_references(active["billing_baseline_references"])
+        receipt["billing_baseline_references"] = references
+        source_prefixes = {reference["source_commit"][:12] for reference in references.values()}
+        protected = [candidate for candidate in ids if candidate in references or candidate.split("-")[1] in source_prefixes]
+        if protected:
+            receipt["protected_billing_release_ids"] = protected
+            raise RuntimeError("backup retention plan includes a signed billing baseline release")
         current()
         # Persist intent before any deletion; never re-plan after a partial or
         # uncertain result. The cleaner revalidates the same plan under locks.

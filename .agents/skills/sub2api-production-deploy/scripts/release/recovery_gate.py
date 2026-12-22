@@ -628,6 +628,7 @@ _RECOVERY_RUNTIME_FILES = frozenset(
     {
         "backup-retention-clean.sh", "backup-release-retention-clean.sh",
         "bootstrap_backup_dr_assets.sh", "bootstrap_vm_signer.sh",
+        "production_duplicate_backups.py", "production_duplicate_cleanup.py", "migration_peak.py",
         "production-recovery-retention-clean.sh", "production_recovery_points.py", "production-space-clean.sh",
         "promote-dr-baseline.sh", "sign-dr-evidence.sh", "sign-gate.sh",
         "production-capture-clean.py", "production_capture_evidence.py",

@@ -162,6 +162,15 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <release_id> --mode apply --plan-sha256 <plan_sha256>
 ```
 
+生产旧发布副本须先按同一清单和截止时间预演，再核验受保护的原件和引用。
+
+```text
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-duplicate-backups --mode dry-run
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-duplicate-backups --mode apply --plan-sha256 <plan_sha256> --cutoff-epoch <cutoff_epoch>
+```
+
+备份机的 `backup-retention-clean.sh retire-readback-parts` 只处理可重建的独立读回分片。独立环境中的 `release.migration_peak` 采集迁移与重试数据，不改变容量准入。执行条件、参数和取证见 [备份与还原](../../references/backup-and-restore.md#单独退役可重建的传输副本)。
+
 生产恢复点使用独立的 retention 入口，不与镜像或 candidate 清理混用：
 
 ```text

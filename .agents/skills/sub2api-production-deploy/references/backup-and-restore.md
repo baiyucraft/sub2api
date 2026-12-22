@@ -352,6 +352,27 @@ next_full_drill_due_at: ISO-8601 with timezone | not_defined
 
 报告 daily、release recovery point、candidate、verified 和 previous verified 的实际保留数量或时间时，以现场核验为准。未核验的字段记为 `unknown`。清理前须确认目标 artifact 未被回滚或 verified 指针引用。
 
+### 单独退役可重建的传输副本
+
+```text
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-duplicate-backups --mode dry-run
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production-duplicate-backups --mode apply --plan-sha256 <plan_sha256> --cutoff-epoch <cutoff_epoch>
+```
+
+上述入口只处理 `automated` 中含发布号的旧式发布副本。核对该次发布的签名、备份事件、终态和独立的 `release-state` 原件，保护当前、上一版、回退、计费及未决引用。已收口的历史还原须核原始凭据和对应检查点。预演和执行持有发布与备份锁，在写入意图前核查原件、进程引用和整批计划。核对退役凭据和磁盘实际变化。未收口的退役意图须先人工核对，不重复执行。该命令不删除恢复点、日备、异地包或演练证据。
+
+备份机独立读回中断时，可用受管 SSH 在备份机调用 `backup-retention-clean.sh retire-readback-parts`。仅当传输任务已经退出，保留的完整包已提交，绑定文件、四件清单和密文都与独立记录一致时，才可退役 `.readback` 分片。执行器从已登记的 `backup_upload.user` 设置 `SUB2API_READBACK_UPLOAD_USER`。按顺序传入模式、计划摘要（预演用 `-`）、还原证明目录名、绑定文件记录的摘要、包清单摘要、密文摘要、密文字节数、分片目录名摘要。两次均须持原有两把锁，核对占用与逐字节一致性。执行只接受同一预演计划。执行后复核原包、删除数量和可用字节，结果不明时停止。保留还原证明原件和失败回执，分片校验不代表独立还原完成。
+
+### 迁移阶段的容量观测
+
+仅在与本轮来源匹配、已完成旧库恢复的独立 Linux 演练环境运行测量器。通过受管驱动提供四个阶段 `migration`、`postflight`、`startup` 和 `retry`，并限定在演练库和同一候选镜像上。参数与示例如下。
+
+```text
+python3 -B -m release.migration_peak --manifest <manifest.json> --snapshot <production-snapshot.json> --guest-receipt <guest-measurements.json> --driver <phase-driver.sh> --candidate-image <image_id> --output <migration-peak.json>
+```
+
+测量器将清单、生产快照、恢复结果、驱动与候选镜像关联，记录同盘空间、WAL 和临时文件的观测值。采样可能错过短时峰值。未获得独立审阅、签名及可验证上界前，现行容量算法继续按未确定迁移处理。
+
 ### 生产恢复点 retention
 
 旧版 `164cdfc48` 对生产 `/opt/sub2api/backups/release-state` 保留最近 3 天全部有效点，至少 3 个，另保护当前、上一发布及未决点。新版只调整这里的常规数量，跨 profile 全局保留时间上唯一最新、证据完整且可验证的一份有效点，另保留下列保护项。`retention_days=0`、`minimum_keep=1`，实际保留数量可以超过一份。
