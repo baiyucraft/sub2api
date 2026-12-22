@@ -123,6 +123,27 @@ class DuplicateBackupsTest(unittest.TestCase):
         self.assertTrue(all(path.exists() for path in self.copies.values()))
         with self.assertRaisesRegex(ValueError, "unfinished legacy duplicate retirement"):
             self.inventory().plan()
+        with self.assertRaisesRegex(ValueError, "unfinished legacy duplicate retirement"):
+            self.fixture.inventory().plan()
+
+    def test_completed_duplicate_retirement_is_bound_to_later_canonical_plan(self):
+        inv = self.inventory()
+        plan = inv.plan()
+        if os.name == "nt":
+            unlink = lambda folder, root, name, ident: (folder / name).unlink()
+        else:
+            unlink = guest._remove_copy
+        with patch.object(guest, "_remove_copy", side_effect=unlink):
+            inv.apply(plan, guest.plan_sha256(plan))
+        recovery = self.fixture.inventory()
+        canonical = recovery.plan()
+        self.assertEqual(set(canonical["candidates"]), {self.old, self.recovered})
+        self.assertEqual(set(canonical["duplicate_prior"]), {self.old, self.recovered})
+        copy = self.copies[self.old]
+        copy.write_bytes(b"fixture reappearance")
+        with self.assertRaisesRegex(ValueError, "retired legacy copy reappeared"):
+            recovery.plan()
+        self.assertTrue((self.fixture.states / self.old / points.AGE).exists())
 
     def finished_holder(self, when):
         rid = self.fixture.add(9, 215, recovered=True, stamp=when)
@@ -173,12 +194,16 @@ class DuplicateBackupsTest(unittest.TestCase):
     def test_completed_checkpoint_holder_is_retained_with_later_candidates(self):
         inv, checkpoint = self.finished_holder(1699999800)
         self.assertEqual(self.candidate_ids(inv.plan()), {self.old, self.recovered})
+        canonical = inv.recovery.plan()
+        self.assertEqual(set(canonical["candidates"]), {self.old, self.recovered})
+        self.assertEqual(points.plan_output(canonical, "dry-run")["closed_checkpoint_ids"], checkpoint.parent.name)
         self.assertEqual(len(list(checkpoint.iterdir())), 24)
         bad = checkpoint / "claim_reconciled.done"
         bad.chmod(0o600)
         bad.unlink()
         with self.assertRaisesRegex(ValueError, "checkpoint holder recovery unproven"):
             inv.plan()
+        self.assertEqual(inv.recovery.plan()["limit"], "reference_unproven")
         self.assertTrue(all(path.exists() for path in self.copies.values()))
 
     def test_earlier_duplicate_is_protected_until_checkpoint_scope_is_proven(self):

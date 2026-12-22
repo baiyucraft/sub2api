@@ -18,9 +18,11 @@ from pathlib import Path
 from . import billing_baseline
 from .atomic import atomic_write, canonical_json
 from .backup_maintenance import UPLOAD_RESERVE_BYTES, ensure_backup_capacity
-from .capacity import (allocated, allocation_units, backup_estimates, check_peak_capacity, dual_instance_budget,
-                       filesystem_peaks, measure, measure_live_capacity, promotion_reserve,
-                       release_backup_phases, release_store_phases, release_transport_v2)
+from .capacity import (MIGRATION_319_329_BUDGET_BYTES, SIGNED_MIGRATION_CAPACITY,
+                       allocated, allocation_units, backup_estimates, check_peak_capacity, dual_instance_budget,
+                       filesystem_peaks, measure, measure_live_capacity, migration_capacity_covers_production,
+                       promotion_reserve, release_backup_phases, release_store_phases, release_transport_v2,
+                       signed_migration_capacity_record)
 from .environment import DeploymentEnvironment, deployment_role_nodes, load_deployment_environment
 from .gate import verify_gate
 from .manifest import committed_profile_contract, sha256_file, validate_image_id
@@ -1439,13 +1441,20 @@ printf 'phase=%s\\n' "$phase"
                 or type(floor) is not int or not 5 * 1024 ** 3 <= floor < 10 ** 18 - UPLOAD_RESERVE_BYTES):
             raise RuntimeError('invalid release-v2 daily reserve')
         candidate = report.get('candidate')
+        kind = estimates.get('migration_kind')
         if (not isinstance(candidate, dict)
                 or any(type(candidate.get(key)) is not int or candidate[key] <= 0
                        for key in ('candidate_size', 'unpacked_bytes'))
                 or type(estimates.get('encrypted_bytes')) is not int or not 0 < estimates['encrypted_bytes'] <= daily
                 or type(estimates.get('migration_bytes')) is not int or estimates['migration_bytes'] < 0
-                or estimates.get('migration_kind') not in ('none', 'empty_table', 'unknown')):
+                or kind not in ('none', 'empty_table', 'unknown', SIGNED_MIGRATION_CAPACITY)):
             raise RuntimeError('invalid release-v2 production estimates')
+        if kind == SIGNED_MIGRATION_CAPACITY and (
+                report.get('mode') != 'full' or candidate['candidate_size'] != self.evidence.get('candidate_size')
+                or self.manifest.get('expires_at', 0) <= int(time.time())
+                or estimates['migration_bytes'] != MIGRATION_319_329_BUDGET_BYTES
+                or report.get('migration_capacity') != signed_migration_capacity_record(self.manifest, self.evidence)):
+            raise RuntimeError('release migration capacity does not match the signed VM Gate')
         for role in ('racknerd', 'backup'):
             node = report.get('nodes', {}).get(role, {})
             measurements = node.get('measurements', {})
@@ -1481,7 +1490,18 @@ printf 'phase=%s\\n' "$phase"
             encrypted = max(encrypted, fresh['encrypted_bytes'])
             daily = max(daily, fresh['next_daily_bytes'])
         migration = estimates['migration_bytes']
-        if estimates['migration_kind'] == 'unknown':
+        kind = estimates['migration_kind']
+        if kind == SIGNED_MIGRATION_CAPACITY:
+            snapshot = self.production_snapshot
+            if snapshot_sha256(snapshot) != self.manifest.get('production_snapshot_sha256'):
+                raise RuntimeError('live production snapshot differs from the migration capacity binding')
+            self.environment.assert_current()
+            self.runner.assert_configuration_current()
+            if not migration_capacity_covers_production(self.runner, self.environment.direct_route['target_node'],
+                                                        rack['database_device'], snapshot, self.manifest,
+                                                        self.evidence['migration_capacity']):
+                kind = 'unknown'
+        if kind == 'unknown':
             migration = max(migration, rack['database_bytes'])
         costs = release_backup_phases(rack, encrypted, daily, migration, sealed=sealed, extract=extract)
         dual = report.get('dual_instance', {})
@@ -2210,6 +2230,10 @@ observe_downtime_requests
         timeout = BILLING_COMMAND_TIMEOUT if selected else 1200
         if self.blue_green:
             self.check_blue_green_start_capacity()
+        if (getattr(self, 'capacity_report', None) or {}).get('estimates', {}).get('migration_kind') == SIGNED_MIGRATION_CAPACITY:
+            # The application has drained. Check migration load and free blocks
+            # again before allowing the candidate to run any SQL.
+            self._check_release_storage(sealed=True)
         self.stage("migration_and_switch", timeout=timeout)
         self.migration_started = True
         env = quoted_env({"RELEASE_DIR": self.release_dir, "DEPLOYMENT_MODE": self.deployment_mode})
@@ -3114,7 +3138,7 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                     self.runner, self.environment, self.profile, self.gate_dir.parent,
                     self.release_id, (self.manifest.get('recovery_gate') or {}).get('mode', 'specialized'),
                     self.evidence['candidate_size'],
-                    **({"gate_manifest": self.manifest, "gate_evidence": self.evidence}
+                    **({"gate_manifest": self.manifest, "gate_evidence": self.evidence, "signed_gate_dir": self.gate_dir}
                        if int(self.manifest.get("profile", 0)) >= 297 else {}),
                 )
             if resume_preflight:

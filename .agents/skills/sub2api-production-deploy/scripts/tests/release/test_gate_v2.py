@@ -193,6 +193,14 @@ class GateV2Test(unittest.TestCase):
         self._sign(document)
         self.assertEqual(self._verify(validate_profile_contract=True), document)
 
+    def test_signed_out_of_scope_capacity_claim_does_not_change_legacy_gate(self) -> None:
+        for claimed in (None, {}, {"completed": True, "measurement_source": "isolated_production_restore"}):
+            document = self._document()
+            document["evidence"]["migration_capacity"] = claimed
+            self._sign(document)
+            with self.assertRaisesRegex(RuntimeError, "migration capacity evidence"):
+                self._verify(validate_profile_contract=True)
+
     def test_current_profile_rejects_signed_wrong_version_parent_or_migrations(self) -> None:
         for field, value, message in (
             ("version", "0.2.10-baiyu", "version does not match"),

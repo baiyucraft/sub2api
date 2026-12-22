@@ -46,6 +46,8 @@ def report(mode: str = "dry-run") -> dict[str, str]:
         "exception_ids": "197-cccccccccccc-1-deadbeef",
         "unknown_ids": "197-cccccccccccc-1-deadbeef",
         "unlisted_unknown_count": "0",
+        "isolated_archive": "",
+        "closed_checkpoint_ids": "",
         "protected_count": "2",
         "candidate_count": "1",
         "candidate_bytes": "900",
@@ -448,6 +450,230 @@ class SyntheticInventoryTest(unittest.TestCase):
         self.write(state / "backup-result", raw)
         self.write(state / "backup-result.sha256", f"{points.digest(raw)}  backup-result\n")
         return claim, gate, contract, path, result, confirmation, raw
+
+    def closed_downtime_point(self, rid):
+        claim, gate, contract, path, result, _, _ = self.configure_online(rid)
+        manifest = gate["manifest"]
+        del manifest["online_migration"]
+        manifest.update(deployment_mode="downtime", launch_mode="worker")
+        self.sign(rid, gate, claim)
+        result["history"][-1]["evidence"]["state_cleanup"] = "recovery_point_preserved"
+        self.write(path, result)
+        local = self.local / rid
+        status = {"release_id": rid, "status": "verified", "exit_code": 0, "terminal_receipt_schema": 1}
+        raw = points.canonical(status) + b"\n"
+        self.write(local / "release-state.json", status)
+        self.write(local / "runner.json", raw)
+        self.write(local / runner.RECEIPT_NAME, {
+            "schema": 1, "release_id": rid, "terminal_status": "verified", "exit_code": 0,
+            "runner_sha256": points.digest(raw),
+        })
+        mock = patch.object(runner, "profile_contract_digest",
+                            side_effect=lambda _, profile: points.digest(contract) if profile["name"] == "298" else None)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_missing_checksum_sidecar_isolates_only_a_fully_bound_older_point(self):
+        earlier = self.add(1)
+        broken = self.add(2, 298)
+        overlap = self.add(3, recovered=True, stamp=1700000238)
+        first_later = self.add(4)
+        second_later = self.add(5)
+        previous = self.add(6)
+        latest = self.add(7)
+        self.closed_downtime_point(broken)
+        path = self.states / broken
+        for sidecar in sorted(points.CHECKSUM_SIDECARS):
+            with self.subTest(sidecar=sidecar):
+                saved = (path / sidecar).read_bytes()
+                (path / sidecar).unlink()
+                plan = self.inventory().plan()
+                self.assertEqual(plan["limit"], "none")
+                self.assertEqual(plan["keeper"], latest)
+                self.assertEqual(plan["candidates"], [second_later])
+                self.assertCountEqual(plan["protected"], [earlier, broken, overlap, first_later, previous, latest])
+                self.assertEqual(plan["points"][broken]["missing_sidecar"], sidecar)
+                self.assertFalse(plan["points"][broken]["valid"])
+                output = points.plan_output(plan, "dry-run")
+                self.assertEqual(output["unknown_ids"], broken)
+                self.assertIn(broken, output["exception_ids"])
+                self.assertNotIn("checksum", self.inventory().point(broken))
+                _validate({**report(), **output}, "dry-run", output["plan_sha256"])
+                (path / sidecar).write_bytes(saved)
+
+        (path / (points.RESULT + ".sha256")).unlink()
+        plan = self.inventory().plan()
+        self.apply(plan)
+        self.assertFalse((self.states / second_later).exists())
+        self.assertEqual(set(points.file_set(path)), points.CURRENT - {points.RESULT + ".sha256"})
+        self.assertFalse(self.inventory().plan()["candidates"])
+
+    def test_fixed_manual_rollback_requires_original_trio_and_opaque_bytes(self):
+        target = self.add(1)
+        current = self.add(2)
+        archived_slot = (self.root / "active-app").read_bytes()
+        target_image = "sha256:" + f"{1:064x}"
+        current_image = points.fields(archived_slot)["image_id"]
+        self.write(self.root / "active-app", archived_slot.replace(current_image.encode(), target_image.encode()))
+        successor = self.add(3)
+        self.add(4)
+        old = self.add(5, recovered=True)
+        self.add(6)
+        keeper = self.add(7)
+        archive = self.states / points.MANUAL_ROLLBACK_NAME
+        archive.mkdir(mode=0o700)
+        bodies = {**dict.fromkeys(points.MANUAL_ROLLBACK_FILES, b"fixture archive\n"),
+                  "active-app.current": archived_slot, "current-image-id": (current_image + "\n").encode(),
+                  "target-image-id": (target_image + "\n").encode()}
+        for name, raw in bodies.items():
+            path = archive / name
+            self.write(path, raw)
+            os.utime(path, (1700000240, 1700000240))
+        file_pins = {name: (points.digest(raw), len(raw)) for name, raw in bodies.items()}
+        owners = {rid: tuple(points.digest(points.read(self.releases / rid / ".consumed" / name))
+                             for name in ("gate.json", "gate.sig", "marker"))
+                  for rid in (target, current, successor)}
+        inv = self.inventory()
+        with patch.object(points, "MANUAL_ROLLBACK_FILES", file_pins), patch.object(points, "MANUAL_ROLLBACK_OWNERS", owners):
+            inv.manual_rollback(inv.references())
+            plan = inv.plan()
+            self.assertEqual(plan["keeper"], keeper, plan["limit"])
+            self.assertEqual(plan["candidates"], [old])
+            self.assertEqual(points.plan_output(plan, "dry-run")["isolated_archive"], archive.name)
+            self.assertTrue({target, current, successor}.issubset(plan["protected"]))
+            original = points.publish
+
+            def changed(path, value):
+                result = original(path, value)
+                if path.name == points.RECEIPT:
+                    self.write(archive / "rollback-apply.log", "changed")
+                return result
+
+            with patch.object(points, "publish", side_effect=changed), self.assertRaises(ValueError):
+                inv.apply(plan, points.plan_output(plan, "dry-run")["plan_sha256"])
+            self.assertTrue((self.states / old / points.AGE).exists())
+            (self.releases / old / points.RECEIPT).unlink()
+            self.assertEqual(inv.plan()["limit"], "scope_unproven")
+
+    def test_historical_restore_asset_mismatch_keeps_incident_with_signed_witness(self):
+        self.add(1, 195, legacy=True)
+        incident = self.add(2, 197, legacy=True, recovered=True)
+        witness = self.add(3, 197, legacy=True)
+        self.add(4, 198)
+        later = self.add(5, 199, recovered=True)
+        self.add(6, 202)
+        keeper = self.add(7, 206)
+        claims = self.releases / incident / ".recovered", self.releases / witness / ".consumed"
+        for claim, rid, value in zip(claims, (incident, witness), ("a" * 64, "b" * 64), strict=True):
+            gate = points.document(points.read(claim / "gate.json"))
+            gate["manifest"]["release_asset_sha256"].update({
+                "deploy/maintenance/release/restore.sh": value,
+                "deploy/maintenance/release/context.sh": "c" * 64,
+            })
+            self.sign(rid, gate, claim)
+        claim, witness_claim = claims
+        self.write(claim / "assets/restore.sh", "fixture-asset:" + "b" * 64)
+        sums = points.read(claim / "CLAIM_SHA256SUMS")
+        sums = sums.replace(b"a" * 64 + b"  assets/restore.sh", b"b" * 64 + b"  assets/restore.sh")
+        self.write(claim / "CLAIM_SHA256SUMS", sums)
+        retirement = {
+            "schema": 1, "release_id": incident, "candidate_archive_sha256": points.digest(b"fixture-archive"),
+            "gate_sha256": points.digest(points.read(claim / "gate.json")),
+            "gate_signature_sha256": points.digest(points.read(claim / "gate.sig")),
+            "claim_sha256": points.digest(sums), "recovery_marker_sha256": points.digest(points.read(claim / "marker")),
+            "plaintext_cleaned_sha256": points.digest(points.read(claim / "plaintext-cleaned")),
+        }
+        (claim / "candidate.tar.gz").unlink()
+        self.write(claim / "candidate-archive-retired.json", points.canonical(retirement) + b"\n")
+        (claim / "candidate-archive-retired.json").chmod(0o400)
+        names = {path.name for path in claim.iterdir()} - {"assets"}
+        authority = {name: points.digest(points.read(claim / name)) for name in names}
+        authority[".prepared"] = points.digest(points.read(claim.parent / ".prepared"))
+        backup = points.read(self.states / incident / points.AGE)
+        inv = self.inventory()
+        inv.proofs[incident].update(reason="blocked_reconciliation", stage="blocked_reconciliation", terminal=None)
+        with patch.multiple(points, HISTORICAL_RESTORE_ID=incident, HISTORICAL_RESTORE_WITNESS=witness,
+                            HISTORICAL_RESTORE_HASHES=("a" * 64, "b" * 64), HISTORICAL_RESTORE_CONTEXT="c" * 64,
+                            HISTORICAL_RESTORE_AUTHORITY=authority,
+                            HISTORICAL_RESTORE_WITNESS_GATE=points.digest(points.read(witness_claim / "gate.json")),
+                            HISTORICAL_RESTORE_BACKUP=(points.digest(backup), len(backup))):
+            self.assertFalse(inv.point(incident)["valid"])
+            plan = inv.plan()
+            self.assertEqual(plan["keeper"], keeper)
+            self.assertEqual(plan["candidates"], [later])
+            self.assertFalse(plan["points"][incident]["valid"])
+            self.assertIn(witness, plan["protected"])
+            self.write(witness_claim / "assets/restore.sh", "fixture-asset:" + "e" * 64)
+            self.assertFalse(inv.plan()["candidates"])
+
+    def test_isolation_refuses_opaque_evidence_and_absent_replacement(self):
+        self.add(1)
+        broken = self.add(2, 298)
+        self.add(3, stamp=1700000238)
+        self.closed_downtime_point(broken)
+        path = self.states / broken
+        sidecar = path / (points.RESULT + ".sha256")
+        sidecar.unlink()
+        plan = self.inventory().plan()
+        self.assertEqual(plan["limit"], "order_unproven")
+        self.assertEqual(plan["points"][broken]["reason"], "missing_checksum_sidecar")
+        self.assertFalse(plan["candidates"])
+        self.add(4)
+        self.add(5)
+        self.assertEqual(self.inventory().plan()["limit"], "none")
+
+        checks = (
+            (self.states, "foreign-layout", None, "scope_unproven"),
+            (self.releases / broken, "rollback-input", None, "scope_unproven"),
+            (self.releases / broken, "undocumented-reference", b"unbound", "scope_unproven"),
+            (self.releases / broken, ".hold", b"unresolved", "reference_unproven"),
+            (path, sidecar.name, b"incorrect checksum", "scope_unproven"),
+        )
+        for directory, name, data, limit in checks:
+            with self.subTest(name=name):
+                artifact = directory / name
+                if data is None:
+                    artifact.mkdir()
+                else:
+                    artifact.write_bytes(data)
+                plan = self.inventory().plan()
+                self.assertEqual(plan["limit"], limit)
+                self.assertFalse(plan["candidates"])
+                artifact.rmdir() if data is None else artifact.unlink()
+
+        receipt = self.local / broken / runner.RECEIPT_NAME
+        raw = receipt.read_bytes()
+        receipt.unlink()
+        self.assertEqual(self.inventory().plan()["limit"], "scope_unproven")
+        receipt.write_bytes(raw)
+
+        claim = self.releases / broken / ".consumed"
+        self.write(claim / "assets/reconcile.sh", "unexpected executable")
+        self.assertEqual(self.inventory().plan()["limit"], "scope_unproven")
+
+    def test_isolated_point_change_after_intent_refuses_deletion(self):
+        self.add(1)
+        broken = self.add(2, 298)
+        self.add(3)
+        candidate = self.add(4)
+        self.add(5)
+        self.add(6)
+        self.closed_downtime_point(broken)
+        path = self.states / broken
+        (path / (points.RESULT + ".sha256")).unlink()
+        plan = self.inventory().plan()
+        self.assertIn(candidate, plan["candidates"])
+        publish = points.publish
+
+        def replace_anomalous_receipt(receipt, value):
+            published = publish(receipt, value)
+            self.write(path / points.RESULT, "changed after intent")
+            return published
+
+        with patch.object(points, "publish", side_effect=replace_anomalous_receipt), \
+                self.assertRaisesRegex(ValueError, "point metadata drift"):
+            self.apply(plan)
+        self.assertTrue((self.states / candidate / points.AGE).exists())
 
     def test_configured_online_gate_and_result_pair_are_bound(self):
         old = self.add(1, legacy=True)

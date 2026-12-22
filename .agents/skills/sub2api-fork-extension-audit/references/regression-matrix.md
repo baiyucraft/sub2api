@@ -244,7 +244,9 @@ DataTable 高频 ResizeObserver 通知只触发一帧测量
 - 发布备份运行 `test_backup_upload_config.py`、`test_release_backup_v2.py`、`test_production_release.py` 和 `test_downtime.py`。核对受限握手先于采集、单次打包加密、按剩余秒数限制 SSH、同字节重试、丢回执对账与停写顺序。用 `test_daily_receive.py`、`test_release_transport.py`、`test_promote_backup_capacity.py` 检查无参数受限接收、前缀和四文件验真、逐块追加前动态余量、双锁、同挂载无覆盖晋升及旧协议隔离。`test_peak_capacity.py` 与 `test_backup_maintenance.py` 核对分盘和同盘峰值、非整块写入前的分配粒度、下一次日备预留、在服保护及禁止追加清理。另保留 `test_daily_backup.py`、`test_backup_retention_clean.py` 的独立日备回归。
 - 运行 `test_profile301_release_contract.py` 确认 0.2.32 继承 300 的完整目录，从 298 和部分迁移状态续办。用 `test_peak_capacity.py` 验证 298 到 300 或 301 的停机预算的计划、快照、目标和校验策略匹配以及正式容量阻断。运行 `test_vm_full_dr_cache_cleanup.py`、`test_vm_space_clean.py`，核对独立演练私有构建缓存清理的同盘、互斥、限额与拒绝重放，以及常规清理行为。
 - `test_release_report.py` 校验 `backup_transfer_verified` 阶段和失败位置可追溯，未知阶段脱敏。缺 `backup_verified` 时晋升状态仍为未知，备份时长未闭合。
-- `test_recovery_gate.py` 逐项验证 `daily/receive.py`、`daily/release_transport.py`、`release/production_recovery_points.py` 单独新增或编辑均进入 `full` 并阻断未审发布。`test_profile286_recovery_review.py` 逐项核对当前新增的敏感路径，再验证历史登记及旧审阅范围不变。
+- `test_recovery_gate.py` 逐项验证 `daily/receive.py`、`daily/release_transport.py`、`release/production_recovery_points.py`、`release/migration_capacity_evidence.py` 与 `release/vm_migration_capacity.py` 单独新增或编辑均进入 `full` 并阻断未审发布。`test_profile286_recovery_review.py` 逐项核对当前新增的敏感路径，再验证历史登记及旧审阅范围不变。
+- `test_peak_capacity.py`、`test_vm_migration_capacity.py` 和 `test_gate_v2.py` 覆盖 298 到 301 停机升级的签名迁移容量证据。核对本次恢复、采样连续性、数据库挂载、实际迁移与复放、签名器固定字节、超额和缺证据时的整库预留，以及生产参数与行数漂移。实机验收另核签名和停旧后检查。
+- `test_production_recovery_retention.py` 和 `test_production_duplicate_cleanup.py` 核对受保护的历史 197 差异、三份签名界定的手工回退留档、已闭合检查点和旧重复副本退役凭据。覆盖锁内重验、缺件、证据漂移及跨批引用，确认例外不会变成候选点或替代点。
 - 运行镜像身份执行 `test_production_snapshot.py` 的版本化 mock 回归：doctor、Python 快照和 Shell preflight 共用签名 `runtime-identity.sh`；在 VM 实际执行 digest/唯一标签、缺失标签、冲突标签、同 commit 多标签与快照漂移，验证规范化 checksum 一致或明确拒绝。本机缺 jq 时跳过不能冒充 Linux 执行成功。
 
 ## 官方 0.2.13 普通 Merge 合同

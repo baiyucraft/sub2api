@@ -123,6 +123,7 @@ def test_live_registry_preserves_historical_reviews_and_sensitive_markers():
             additions = {
                 "release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py",
                 "release/release_report.py", "release/billing_baseline.py",
+                "release/migration_capacity_evidence.py", "release/vm_migration_capacity.py",
                 "daily/receive.py", "daily/release_transport.py",
             }
             roles = node.value.args[0].generators[0].iter.elts

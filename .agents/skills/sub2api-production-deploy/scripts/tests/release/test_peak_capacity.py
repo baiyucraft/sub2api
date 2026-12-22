@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +17,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from release import capacity, production
+from release import capacity, gate, production, recovery_evidence
 from release.doctor import ReleaseDoctor
+from release.migration_capacity_evidence import WORKLOAD_TABLES, verify_migration_capacity_evidence
 from release.migration_planner import migration_checksum, plan_migrations
 from release.paths import WORKSPACE
 from release.production_snapshot import snapshot_sha256
@@ -609,6 +611,223 @@ def test_estimate_never_overrides_formal_preflight(doctor, tmp_path, profile_300
         normal, proposed = [part['nodes'][role]['filesystems'][0] for part in (report, estimate)]
         assert proposed['reserve_bytes'] == normal['reserve_bytes']
         assert normal['phase_bytes'][phase] - proposed['phase_bytes'][phase] == 64 * GIB - 256 * 1024 ** 2
+
+
+@pytest.fixture
+def migration_capacity_inputs(doctor, tmp_path, profile_300_migration_inputs):
+    manifest, snapshot = deepcopy(profile_300_migration_inputs)
+    now = int(time.time())
+    manifest.update(profile='301', release_id='301' + manifest['release_id'][3:], created_at=now - 360,
+                    expires_at=now + 300)
+    manifest['recovery_gate'].update(schema=2, evidence_sha256='a' * 64, full_recovery_evidence={'payload': {
+        'source': {'pre_image_id': snapshot['current_image_id']},
+    }})
+    helper = Path(capacity.__file__).with_name('vm_migration_capacity.py')
+    manifest['release_asset_sha256'][capacity.skill_asset_path('release/vm_migration_capacity.py')] = hashlib.sha256(helper.read_bytes()).hexdigest()
+    (tmp_path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    (tmp_path / 'production-snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+    gate_dir = tmp_path / 'gate'
+    gate_dir.mkdir()
+    archive = gzip.compress(b'fixture' * 2000)
+    (gate_dir / 'candidate.tar.gz').write_bytes(archive)
+    pending = [{key: item[key] for key in ('filename', 'checksum')} for item in snapshot['plan']['pending']]
+    evidence = dict(candidate_image_id='sha256:' + 'f' * 64, vm_restore_verified=True, vm_database_boundary=True,
+                    candidate_size=len(archive), production_current_image_id=snapshot['current_image_id'],
+                    migration_evidence=dict(pending=pending, existing_checksums_verified=True,
+                                            isolated_upgrade_verified=True, final_schema_verified=True))
+    evidence.update({key: manifest[key] for key in ('production_snapshot_sha256', 'catalog_sha256', 'checksum_policy_sha256')})
+    evidence['migration_capacity'] = {
+        **{key: value for key, value in evidence.items() if key.endswith('sha256') or key == 'candidate_image_id'},
+        'schema': 1, 'measurement_source': 'isolated_production_restore', 'completed': True,
+        'pending': deepcopy(pending), 'started_at': now - 19, 'completed_at': now - 16,
+        'database_bytes_before': 64 * GIB, 'database_bytes_after': 64 * GIB + 10000,
+        'wal_generated_bytes': 2 ** 22, 'peak_data_growth_bytes': 2 ** 19, 'peak_wal_growth_bytes': 0,
+        'peak_temp_growth_bytes': 0, 'temp_generated_bytes': 0, 'usage_logs_heap_bytes_before': 42 * GIB,
+        'existing_count': 369, 'applied_count': 380, 'sample_count': 11, 'largest_sample_gap_ms': 350,
+        'usage_logs_filenode_unchanged': True, 'replay_verified': True, 'pgdata_wal_same_filesystem': True,
+        'recovery_archive_sha256': 'b' * 64, 'postgres_dump_sha256': 'c' * 64, 'postgres_settings_sha256': 'd' * 64,
+        'workload_rows_before': dict.fromkeys(WORKLOAD_TABLES, 500),
+    }
+
+    def low_capacity(host, *args, **kwargs):
+        values = sample(host, *args, **kwargs)
+        if host == 'prod':
+            values.values.update(database_bytes=str(64 * GIB), database_free_bytes=str(25 * GIB))
+        return values
+
+    doctor.runner.run.side_effect = low_capacity
+    return manifest, snapshot, evidence
+
+
+def test_vm_signer_checks_the_pinned_validator_and_the_measurement(tmp_path, migration_capacity_inputs):
+    manifest, _, evidence = migration_capacity_inputs
+    directory = Path(capacity.__file__).parent
+    relative = capacity.skill_asset_path("release/migration_capacity_evidence.py")
+    source = tmp_path / relative
+    source.parent.mkdir(parents=True)
+    shutil.copyfile(directory / source.name, source)
+    pin = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest["release_asset_sha256"][relative] = pin
+    signer = (directory / "sign-gate.sh").read_text(encoding="utf-8")
+    snippet = signer.split("<<'CAPACITY_PY'\n", 1)[1].split("\nCAPACITY_PY\n", 1)[0]
+    snippet = snippet.replace('Path("/opt/sub2api-src")', 'Path(sys.argv[2])')
+    path = tmp_path / "gate.json"
+
+    def check_signer():
+        path.write_text(json.dumps({"manifest": manifest, "evidence": evidence}), encoding="utf-8")
+        return subprocess.run([sys.executable, "-ISB", "-", str(path), str(tmp_path)],
+                              input=snippet.encode(), capture_output=True).returncode
+
+    assert check_signer() == 0
+    valid = deepcopy(evidence["migration_capacity"])
+    for overrides in ({"wal_generated_bytes": 256 * 1024**2}, {"replay_verified": False},
+                      {"sample_count": True}, {"claimed": True}, {"candidate_image_id": "sha256:" + "4" * 64}):
+        evidence["migration_capacity"] = {**valid, **overrides}
+        assert check_signer() != 0
+    evidence["migration_capacity"] = valid
+    manifest["deployment_mode"] = "blue-green"
+    assert check_signer() != 0
+    manifest["deployment_mode"] = "downtime"
+    manifest["release_asset_sha256"][relative] = "0" * 64
+    assert check_signer() != 0
+    source.write_bytes(b"def verify_migration_capacity_evidence(*args): pass\n")
+    manifest["release_asset_sha256"][relative] = hashlib.sha256(source.read_bytes()).hexdigest()
+    assert check_signer() != 0
+
+
+def test_provisional_budget_only_opens_vm_preflight(doctor, tmp_path, monkeypatch, migration_capacity_inputs):
+    manifest, _, evidence = migration_capacity_inputs
+    full_dr = Mock()
+    monkeypatch.setattr(recovery_evidence, 'verify_reviewed_report', full_dr)
+    report = doctor.check_peak_capacity(tmp_path, manifest['release_id'], 'full')
+    full_dr.assert_called_once_with(manifest['recovery_gate'], workspace=WORKSPACE)
+    assert report['migration_capacity'] == {'authority': 'vm_measurement_pending'}
+    assert report['estimates']['migration_kind'] == capacity.PROVISIONAL_MIGRATION_CAPACITY
+    assert report['estimates']['migration_bytes'] == 256 * 1024 ** 2
+    assert report['nodes']['racknerd']['filesystems'][0]['reserve_bytes'] == 10 * GIB
+    assert report['estimates']['probe_database_bytes'] == 64 * GIB
+    with pytest.raises(RuntimeError, match='insufficient release peak capacity on racknerd'):
+        capacity.check_peak_capacity(doctor.runner, doctor.environment, PROFILE, tmp_path, manifest['release_id'],
+                                    'full', evidence['candidate_size'], gate_manifest=manifest, gate_evidence=evidence)
+    assert not doctor.runner.run_with_sensitive_input.called
+
+
+@pytest.mark.parametrize('drift', [None, 'raw', 'changed_document', 'missing', 'wal', 'temp', 'peak', 'time', 'sequence',
+                                   'candidate', 'unrestored', 'settings', 'volume', 'rows', 'changed_helper'])
+def test_signed_vm_measurements_select_or_fall_back_to_whole_database(doctor, tmp_path, monkeypatch,
+                                                                    migration_capacity_inputs, drift):
+    manifest, snapshot, evidence = migration_capacity_inputs
+    measured = evidence['migration_capacity']
+    gate_dir = tmp_path / 'gate'
+    authenticated = Mock(side_effect=lambda *args, **kwargs: dict(manifest=manifest, evidence=evidence))
+    monkeypatch.setattr(gate, 'verify_gate', authenticated)
+    monkeypatch.setattr(recovery_evidence, 'verify_reviewed_report', Mock())
+    actual = {'migration_database_device': '1', 'migration_settings_sha256': measured['postgres_settings_sha256'],
+              'migration_history_sha256': hashlib.sha256(capacity.canonical_json(snapshot['schema_migrations'])).hexdigest(),
+              'migration_workload': json.dumps(measured['workload_rows_before'])}
+    doctor.runner.run_with_sensitive_input.return_value = SimpleNamespace(values=actual)
+    if drift == 'missing':
+        del evidence['migration_capacity']
+    elif drift == 'wal':
+        measured['wal_generated_bytes'] = 256 * 1024 ** 2
+    elif drift == 'temp':
+        measured['temp_generated_bytes'] = 256 * 1024 ** 2
+    elif drift == 'peak':
+        measured['peak_data_growth_bytes'] = 256 * 1024 ** 2
+    elif drift == 'time':
+        measured['completed_at'] = manifest['expires_at']
+    elif drift == 'sequence':
+        measured['pending'].reverse()
+    elif drift == 'candidate':
+        measured['candidate_image_id'] = 'sha256:' + '2' * 64
+    elif drift == 'unrestored':
+        evidence['vm_restore_verified'] = False
+    elif drift == 'rows':
+        actual['migration_workload'] = json.dumps({**measured['workload_rows_before'], 'users': 501})
+    elif drift == 'settings':
+        actual['migration_settings_sha256'] = '3' * 64
+    elif drift == 'volume':
+        actual['migration_database_device'] = '2'
+    elif drift == 'changed_document':
+        authenticated.side_effect = None
+        authenticated.return_value = dict(manifest=manifest, evidence={**evidence, 'candidate_size': 1})
+    elif drift == 'changed_helper':
+        manifest['release_asset_sha256'][capacity.skill_asset_path('release/vm_migration_capacity.py')] = '4' * 64
+    elif drift == 'raw':
+        gate_dir = None
+
+    args = doctor.runner, doctor.environment, PROFILE, tmp_path, manifest['release_id'], 'full', evidence['candidate_size']
+    kwargs = dict(gate_manifest=manifest, gate_evidence=evidence, signed_gate_dir=gate_dir)
+    if drift is not None:
+        with pytest.raises(RuntimeError, match='insufficient release peak capacity on racknerd'):
+            capacity.check_peak_capacity(*args, **kwargs)
+        report = json.loads((tmp_path / 'capacity-production.json').read_bytes())
+        assert report['estimates']['migration_bytes'] == 64 * GIB
+        assert 'migration_capacity' not in report
+        if drift in {'raw', 'missing'}:
+            authenticated.assert_not_called()
+        if drift in {'raw', 'missing', 'changed_helper'}:
+            doctor.runner.run_with_sensitive_input.assert_not_called()
+        return
+
+    assert verify_migration_capacity_evidence(manifest, evidence) == measured
+    report = capacity.check_peak_capacity(*args, **kwargs)
+    assert report['estimates']['migration_kind'] == capacity.SIGNED_MIGRATION_CAPACITY
+    assert report['estimates']['migration_bytes'] == 256 * 1024 ** 2
+    assert report['migration_capacity']['authority'] == 'signed_vm_gate'
+    assert doctor.runner.run_with_sensitive_input.call_args.args[0] == 'prod'
+    release = production.ProductionRelease.__new__(production.ProductionRelease)
+    release.runner, release.environment, release.profile = doctor.runner, doctor.environment, PROFILE
+    release.deployment_mode, release.release_id, release.production_snapshot = 'downtime', manifest['release_id'], snapshot
+    release.manifest, release.evidence, release.capacity_report = manifest, evidence, report
+    release._check_release_storage(sealed=False)
+    actual['migration_workload'] = json.dumps({**measured['workload_rows_before'], 'users': 501})
+    with pytest.raises(RuntimeError, match='insufficient release-v2 capture or promotion capacity'):
+        release._check_release_storage(sealed=True)
+    report['migration_capacity']['authority'] = 'vm_measurement_pending'
+    with pytest.raises(RuntimeError, match='does not match the signed VM Gate'):
+        release._transport_budget()
+
+
+@pytest.mark.parametrize('split_volume', [False, True])
+def test_live_probe_runs_shared_source_and_checks_device(split_volume):
+    helper = f'''
+import json
+from pathlib import Path
+PG_CONTAINER = 'sub2api-postgres'
+def command(*args):
+    assert args == ('docker', 'inspect', '-f', '{{{{.Id}}}}', PG_CONTAINER)
+    return b'bound-container'
+def observe(container, name):
+    assert container == 'bound-container' and name == 'sub2api'
+    state = dict.fromkeys(('database_oid', 'container_started', 'postmaster_started', 'system_identifier',
+                           'server_version_num', 'settings', 'migrations'), 'observed')
+    return state, {{'data': Path('/fixture/data'), 'wal': Path('/fixture/wal'), 'temp': Path('/fixture/temp')}}
+def workload_counts(container, name):
+    return {{'users': 5}}
+def directory_identity(path):
+    return (2 if {split_volume!r} and path.name == 'wal' else 1, 1)
+def settings_digest(state):
+    return 'a' * 64
+def digest(migrations):
+    assert migrations == 'observed'
+    return 'b' * 64
+def canonical(rows):
+    return json.dumps(rows, separators=(',', ':')).encode()
+if __name__ == '__main__':
+    raise SystemExit(2)
+'''
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', capacity._MIGRATION_WORKLOAD_PROBE],
+                            input=helper.encode(), capture_output=True, timeout=10, check=False)
+    assert not result.stderr
+    if split_volume:
+        assert result.returncode == 1 and not result.stdout
+    else:
+        assert result.returncode == 0
+        assert dict(line.split('=', 1) for line in result.stdout.decode().splitlines()) == {
+            'migration_database_device': '1', 'migration_settings_sha256': 'a' * 64,
+            'migration_history_sha256': 'b' * 64, 'migration_workload': '{"users":5}',
+        }
 
 
 @pytest.mark.parametrize('drift', ['profile', 'unreviewed', 'blue_green', 'target', 'source', 'source_image', 'full',

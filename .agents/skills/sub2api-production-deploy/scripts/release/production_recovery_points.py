@@ -25,7 +25,80 @@ AGE = "recovery-point.age"
 RESULT = "backup-result"
 LEGACY = {AGE, AGE + ".sha256", "pre-image-id"}
 CURRENT = LEGACY | {RESULT, RESULT + ".sha256"}
+CHECKSUM_SIDECARS = {AGE + ".sha256", RESULT + ".sha256"}
+ISOLATION_RELEASE_DIRS = {".consumed", "assets", "logs"}
+ISOLATION_RELEASE_FILES = {".prepared", "gate.json", "gate.sig", "profile-contract.json",
+                           "ASSET_SHA256SUMS", "backup-recipient.txt"}
 RECEIPT = ".recovery-point-retirement.json"
+# Fixed historical observations. Use them only to protect scoped exceptions.
+# The 197 replacement restore.sh is the exact blob from Git 599e851fcb6e and
+# 879cab35e564. Its only change is Redis access and TTL checks. Its hash is also
+# signed by the later consumed 879cab35e564 release, never by the failed release.
+HISTORICAL_RESTORE_ID = "197-014144a1c21f-1784560416-353d50f3"
+HISTORICAL_RESTORE_WITNESS = "197-879cab35e564-1784563783-559b22d4"
+HISTORICAL_RESTORE_HASHES = (
+    "c10334aafdfaeb0dcc92fd863566ca2966e025ddc87a7d4dcfbbc6ab6602193e",
+    "a2d26d771cd9799161bbf601bfa7c8858b5ce4354200ea18863d1a152fa07a7a",
+)
+HISTORICAL_RESTORE_AUTHORITY = {
+    ".prepared": "07b4b84870f44782ace4ff1cddcff647caf85724e86ae48ff7a6fc1904b843aa",
+    "plaintext-cleaned": "2e54fa8f55a804ecaab616929b3ff7a16401c1c6ee07fd5e733cec3dff12e4da",
+    "CLAIM_SHA256SUMS": "74e2e230640e2fdf4851a76de8ba328f97577d4af3d15bc534510fd4574b9074",
+    "release_id": "79e36915ed484d278c1a4a2cc6270923fc8ac862a0e032bf23db1b750ab5be4c",
+    "gate.sig": "f65d3ff752eabb677addf5983417c91a8810853e4f4518b61bfc4741264dbfe6",
+    "candidate-archive-retired.json": "b3fe664a0efa47f0dfa18f3950c65c2e6a013d605b6eb4e5c99b185673854f76",
+    "marker": "66e445213a57d6fe3d1449144aa347e5d496f09ba692cdd87082c0e897c54a1b",
+    "gate.json": "82aac2931dd7f962ed56d62eb95fe2fc3820cd0cdad202151bfb65e5ff3aa407",
+}
+HISTORICAL_RESTORE_BACKUP = ("d3c7044360f341591a6c1e63fdda22f7b05f0c0d300780fb9d1da66c22c55958", 142944532)
+HISTORICAL_RESTORE_CONTEXT = "829b9f3e08f00c897d801981aedd6fc4ed7c6e4ab7150f25b5ffe0f5f2ecbe90"
+HISTORICAL_RESTORE_WITNESS_GATE = "e138a052d70dbf0331a5303ca448677e80a09f295e7bc3031d3b8857269a7a44"
+
+# Hand-operated rollback log and configuration, kept as a fixed opaque artifact.
+MANUAL_ROLLBACK_NAME = "rollback-243-to-242-20260901T070000Z"
+MANUAL_ROLLBACK_FILES = {
+    ".env.current": ("3b2e32ae9dc1f72af921fe55ac1c680eac2088037928c360702c2302b09221f2", 19050),
+    ".env.target": ("2647942dbce3f87a6acd88a2e55c1bde4d531d30e824695a11fd2345776c464b", 19050),
+    "active-app.current": ("cd1fc54f9c72c4aab9ddb5c248c8f923c007422538a7c25e192f63cc681a3bce", 214),
+    "current-image-id": ("98eded220a281433f1d5dac9c636aec9a70df784fe4ed14c37f70106f9ed8497", 72),
+    "docker-compose.release-active.target.yml": ("f84534ca7064a4b9d28c2711e1ce263254758eb66e64c2b4207cc6deb208efa1", 467),
+    "docker-compose.release-active.yml": ("b439ddf190e14b1d4d45beb7ad83c981b7df8b896338db890f0d69404e8ad14a", 467),
+    "docker-compose.yml": ("19c35875a56a651906a7d215c2adbe15000b57f46a36cc5c78b71874aa59cb6d", 2697),
+    "rollback-apply.log": ("6113be7aedc58bf96d7cee5e338a4a06303c12464b96b2a1fe6f6149840a15cd", 1046),
+    "target-image-id": ("c952f8a5160b1abbf82c392238cc05dbcf97825288cf401e1bc45206b55a3fc7", 72),
+}
+MANUAL_ROLLBACK_OWNERS = {
+    "242-15530894d38b-1788106824-2dacfb60": (
+        "2c96149e838fd67634524016e73dc608113ff937e03b1ce590a5add3e3505826",
+        "ab467e3bbbf9902827a732f5550887fcdd0e222e7a287c94572ff08fe18e7325",
+        "84d3fdb9a83a90b73bb816d6d964676ddffb8c07e81be1056e2cc760c03b8fac",
+    ),
+    "243-7eaccfb47df4-1788240755-087c550b": (
+        "c454db28888dfa8e590673db1b518056049a6e39e6b7f6d6859a4d8764bb7930",
+        "abf24fd4067fb1f89f4abe7e4907693c698f2a80106486d8a22a463c3546c20a",
+        "d9242ac72b4929ee3984471297e299b26152ae67f583f315889a8f26c3cd7f69",
+    ),
+    "244-e8e6e879b34e-1788291295-29a6c15e": (
+        "f5e6abdb7f2b137e6456e6de96d64b9f7a5b299326f62a0d98471b478b25aac0",
+        "ec76f30d78dedc181378f58d5f020b1deed3473deec97824ce3d1205eeed2921",
+        "7f5d3e990edc5801f9fc3a537a492571ea9b907db67f322442bf4c4300a2e748",
+    ),
+}
+MANUAL_ROLLBACK_REFERENCES = {
+    "187-8e2aa94a2305-1784076503-8dc7a273",
+    "195-fb077eaff708-1784374851-fdb1b62a",
+    "195-fc911323e553-1784373211-ab999491",
+    "197-014144a1c21f-1784560416-353d50f3",
+    "197-599e851fcb6e-1784562642-d5722c39",
+    "235-b3cff87e1bf9-1786646612-7369c9e0",
+    "235-c99f5cd9db1c-1786651174-496f0f37",
+    "238-c328e0b99996-1786900201-49a94de1",
+    "239-618e91e8cc3a-1786969364-d4788e0c",
+    "239-97edc418a80f-1786965869-6c2f2fdb",
+    "240-e7718eae9c2e-1787010490-0c21850c",
+    "242-83cd14c27df7-1787311920-4bbe07e1",
+    "242-fd4118aa7d51-1787313622-de03870e",
+}
 # This historical consume.sh required plaintext-cleaned before writing marker.
 # Earlier and current consumed writers allow cleanup after consumption.
 CLEAN_BEFORE_CONSUME = "ad6a3c8f91ae5e452f8d43390750d32d5b28f22fddffb9c1829fc7a1f08147a5"
@@ -70,6 +143,25 @@ TRAFFIC_PAIRS = {
 TRAFFIC_CLEANERS = set(TRAFFIC_PAIRS)
 HOLDS = (".reconciliation", ".rollback", ".rollback-pending", ".hold", ".protected",
          "rollback-input", "recovery-checkpoints", "backup-failure")
+DUPLICATE_POLICY = "production-duplicate-backups/v1"
+DUPLICATE_INTENT = ".duplicate-backup-retirement.json"
+LEGACY_COPY = re.compile(r"sub2api-([1-9][0-9]{0,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8})-[0-9]{8}T[0-9]{6}Z\.tar\.age")
+DUPLICATE_ROW_FIELDS = ("release_id", "filename", "checksum", "identity", "allocated", "retained")
+CHECKPOINT_PHASES = ("compose_restored", "postgres_restored", "redis_restored", "app_healthy", "nginx_restored",
+                     "backup_units_restored", "state_cleanup", "claim_reconciled")
+CHECKPOINT_SHA = re.compile(rb"[0-9a-f]{64}\n")
+CHECKPOINT_NUMBER = re.compile(rb"[0-9]+\n")
+CHECKPOINT_AUX = {
+    "postgres.fingerprint": CHECKPOINT_SHA,
+    "postgres.metadata": CHECKPOINT_SHA,
+    "redis.persistent": CHECKPOINT_NUMBER,
+    "redis.health-wait-seconds": CHECKPOINT_NUMBER,
+    "redis.run-id.sha256": CHECKPOINT_SHA,
+    "backup-units.fingerprint": re.compile(
+        rb"sub2api-backup\.service\|[0-9a-f]{64}\|(enabled|disabled|static|indirect|generated|alias)"
+        rb"\|(failed|inactive)\nsub2api-backup\.timer\|[0-9a-f]{64}\|enabled\|active\n"),
+    "nginx.fingerprint": CHECKPOINT_SHA,
+}
 INCOMPLETE = (ValueError, TypeError, KeyError, IndexError, AttributeError, FileNotFoundError)
 
 
@@ -261,7 +353,7 @@ def validate_legacy_fields(manifest, proof):
     return kind
 
 
-def validate_backup(rid, proof, manifest, files, size, checksum, terminal_at):
+def validate_backup(rid, proof, manifest, files, size, checksum, terminal_at, *, missing_sidecar=None):
     backup = proof["backup"]
     require(backup["artifact_sha256"] == backup["release_sha256"] == checksum
             and backup["artifact_size"] == str(size) and size > 0
@@ -271,7 +363,8 @@ def validate_backup(rid, proof, manifest, files, size, checksum, terminal_at):
     require(backup["artifact"] == f"sub2api-{rid}-{stamp}.tar.age")
     captured = epoch(stamp, "%Y%m%dT%H%M%SZ")
     completed = proof["verified_at"]
-    require(files[AGE + ".sha256"] == f"{checksum}  {AGE}\n".encode())
+    if missing_sidecar != AGE + ".sha256":
+        require(files[AGE + ".sha256"] == f"{checksum}  {AGE}\n".encode())
     pre = proof["pre"]
     require(IMAGE.fullmatch(pre) and files["pre-image-id"] in (pre.encode(), pre.encode() + b"\n"))
     require(manifest.get("production_current_image_id", pre) == pre)
@@ -289,9 +382,11 @@ def validate_backup(rid, proof, manifest, files, size, checksum, terminal_at):
         validate_legacy_fields(manifest, proof)
     else:
         require(cleaner not in FROZEN_CLEANERS | TRAFFIC_CLEANERS)
-        require(files[RESULT + ".sha256"] == f"{digest(files[RESULT])}  {RESULT}\n".encode())
-        if proof["receipt"] is not None:
-            require(proof["receipt"] == digest(files[RESULT]))
+        receipt_digest = digest(files[RESULT])
+        if missing_sidecar != RESULT + ".sha256":
+            require(files[RESULT + ".sha256"] == f"{receipt_digest}  {RESULT}\n".encode())
+        if proof["receipt"] is not None or missing_sidecar is not None:
+            require(proof["receipt"] == receipt_digest)
         values = fields(files[RESULT])
         require(all(values.get(k) == backup[k] for k in (
             "artifact", "transport_artifact", "artifact_size", "artifact_sha256", "local_restore_point_ready")))
@@ -502,7 +597,7 @@ def claim_assets(manifest):
     return assets
 
 
-def verify_claim(claim, gate, signature, marker, cleaned, manifest, terminal, cached):
+def verify_claim(claim, gate, signature, marker, cleaned, manifest, terminal, cached, *, historical_scope=False):
     """The signed package inventory and the original claim must agree in both directions."""
     raw = read(claim / "CLAIM_SHA256SUMS")
     require(raw.endswith(b"\n"))
@@ -522,6 +617,17 @@ def verify_claim(claim, gate, signature, marker, cleaned, manifest, terminal, ca
     else:
         require(not exists(claim / "profile-contract.json"))
     assets = claim_assets(manifest)
+    if historical_scope:
+        require(manifest["release_id"] == HISTORICAL_RESTORE_ID and terminal == "recovered")
+        require(assets["restore.sh"] == HISTORICAL_RESTORE_HASHES[0]
+                and assets["context.sh"] == HISTORICAL_RESTORE_CONTEXT)
+        require(not exists(claim / "candidate.tar.gz"))
+        require(file_set(claim).keys() == HISTORICAL_RESTORE_AUTHORITY.keys() - {".prepared"} | {"assets"})
+        for name, checksum in HISTORICAL_RESTORE_AUTHORITY.items():
+            path = claim.parent / name if name == ".prepared" else claim / name
+            require(digest(read(path)) == checksum, "historical release evidence differs")
+        # This substitution is confined to the non-eligible recorded claim.
+        assets["restore.sh"] = HISTORICAL_RESTORE_HASHES[1]
     expected.update({"assets/" + name: checksum for name, checksum in assets.items()})
     require(entries == expected and list(entries) == sorted(expected), "incomplete release claim")
     directory(claim / "assets")
@@ -549,6 +655,106 @@ def verify_claim(claim, gate, signature, marker, cleaned, manifest, terminal, ca
     else:
         require(not exists(retired))
     return digest(raw), identities, assets["consume.sh"]
+
+
+def duplicate_retirement_records(releases, automated, pending=None):
+    records = {}
+    for parent in releases.iterdir():
+        rid = parent.name
+        if not RID.fullmatch(rid):
+            continue
+        intent = parent / DUPLICATE_INTENT
+        done = intent.with_suffix(".done")
+        if not exists(intent) and not exists(done):
+            continue
+        require(exists(intent) and exists(done) == (rid != pending),
+                       "unfinished legacy duplicate retirement")
+        entry, identity = receipt_identity(intent)
+        match = LEGACY_COPY.fullmatch(entry["filename"])
+        require(set(entry) == set(DUPLICATE_ROW_FIELDS) | {"policy", "plan_sha256", "cutoff_epoch"}
+                       and entry["policy"] == DUPLICATE_POLICY and entry["release_id"] == rid
+                       and match and match[1] == rid and SHA.fullmatch(entry["checksum"])
+                       and SHA.fullmatch(entry["plan_sha256"]) and type(entry["cutoff_epoch"]) is int
+                       and entry["cutoff_epoch"] > 0,
+                       "invalid legacy duplicate retirement")
+        records[rid] = [identity]
+        if rid != pending:
+            directory(automated)
+            require(not exists(automated / entry["filename"]), "retired legacy copy reappeared")
+            expected = {"plan_sha256": entry["plan_sha256"], "release_id": rid, "intent_sha256": identity[0]}
+            records[rid].append(receipt_identity(done, expected)[1])
+    return records
+
+
+def finished_checkpoints(recovery, rid, authority):
+    """Keep a finished restore and its references, with a bound terminal cutoff."""
+    proof = recovery.proofs[rid]
+    finish = proof["duplicate_finish"]
+    original = finish["original_sha256"]
+    evidence = finish["evidence"]
+    required = {"release_claim_reconciled": "true", "plaintext_state_removed": "true",
+                "backup_units_restored": "true", "application_health": "pass"}
+    require(authority[1] == "recovered" and proof["reason"] == "blocked_reconciliation"
+                   and set(finish) == {"schema", "release_id", "status", "original_sha256", "evidence"}
+                   and type(finish["schema"]) is int and finish["schema"] == 1
+                   and finish["release_id"] == rid and finish["status"] == "recovered"
+                   and original["gate/gate.json"] == proof["gate"]
+                   and original["gate/production-result.json"] == proof["result"]
+                   and all(evidence.get(name) == expected for name, expected in required.items())
+                   and set(evidence) == set(required) | {"restored_image_id", "coordinated_restore",
+                                                          "recovery_helper_bundle_sha256"}
+                   and evidence["coordinated_restore"] in {"verified", "already_restored"}
+                   and SHA.fullmatch(evidence["recovery_helper_bundle_sha256"])
+                   and proof["pre"] == evidence["restored_image_id"]
+                   and not exists(recovery.states / rid),
+                   "checkpoint holder recovery unproven")
+    release = recovery.releases / rid
+    claim = release / ".recovered"
+    gate = read(claim / "gate.json")
+    sig = read(claim / "gate.sig")
+    require(digest(sig) == original["gate/gate.sig"])
+    verify_signature(claim)
+    manifest, candidate = gate_identity(gate, rid, proof)
+    require(read(claim / "gate.json") == gate and read(claim / "gate.sig") == sig
+                   and candidate != proof["pre"], "checkpoint holder Gate changed")
+    marker = read(claim / "marker")
+    cleaned = read(claim / "plaintext-cleaned")
+    terminal = fields(marker)
+    terminal_at = epoch(terminal["recovered_at"])
+    require(terminal["release_id"] == rid and 0 < epoch(fields(cleaned)["cleaned_at"])
+                   <= terminal_at <= recovery.cutoff, "checkpoint holder terminal order unproven")
+    verify_claim(claim, gate, sig, marker, cleaned, manifest, "recovered", None)
+    root = release / "recovery-checkpoints"
+    checkpoints = file_set(root)
+    names = {"identity", *(f"{phase}.{suffix}" for phase in CHECKPOINT_PHASES
+                          for suffix in ("started", "done"))}
+    require(set(checkpoints) == names | CHECKPOINT_AUX.keys(), "recovery checkpoint inventory differs")
+    if os.name != "nt":
+        require(stat.S_IMODE(root.lstat().st_mode) == 0o700
+                       and all(stat.S_IMODE(info[2]) == 0o400 for info in checkpoints.values()),
+                       "unsafe recovery checkpoint permission")
+    checkpoint_identity = read(root / "identity")
+    identity = fields(checkpoint_identity)
+    point_sha = identity["recovery_point_sha256"]
+    bundle = manifest["recovery_helper_bundle_sha256"]
+    require(SHA.fullmatch(point_sha) and SHA.fullmatch(bundle))
+    expected = (f"schema=1\nrelease_id={rid}\nrecovery_point_sha256={point_sha}\npre_image_id={proof['pre']}\n"
+                f"recovery_helper_bundle_sha256={bundle}\n").encode()
+    require(checkpoint_identity == expected, "recovery checkpoint identity differs")
+    digests = {"identity": digest(checkpoint_identity)}
+    for phase in CHECKPOINT_PHASES:
+        content = checkpoint_identity + f"phase={phase}\n".encode()
+        for suffix in ("started", "done"):
+            name = f"{phase}.{suffix}"
+            require(read(root / name) == content, "recovery checkpoint gap or mismatch")
+            digests[name] = digest(content)
+    for name, pattern in CHECKPOINT_AUX.items():
+        content = read(root / name)
+        require(pattern.fullmatch(content), "invalid checkpoint fingerprint or count")
+        digests[name] = digest(content)
+    require(file_set(root) == checkpoints and not exists(recovery.states / rid),
+                   "recovery checkpoint inventory changed")
+    return {"pre": proof["pre"], "terminal_at": terminal_at, "digests": digests}
 
 
 class Inventory:
@@ -628,7 +834,7 @@ class Inventory:
                 "locks": guard_context(self.states, self.inputs_digest()),
                 "roots": [directory(self.states), directory(self.releases)]}
 
-    def point(self, rid, *, intent=None, cached=None):
+    def point(self, rid, *, intent=None, cached=None, allow_isolation=False):
         path = self.states / rid
         parent = self.releases / rid
         proof = self.proofs.get(rid, {})
@@ -677,8 +883,13 @@ class Inventory:
                 require("online_migration" in manifest and set(record["rollback"]) == {"gate.json", "gate.sig", "gate.pub"})
                 require(read(rollback / "gate.json") == gate and read(rollback / "gate.sig") == signature
                         and read(rollback / "gate.pub") == read(TRUST))
+            historical_scope = allow_isolation and rid == HISTORICAL_RESTORE_ID
+            if historical_scope:
+                require(reason == "blocked_reconciliation" and proof["stage"] == "blocked_reconciliation")
+                require(manifest["schema"] == 1 and not proof["billing"])
             record["claim_digest"], record["asset_files"], consume_sha = verify_claim(
-                claim, gate, signature, raw, cleaned, manifest, terminal, cached)
+                claim, gate, signature, raw, cleaned, manifest, terminal, cached,
+                historical_scope=historical_scope)
             if terminal == "recovered" or consume_sha == CLEAN_BEFORE_CONSUME:
                 require(cleaned_at <= record["terminal_at"], "terminal preceded required plaintext removal")
             require(fields(prepared) == {"release_id": rid, "candidate_image_id": candidate})
@@ -686,7 +897,18 @@ class Inventory:
                 require(marker["candidate_image_id"] == candidate)
             record["authority"] = list(map(digest, (prepared, cleaned, gate, signature)))
             names = set(record["files"])
-            require(names == LEGACY or names == CURRENT)
+            missing_sidecar = None
+            if names not in (LEGACY, CURRENT):
+                missing = CURRENT - names
+                require(allow_isolation and names < CURRENT and len(missing) == 1 and missing <= CHECKSUM_SIDECARS
+                        and reason is None and terminal == "consumed"
+                        and proof.get("closed_at") is not None
+                        and manifest["schema"] == 2 and manifest.get("deployment_mode") == "downtime"
+                        and "online_migration" not in manifest and manifest.get("launch_mode") == "worker"
+                        and manifest.get("billing_database_baseline_sha256") is None
+                        and not exists(rollback)
+                        and proof["backup"].get("backup_capture") == "online")
+                missing_sidecar, = missing
             require(all(v[0] == record["dir"][0] for v in record["files"].values()))
             files = {name: read(path / name) for name in names - {AGE}}
             # A stable dev/inode/size/mode/ctime/mtime snapshot allows the same locked
@@ -695,7 +917,9 @@ class Inventory:
                 require(cached["files"] == record["files"] and cached["dir"] == record["dir"])
             checksum = cached["checksum"] if cached else read(path / AGE, stream=True)
             size = record["files"][AGE][6]
-            require(size > 0 and files[AGE + ".sha256"] == f"{checksum}  {AGE}\n".encode())
+            require(size > 0)
+            if missing_sidecar != AGE + ".sha256":
+                require(files[AGE + ".sha256"] == f"{checksum}  {AGE}\n".encode())
             pre = files["pre-image-id"].decode("ascii").removesuffix("\n")
             require(IMAGE.fullmatch(pre) and proof["pre"] in (None, pre))
             require(manifest.get("billing_database_baseline_sha256") == (proof["billing"] or {}).get("digest"))
@@ -706,27 +930,120 @@ class Inventory:
                 captured, completed = None, None
             else:
                 captured, completed = validate_backup(rid, proof, manifest, files, size, checksum,
-                                                      record["terminal_at"])
+                                                      record["terminal_at"], missing_sidecar=missing_sidecar)
                 require(captured <= cleaned_at)
+            isolation = {}
+            if historical_scope:
+                require(names == LEGACY and (checksum, size) == HISTORICAL_RESTORE_BACKUP)
+                isolation = {"isolation_end": record["terminal_at"], "historical_restore": True}
+                reason = "historical_restore_asset_exception"
+            if missing_sidecar is not None:
+                # Keep the entire cohort that may have been prepared while this point was in use.
+                # This exception supplies a scope bound, never a verified replacement or candidate.
+                require(completed <= proof["closed_at"] <= self.cutoff)
+                parent_files = file_set(parent)
+                require(parent_files.keys() <= ISOLATION_RELEASE_DIRS | ISOLATION_RELEASE_FILES | set(HOLDS))
+                for name, identity in parent_files.items():
+                    if name in ISOLATION_RELEASE_DIRS:
+                        require(directory(parent / name)[0] == record["dir"][0])
+                    elif name in ISOLATION_RELEASE_FILES:
+                        require(identity[0] == record["dir"][0])
+                        read(parent / name)
+                isolation = {"isolation_end": max(cleaned_at, record["terminal_at"], proof["closed_at"]),
+                             "missing_sidecar": missing_sidecar, "isolation_release_files": parent_files}
+                reason = "missing_checksum_sidecar"
             require(file_set(path) == record["files"])
-            record.update(valid=not reason, reason=reason, captured=captured, completed=completed, size=size,
+            record.update(valid=reason is None, reason=reason, captured=captured, completed=completed, size=size,
                           verified_at=proof["verified_at"], commit=manifest["commit_sha"], pre=pre,
                           mode=manifest.get("deployment_mode"), checksum=checksum, candidate=candidate,
                           metadata={key: digest(value) for key, value in files.items()})
+            if allow_isolation:
+                record.update(created_at=manifest["created_at"], **isolation)
         except INCOMPLETE:
             # An invalid older point never counts as a replacement or a retirement candidate.
             pass
         return record
 
+    def manual_rollback(self, refs):
+        path = self.states / MANUAL_ROLLBACK_NAME
+        identity = directory(path)
+        files = file_set(path)
+        require(files.keys() == MANUAL_ROLLBACK_FILES.keys() and not os.path.ismount(path))
+        require(not (MANUAL_ROLLBACK_OWNERS.keys() & refs["holds"].keys()))
+        owners = {}
+        for rid, hashes in MANUAL_ROLLBACK_OWNERS.items():
+            proof = self.proofs[rid]
+            require(proof["terminal"] == "consumed" and proof["reason"] is None and not proof["billing"])
+            base = self.releases / rid
+            claim = base / ".consumed"
+            gate, sig, marker = (read(claim / name) for name in ("gate.json", "gate.sig", "marker"))
+            require(tuple(digest(raw) for raw in (gate, sig, marker)) == hashes)
+            verify_signature(claim)
+            require(gate == read(claim / "gate.json") and sig == read(claim / "gate.sig"))
+            manifest, image = gate_identity(gate, rid, proof)
+            require(manifest["deployment_mode"] == "downtime" and "online_migration" not in manifest)
+            require(fields(read(base / ".prepared")) == {"release_id": rid, "candidate_image_id": image})
+            cleaned = read(claim / "plaintext-cleaned")
+            require(set(fields(cleaned)) == {"cleaned_at"})
+            verify_claim(claim, gate, sig, marker, cleaned, manifest, "consumed", None)
+            consumed_at, consumed_image = refs["consumed"][rid]
+            require(consumed_image == image and 0 < manifest["created_at"] < consumed_at <= self.cutoff)
+            require(0 < epoch(fields(cleaned)["cleaned_at"]) <= self.cutoff)
+            owners[rid] = [manifest["created_at"], consumed_at, image, proof["pre"], proof["backup"]["artifact_sha256"]]
+
+        target, current, successor = owners.values()
+        for name, (checksum, size) in MANUAL_ROLLBACK_FILES.items():
+            item = path / name
+            info = files[name]
+            require(info[0] == identity[0] and info[6] == size and not os.path.ismount(item))
+            require(current[1] * 10**9 < info[7] < successor[0] * 10**9)
+            require(read(item, stream=True) == checksum, "manual rollback archive differs")
+        slot = fields(read(path / "active-app.current"))
+        current_id = tuple(owners)[1]
+        require(slot == {"release_id": current_id, "image_id": current[2], "container": "sub2api",
+                         "instance_id": current_id + "-active", "port": slot["port"]}
+                and slot["port"] in {"18080", "18081"})
+        require(read(path / "current-image-id") == (current[2] + "\n").encode()
+                and read(path / "target-image-id") == (target[2] + "\n").encode())
+        require(target[1] < current[0] and current[1] < successor[0]
+                and current[3] == successor[3] == target[2])
+        require(refs["active"] not in owners and directory(path) == identity and file_set(path) == files)
+        return {"dir": identity, "files": files, "owners": owners, "isolation_end": successor[1]}
+
+    def closed_checkpoint_holds(self, refs):
+        closed = {}
+        for rid, flags in refs["holds"].items():
+            if set(flags) == {"recovery-checkpoints"}:
+                try:
+                    checkpoint = finished_checkpoints(self, rid, refs["authority"][rid])
+                    checksum = self.proofs[rid]["backup"]["artifact_sha256"]
+                    require(SHA.fullmatch(checksum), "checkpoint backup identity unproven")
+                    closed[rid] = {**checkpoint, "backup_checksum": checksum}
+                except INCOMPLETE:
+                    pass
+        return closed
+
     def plan(self):
         refs = self.references()
-        points = {p.name: self.point(p.name) for p in self.states.iterdir()}
+        closed = self.closed_checkpoint_holds(refs)
+        points = {p.name: self.point(p.name, allow_isolation=True) for p in self.states.iterdir()}
+        archives = {}
+        if MANUAL_ROLLBACK_NAME in points:
+            try:
+                archive = self.manual_rollback(refs)
+            except INCOMPLETE:
+                pass
+            else:
+                archives[MANUAL_ROLLBACK_NAME] = archive
+                del points[MANUAL_ROLLBACK_NAME]
         prior = retirement_records(self.releases)
+        duplicate_prior = duplicate_retirement_records(self.releases, self.base / "backups" / "automated")
         require(not prior.keys() & points.keys() and prior.keys() <= refs["authority"].keys(),
                 "retired release identity drift")
         valid = {k: v for k, v in points.items() if v["valid"]}
         active = refs["active"]
         live = points.get(active, {})
+        isolated = {k: p for k, p in points.items() if "isolation_end" in p}
         protected = set(refs["holds"]) | {active}
         consumed = refs["consumed"]
         previous = {k: v[0] for k, v in consumed.items() if k != active}
@@ -743,16 +1060,50 @@ class Inventory:
             limit = "active_unproven"
         elif any("checksum" not in p for p in points.values()):
             limit = "scope_unproven"
-        elif any(set(flags) & {".reconciliation", ".rollback-pending", "recovery-checkpoints", "restart"}
-                 for flags in refs["holds"].values()):
+        elif isolated.keys() & refs["holds"].keys() or any(
+                set(flags) & {".reconciliation", ".rollback-pending", "recovery-checkpoints", "restart"}
+                for name, flags in refs["holds"].items() if name not in closed):
             limit = "reference_unproven"
+
+        isolation_end = max([0, *(p["isolation_end"] for p in isolated.values()),
+                             *(p["isolation_end"] for p in archives.values()),
+                             *(p["terminal_at"] for p in closed.values())])
+        historical_witness = None
+        if HISTORICAL_RESTORE_ID in isolated:
+            incident = isolated[HISTORICAL_RESTORE_ID]
+            witness = points.get(HISTORICAL_RESTORE_WITNESS, {})
+            if not (witness.get("valid") and witness.get("terminal") == "consumed"
+                    and witness["created_at"] > incident["terminal_at"] and witness["pre"] == incident["pre"]
+                    and witness["authority"][2] == HISTORICAL_RESTORE_WITNESS_GATE
+                    and HISTORICAL_RESTORE_WITNESS not in refs["holds"]):
+                limit = "reference_unproven"
+            else:
+                isolation_end = max(isolation_end, witness["terminal_at"])
+                protected.add(HISTORICAL_RESTORE_WITNESS)
+                historical_witness = witness
+        if isolated or archives or closed:
+            checksums = {p["checksum"] for p in isolated.values()}
+            images = {p["candidate"] for p in isolated.values()} | {p["pre"] for p in isolated.values()}
+            if historical_witness:
+                checksums.add(historical_witness["checksum"])
+                images.update((historical_witness["pre"], historical_witness["candidate"]))
+            images.update(p["pre"] for p in closed.values())
+            checksums.update(p["backup_checksum"] for p in closed.values())
+            for archive in archives.values():
+                protected.update(archive["owners"])
+                protected.update(MANUAL_ROLLBACK_REFERENCES)
+                checksums.update(owner[4] for owner in archive["owners"].values())
+                images.update(owner[2] for owner in archive["owners"].values())
+                images.update(owner[3] for owner in archive["owners"].values())
+            protected.update(k for k, p in valid.items() if p["created_at"] <= isolation_end
+                             or p["checksum"] in checksums or {p["pre"], p["candidate"]} & images)
 
         # Pin image owners independently of marker order. A signed billing baseline
         # survives later releases even after its consumer stops being the active slot.
-        anchors = {active} | set(refs["holds"])
+        anchors = {active} | set(refs["holds"]) | set(isolated)
         anchors.update(k for k, p in points.items() if p.get("reason") == "blocked_reconciliation")
         for rid in anchors:
-            point = points.get(rid, {})
+            point = closed.get(rid) or points.get(rid, {})
             image = point.get("pre")
             if not image:
                 if limit == "none":
@@ -771,7 +1122,7 @@ class Inventory:
             sources = {k for k, p in points.items() if p.get("checksum") == billing["sha"]
                        and p["size"] == billing["size"] and p["commit"] == billing["commit"]
                        and k.split("-")[0] == billing["profile"] and p["candidate"] == proof["pre"]}
-            if not sources or rid not in points or "checksum" not in points[rid]:
+            if not sources or sources & isolated.keys() or rid not in points or "checksum" not in points[rid]:
                 limit = "reference_unproven"
             protected.update(sources)
             protected.add(rid)
@@ -799,6 +1150,8 @@ class Inventory:
             else:
                 newest = max(valid, key=lambda k: valid[k]["completed"])
                 top = valid[newest]
+                if top["created_at"] <= isolation_end:
+                    limit = "order_unproven"
                 # Only a fully scoped, closed self-contained exception may be
                 # later than the keeper. It never contributes to the valid count.
                 for key, point in points.items():
@@ -822,7 +1175,9 @@ class Inventory:
         else:
             protected.update(valid)
         candidates = sorted(valid.keys() - protected)
-        return {"policy": POLICY, "prior": prior, "inputs": self.inputs_digest(), "cutoff_epoch": self.cutoff,
+        return {"policy": POLICY, "prior": prior, "duplicate_prior": duplicate_prior,
+                "inputs": self.inputs_digest(), "cutoff_epoch": self.cutoff, "closed_checkpoint_holds": closed,
+                "isolated_archives": archives,
                 "assets": assets(), "points": points, "references": refs, "reviewed": reviewed, "limit": limit,
                 "keeper": keeper, "protected": sorted(points.keys() - set(candidates)),
                 "candidates": candidates, "valid_count": len(valid)}
@@ -842,7 +1197,15 @@ class Inventory:
         for name in (plan["keeper"], rid):
             expected = plan["points"][name]
             require(expected["valid"] and self.point(name, intent=intent if name == rid else None,
-                                                     cached=expected) == expected, "recovery point drift")
+                                                     cached=expected, allow_isolation=True) == expected,
+                    "recovery point drift")
+        for name, old in plan["points"].items():
+            if "isolation_end" in old:
+                require(self.point(name, cached=old, allow_isolation=True) == old, "isolated recovery point drift")
+        if HISTORICAL_RESTORE_ID in plan["points"] and plan["points"][HISTORICAL_RESTORE_ID].get("historical_restore"):
+            old = plan["points"][HISTORICAL_RESTORE_WITNESS]
+            require(self.point(HISTORICAL_RESTORE_WITNESS, cached=old, allow_isolation=True) == old,
+                    "historical witness drift")
         for name in plan["reviewed"]:
             if name not in remaining or name not in plan["protected"]:
                 continue
@@ -852,14 +1215,21 @@ class Inventory:
                                            plan["points"][name], self.cutoff) == key, "restore proof drift")
         # Last operation before unlink. Includes all consumed AND recovered markers,
         # signed claim file identities, runtime, holds, open inodes and inherited locks.
-        require(self.references() == plan["references"], "release reference drift")
+        refs = self.references()
+        require(refs == plan["references"] and self.closed_checkpoint_holds(refs) == plan["closed_checkpoint_holds"],
+                "release reference drift")
+        require(duplicate_retirement_records(self.releases, self.base / "backups" / "automated")
+                == plan["duplicate_prior"], "duplicate retirement receipt drift")
+        for archive in plan["isolated_archives"].values():
+            require(canonical(self.manual_rollback(plan["references"])) == canonical(archive),
+                    "manual rollback archive drift")
         current = {rid: [published]} if intent else {}
         require(retirement_records(self.releases, rid if intent else None) ==
                 {**plan["prior"], **completed, **current}, "retirement receipt drift")
 
     def apply(self, plan, expected):
         require(plan_output(plan, "dry-run")["plan_sha256"] == expected and self.plan() == plan, "retention plan changed")
-        remaining = set(plan["points"])
+        remaining = set(plan["points"]) | set(plan["isolated_archives"])
         completed = {}
         for rid in plan["candidates"]:
             require(plan["keeper"] and rid != plan["keeper"] and rid not in plan["protected"])
@@ -885,7 +1255,8 @@ class Inventory:
             remaining.remove(rid)
         require({p.name for p in self.states.iterdir()} == remaining, "unexpected inventory after retirement")
         if completed:
-            require(self.point(plan["keeper"]) == plan["points"][plan["keeper"]], "replacement changed")
+            require(self.point(plan["keeper"], allow_isolation=True) == plan["points"][plan["keeper"]],
+                    "replacement changed")
             require(retirement_records(self.releases) == {**plan["prior"], **completed}, "final receipt drift")
             require(self.references() == plan["references"], "final release reference drift")
 
@@ -904,7 +1275,7 @@ def write_plan(work, plan):
 PLAN_FIELDS = {
     "cutoff_epoch", "inventory_sha256", "valid_count", "protected_count", "candidate_count", "candidate_bytes",
     "candidate_ids", "latest_id", "retention_limit", "restore_status", "plan_restore_ids", "exception_ids",
-    "unknown_count", "unknown_ids", "unlisted_unknown_count",
+    "unknown_count", "unknown_ids", "unlisted_unknown_count", "isolated_archive", "closed_checkpoint_ids",
 }
 
 
@@ -927,6 +1298,8 @@ def plan_output(plan, phase):
         "plan_restore_ids": ",".join(sorted(reviewed)), "exception_ids": ",".join(exceptions),
         "unknown_count": str(len(unknown)), "unknown_ids": ",".join(listed),
         "unlisted_unknown_count": str(len(unknown) - len(listed)),
+        "isolated_archive": ",".join(sorted(plan["isolated_archives"])),
+        "closed_checkpoint_ids": ",".join(sorted(plan["closed_checkpoint_holds"])),
     }
     result["plan_sha256"] = plan_binding(result)
     result["restore_ids"] = ",".join(sorted(reviewed - set(ids) if phase == "apply" else reviewed))

@@ -19,26 +19,14 @@ else:
     from . import production_recovery_points as points
 
 
-POLICY = "production-duplicate-backups/v1"
-INTENT = ".duplicate-backup-retirement.json"
-LEGACY_COPY = re.compile(r"sub2api-([1-9][0-9]{0,8}-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8})-[0-9]{8}T[0-9]{6}Z\.tar\.age")
+POLICY = points.DUPLICATE_POLICY
+INTENT = points.DUPLICATE_INTENT
+LEGACY_COPY = points.LEGACY_COPY
 DANGEROUS_HOLDS = {".reconciliation", ".rollback", ".rollback-pending", "restart"}
-CHECKPOINT_PHASES = ("compose_restored", "postgres_restored", "redis_restored", "app_healthy", "nginx_restored",
-                     "backup_units_restored", "state_cleanup", "claim_reconciled")
-CHECKPOINT_SHA = re.compile(rb"[0-9a-f]{64}\n")
-CHECKPOINT_NUMBER = re.compile(rb"[0-9]+\n")
-CHECKPOINT_AUX = {
-    "postgres.fingerprint": CHECKPOINT_SHA,
-    "postgres.metadata": CHECKPOINT_SHA,
-    "redis.persistent": CHECKPOINT_NUMBER,
-    "redis.health-wait-seconds": CHECKPOINT_NUMBER,
-    "redis.run-id.sha256": CHECKPOINT_SHA,
-    "backup-units.fingerprint": re.compile(
-        rb"sub2api-backup\.service\|[0-9a-f]{64}\|(enabled|disabled|static|indirect|generated|alias)"
-        rb"\|(failed|inactive)\nsub2api-backup\.timer\|[0-9a-f]{64}\|enabled\|active\n"),
-    "nginx.fingerprint": CHECKPOINT_SHA,
-}
-ROW_FIELDS = ("release_id", "filename", "checksum", "identity", "allocated", "retained")
+CHECKPOINT_PHASES = points.CHECKPOINT_PHASES
+CHECKPOINT_NUMBER = points.CHECKPOINT_NUMBER
+CHECKPOINT_AUX = points.CHECKPOINT_AUX
+ROW_FIELDS = points.DUPLICATE_ROW_FIELDS
 ASSETS = ("production_duplicate_backups.py", "production_recovery_points.py", "production-capture-clean.py",
           "slot-identity.sh")
 
@@ -71,105 +59,6 @@ def _free(automated):
     return info.f_frsize * info.f_bavail
 
 
-def _prior(releases, automated, pending=None):
-    records = {}
-    for directory in releases.iterdir():
-        rid = directory.name
-        if not points.RID.fullmatch(rid):
-            continue
-        intent = directory / INTENT
-        done = intent.with_suffix(".done")
-        if not points.exists(intent) and not points.exists(done):
-            continue
-        points.require(points.exists(intent) and points.exists(done) == (rid != pending),
-                       "unfinished legacy duplicate retirement")
-        entry, identity = points.receipt_identity(intent)
-        match = LEGACY_COPY.fullmatch(entry["filename"])
-        points.require(set(entry) == set(ROW_FIELDS) | {"policy", "plan_sha256", "cutoff_epoch"}
-                       and entry["policy"] == POLICY and entry["release_id"] == rid
-                       and match and match[1] == rid and points.SHA.fullmatch(entry["checksum"])
-                       and points.SHA.fullmatch(entry["plan_sha256"]) and type(entry["cutoff_epoch"]) is int
-                       and entry["cutoff_epoch"] > 0,
-                       "invalid legacy duplicate retirement")
-        records[rid] = [identity]
-        if rid != pending:
-            points.require(not points.exists(automated / entry["filename"]), "retired legacy copy reappeared")
-            expected = {"plan_sha256": entry["plan_sha256"], "release_id": rid, "intent_sha256": identity[0]}
-            records[rid].append(points.receipt_identity(done, expected)[1])
-    return records
-
-
-def _finished_checkpoints(recovery, rid, authority):
-    """Keep a finished restore and its references, with a bound terminal cutoff."""
-    proof = recovery.proofs[rid]
-    finish = proof["duplicate_finish"]
-    original = finish["original_sha256"]
-    evidence = finish["evidence"]
-    required = {"release_claim_reconciled": "true", "plaintext_state_removed": "true",
-                "backup_units_restored": "true", "application_health": "pass"}
-    points.require(authority[1] == "recovered" and proof["reason"] == "blocked_reconciliation"
-                   and set(finish) == {"schema", "release_id", "status", "original_sha256", "evidence"}
-                   and type(finish["schema"]) is int and finish["schema"] == 1
-                   and finish["release_id"] == rid and finish["status"] == "recovered"
-                   and original["gate/gate.json"] == proof["gate"]
-                   and original["gate/production-result.json"] == proof["result"]
-                   and all(evidence.get(name) == expected for name, expected in required.items())
-                   and set(evidence) == set(required) | {"restored_image_id", "coordinated_restore",
-                                                          "recovery_helper_bundle_sha256"}
-                   and evidence["coordinated_restore"] in {"verified", "already_restored"}
-                   and points.SHA.fullmatch(evidence["recovery_helper_bundle_sha256"])
-                   and proof["pre"] == evidence["restored_image_id"]
-                   and not points.exists(recovery.states / rid),
-                   "checkpoint holder recovery unproven")
-    release = recovery.releases / rid
-    claim = release / ".recovered"
-    gate = points.read(claim / "gate.json")
-    sig = points.read(claim / "gate.sig")
-    points.require(points.digest(sig) == original["gate/gate.sig"])
-    points.verify_signature(claim)
-    manifest, candidate = points.gate_identity(gate, rid, proof)
-    points.require(points.read(claim / "gate.json") == gate and points.read(claim / "gate.sig") == sig
-                   and candidate != proof["pre"], "checkpoint holder Gate changed")
-    marker = points.read(claim / "marker")
-    cleaned = points.read(claim / "plaintext-cleaned")
-    terminal = points.fields(marker)
-    terminal_at = points.epoch(terminal["recovered_at"])
-    points.require(terminal["release_id"] == rid and 0 < points.epoch(points.fields(cleaned)["cleaned_at"])
-                   <= terminal_at <= recovery.cutoff, "checkpoint holder terminal order unproven")
-    points.verify_claim(claim, gate, sig, marker, cleaned, manifest, "recovered", None)
-    root = release / "recovery-checkpoints"
-    checkpoints = points.file_set(root)
-    names = {"identity", *(f"{phase}.{suffix}" for phase in CHECKPOINT_PHASES
-                          for suffix in ("started", "done"))}
-    points.require(set(checkpoints) == names | CHECKPOINT_AUX.keys(), "recovery checkpoint inventory differs")
-    if os.name != "nt":
-        points.require(stat.S_IMODE(root.lstat().st_mode) == 0o700
-                       and all(stat.S_IMODE(info[2]) == 0o400 for info in checkpoints.values()),
-                       "unsafe recovery checkpoint permission")
-    checkpoint_identity = points.read(root / "identity")
-    identity = points.fields(checkpoint_identity)
-    point_sha = identity["recovery_point_sha256"]
-    bundle = manifest["recovery_helper_bundle_sha256"]
-    points.require(points.SHA.fullmatch(point_sha) and points.SHA.fullmatch(bundle))
-    expected = (f"schema=1\nrelease_id={rid}\nrecovery_point_sha256={point_sha}\npre_image_id={proof['pre']}\n"
-                f"recovery_helper_bundle_sha256={bundle}\n").encode()
-    points.require(checkpoint_identity == expected, "recovery checkpoint identity differs")
-    digests = {"identity": points.digest(checkpoint_identity)}
-    for phase in CHECKPOINT_PHASES:
-        content = checkpoint_identity + f"phase={phase}\n".encode()
-        for suffix in ("started", "done"):
-            name = f"{phase}.{suffix}"
-            points.require(points.read(root / name) == content, "recovery checkpoint gap or mismatch")
-            digests[name] = points.digest(content)
-    for name, pattern in CHECKPOINT_AUX.items():
-        content = points.read(root / name)
-        points.require(pattern.fullmatch(content), "invalid checkpoint fingerprint or count")
-        digests[name] = points.digest(content)
-    points.require(points.file_set(root) == checkpoints and not points.exists(recovery.states / rid),
-                   "recovery checkpoint inventory changed")
-    return {"pre": proof["pre"], "terminal_at": terminal_at, "digests": digests}
-
-
 class DuplicateInventory:
     def __init__(self, inventory, *, idle, verify_use, asset_digests):
         self.recovery = inventory
@@ -191,7 +80,7 @@ class DuplicateInventory:
             if "recovery-checkpoints" in flags:
                 points.require(set(flags) == {"recovery-checkpoints"}, "unresolved checkpoint hold")
                 try:
-                    closed[rid] = _finished_checkpoints(self.recovery, rid, refs["authority"][rid])
+                    closed[rid] = points.finished_checkpoints(self.recovery, rid, refs["authority"][rid])
                 except points.INCOMPLETE as error:
                     raise ValueError("checkpoint holder recovery unproven") from error
         return closed
@@ -283,7 +172,7 @@ class DuplicateInventory:
         refs = self._references()
         closed_holds = self._closed_holds(refs)
         protected, live = self._protected(refs, closed_holds)
-        prior = _prior(self.recovery.releases, self.automated)
+        prior = points.duplicate_retirement_records(self.recovery.releases, self.automated)
         # An unfinished v4 operation can still be changing the keeper history.
         retired = points.retirement_records(self.recovery.releases)
         points.require(all(not points.exists(self.recovery.states / rid) for rid in retired),
@@ -315,7 +204,7 @@ class DuplicateInventory:
                        and self.recovery.point(plan["refs"]["active"], cached=plan["active_point"])
                        == plan["active_point"]
                        and points.retirement_records(self.recovery.releases) == plan["native_retirements"]
-                       and _prior(self.recovery.releases, self.automated, pending) == records,
+                       and points.duplicate_retirement_records(self.recovery.releases, self.automated, pending) == records,
                        "legacy duplicate retirement plan changed")
 
     def _check_use(self, candidates):

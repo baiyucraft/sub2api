@@ -393,6 +393,33 @@ fi
   [[ ${required_query_7} == "$gate_profile" ]]
 }
 gate_schema=$(jq -er '.manifest.schema' "$gate")
+has_capacity=$(jq -r '.evidence | has("migration_capacity")' "$gate")
+if [[ $has_capacity == true ]]; then
+  [[ $configured_profile == true && $gate_profile == 301 && $gate_schema == 2 ]]
+  # The signing unit pins the validator independently of the candidate.
+  # Read once and execute only the checked bytes, with no checkout on sys.path.
+  python3 -ISB - "$gate" <<'CAPACITY_PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+pin = "48398fd673542b59fc15643afee1677508ab9d15bc11654a90e3f7e980f87e67"
+relative = ".agents/skills/sub2api-production-deploy/scripts/release/migration_capacity_evidence.py"
+source = Path("/opt/sub2api-src") / relative
+gate = json.loads(Path(sys.argv[1]).read_bytes())
+if (source.resolve(strict=True) != source or not source.is_file()
+        or gate["manifest"]["release_asset_sha256"].get(relative) != pin):
+    raise SystemExit(1)
+with source.open("rb") as stream:
+    code = stream.read(65537)
+if len(code) > 65536 or hashlib.sha256(code).hexdigest() != pin:
+    raise SystemExit(1)
+scope = {"__name__": "migration_capacity_evidence"}
+exec(compile(code, relative, "exec"), scope)
+scope["verify_migration_capacity_evidence"](gate["manifest"], gate["evidence"])
+CAPACITY_PY
+fi
 jq -e '
   .manifest as $m | .evidence as $e |
   if $m | has("billing_database_baseline_sha256") then

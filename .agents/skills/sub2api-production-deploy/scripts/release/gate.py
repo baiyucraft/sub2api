@@ -439,6 +439,13 @@ def verify_gate_v2(bundle_dir: Path, public_key: Path, expected_profile: str, al
     }
     if manifest.get("deployment_mode") == "blue-green" and int(expected_profile) >= 297:
         expected_evidence_fields.update({"online_migration", "bluegreen_drill", "dual_instance_peak"})
+    if "migration_capacity" in evidence:
+        from .migration_capacity_evidence import verify_migration_capacity_evidence
+        try:
+            verify_migration_capacity_evidence(manifest, evidence)
+        except ValueError as exc:
+            raise RuntimeError(f"Gate v2 {exc}") from exc
+        expected_evidence_fields.add("migration_capacity")
     if set(evidence) != expected_evidence_fields:
         raise RuntimeError("Gate v2 evidence contains missing or unknown fields")
     validate_image_id(evidence.get("candidate_image_id", ""))

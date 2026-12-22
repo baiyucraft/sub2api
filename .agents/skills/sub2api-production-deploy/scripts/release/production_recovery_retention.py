@@ -9,7 +9,8 @@ import subprocess
 from . import billing_baseline
 from .manifest import profile_contract_digest, sha256_file
 from .paths import MAINTENANCE_ROOT, RELEASE_PACKAGE_ROOT, RUN_ROOT, WORKSPACE
-from .production_recovery_points import RID, PLAN_FIELDS, plan_binding, canonical, digest, document, exists, require
+from .production_recovery_points import (MANUAL_ROLLBACK_NAME, RID, PLAN_FIELDS, plan_binding, canonical,
+                                         digest, document, exists, require)
 from .profiles import get_profile
 from .recovery_evidence import load_signed_evidence, verify_full_recovery_evidence, verify_reviewed_report
 from .ssh import SSHRunner
@@ -151,9 +152,15 @@ def _proof(run: Path) -> dict:
     else:
         require(not any(billing_baseline.FIELD in i.get("evidence", {}) or
                         "billing_source_commit" in i.get("evidence", {}) for i in history))
-    return {"gate": digest(raw_gate), "contract": contract, "result": digest(raw), "closure": closure,
-            "terminal": terminal, "verified_at": event.get("at"), "backup": backup, "pre": pre, "receipt": receipt,
-            "billing": billing, "reason": reason, "stage": result["stage"]}
+    proof = {"gate": digest(raw_gate), "contract": contract, "result": digest(raw), "closure": closure,
+             "terminal": terminal, "verified_at": event.get("at"), "backup": backup, "pre": pre, "receipt": receipt,
+             "billing": billing, "reason": reason, "stage": result["stage"]}
+    if (reason is None and terminal == "consumed" and result["stage"] == "production_verified"
+            and final.get("state_cleanup") == "recovery_point_preserved"
+            and {RECEIPT_NAME, "release-state.json", "runner.json"} <= closure.keys()
+            and type(history[-1].get("at")) is int):
+        proof["closed_at"] = history[-1]["at"]
+    return proof
 
 
 def _restore_reviews(root: Path, proofs: dict) -> None:
@@ -246,6 +253,26 @@ def _restore_reviews(root: Path, proofs: dict) -> None:
                 proofs[name].setdefault("review_conflicts", []).append(key)
 
 
+def _annotate_native_finishes(history, root):
+    from .supervisor import _assert_recovery_finish_source, _recovery_finish_originals
+
+    for rid, proof in history.items():
+        if proof["reason"] != "blocked_reconciliation":
+            continue
+        run = root / rid
+        receipt = run / "recovery-finish-result.json"
+        if not receipt.exists() and not receipt.is_symlink():
+            continue
+        value = document(_read_local(receipt))
+        originals = _recovery_finish_originals(run)
+        source = [document(_read_local(run / name)) for name in
+                  ("runner.json", "release-state.json", "gate/production-result.json")]
+        _assert_recovery_finish_source(rid, *source)
+        if value["original_sha256"] != originals:
+            raise RuntimeError("original recovery finish evidence changed")
+        proof["duplicate_finish"] = value
+
+
 def _proofs(root: Path) -> bytes:
     result = {}
     for run in root.iterdir():
@@ -296,6 +323,7 @@ def _validate(values: dict[str, str], mode: str, expected_plan_sha256: str | Non
     exceptions = identifiers("exception_ids")
     unknown = identifiers("unknown_ids")
     selected = identifiers("candidate_ids")
+    closed = identifiers("closed_checkpoint_ids")
     missing = n["unlisted_unknown_count"]
     retained = exceptions | ({latest} if latest else set())
     status = "same_package_verified" if latest in restored else "integrity_only" if latest else "no_replacement"
@@ -303,7 +331,9 @@ def _validate(values: dict[str, str], mode: str, expected_plan_sha256: str | Non
             or restored != (planned - selected if mode == "apply" else planned)
             or not unknown <= exceptions or len(unknown) + missing != n["unknown_count"]
             or len(retained) + missing != n["protected_count"] or (missing and (latest or selected))
-            or not PLAN_SHA.fullmatch(values["inventory_sha256"])):
+            or not PLAN_SHA.fullmatch(values["inventory_sha256"])
+            or values["isolated_archive"] not in {"", MANUAL_ROLLBACK_NAME}
+            or closed & (retained | selected | unknown)):
         raise RuntimeError("production recovery retention returned inconsistent restore evidence")
     ids = sorted(selected)
     for rid in ids + ([latest] if latest else []):
@@ -350,7 +380,9 @@ def cleanup_production_recovery_points(
         environment = runner.deployment_environment
         environment.assert_current()
         endpoint = [environment.public_domain, environment.direct_route["address"]]
-        inputs = canonical({"endpoint": endpoint, "proofs": document(_proofs(RUN_ROOT))})
+        history = document(_proofs(RUN_ROOT))
+        _annotate_native_finishes(history, RUN_ROOT)
+        inputs = canonical({"endpoint": endpoint, "proofs": history})
         remote_root = runner.create_temp_dir("racknerd", "/tmp", "production-recovery-retention")
         cleaner = PRODUCTION_RECOVERY_RETENTION_CLEANER
         try:

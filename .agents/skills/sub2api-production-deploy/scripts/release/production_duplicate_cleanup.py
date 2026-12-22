@@ -8,7 +8,7 @@ import shlex
 from .manifest import sha256_file
 from .paths import MAINTENANCE_ROOT, RELEASE_PACKAGE_ROOT, RUN_ROOT
 from .production_recovery_points import RID, SHA, canonical, digest, document
-from .production_recovery_retention import _proofs, _read_local
+from .production_recovery_retention import _annotate_native_finishes, _proofs
 from .ssh import SSHRunner
 from .state import RunLock
 
@@ -40,26 +40,6 @@ def _validate(values, mode, expected, cutoff_epoch):
             or numbers["root_free_after_bytes"] - numbers["root_free_before_bytes"]
             != int(values["root_free_delta_bytes"])):
         raise RuntimeError("inconsistent production duplicate cleanup receipt")
-
-
-def _annotate_native_finishes(history, root):
-    from .supervisor import _assert_recovery_finish_source, _recovery_finish_originals
-
-    for rid, proof in history.items():
-        if proof["reason"] != "blocked_reconciliation":
-            continue
-        run = root / rid
-        receipt = run / "recovery-finish-result.json"
-        if not receipt.exists() and not receipt.is_symlink():
-            continue
-        value = document(_read_local(receipt))
-        originals = _recovery_finish_originals(run)
-        source = [document(_read_local(run / name)) for name in
-                  ("runner.json", "release-state.json", "gate/production-result.json")]
-        _assert_recovery_finish_source(rid, *source)
-        if value["original_sha256"] != originals:
-            raise RuntimeError("original recovery finish evidence changed")
-        proof["duplicate_finish"] = value
 
 
 def cleanup_production_duplicates(mode, plan_sha256=None, cutoff_epoch=None, runner=None):

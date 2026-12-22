@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -11,9 +12,16 @@ from .atomic import atomic_write, canonical_json, read_replaceable_text
 from .backup_maintenance import RELEASE_ID, UPLOAD_RESERVE_BYTES
 from .bluegreen_peak import validate_peak
 from .environment import DeploymentEnvironment
+from .migration_capacity_evidence import (BASELINE_COMMIT as _BUDGET_SOURCE_COMMIT,
+                                          BASELINE_IMAGE as _BUDGET_SOURCE_IMAGE,
+                                          BASELINE_SNAPSHOT_SHA256 as _BUDGET_SOURCE_SNAPSHOT_SHA256,
+                                          CATALOG_SHA256 as _BUDGET_CATALOG_SHA256,
+                                          CHECKSUM_POLICY_SHA256 as _BUDGET_CHECKSUM_POLICY_SHA256,
+                                          MIGRATION_319_329_BUDGET_BYTES, WORKLOAD_TABLES,
+                                          migration_capacity_contract, verify_migration_capacity_evidence)
 from .migration_planner import plan_migrations
 from .production_snapshot import snapshot_sha256
-from .paths import MAINTENANCE_ROOT, skill_asset_path
+from .paths import MAINTENANCE_ROOT, TRUSTED_VM_PUBLIC_KEY, WORKSPACE, skill_asset_path
 from .profiles import requires_profile
 from .ssh import SSHRunner
 
@@ -24,14 +32,10 @@ INODE_MARGIN = 1024
 EMPTY_TABLE_MIGRATIONS = {
     '318_activity_spend_floors.sql': '0d35b795601f4734926b236dd6691b541cd8257613fa83215abe72bf23cd07b3',
 }
-MIGRATION_319_329_BUDGET_BYTES = 256 * 1024 ** 2
 # Both releases use the same reviewed 298 source and 319–329 catalog.
 _BUDGET_PROFILES = ('300', '301')
-_BUDGET_SOURCE_COMMIT = '475438424f8a841411f2a183f76fe8e668c7b8f6'
-_BUDGET_SOURCE_IMAGE = 'sha256:c3190cb281d655892486c74e3e269ceac9e7b75da9d870bd780c32376330980d'
-_BUDGET_SOURCE_SNAPSHOT_SHA256 = '4b5255a27df3657325e413994204f78c63194ae21eda56ff4b177fa14e67b1e2'
-_BUDGET_CATALOG_SHA256 = '927fdf230c9b62719488167a92e3a88959903aa4c49085055767c467749d0525'
-_BUDGET_CHECKSUM_POLICY_SHA256 = 'a1e348b06388a8efb2e1d4d39690c578f323ced5392174b5709bc43340edce6f'
+SIGNED_MIGRATION_CAPACITY = 'signed_vm_migration_capacity'
+PROVISIONAL_MIGRATION_CAPACITY = 'pending_vm_migration_capacity'
 FILESYSTEMS = {
     'vm': ('docker', 'containerd', 'temporary', 'source', 'input', 'gates', 'database'),
     'racknerd': ('docker', 'containerd', 'temporary', 'release', 'automated', 'state', 'database', 'data'),
@@ -351,6 +355,75 @@ def migration_319_329_budget_binding(manifest: dict, snapshot: dict) -> dict | N
     }
 
 
+def _verify_capacity_recovery_binding(manifest: dict) -> None:
+    from .recovery_evidence import verify_reviewed_report
+
+    verify_reviewed_report(manifest['recovery_gate'], workspace=WORKSPACE)
+
+
+def signed_migration_capacity_record(manifest: dict, evidence: dict) -> dict:
+    measured = verify_migration_capacity_evidence(manifest, evidence)
+    return {
+        'authority': 'signed_vm_gate',
+        'manifest_sha256': hashlib.sha256(canonical_json(manifest)).hexdigest(),
+        'evidence_sha256': hashlib.sha256(canonical_json(measured)).hexdigest(),
+    }
+
+
+_MIGRATION_WORKLOAD_PROBE = r'''
+import sys
+
+try:
+    program = sys.stdin.buffer.read(65537)
+    if len(program) > 65536:
+        raise ValueError
+    vm = {'__name__': 'migration_workload_probe'}
+    exec(compile(program, 'vm_migration_capacity.py', 'exec'), vm)
+    container = vm['command']('docker', 'inspect', '-f', '{{.Id}}', vm['PG_CONTAINER']).decode().strip()
+    before, paths = vm['observe'](container, 'sub2api')
+    rows = vm['workload_counts'](container, 'sub2api')
+    after, current_paths = vm['observe'](container, 'sub2api')
+    stable = ('database_oid', 'container_started', 'postmaster_started', 'system_identifier', 'server_version_num', 'settings', 'migrations')
+    if paths != current_paths or any(before[key] != after[key] for key in stable):
+        raise ValueError
+    devices = {vm['directory_identity'](path)[0] for path in paths.values()}
+    temporary = paths['temp'] / 'pgsql_tmp'
+    if temporary.exists() or temporary.is_symlink():
+        devices.add(vm['directory_identity'](temporary)[0])
+    if len(devices) != 1:
+        raise ValueError
+    print('migration_database_device=' + str(devices.pop()))
+    print('migration_settings_sha256=' + vm['settings_digest'](after))
+    print('migration_history_sha256=' + vm['digest'](after['migrations']))
+    print('migration_workload=' + vm['canonical'](rows).decode())
+except Exception:
+    raise SystemExit(1) from None
+'''
+
+
+def migration_capacity_covers_production(runner: SSHRunner, node: str, database_device: int, snapshot: dict,
+                                        manifest: dict, measured: dict) -> bool:
+    """Recheck the live migration workload via the same read-only VM observations."""
+    script = 'python3 -I -B -c ' + shlex.quote(_MIGRATION_WORKLOAD_PROBE)
+    allowed = {'migration_database_device', 'migration_settings_sha256', 'migration_history_sha256', 'migration_workload'}
+    try:
+        program = Path(__file__).with_name('vm_migration_capacity.py').read_bytes()
+        source_digest = manifest['release_asset_sha256'].get(skill_asset_path('release/vm_migration_capacity.py'))
+        if hashlib.sha256(program).hexdigest() != source_digest:
+            return False
+        values = runner.run_with_sensitive_input(node, script, allowed, bytearray(program), timeout=125).values
+        workload = json.loads(values['migration_workload'])
+    except (KeyError, OSError, RuntimeError, ValueError):
+        return False
+    history_sha = hashlib.sha256(canonical_json(snapshot['schema_migrations'])).hexdigest()
+    return (set(values) == allowed and values['migration_database_device'] == str(database_device)
+            and values['migration_history_sha256'] == history_sha
+            and values['migration_settings_sha256'] == measured['postgres_settings_sha256']
+            and isinstance(workload, dict) and workload.keys() == WORKLOAD_TABLES
+            and all(type(count) is int and 0 <= count <= measured['workload_rows_before'][table]
+                    for table, count in workload.items()))
+
+
 def backup_estimates(rack: dict, backup: dict) -> dict:
     latest, previous = rack['latest_daily_bytes'], rack['previous_daily_bytes']
     recent = rack['recent_release_bytes']
@@ -615,7 +688,8 @@ def _plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict
 
 def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, profile: dict, run_dir: Path,
                         release_id: str, mode: str, candidate_size: int | None = None, *,
-                        gate_manifest: dict | None = None, gate_evidence: dict | None = None) -> dict:
+                        gate_manifest: dict | None = None, gate_evidence: dict | None = None,
+                        signed_gate_dir: Path | None = None) -> dict:
     if not RELEASE_ID.fullmatch(release_id) or run_dir.is_symlink() or mode not in {'fast', 'specialized', 'full'}:
         raise RuntimeError('invalid peak capacity context')
     path = run_dir / ('capacity-preflight.json' if candidate_size is None else 'capacity-production.json')
@@ -680,6 +754,14 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
                 diagnostic = estimate_migration_319_329_capacity(profile, observed, manifest, snapshot, candidate)
                 if diagnostic is not None:
                     report['migration_capacity_estimate'] = diagnostic
+                    if manifest['profile'] == '301':
+                        budget = _migration_budget(runner, environment, run_dir, nodes['racknerd'], observed['racknerd'],
+                                                   manifest, snapshot, candidate, gate_evidence, signed_gate_dir)
+                        if budget is not None:
+                            kind, authority = budget
+                            report.update(_plan_capacity(profile, observed, mode, candidate, kind,
+                                                         MIGRATION_319_329_BUDGET_BYTES, None, transport_v2=True))
+                            report['migration_capacity'] = authority
     except Exception as error:
         report['error_type'] = type(error).__name__
         atomic_write(path, canonical_json(report) + b'\n', 0o600)
@@ -689,6 +771,38 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
         failed = ','.join(role for role, node in report['nodes'].items() if not node['sufficient'])
         raise RuntimeError(f'insufficient release peak capacity on {failed}')
     return report
+
+
+def _migration_budget(runner: SSHRunner, environment: DeploymentEnvironment, run_dir: Path, rack_node: str,
+                      rack: dict, manifest: dict, snapshot: dict, candidate: dict | None,
+                      gate_evidence: dict | None, gate_dir: Path | None) -> tuple[str, dict] | None:
+    try:
+        migration_capacity_contract(manifest)
+        if candidate is None:
+            if not manifest.get('created_at', 0) <= int(time.time()) < manifest.get('expires_at', 0):
+                return None
+            _verify_capacity_recovery_binding(manifest)
+            return PROVISIONAL_MIGRATION_CAPACITY, {'authority': 'vm_measurement_pending'}
+        if gate_dir != run_dir / 'gate' or gate_dir.is_symlink() or not isinstance(gate_evidence, dict):
+            return None
+        if 'migration_capacity' not in gate_evidence or gate_evidence.get('candidate_size') != candidate['candidate_size']:
+            return None
+        from .gate import verify_gate
+
+        # A dict from a caller or an on-disk capacity report cannot authorize production.
+        document = verify_gate(gate_dir, TRUSTED_VM_PUBLIC_KEY, manifest['profile'], accepted_schemas=frozenset({2}))
+        if document['manifest'] != manifest or document['evidence'] != gate_evidence:
+            return None
+        _verify_capacity_recovery_binding(manifest)
+        authority = signed_migration_capacity_record(manifest, gate_evidence)
+        environment.assert_current()
+        runner.assert_configuration_current()
+        if not migration_capacity_covers_production(runner, rack_node, rack['database_device'], snapshot, manifest,
+                                                    gate_evidence['migration_capacity']):
+            return None
+        return SIGNED_MIGRATION_CAPACITY, authority
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 def promotion_reserve(report: dict, actual_bytes: int) -> int:

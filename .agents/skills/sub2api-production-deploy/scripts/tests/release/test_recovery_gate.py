@@ -250,6 +250,7 @@ class RecoveryGateTest(unittest.TestCase):
     def test_release_backup_helpers_individually_require_full_review(self) -> None:
         for suffix in (
             "release/production_recovery_points.py", "daily/release_transport.py", "daily/receive.py",
+            "release/migration_capacity_evidence.py", "release/vm_migration_capacity.py",
             "release/production_duplicate_backups.py", "release/production_duplicate_cleanup.py",
             "release/migration_peak.py",
         ):

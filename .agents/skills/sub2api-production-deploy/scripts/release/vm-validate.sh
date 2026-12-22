@@ -812,7 +812,16 @@ if [[ "$manifest_schema" == 2 ]]; then
   probe_redis_id=
   probe_app_id=
   old_probe_app_id=
+  migration_capacity_pid=
+  migration_capacity_evidence=/dev/null
+  record_capacity_disposition() {
+    (umask 077; set -o noclobber; printf '%s\n' "$1" > "$state_dir/migration-capacity-disposition")
+  }
   cleanup_v2() {
+    if [[ -n ${migration_capacity_pid:-} ]]; then
+      kill "$migration_capacity_pid" 2>/dev/null || true
+      wait "$migration_capacity_pid" 2>/dev/null || true
+    fi
     if [[ $probe_app_created == true ]]; then docker rm -f -v "$probe_app_id" >/dev/null 2>&1 || true; fi
     if [[ $old_probe_app_created == true ]]; then docker rm -f -v "$old_probe_app_id" >/dev/null 2>&1 || true; fi
     if [[ $probe_redis_created == true ]]; then docker rm -f -v "$probe_redis_id" >/dev/null 2>&1 || true; fi
@@ -1126,6 +1135,37 @@ if [[ "$manifest_schema" == 2 ]]; then
     required_query_52=$(stat -c '%u:%g:%a:%h' "$plan_apply")
     [[ -f "$plan_apply" && ! -L "$plan_apply" && ${required_query_52} == 0:0:444:1 ]]
   }
+  if [[ $profile == 301 && $recovery_gate_mode == full && $release_mode == downtime ]]; then
+    migration_capacity_scope=$(jq -r '(.existing | length) == 369 and
+      ([.pending[] | .filename[0:4]] == [range(319;330) | tostring + "_"]) and
+      all(.pending[]; .non_transactional == false)' "$plan_apply")
+    if [[ $migration_capacity_scope == true ]]; then
+      mark_v2_stage migration_capacity_prepare
+      capacity_relative=.agents/skills/sub2api-production-deploy/scripts/release/vm_migration_capacity.py
+      capacity_helper="$source_dir/$capacity_relative"
+      capacity_expected=$(jq -er --arg path "$capacity_relative" '.release_asset_sha256[$path]' "$manifest")
+      [[ -f $capacity_helper && ! -L $capacity_helper && $capacity_expected =~ ^[0-9a-f]{64}$ ]]
+      capacity_actual=$(sha256sum "$capacity_helper")
+      [[ ${capacity_actual%% *} == "$capacity_expected" ]]
+      capacity_dump=$(awk '$2 == "./database/sub2api.dump" { print $1 }' "$recovery_dir/SHA256SUMS")
+      [[ $capacity_dump =~ ^[0-9a-f]{64}$ ]]
+      python3 -IB "$capacity_helper" --manifest "$manifest" --snapshot "$plan_snapshot" --plan "$plan_apply" \
+        --state "$state_dir" --database "$probe_db" --candidate "$candidate_image_id" \
+        --archive-sha "$recovery_sha" --dump-sha "$capacity_dump" >"$state_dir/migration-capacity.log" 2>&1 &
+      migration_capacity_pid=$!
+      for _ in $(seq 1 360); do
+        [[ ! -f $state_dir/migration-capacity-ready ]] || break
+        kill -0 "$migration_capacity_pid" 2>/dev/null || break
+        sleep 0.5
+      done
+      if [[ ! -f $state_dir/migration-capacity-ready ]] || ! kill -0 "$migration_capacity_pid" 2>/dev/null; then
+        kill "$migration_capacity_pid" 2>/dev/null || true
+        wait "$migration_capacity_pid" 2>/dev/null || true
+        migration_capacity_pid=
+        record_capacity_disposition measurement_unavailable_before_migration
+      fi
+    fi
+  fi
   mark_v2_stage migration_apply
   old_probe_options=()
   candidate_probe_options=()
@@ -1202,6 +1242,14 @@ if [[ "$manifest_schema" == 2 ]]; then
   expected_checksum_policy_sha256=$(jq -er '.checksum_policy_sha256' "$manifest") || exit $?
   [[ $observed_checksum_policy_sha256 =~ ^[0-9a-f]{64}$ && $observed_checksum_policy_sha256 == "$expected_checksum_policy_sha256" ]]
   printf '%s' "$plan_after" > "$state_dir/plan-after.json"
+  if [[ -n $migration_capacity_pid ]]; then
+    mark_v2_stage migration_capacity_replay
+    chmod 444 "$state_dir/plan-after.json"
+    docker run --rm --pull never --network="$probe_network" --env-file "$probe_connection_env" \
+      -v "$probe_dir:/app/data" -v "$state_dir/plan-after.json:/input/migration-plan.json:ro" \
+      "$candidate_image_id" /app/sub2api --migration-apply-plan-json /input/migration-plan.json \
+      >"$state_dir/migration-capacity-replay.log" 2>&1
+  fi
   for filename in \
     242_user_platform_quotas_add_cn_providers.sql \
     195_upstream_scheduling_monitor_rates.sql \
@@ -1354,6 +1402,29 @@ if [[ "$manifest_schema" == 2 ]]; then
   if is_pending_v2 195_upstream_scheduling_monitor_rates.sql; then
     run_hook_v2 195_upstream_scheduling_monitor_rates.sql migration-195-assert.sh postflight_runtime verified
   fi
+  if [[ -n $migration_capacity_pid ]]; then
+    mark_v2_stage migration_capacity_complete
+    (umask 077; set -o noclobber; : > "$state_dir/migration-capacity-finish")
+    if wait "$migration_capacity_pid"; then
+      migration_capacity_pid=
+      capacity_observation="$state_dir/migration-capacity.json"
+      [[ -f $capacity_observation && ! -L $capacity_observation ]]
+      [[ $(stat -c '%u:%g:%a:%h' "$capacity_observation") == 0:0:400:1 ]]
+      capacity_within_budget=$(jq -er '
+        (([.peak_data_growth_bytes, (.database_bytes_after - .database_bytes_before)] | max) +
+         ([.peak_wal_growth_bytes, .wal_generated_bytes] | max) +
+         ([.peak_temp_growth_bytes, .temp_generated_bytes] | max)) <= 268435456 | tostring
+        ' "$capacity_observation")
+      if [[ $capacity_within_budget == true ]]; then
+        migration_capacity_evidence=$capacity_observation
+      else
+        record_capacity_disposition exceeds_256_mib
+      fi
+    else
+      migration_capacity_pid=
+      record_capacity_disposition measurement_unavailable_after_migration
+    fi
+  fi
   integration_verified=true
   vm_restore_verified=false
   restore_points_verified=false
@@ -1378,8 +1449,11 @@ if [[ "$manifest_schema" == 2 ]]; then
   pending_json=$(printf '%s' "$plan_before" | jq --slurpfile hooks "$hook_results_file" '[.pending[] | . as $item | ($hooks[0][.filename] // null) as $result | if $result == null then {filename,checksum} else {filename,checksum,preflight:true,postflight:true,hook_results:$result,rollback_policy:"coordinated_restore"} end]')
   {
     required_query_63=$(jq -r '.production_snapshot_sha256' "$manifest")
-    required_query_64=$(cat "$state_dir/plan-before.json")
-    jq -n --slurpfile m "$manifest" --slurpfile hooks "$hook_results_file" --arg image "$candidate_image_id" --arg archive "$candidate_archive_sha" --arg old_image_id "$old_image_id" --arg snapshot_sha "${required_query_63}" --argjson size "$candidate_size" --argjson pending "$pending_json" --argjson plan_before "${required_query_64}" --argjson vm_restore_verified "$vm_restore_verified" --argjson restore_points_verified "$restore_points_verified" \
+    # Only the watermark is used below. The full catalog and plan together
+    # approach Linux's per-argument limit before the Gate can be assembled.
+    required_query_64=$(jq -ecs 'if length == 1 and (.[0] | type == "object") then
+      .[0] | {database_high_watermark} else error("invalid migration plan") end' "$state_dir/plan-before.json")
+    jq -n --slurpfile m "$manifest" --slurpfile hooks "$hook_results_file" --slurpfile capacity "$migration_capacity_evidence" --arg image "$candidate_image_id" --arg archive "$candidate_archive_sha" --arg old_image_id "$old_image_id" --arg snapshot_sha "${required_query_63}" --argjson size "$candidate_size" --argjson pending "$pending_json" --argjson plan_before "${required_query_64}" --argjson vm_restore_verified "$vm_restore_verified" --argjson restore_points_verified "$restore_points_verified" \
     '{gate_version:2,profile_id:($m[0].profile|tonumber),manifest:$m[0],evidence:{candidate_image_id:$image,candidate_archive_sha256:$archive,candidate_size:$size,integration_verified:true,vm_restore_verified:$vm_restore_verified,vm_database_boundary:true,vm_redis_boundary:true,data_dev_boundary:true,production_current_image_id:$old_image_id,production_snapshot_sha256:$snapshot_sha,catalog_sha256:$m[0].catalog_sha256,checksum_policy_sha256:$m[0].checksum_policy_sha256,checksum_policy_version:"sub2api-migration-checksum-policy-v1",migration_evidence:{database_high_watermark:($plan_before.database_high_watermark // null),pending:$pending,existing_checksums_verified:true,isolated_upgrade_verified:true,final_schema_verified:true},release_policy:{canary_verified:"not_checked",restore_points_verified:$restore_points_verified}}}
     | ($m[0].migration_catalog | map(select(.filename == "285_upstream_null_rate_lifecycle.sql")) | first) as $lifecycle
     | if $lifecycle == null then . else .evidence.migration_evidence.migration_285 =
@@ -1395,7 +1469,9 @@ if [[ "$manifest_schema" == 2 ]]; then
         ($hooks[0][$revisions.filename] + {checksum:$revisions.checksum}) end
     | ($m[0].migration_catalog | map(select(.filename == "301_upstream_cache_guard_admissions.sql")) | first) as $admissions
     | if $admissions == null then . else .evidence.migration_evidence.migration_301 =
-        ($hooks[0][$admissions.filename] + {checksum:$admissions.checksum}) end'
+        ($hooks[0][$admissions.filename] + {checksum:$admissions.checksum}) end
+    | if $capacity == [] then . elif ($capacity | length) == 1 then .evidence.migration_capacity = $capacity[0]
+      else error("invalid VM migration capacity evidence") end'
   } > "$output_dir/gate.json"
   if [[ $bluegreen_drill == true ]]; then
     mark_v2_stage bluegreen_drill
