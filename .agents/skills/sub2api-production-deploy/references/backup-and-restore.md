@@ -365,6 +365,10 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 
 ### 迁移阶段的容量观测
 
+当生产快照、完整迁移目录、校验策略和签名资产对应已核对的 298 到 300 停机计划时，容量报告的 `migration_capacity_estimate` 另列 256 MiB 预算下的逐盘结果。此项限定在 319–329 全部待执行、369 份既有记录匹配的情形。初次估算使用现有镜像，取得候选包后按实测归档和解包大小重算。预留 10 GiB 和下一轮日备的计算保持不变。
+
+`diagnostic_only` 表示预算测算。发布执行器仍读取顶层状态。独立完整灾备另需校验新采集的压缩流、镜像和恢复库同盘峰值。
+
 仅在与本轮来源匹配、已完成旧库恢复的独立 Linux 演练环境运行测量器。通过受管驱动提供四个阶段 `migration`、`postflight`、`startup` 和 `retry`，并限定在演练库和同一候选镜像上。参数与示例如下。
 
 ```text

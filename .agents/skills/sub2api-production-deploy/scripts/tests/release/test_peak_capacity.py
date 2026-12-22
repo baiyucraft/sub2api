@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,6 +20,7 @@ from release import capacity, production
 from release.doctor import ReleaseDoctor
 from release.migration_planner import migration_checksum, plan_migrations
 from release.paths import WORKSPACE
+from release.production_snapshot import snapshot_sha256
 
 
 RELEASE = '294-aaaaaaaaaaaa-1-aaaaaaaa'
@@ -518,6 +521,128 @@ def test_release_v2_requires_bound_assets_and_keeps_legacy_prices(doctor, tmp_pa
         capacity.release_transport_v2(manifest)
     assert not capacity.release_transport_v2(signed_downtime())
     assert not capacity.release_transport_v2({'release_asset_sha256': dict.fromkeys(signed, 'e' * 64)})
+
+
+PROFILE_300_BASELINE = '475438424f8a841411f2a183f76fe8e668c7b8f6'
+PROFILE_300_TARGET = '3b7e30105eb4e7a3c4a35ecc652be89678710c77'
+
+
+@pytest.fixture(scope='module')
+def profile_300_migration_inputs():
+    def read_catalog(commit):
+        tree = subprocess.check_output(['git', 'ls-tree', '-rz', commit, '--', 'backend/migrations'],
+                                       cwd=WORKSPACE, timeout=15)
+        files = [entry.split(b'\t', 1) for entry in tree.split(b'\0') if entry.endswith(b'.sql')]
+        objects = [(metadata.split()[-1], path.rsplit(b'/', 1)[-1].decode()) for metadata, path in files]
+        data = subprocess.check_output(['git', 'cat-file', '--batch'],
+                                       input=b''.join(oid + b'\n' for oid, _ in objects),
+                                       cwd=WORKSPACE, timeout=15)
+        stream = io.BytesIO(data)
+        catalog = []
+        for oid, filename in objects:
+            actual_oid, kind, length = stream.readline().split()
+            assert actual_oid == oid and kind == b'blob'
+            content = stream.read(int(length))
+            assert stream.read(1) == b'\n'
+            if content.strip():
+                catalog.append(dict(filename=filename, checksum=migration_checksum(content),
+                                    non_transactional=filename.endswith('_notx.sql')))
+        assert not stream.read()
+        return catalog
+
+    catalog = read_catalog(PROFILE_300_TARGET)
+    applied = [{'filename': item['filename'], 'checksum': item['checksum']} for item in read_catalog(PROFILE_300_BASELINE)]
+    plan = plan_migrations(catalog, applied)
+    source_image = 'sha256:c3190cb281d655892486c74e3e269ceac9e7b75da9d870bd780c32376330980d'
+    snapshot = dict(current_image_id=source_image, production_current_commit_sha=PROFILE_300_BASELINE,
+                    schema_migrations=applied, plan=plan)
+    manifest = {
+        **v2_manifest(),
+        'release_id': f'300-{PROFILE_300_TARGET[:12]}-1-aaaaaaaa',
+        'profile': '300',
+        'commit_sha': PROFILE_300_TARGET,
+        'production_current_image_id': source_image,
+        'production_snapshot_sha256': snapshot_sha256(snapshot),
+        'migration_catalog': catalog,
+        'catalog_sha256': plan['catalog_sha256'],
+        'checksum_policy_sha256': plan['checksum_policy_sha256'],
+        'recovery_gate': dict(mode='full', base_commit=PROFILE_300_BASELINE, target_commit=PROFILE_300_TARGET),
+    }
+    return manifest, snapshot
+
+
+def test_profile_300_estimate_never_overrides_formal_preflight(doctor, tmp_path, profile_300_migration_inputs):
+    manifest, snapshot = profile_300_migration_inputs
+    (tmp_path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    (tmp_path / 'production-snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
+
+    def read_capacity(host, *args, **kwargs):
+        values = sample(host, *args, **kwargs)
+        if host == 'prod':
+            values.values['database_bytes'] = str(64 * GIB)
+            values.values['database_free_bytes'] = str(25 * GIB)
+        return values
+
+    doctor.runner.run.side_effect = read_capacity
+    identifier = manifest['release_id']
+    with pytest.raises(RuntimeError, match='insufficient release peak capacity on racknerd'):
+        doctor.check_peak_capacity(tmp_path, identifier, 'full')
+    report = json.loads((tmp_path / 'capacity-preflight.json').read_bytes())
+    estimate = report['migration_capacity_estimate']
+    assert capacity.migration_kind(tmp_path, identifier) == 'unknown'
+    assert report['status'] == 'insufficient'
+    assert report['estimates']['migration_bytes'] == 64 * GIB
+    assert report['nodes']['racknerd']['filesystems'][0]['reserve_bytes'] == 10 * GIB
+    assert estimate['status'] == 'diagnostic_only' and estimate['estimated_sufficient'] is True
+    assert estimate['estimates']['migration_bytes'] == 256 * 1024 ** 2
+    assert estimate['binding']['target_commit'] == PROFILE_300_TARGET
+    assert estimate['binding']['production_snapshot_sha256'] == snapshot_sha256(snapshot)
+    assert len(estimate['binding']['pending']) == 11
+    assert set(estimate['nodes']) == {'racknerd', 'backup', 'vm'}
+    assert estimate['nodes']['backup'] == report['nodes']['backup']
+    for role, phase in [('racknerd', 'pending_cleanup_daily'), ('vm', 'gate_output')]:
+        normal, proposed = [part['nodes'][role]['filesystems'][0] for part in (report, estimate)]
+        assert proposed['reserve_bytes'] == normal['reserve_bytes']
+        assert normal['phase_bytes'][phase] - proposed['phase_bytes'][phase] == 64 * GIB - 256 * 1024 ** 2
+
+
+@pytest.mark.parametrize('drift', ['profile', 'blue_green', 'target', 'source', 'source_image', 'full',
+                                   'snapshot_digest', 'snapshot_order', 'plan_order', 'pending_applied',
+                                   'pending_checksum', 'checksum_policy'])
+def test_profile_300_estimate_rejects_plan_or_identity_drift(profile_300_migration_inputs, drift):
+    manifest, snapshot = deepcopy(profile_300_migration_inputs)
+    if drift == 'profile':
+        manifest['profile'] = '301'
+    elif drift == 'blue_green':
+        manifest['deployment_mode'] = 'blue-green'
+    elif drift == 'target':
+        manifest['commit_sha'] = 'f' * 40
+    elif drift == 'source':
+        snapshot['production_current_commit_sha'] = manifest['recovery_gate']['base_commit'] = 'a' * 40
+    elif drift == 'source_image':
+        snapshot['current_image_id'] = manifest['production_current_image_id'] = 'sha256:' + 'a' * 64
+    elif drift == 'full':
+        manifest['recovery_gate']['mode'] = 'specialized'
+    elif drift == 'snapshot_digest':
+        manifest['production_snapshot_sha256'] = 'b' * 64
+    elif drift == 'snapshot_order':
+        snapshot['schema_migrations'].reverse()
+    elif drift == 'plan_order':
+        snapshot['plan']['pending'].reverse()
+    elif drift == 'pending_applied':
+        snapshot['schema_migrations'].append({
+            key: snapshot['plan']['pending'][0][key] for key in ('filename', 'checksum')
+        })
+    elif drift == 'pending_checksum':
+        next(item for item in manifest['migration_catalog'] if item['filename'].startswith('329_'))['checksum'] = 'd' * 64
+    else:
+        manifest['checksum_policy_sha256'] = 'c' * 64
+    if drift in {'source', 'source_image', 'snapshot_order', 'pending_applied', 'pending_checksum'}:
+        snapshot['plan'] = plan_migrations(manifest['migration_catalog'], snapshot['schema_migrations'])
+        manifest['production_snapshot_sha256'] = snapshot_sha256(snapshot)
+        manifest['catalog_sha256'] = snapshot['plan']['catalog_sha256']
+    assert capacity.profile_300_migration_budget_binding(manifest, snapshot) is None
+    assert capacity.estimate_profile_300_migration_capacity(PROFILE, {}, manifest, snapshot) is None
 
 
 @pytest.mark.parametrize('separate', [True, False])

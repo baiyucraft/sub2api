@@ -403,6 +403,8 @@ switch failure
 
 ## VM 白名单清理
 
+完整灾备可能在普通 VM 门槛已满足时仍缺空间。用受管 SSH 在已核实空闲的 `vm_guard` 内传入本次版本化 `vm-space-clean.sh`。模式 `full-dr-cache dry-run <实测入场需求字节> <设备号>` 只核查本机默认构建器的私有可回收记录。需求取自本次完整恢复各阶段的计算，不得任意调高。确认暂存、演练目录、Docker 和 containerd 同盘，无在建任务，检查物理快照占用和缓存清单。只在确有缺口且 `build_cache_gc_ready=true` 时使用 `full-dr-cache apply <相同字节> <相同设备号> <plan_sha256>` 一次。保持私有缓存上限与保留量各 1 GB。完成后再做一次预演和健康检查，记录物理净增。执行结果不明先查尝试记录和现场，禁止自动重放。此模式不处理容器、镜像、卷、演练证据或正式备份。
+
 VM Gate 的磁盘恢复必须先保存当前失败演练的结构化证据到本地 `.tmp`，再检查恢复进程与 runner 均已退出。旧测试 `full-dr-*` Guest rootfs 和未被容器引用的 `vm-only-*` 镜像属于隔离测试资产，可以删除；生产容器、PostgreSQL/Redis 数据、备份、当前/上一镜像、Gate、checksum 和失败证据不属于白名单。删除后重新核对 Docker 可用空间、三节点 health 和目标完整 commit，不能续跑已删除的 rootfs。
 
 `vm-space-clean.sh` 仍须 dry-run -> 单次 apply -> dry-run，固定使用 `max-used-space=1gb` 与 `reserved-space=1gb`，目标至少保留 8 GiB。数据库大小必须由 `pg_database_size()` 实测；无法读取时不得以 0 或默认值代替。先清理获准的旧测试残留并恢复数据库健康，再执行容量门禁。清理后重新生成 helper bundle、授权、Gate 和 full DR，不得复用旧 helper 字节或旧演练身份。

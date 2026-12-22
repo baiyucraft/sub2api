@@ -24,6 +24,13 @@ INODE_MARGIN = 1024
 EMPTY_TABLE_MIGRATIONS = {
     '318_activity_spend_floors.sql': '0d35b795601f4734926b236dd6691b541cd8257613fa83215abe72bf23cd07b3',
 }
+PROFILE_300_MIGRATION_BUDGET_BYTES = 256 * 1024 ** 2
+# Reviewed source and complete catalog for the 298 → 300 downtime estimate.
+_PROFILE_300_SOURCE_COMMIT = '475438424f8a841411f2a183f76fe8e668c7b8f6'
+_PROFILE_300_SOURCE_IMAGE = 'sha256:c3190cb281d655892486c74e3e269ceac9e7b75da9d870bd780c32376330980d'
+_PROFILE_300_SOURCE_SNAPSHOT_SHA256 = '4b5255a27df3657325e413994204f78c63194ae21eda56ff4b177fa14e67b1e2'
+_PROFILE_300_CATALOG_SHA256 = '927fdf230c9b62719488167a92e3a88959903aa4c49085055767c467749d0525'
+_PROFILE_300_CHECKSUM_POLICY_SHA256 = 'a1e348b06388a8efb2e1d4d39690c578f323ced5392174b5709bc43340edce6f'
 FILESYSTEMS = {
     'vm': ('docker', 'containerd', 'temporary', 'source', 'input', 'gates', 'database'),
     'racknerd': ('docker', 'containerd', 'temporary', 'release', 'automated', 'state', 'database', 'data'),
@@ -287,6 +294,61 @@ def migration_kind(run_dir: Path, release_id: str) -> str:
     return 'unknown'
 
 
+def profile_300_migration_budget_binding(manifest: dict, snapshot: dict) -> dict | None:
+    """Identify the plan whose 256 MiB budget is being evaluated."""
+    release_id = manifest.get('release_id')
+    target = manifest.get('commit_sha')
+    report = manifest.get('recovery_gate')
+    if (manifest.get('schema') != 2 or manifest.get('profile') != '300'
+            or manifest.get('deployment_mode') != 'downtime' or 'online_migration' in manifest
+            or not isinstance(release_id, str) or not RELEASE_ID.fullmatch(release_id)
+            or not isinstance(target, str) or not re.fullmatch(r'[0-9a-f]{40}', target)
+            or not release_id.startswith(f'300-{target[:12]}-')
+            or not isinstance(report, dict) or report.get('mode') != 'full'
+            or report.get('base_commit') != _PROFILE_300_SOURCE_COMMIT
+            or report.get('target_commit') != target
+            or snapshot.get('production_current_commit_sha') != _PROFILE_300_SOURCE_COMMIT
+            or snapshot.get('current_image_id') != _PROFILE_300_SOURCE_IMAGE
+            or manifest.get('production_current_image_id') != _PROFILE_300_SOURCE_IMAGE
+            or manifest.get('catalog_sha256') != _PROFILE_300_CATALOG_SHA256
+            or manifest.get('checksum_policy_sha256') != _PROFILE_300_CHECKSUM_POLICY_SHA256):
+        return None
+    snapshot_digest = snapshot_sha256(snapshot)
+    if (manifest.get('production_snapshot_sha256') != snapshot_digest
+            or snapshot_digest != _PROFILE_300_SOURCE_SNAPSHOT_SHA256):
+        return None
+    catalog, applied = manifest.get('migration_catalog'), snapshot.get('schema_migrations')
+    if not isinstance(catalog, list) or len(catalog) != 380 or not isinstance(applied, list) or len(applied) != 369:
+        return None
+    try:
+        plan = plan_migrations(catalog, applied)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+    if (plan != snapshot.get('plan') or not plan['existing_checksums_verified']
+            or len(plan['existing']) != 369 or plan['unknown'] or plan['conflicts']
+            or plan['catalog_sha256'] != _PROFILE_300_CATALOG_SHA256
+            or plan['checksum_policy_sha256'] != _PROFILE_300_CHECKSUM_POLICY_SHA256):
+        return None
+    pending = plan['pending']
+    if ([entry['filename'][:4] for entry in pending] != [f'{n}_' for n in range(319, 330)]
+            or any(entry['non_transactional'] for entry in pending)):
+        return None
+    return {
+        'release_id': release_id,
+        'profile': '300',
+        'deployment_mode': 'downtime',
+        'target_commit': target,
+        'baseline_commit': _PROFILE_300_SOURCE_COMMIT,
+        'baseline_image_id': _PROFILE_300_SOURCE_IMAGE,
+        'manifest_sha256': hashlib.sha256(canonical_json(manifest)).hexdigest(),
+        'production_snapshot_sha256': snapshot_digest,
+        'catalog_sha256': _PROFILE_300_CATALOG_SHA256,
+        'checksum_policy_sha256': _PROFILE_300_CHECKSUM_POLICY_SHA256,
+        'pending': [{key: entry[key] for key in ('filename', 'checksum', 'non_transactional')} for entry in pending],
+        'migration_bytes': PROFILE_300_MIGRATION_BUDGET_BYTES,
+    }
+
+
 def backup_estimates(rack: dict, backup: dict) -> dict:
     latest, previous = rack['latest_daily_bytes'], rack['previous_daily_bytes']
     recent = rack['recent_release_bytes']
@@ -430,11 +492,32 @@ def release_backup_phases(rack: dict, encrypted: int, daily: int, migration: int
 def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict | None = None,
                   migration: str = 'unknown', dual_instance: dict | None = None, *,
                   transport_v2: bool = False) -> dict:
+    database = observations['racknerd']['database_bytes']
+    migration_bytes = {'none': 0, 'empty_table': ARCHIVE_MARGIN}.get(migration, database)
+    return _plan_capacity(profile, observations, mode, candidate, migration, migration_bytes, dual_instance,
+                          transport_v2=transport_v2)
+
+
+def estimate_profile_300_migration_capacity(profile: dict, observations: dict, manifest: dict, snapshot: dict,
+                                            candidate: dict | None = None) -> dict | None:
+    """Recompute the normal filesystem peaks under the proposed fixed budget."""
+    binding = profile_300_migration_budget_binding(manifest, snapshot)
+    if binding is None or not release_transport_v2(manifest):
+        return None
+    result = _plan_capacity(profile, observations, 'full', candidate, 'profile_300_estimate',
+                            PROFILE_300_MIGRATION_BUDGET_BYTES, None, transport_v2=True)
+    result['estimated_sufficient'] = result['status'] == 'verified'
+    result['status'] = 'diagnostic_only'
+    result['binding'] = binding
+    return result
+
+
+def _plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict | None, migration: str,
+                   migration_bytes: int, dual_instance: dict | None, *, transport_v2: bool) -> dict:
     rack = observations['racknerd']
     estimates = backup_estimates(rack, observations['backup'])
     encrypted, daily = estimates['encrypted_bytes'], estimates['next_daily_bytes']
     database = rack['database_bytes']
-    migration_bytes = {'none': 0, 'empty_table': ARCHIVE_MARGIN}.get(migration, database)
     image = max(rack['image_bytes'], observations.get('vm', {}).get('image_bytes', 0))
     archive = image if candidate is None else candidate['candidate_size']
     if candidate is not None:
@@ -584,8 +667,17 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
             runner.assert_configuration_current()
             dual = dual_instance_budget(peak, measure_live_capacity(runner, nodes['racknerd']))
             report['dual_instance'] = dual
-        report.update(plan_capacity(profile, observed, mode, candidate, migration_kind(run_dir, release_id), dual,
-                                    transport_v2=transport_v2))
+        migration = migration_kind(run_dir, release_id)
+        report.update(plan_capacity(profile, observed, mode, candidate, migration, dual, transport_v2=transport_v2))
+        if release_id.startswith('300-') and mode == 'full' and transport_v2 and migration == 'unknown':
+            try:
+                snapshot = json.loads(read_replaceable_text(run_dir / 'production-snapshot.json'))
+            except FileNotFoundError:
+                snapshot = None
+            if snapshot is not None:
+                diagnostic = estimate_profile_300_migration_capacity(profile, observed, manifest, snapshot, candidate)
+                if diagnostic is not None:
+                    report['migration_capacity_estimate'] = diagnostic
     except Exception as error:
         report['error_type'] = type(error).__name__
         atomic_write(path, canonical_json(report) + b'\n', 0o600)
