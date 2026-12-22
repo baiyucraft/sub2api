@@ -428,6 +428,8 @@ func TestValidatePaymentRedeemCode(t *testing.T) {
 	userID := int64(42)
 	otherUserID := int64(43)
 	order := &dbent.PaymentOrder{ID: 7, UserID: userID, RechargeCode: "PAY-7-12345", Amount: 80}
+	giftKind := AdjustmentKindGift
+	adjustmentKind := AdjustmentKindAdjust
 
 	tests := []struct {
 		name    string
@@ -439,6 +441,8 @@ func TestValidatePaymentRedeemCode(t *testing.T) {
 		{name: "used without user", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeBalance, Value: 80, Status: StatusUsed}, wantErr: "user mismatch"},
 		{name: "used by another user", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeBalance, Value: 80, Status: StatusUsed, UsedBy: &otherUserID}, wantErr: "user mismatch"},
 		{name: "wrong code", code: &RedeemCode{Code: "OTHER", Type: RedeemTypeBalance, Value: 80, Status: StatusUnused}, wantErr: "code mismatch"},
+		{name: "gift code", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeBalance, AdjustmentKind: &giftKind, Value: 80, Status: StatusUnused}, wantErr: "adjustment kind mismatch"},
+		{name: "adjustment code", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeBalance, AdjustmentKind: &adjustmentKind, Value: 80, Status: StatusUnused}, wantErr: "adjustment kind mismatch"},
 		{name: "wrong type", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeConcurrency, Value: 80, Status: StatusUnused}, wantErr: "type mismatch"},
 		{name: "wrong amount", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeBalance, Value: 79, Status: StatusUnused}, wantErr: "amount mismatch"},
 		{name: "invalid status", code: &RedeemCode{Code: order.RechargeCode, Type: RedeemTypeBalance, Value: 80, Status: StatusDisabled}, wantErr: "invalid status"},
@@ -702,37 +706,230 @@ func TestRetryFulfillmentRejectsFreshRechargingLease(t *testing.T) {
 }
 
 func TestAlreadyProcessedRecoversStaleRechargingLease(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withLedger bool
+	}{
+		{name: "without_ledger"},
+		{name: "with_ledger", withLedger: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := newPaymentConfigServiceTestClient(t)
+			ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
+			order := createPaymentFulfillmentSubscriptionOrder(
+				t,
+				ctx,
+				client,
+				OrderStatusRecharging,
+				time.Now().Add(-paymentFulfillmentLeaseDuration-time.Minute),
+			)
+			order, err := client.PaymentOrder.UpdateOneID(order.ID).
+				SetPayAmount(71.36).
+				SetUpdatedAt(order.UpdatedAt).
+				Save(ctx)
+			require.NoError(t, err)
+			orderID := strconv.FormatInt(order.ID, 10)
+			assignmentAudit, err := client.PaymentAuditLog.Create().
+				SetOrderID(orderID).
+				SetAction("SUBSCRIPTION_ASSIGNED").
+				SetDetail(`{"groupID":7,"validityDays":30}`).
+				SetOperator("system").
+				Save(ctx)
+			require.NoError(t, err)
+
+			groupRepo := &subscriptionGroupRepoStub{
+				group: &Group{ID: 7, Status: payment.EntityStatusActive, SubscriptionType: SubscriptionTypeSubscription},
+			}
+			var subRepo UserSubscriptionRepository = userSubRepoNoop{}
+			assignedRepo := &paymentFulfillmentAssignedSubscriptionRepo{
+				t: t,
+				subscription: UserSubscription{
+					ID:        99,
+					UserID:    order.UserID,
+					GroupID:   *order.SubscriptionGroupID,
+					StartsAt:  time.Now().Add(-time.Hour),
+					ExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+					Status:    SubscriptionStatusActive,
+					Notes:     paymentSubscriptionOrderNote(order.ID),
+				},
+			}
+			ledger := &paymentFulfillmentLedgerRecorder{t: t}
+			if tc.withLedger {
+				subRepo = assignedRepo
+			}
+			svc := &PaymentService{
+				entClient:       client,
+				groupRepo:       groupRepo,
+				subscriptionSvc: NewSubscriptionService(groupRepo, subRepo, nil, nil, nil),
+			}
+			if tc.withLedger {
+				svc.SetFinancialLedgerWriter(ledger)
+			}
+
+			require.NoError(t, svc.alreadyProcessed(ctx, order))
+			reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusCompleted, reloaded.Status)
+			require.NotNil(t, reloaded.CompletedAt)
+
+			// A replay of the stale callback after completion leaves both ledgers
+			// and the already-committed subscription assignment alone.
+			require.NoError(t, svc.alreadyProcessed(ctx, order))
+			replayed, err := client.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusCompleted, replayed.Status)
+			require.Equal(t, reloaded.CompletedAt, replayed.CompletedAt)
+
+			assigned, err := client.PaymentAuditLog.Query().
+				Where(paymentauditlog.OrderIDEQ(orderID), paymentauditlog.ActionEQ("SUBSCRIPTION_ASSIGNED")).
+				Only(ctx)
+			require.NoError(t, err)
+			require.Equal(t, assignmentAudit.ID, assigned.ID)
+			require.Equal(t, assignmentAudit.Detail, assigned.Detail)
+			_, err = client.PaymentAuditLog.Query().
+				Where(paymentauditlog.OrderIDEQ(orderID), paymentauditlog.ActionEQ("SUBSCRIPTION_SUCCESS")).
+				Only(ctx)
+			require.NoError(t, err)
+
+			if !tc.withLedger {
+				return
+			}
+			require.Equal(t, 1, assignedRepo.lookups)
+			require.Len(t, ledger.subscriptionEntries, 1)
+			subscription := ledger.subscriptionEntries[0]
+			require.Equal(t, order.UserID, subscription.UserID)
+			require.Equal(t, paymentInt64Ptr(assignedRepo.subscription.ID), subscription.SubscriptionID)
+			require.Equal(t, "subscription_purchase", subscription.EventKind)
+			require.Equal(t, float64(*order.SubscriptionDays), subscription.Quantity)
+			require.Equal(t, "payment_order", subscription.SourceType)
+			require.Equal(t, &order.ID, subscription.SourceID)
+			require.Equal(t, "payment-order:"+orderID+":subscription-assignment", subscription.OperationID)
+			require.True(t, subscription.EffectiveAt.Equal(*order.PaidAt))
+
+			require.Len(t, ledger.cashEntries, 1)
+			cash := ledger.cashEntries[0]
+			require.Equal(t, &order.ID, cash.OrderID)
+			require.Equal(t, "payment_settled", cash.EventKind)
+			require.Equal(t, 71.36, cash.PayAmount)
+			require.Zero(t, cash.CreditedAmount, "a subscription purchase must not recharge wallet balance")
+			require.Zero(t, cash.RefundAmount)
+			require.Equal(t, "CNY", cash.Currency)
+			require.Equal(t, "payment-order:"+orderID+":cash-settlement", cash.OperationID)
+			require.True(t, cash.EffectiveAt.Equal(*order.PaidAt))
+		})
+	}
+}
+
+type paymentFulfillmentAssignedSubscriptionRepo struct {
+	userSubRepoNoop
+	t            *testing.T
+	subscription UserSubscription
+	lookups      int
+}
+
+func (r *paymentFulfillmentAssignedSubscriptionRepo) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*UserSubscription, error) {
+	r.t.Helper()
+	require.NotNil(r.t, dbent.TxFromContext(ctx), "subscription lookup must share the assignment transaction")
+	require.Equal(r.t, r.subscription.UserID, userID)
+	require.Equal(r.t, r.subscription.GroupID, groupID)
+	r.lookups++
+	subscription := r.subscription
+	return &subscription, nil
+}
+
+type paymentFulfillmentLedgerRecorder struct {
+	FinancialLedgerWriter
+	t                   *testing.T
+	subscriptionEntries []SubscriptionLedgerEntry
+	cashEntries         []CashLedgerEntry
+	cashErr             error
+}
+
+func (w *paymentFulfillmentLedgerRecorder) WriteSubscriptionLedger(ctx context.Context, entry SubscriptionLedgerEntry) error {
+	w.t.Helper()
+	require.NotNil(w.t, dbent.TxFromContext(ctx), "subscription ledger must share the assignment transaction")
+	if len(w.subscriptionEntries) != 0 {
+		require.Equal(w.t, w.subscriptionEntries[0], entry, "a retry must preserve the complete subscription ledger entry")
+	}
+	w.subscriptionEntries = append(w.subscriptionEntries, entry)
+	return nil
+}
+
+func (w *paymentFulfillmentLedgerRecorder) WriteCashLedger(_ context.Context, entry CashLedgerEntry) error {
+	if len(w.cashEntries) != 0 {
+		require.Equal(w.t, w.cashEntries[0], entry, "a retry must preserve the complete cash ledger entry")
+	}
+	w.cashEntries = append(w.cashEntries, entry)
+	return w.cashErr
+}
+
+func TestSubscriptionFulfillmentReplaysRecoveredAssignmentAfterCashLedgerFailure(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
 	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
-	order := createPaymentFulfillmentSubscriptionOrder(
-		t,
-		ctx,
-		client,
-		OrderStatusRecharging,
-		time.Now().Add(-paymentFulfillmentLeaseDuration-time.Minute),
-	)
-	_, err := client.PaymentAuditLog.Create().
-		SetOrderID(strconv.FormatInt(order.ID, 10)).
-		SetAction("SUBSCRIPTION_ASSIGNED").
-		SetDetail(`{"groupID":7,"validityDays":30}`).
-		SetOperator("system").
-		Save(ctx)
-	require.NoError(t, err)
-
+	order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusPaid, time.Now())
+	orderID := strconv.FormatInt(order.ID, 10)
 	groupRepo := &subscriptionGroupRepoStub{
 		group: &Group{ID: 7, Status: payment.EntityStatusActive, SubscriptionType: SubscriptionTypeSubscription},
 	}
+	assignedRepo := &paymentFulfillmentAssignedSubscriptionRepo{
+		t: t,
+		subscription: UserSubscription{
+			ID:        99,
+			UserID:    order.UserID,
+			GroupID:   *order.SubscriptionGroupID,
+			ExpiresAt: time.Now().Add(30 * 24 * time.Hour),
+			Status:    SubscriptionStatusActive,
+			Notes:     "manual note\n" + paymentSubscriptionOrderNote(order.ID) + "\nretained note",
+		},
+	}
+	originalSubscription := assignedRepo.subscription
+	cashErr := errors.New("cash ledger unavailable")
+	ledger := &paymentFulfillmentLedgerRecorder{t: t, cashErr: cashErr}
 	svc := &PaymentService{
 		entClient:       client,
 		groupRepo:       groupRepo,
-		subscriptionSvc: NewSubscriptionService(groupRepo, userSubRepoNoop{}, nil, nil, nil),
+		subscriptionSvc: NewSubscriptionService(groupRepo, assignedRepo, nil, nil, nil),
 	}
+	svc.SetFinancialLedgerWriter(ledger)
 
-	require.NoError(t, svc.alreadyProcessed(ctx, order))
-	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.ErrorIs(t, svc.ExecuteSubscriptionFulfillment(ctx, order.ID), cashErr)
+	failed, err := client.PaymentOrder.Get(ctx, order.ID)
 	require.NoError(t, err)
-	require.Equal(t, OrderStatusCompleted, reloaded.Status)
+	require.Equal(t, OrderStatusFailed, failed.Status)
+	require.Nil(t, failed.CompletedAt)
+	require.Equal(t, originalSubscription, assignedRepo.subscription)
+	require.Len(t, ledger.subscriptionEntries, 1)
+	require.Len(t, ledger.cashEntries, 1)
+	require.JSONEq(t, `{"group_id":7,"recovered_from_note":true}`, ledger.subscriptionEntries[0].MetadataJSON)
+	require.Equal(t, &originalSubscription.ID, ledger.subscriptionEntries[0].SubscriptionID)
+	require.True(t, ledger.subscriptionEntries[0].EffectiveAt.Equal(*order.PaidAt))
+
+	// The subscription assignment and its audit have already committed.
+	query := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(orderID), paymentauditlog.ActionEQ("SUBSCRIPTION_ASSIGNED"))
+	assigned, err := query.Only(ctx)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"groupID":7,"validityDays":30,"recoveredFromNote":true,"subscriptionID":99}`, assigned.Detail)
+
+	// An entitlement may have been replaced since that commit. The retry
+	// must use the ID and note provenance from the durable assignment.
+	assignedRepo.subscription.ID = 100
+	assignedRepo.subscription.Notes = "replacement"
+	ledger.cashErr = nil
+	require.NoError(t, svc.ExecuteSubscriptionFulfillment(ctx, order.ID))
+	require.Equal(t, 1, assignedRepo.lookups)
+	require.Len(t, ledger.subscriptionEntries, 2)
+	require.Len(t, ledger.cashEntries, 2)
+	replayed, err := query.Only(ctx)
+	require.NoError(t, err)
+	require.Equal(t, assigned.ID, replayed.ID)
+	require.Equal(t, assigned.Detail, replayed.Detail)
+	completed, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, completed.Status)
+	require.NotNil(t, completed.CompletedAt)
 }
 
 func TestFulfillmentLeaseVersionRejectsStaleWorker(t *testing.T) {
@@ -814,7 +1011,10 @@ func TestPaymentRedeemDoesNotIncrementFailureLimit(t *testing.T) {
 	}}
 	svc := &RedeemService{redeemRepo: redeemRepo, cache: cache}
 
-	result, err := svc.redeemForPaymentFulfillment(ctx, 42, redeemRepo.code.Code)
+	order := &dbent.PaymentOrder{
+		UserID: 42, OrderType: payment.OrderTypeBalance, RechargeCode: redeemRepo.code.Code, Amount: redeemRepo.code.Value,
+	}
+	result, err := svc.redeemForPaymentFulfillment(ctx, order)
 
 	require.Nil(t, result)
 	require.ErrorIs(t, err, ErrRedeemCodeExpired)
@@ -1347,4 +1547,42 @@ func TestPaymentNotificationRecoversOrderPaidLongAfterExpiry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusCompleted, reloaded.Status)
 	require.Equal(t, "easypay-late-trade", reloaded.PaymentTradeNo)
+}
+
+func TestPaymentRedeemLegacyCodeUsesOrderForRechargeOnly(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentOrderLifecycleTestClient(t)
+	user, err := client.User.Create().SetEmail("payment-legacy-redeem@example.com").SetPasswordHash("hash").SetTotalRecharged(2).Save(ctx)
+	require.NoError(t, err)
+	order := &dbent.PaymentOrder{ID: 9, UserID: user.ID, OrderType: payment.OrderTypeBalance, RechargeCode: "LEGACY-PAYMENT-CODE", Amount: 10}
+	code := &RedeemCode{ID: 71, Code: order.RechargeCode, Value: order.Amount, Type: RedeemTypeBalance, Status: StatusUnused}
+	codes := &paymentOrderLifecycleRedeemRepo{codesByCode: map[string]*RedeemCode{code.Code: code}}
+	users := &balanceUserRepoStub{userRepoStub: &userRepoStub{user: &User{ID: user.ID}}}
+	ledger := &walletLedgerWriterStub{}
+	svc := NewRedeemService(codes, users, nil, nil, nil, client, nil, nil)
+	svc.SetWalletLedgerWriter(ledger)
+	gift := AdjustmentKindGift
+	code.AdjustmentKind = &gift
+	_, err = svc.redeemForPaymentFulfillment(ctx, order)
+	require.ErrorContains(t, err, "adjustment kind mismatch")
+	code.AdjustmentKind = nil
+	code.Value++
+	_, err = svc.redeemForPaymentFulfillment(ctx, order)
+	require.ErrorContains(t, err, "amount mismatch")
+	require.Empty(t, codes.useCalls)
+	require.Empty(t, ledger.entries)
+	code.Value = order.Amount
+	_, err = svc.redeemForPaymentFulfillment(ctx, order)
+	require.NoError(t, err)
+	_, err = svc.redeemForPaymentFulfillment(ctx, order)
+	require.ErrorIs(t, err, ErrRedeemCodeUsed)
+	require.Len(t, codes.useCalls, 1)
+	require.Nil(t, codes.codesByCode[code.Code].AdjustmentKind)
+	require.Len(t, ledger.entries, 1)
+	require.Equal(t, AdjustmentKindRecharge, ledger.entries[0].EventKind)
+	require.Equal(t, order.Amount, ledger.entries[0].Amount)
+	require.Equal(t, order.Amount, ledger.entries[0].BalanceAfter)
+	reloaded, err := client.User.Get(ctx, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, float64(12), reloaded.TotalRecharged)
 }

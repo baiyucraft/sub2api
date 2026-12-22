@@ -953,6 +953,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
 				cls = classifySelectionFailureError(err, cls)
+				cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
@@ -982,6 +983,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
+			cls = customizeCompositeNoAccountResponse(c, apiKey, nil, cls)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
@@ -1416,15 +1418,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							continue
 						}
 					}
+					// Keep the latest failure even when no switch remains. A local capability
+					// check must not hide a preceding upstream failure.
+					if lastFailoverErr == nil ||
+						lastFailoverErr.Stage == service.GatewayFailureStageRequestCompatibility ||
+						failoverErr.Stage != service.GatewayFailureStageRequestCompatibility {
+						lastFailoverErr = failoverErr
+					}
 					if failoverErr.Reason == service.OpenAIVideoReadToolUnsupportedReason {
 						h.gatewayService.RecordOpenAIAccountSwitch()
 						failedAccountIDs[account.ID] = struct{}{}
-						if lastFailoverErr == nil ||
-							lastFailoverErr.Stage == service.GatewayFailureStageRequestCompatibility ||
-							failoverErr.Stage != service.GatewayFailureStageRequestCompatibility {
-							lastFailoverErr = failoverErr
-						}
-
 						videoCompatSkipCount++
 						if videoCompatSkipCount > maxVideoCompatSkips {
 							h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
@@ -1446,13 +1449,20 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
-					lastFailoverErr = failoverErr
 					service.RecordOpenAIImageFailover(c.Request.Context(), lastFailoverErr)
 					switchCount++
 					service.ReportMonitorSwitchCount(c.Request.Context(), switchCount)
 					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
 						h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
 						return
+					}
+					if failoverErr.Stage == service.GatewayFailureStageRequestCompatibility {
+						reqLog.Debug("openai.account_skipped_request_incompatible",
+							zap.Int64("account_id", account.ID),
+							zap.String("reason", string(failoverErr.Reason)),
+							zap.Int("switch_count", switchCount),
+						)
+						continue
 					}
 					failoverSwitchFields := []zap.Field{
 						zap.Int64("account_id", account.ID),
@@ -1908,6 +1918,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			if len(failedAccountIDs) == 0 || (lastFailoverErr != nil && lastFailoverErr.PluginAdmissionRejected) {
 				if err != nil {
 					cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
+					cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
 					if !cls.ModelNotFound {
 						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					}
@@ -1932,6 +1943,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				return
 			}
 			cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
+			cls = customizeCompositeNoAccountResponse(c, apiKey, nil, cls)
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}

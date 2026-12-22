@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,6 +44,31 @@ func TestWalletLedgerWriterWritesEntry(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWalletLedgerWriterBoundsOnlyReasonProjection(t *testing.T) {
+	writer, mock, cleanup := newWalletLedgerWriterSQLMock(t)
+	defer cleanup()
+	at := time.Date(2026, 12, 20, 1, 2, 3, 0, time.UTC)
+	limit := strings.Repeat("账", 499) + "💸"
+	entry := service.WalletLedgerEntry{
+		UserID: 7, EventKind: "gift", Direction: "credit", Amount: 20,
+		EffectiveAt: at, SourceType: "admin_balance_adjustment", OperationID: "admin-balance:key-1",
+		Reason: limit + "尾部", BalanceBefore: 10, BalanceAfter: 30,
+	}
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO wallet_ledger")).
+		WithArgs(int64(7), "gift", "credit", 20.0, at, "admin_balance_adjustment", nil, entry.OperationID, "", nil, limit, 10.0, 30.0).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	if err := writer.Write(context.Background(), entry); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(entry.Reason, "尾部") {
+		t.Fatal("source note changed")
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

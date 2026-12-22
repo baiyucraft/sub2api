@@ -23,8 +23,7 @@ func TestAdminFulfillmentBypassesLimitAndKeepsRedeemAffiliate(t *testing.T) {
 			codesByCode: map[string]*RedeemCode{code.Code: code},
 		},
 	}
-	userRepo := &mockUserRepo{getByIDUser: &User{ID: userID}}
-	userRepo.updateBalanceFn = func(context.Context, int64, float64) error { return nil }
+	userRepo := &nonRechargeRedeemUserRepo{mockUserRepo: &mockUserRepo{getByIDUser: &User{ID: userID}}}
 	cache := &paymentFulfillmentRedeemCacheStub{count: redeemMaxFailedAttempts}
 	affiliateRepo := &paymentFulfillmentAffiliateRepoStub{
 		inviteeSummary: &AffiliateSummary{
@@ -51,6 +50,7 @@ func TestAdminFulfillmentBypassesLimitAndKeepsRedeemAffiliate(t *testing.T) {
 	require.Equal(t, 1, cache.acquireCalls)
 	require.Equal(t, 1, cache.releaseCalls)
 	require.Len(t, redeemRepo.useCalls, 1)
+	require.Equal(t, []float64{20}, userRepo.adjustments)
 	require.Len(t, affiliateRepo.accrueCalls, 1)
 	require.Equal(t, inviterID, affiliateRepo.accrueCalls[0].inviterID)
 	require.Equal(t, userID, affiliateRepo.accrueCalls[0].inviteeUserID)

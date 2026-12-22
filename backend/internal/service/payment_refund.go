@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"entgo.io/ent/dialect"
 	"entgo.io/ent/dialect/sql"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
@@ -936,7 +937,7 @@ func (s *PaymentService) writeRefundReceivableTx(ctx context.Context, client *db
 	if receivable <= paymentAmountToleranceForCurrency(PaymentOrderCurrency(p.Order)) {
 		return nil
 	}
-	_, err := client.ExecContext(ctx, `
+	query := `
 INSERT INTO refund_receivables
     (order_id, user_id, operation_id, refund_amount, deducted_amount, receivable_amount, currency, status, metadata)
 VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', $8::jsonb)
@@ -946,7 +947,11 @@ WHERE refund_receivables.order_id = EXCLUDED.order_id
   AND refund_receivables.refund_amount = EXCLUDED.refund_amount
   AND refund_receivables.deducted_amount = EXCLUDED.deducted_amount
   AND refund_receivables.receivable_amount = EXCLUDED.receivable_amount
-  AND refund_receivables.currency = EXCLUDED.currency`,
+  AND refund_receivables.currency = EXCLUDED.currency`
+	if paymentAuditDialect(client) == dialect.SQLite {
+		query = strings.Replace(query, "$8::jsonb", "$8", 1)
+	}
+	_, err := client.ExecContext(ctx, query,
 		p.OrderID, p.Order.UserID, refundOperationID(p), p.RefundAmount, p.BalanceToDeduct,
 		receivable, PaymentOrderCurrency(p.Order), fmt.Sprintf(`{"reason":%q}`, p.Reason))
 	if err != nil {

@@ -11,6 +11,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type monitorClaimObserver struct {
+	*fakeLeaderLockCache
+	attempted chan string
+}
+
+func (c monitorClaimObserver) TryAcquireLeaderLock(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	ok, err := c.fakeLeaderLockCache.TryAcquireLeaderLock(ctx, key, owner, ttl)
+	select {
+	case c.attempted <- owner:
+	default:
+	}
+	return ok, err
+}
+
 func TestRunner_PeersShareOneCheckPerInterval(t *testing.T) {
 	cache := &fakeLeaderLockCache{}
 	m := &ChannelMonitor{ID: 7, Name: "m7", Enabled: true, IntervalSeconds: 60}
@@ -19,14 +33,21 @@ func TestRunner_PeersShareOneCheckPerInterval(t *testing.T) {
 	a := newRunnerForTest(svcA)
 	a.SetLeaderLock(cache)
 	b := newRunnerForTest(svcB)
-	b.SetLeaderLock(cache)
+	peer := monitorClaimObserver{fakeLeaderLockCache: cache, attempted: make(chan string, 1)}
+	b.SetLeaderLock(peer)
 	defer a.Stop()
 	defer b.Stop()
 
 	a.Start()
-	waitFor(t, 2*time.Second, "first instance checks at startup", func() bool { return svcA.runCount.Load() == 1 })
+	waitFor(t, monitorStartupProbeDelay+2*time.Second, "first instance checks after startup delay", func() bool { return svcA.runCount.Load() == 1 })
 	b.Start()
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case owner := <-peer.attempted:
+		require.Equal(t, b.instanceID, owner)
+	case <-time.After(monitorStartupProbeDelay + 2*time.Second):
+		t.Fatal("second instance did not try to claim the startup check")
+	}
+	b.Stop()
 	require.Zero(t, svcB.runCount.Load(), "the check is claimed by the first instance")
 	require.Equal(t, a.instanceID, cache.heldBy(channelMonitorCheckLockKeyPrefix+"7"))
 }
@@ -53,7 +74,7 @@ func TestRunner_ClaimErrorChecksAnyway(t *testing.T) {
 	r.SetLeaderLock(cache)
 	defer r.Stop()
 	r.Start()
-	waitFor(t, 2*time.Second, "check runs when the lock backend fails", func() bool { return svc.runCount.Load() == 1 })
+	waitFor(t, monitorStartupProbeDelay+2*time.Second, "check runs when the lock backend fails", func() bool { return svc.runCount.Load() == 1 })
 }
 
 func TestScheduledMonitor_ClaimTTLShorterThanShortestDelay(t *testing.T) {

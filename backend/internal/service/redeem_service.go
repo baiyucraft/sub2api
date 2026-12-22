@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -135,6 +137,10 @@ type RedeemCodeBatchUpdateInput struct {
 
 type RedeemCodeBatchUpdateResult struct {
 	Updated int64 `json:"updated"`
+}
+
+type redeemBalanceChangeRepository interface {
+	ApplyRedeemBalanceAdjustmentWithChange(ctx context.Context, id int64, delta float64) (BalanceChange, error)
 }
 
 // RedeemService 兑换码服务
@@ -405,15 +411,18 @@ func unsupportedRedeemTypeError(codeType string) error {
 
 // Redeem 使用兑换码
 func (s *RedeemService) Redeem(ctx context.Context, userID int64, code string) (*RedeemCode, error) {
-	return s.redeem(ctx, userID, code, enforceRedeemRateLimit)
+	return s.redeem(ctx, userID, code, enforceRedeemRateLimit, nil)
 }
 
 // redeemForPaymentFulfillment is restricted to trusted payment fulfillment.
 // Payment retries must not be blocked by, or contribute to, a user's public
-// redeem failure counter. All code validation and transactional updates remain
-// identical to the public redemption path.
-func (s *RedeemService) redeemForPaymentFulfillment(ctx context.Context, userID int64, code string) (*RedeemCode, error) {
-	return s.redeem(ContextSkipRedeemAffiliate(ctx), userID, code, bypassRedeemRateLimit)
+// redeem failure counter. The validated order also identifies legacy recharge
+// codes created before balance adjustment kinds were introduced.
+func (s *RedeemService) redeemForPaymentFulfillment(ctx context.Context, order *dbent.PaymentOrder) (*RedeemCode, error) {
+	if order == nil || order.OrderType != payment.OrderTypeBalance {
+		return nil, errors.New("payment redemption requires a balance order")
+	}
+	return s.redeem(ContextSkipRedeemAffiliate(ctx), order.UserID, order.RechargeCode, bypassRedeemRateLimit, order)
 }
 
 // RedeemForAdminFulfillment is restricted to trusted admin fulfillment.
@@ -421,10 +430,10 @@ func (s *RedeemService) redeemForPaymentFulfillment(ctx context.Context, userID 
 // redeem failure counter. Unlike payment fulfillment, the normal redeem-level
 // affiliate rebate remains enabled.
 func (s *RedeemService) RedeemForAdminFulfillment(ctx context.Context, userID int64, code string) (*RedeemCode, error) {
-	return s.redeem(ctx, userID, code, bypassRedeemRateLimit)
+	return s.redeem(ctx, userID, code, bypassRedeemRateLimit, nil)
 }
 
-func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, rateLimitPolicy redeemRateLimitPolicy) (*RedeemCode, error) {
+func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, rateLimitPolicy redeemRateLimitPolicy, paymentOrder *dbent.PaymentOrder) (*RedeemCode, error) {
 	if rateLimitPolicy == enforceRedeemRateLimit {
 		if err := s.checkRedeemRateLimit(ctx, userID); err != nil {
 			return nil, err
@@ -461,6 +470,20 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 			s.incrementRedeemErrorCount(ctx, userID)
 		}
 		return nil, ErrRedeemCodeUsed
+	}
+
+	if paymentOrder != nil {
+		if err := validatePaymentRedeemCode(paymentOrder, redeemCode); err != nil {
+			return nil, err
+		}
+		if redeemCode.AdjustmentKind == nil {
+			// The order proves the source of an unclassified legacy code.
+			// Keep this classification local to the payment redemption.
+			paymentCode := *redeemCode
+			kind := AdjustmentKindRecharge
+			paymentCode.AdjustmentKind = &kind
+			redeemCode = &paymentCode
+		}
 	}
 
 	// 验证兑换码类型的前置条件。邀请码属于注册流程，不能通过普通兑换接口使用。
@@ -504,11 +527,8 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	case RedeemTypeBalance:
 		amount := redeemCode.Value
 		if amount < 0 {
-			if s.redeemUserRepo == nil {
-				return nil, errors.New("user repository does not support atomic redeem balance adjustments")
-			}
-			if err := s.redeemUserRepo.ApplyRedeemBalanceAdjustment(txCtx, userID, amount); err != nil {
-				return nil, fmt.Errorf("update user balance: %w", err)
+			if err := s.redeemNegativeBalanceCode(txCtx, userID, redeemCode); err != nil {
+				return nil, err
 			}
 		} else if s.walletLedgerWriter != nil {
 			change, err := s.userRepo.AdjustBalance(txCtx, userID, amount)
@@ -520,18 +540,8 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 					return nil, fmt.Errorf("update total recharged: %w", err)
 				}
 			}
-			eventKind := "redeem_balance"
-			if redeemCode.AdjustmentKind != nil && strings.TrimSpace(*redeemCode.AdjustmentKind) != "" {
-				eventKind = strings.TrimSpace(*redeemCode.AdjustmentKind)
-			}
-			now := time.Now().UTC()
-			if err := s.walletLedgerWriter.Write(txCtx, WalletLedgerEntry{
-				UserID: userID, EventKind: eventKind, Direction: "credit", Amount: amount,
-				EffectiveAt: now, SourceType: "redeem_code", SourceID: &redeemCode.ID,
-				OperationID: fmt.Sprintf("redeem-code:%d", redeemCode.ID), ActorType: "system",
-				Reason: strings.TrimSpace(redeemCode.Notes), BalanceBefore: change.Old, BalanceAfter: change.New,
-			}); err != nil {
-				return nil, fmt.Errorf("write wallet ledger: %w", err)
+			if err := s.writeRedeemBalanceLedger(txCtx, userID, redeemCode, amount, change); err != nil {
+				return nil, err
 			}
 		} else if redeemAdjustmentCountsAsRecharge(redeemCode) {
 			if err := s.userRepo.UpdateBalance(txCtx, userID, amount); err != nil {
@@ -562,7 +572,7 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 		validityDays := redeemCode.ValidityDays
 		if validityDays < 0 {
 			// 负数天数：缩短订阅，减到 0 则取消订阅
-			if err := s.reduceOrCancelSubscription(txCtx, userID, *redeemCode.GroupID, -validityDays, redeemCode.Code); err != nil {
+			if err := s.reduceOrCancelSubscription(txCtx, userID, -validityDays, redeemCode); err != nil {
 				return nil, fmt.Errorf("reduce or cancel subscription: %w", err)
 			}
 		} else {
@@ -610,6 +620,52 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	return redeemCode, nil
 }
 
+func (s *RedeemService) redeemNegativeBalanceCode(ctx context.Context, userID int64, code *RedeemCode) error {
+	if s.redeemUserRepo == nil {
+		return errors.New("user repository does not support atomic redeem balance adjustments")
+	}
+	if s.walletLedgerWriter == nil {
+		if err := s.redeemUserRepo.ApplyRedeemBalanceAdjustment(ctx, userID, code.Value); err != nil {
+			return fmt.Errorf("update user balance: %w", err)
+		}
+		return nil
+	}
+
+	repo, ok := s.redeemUserRepo.(redeemBalanceChangeRepository)
+	if !ok {
+		return errors.New("user repository does not return the atomic redeem balance change")
+	}
+	change, err := repo.ApplyRedeemBalanceAdjustmentWithChange(ctx, userID, code.Value)
+	if err != nil {
+		return fmt.Errorf("update user balance: %w", err)
+	}
+	delta := change.New - change.Old
+	if delta == 0 {
+		return nil
+	}
+	return s.writeRedeemBalanceLedger(ctx, userID, code, delta, change)
+}
+
+func (s *RedeemService) writeRedeemBalanceLedger(ctx context.Context, userID int64, code *RedeemCode, delta float64, change BalanceChange) error {
+	eventKind := "redeem_balance"
+	if code.AdjustmentKind != nil && strings.TrimSpace(*code.AdjustmentKind) != "" {
+		eventKind = strings.TrimSpace(*code.AdjustmentKind)
+	}
+	direction := "credit"
+	if delta < 0 {
+		direction = "debit"
+	}
+	if err := s.walletLedgerWriter.Write(ctx, WalletLedgerEntry{
+		UserID: userID, EventKind: eventKind, Direction: direction, Amount: math.Abs(delta),
+		EffectiveAt: time.Now().UTC(), SourceType: "redeem_code", SourceID: &code.ID,
+		OperationID: fmt.Sprintf("redeem-code:%d", code.ID), ActorType: "system",
+		Reason: strings.TrimSpace(code.Notes), BalanceBefore: change.Old, BalanceAfter: change.New,
+	}); err != nil {
+		return fmt.Errorf("write wallet ledger: %w", err)
+	}
+	return nil
+}
+
 func redeemAdjustmentCountsAsRecharge(code *RedeemCode) bool {
 	if code == nil || code.AdjustmentKind == nil {
 		return false
@@ -635,7 +691,7 @@ func (s *RedeemService) writeSubscriptionRedeemLedger(ctx context.Context, code 
 		SourceID:       redeemInt64Ptr(code.ID),
 		OperationID:    fmt.Sprintf("redeem-code:%d:subscription", code.ID),
 		EffectiveAt:    time.Now().UTC(),
-		MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"code":%q}`, *code.GroupID, code.Code),
+		MetadataJSON:   fmt.Sprintf(`{"group_id":%d}`, *code.GroupID),
 	})
 }
 
@@ -772,7 +828,8 @@ func (s *RedeemService) GetUserHistory(ctx context.Context, userID int64, limit 
 }
 
 // reduceOrCancelSubscription 缩短订阅天数，剩余天数 <= 0 时取消订阅
-func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, groupID int64, reduceDays int, code string) error {
+func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID int64, reduceDays int, code *RedeemCode) error {
+	groupID := *code.GroupID
 	sub, err := s.subscriptionService.userSubRepo.GetByUserIDAndGroupID(ctx, userID, groupID)
 	if err != nil {
 		return ErrSubscriptionNotFound
@@ -793,7 +850,7 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 	// Preserve calendar-day semantics without rounding away the remaining hours.
 	newExpiresAt := sub.ExpiresAt.AddDate(0, 0, -reduceDays)
 
-	notes := fmt.Sprintf("通过兑换码 %s 退款扣减 %d 天", code, reduceDays)
+	notes := fmt.Sprintf("通过兑换码 %s 退款扣减 %d 天", code.Code, reduceDays)
 
 	if !newExpiresAt.After(now) {
 		// 剩余天数不足，直接取消订阅
@@ -831,9 +888,10 @@ func (s *RedeemService) reduceOrCancelSubscription(ctx context.Context, userID, 
 			EventKind:      "subscription_redeem_reduction",
 			Quantity:       -float64(reduceDays),
 			SourceType:     "redeem_code",
-			OperationID:    fmt.Sprintf("redeem-code:%s:subscription-reduction", code),
+			SourceID:       redeemInt64Ptr(code.ID),
+			OperationID:    fmt.Sprintf("redeem-code:%d:subscription-reduction", code.ID),
 			EffectiveAt:    effectiveAt,
-			MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"code":%q}`, groupID, code),
+			MetadataJSON:   fmt.Sprintf(`{"group_id":%d}`, groupID),
 		}); err != nil {
 			return fmt.Errorf("write subscription ledger reduction: %w", err)
 		}

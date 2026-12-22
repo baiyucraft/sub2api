@@ -121,6 +121,9 @@ func (s *UsageExportService) Download(ctx context.Context, id int64) (string, er
 	if t.Status != "completed" || t.ObjectKey == nil {
 		return "", errors.New("export is not ready")
 	}
+	if s.store == nil {
+		return "", errors.New("usage export object storage is not configured")
+	}
 	return s.store.PresignURL(ctx, *t.ObjectKey, 15*time.Minute)
 }
 func (s *UsageExportService) worker(ctx context.Context) {

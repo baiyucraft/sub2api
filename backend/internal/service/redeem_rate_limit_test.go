@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -148,6 +149,27 @@ func TestPublicRedeemCounterWriteFailurePreservesDomainError(t *testing.T) {
 	require.Zero(t, cache.count)
 }
 
+type nonRechargeRedeemUserRepo struct {
+	*mockUserRepo
+	adjustments []float64
+}
+
+func (r *nonRechargeRedeemUserRepo) ApplyRedeemBalanceAdjustment(ctx context.Context, id int64, delta float64) error {
+	if dbent.TxFromContext(ctx) == nil || id != r.getByIDUser.ID {
+		return errors.New("unexpected redeem transaction or recipient")
+	}
+	r.adjustments = append(r.adjustments, delta)
+	return nil
+}
+
+func (*nonRechargeRedeemUserRepo) ApplyRedeemConcurrencyAdjustment(context.Context, int64, int) error {
+	panic("unexpected concurrency adjustment")
+}
+
+func (*nonRechargeRedeemUserRepo) UpdateBalance(context.Context, int64, float64) error {
+	panic("unclassified redeem must not count as recharge")
+}
+
 func TestSuccessfulPublicRedeemDoesNotMutateFailureCounter(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
@@ -158,8 +180,7 @@ func TestSuccessfulPublicRedeemDoesNotMutateFailureCounter(t *testing.T) {
 	redeemRepo := &paymentOrderLifecycleRedeemRepo{
 		codesByCode: map[string]*RedeemCode{code.Code: code},
 	}
-	userRepo := &mockUserRepo{getByIDUser: &User{ID: userID}}
-	userRepo.updateBalanceFn = func(context.Context, int64, float64) error { return nil }
+	userRepo := &nonRechargeRedeemUserRepo{mockUserRepo: &mockUserRepo{getByIDUser: &User{ID: userID}}}
 	cache := &redeemRateLimitCacheStub{count: 7}
 	svc := NewRedeemService(redeemRepo, userRepo, nil, cache, nil, client, nil, nil)
 
@@ -173,4 +194,5 @@ func TestSuccessfulPublicRedeemDoesNotMutateFailureCounter(t *testing.T) {
 	require.Equal(t, 1, cache.acquireCalls)
 	require.Equal(t, 1, cache.releaseCalls)
 	require.Len(t, redeemRepo.useCalls, 1)
+	require.Equal(t, []float64{10}, userRepo.adjustments)
 }

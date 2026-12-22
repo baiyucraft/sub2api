@@ -209,6 +209,20 @@ func ProvideExtraCostService(
 	)
 }
 
+// ProvideAdminUsageHandler keeps exports and extra costs available after Wire regeneration.
+func ProvideAdminUsageHandler(
+	usage *service.UsageService,
+	keys *service.APIKeyService,
+	administration service.AdminService,
+	cleanup *service.UsageCleanupService,
+	costs *service.ExtraCostService,
+	exports *service.UsageExportService,
+) *admin.UsageHandler {
+	h := admin.NewUsageHandler(usage, keys, administration, cleanup, costs)
+	h.SetUsageExportService(exports)
+	return h
+}
+
 // ProvideSystemHandler creates admin.SystemHandler with UpdateService
 func ProvideSystemHandler(updateService *service.UpdateService, lockService *service.SystemOperationLockService) *admin.SystemHandler {
 	return admin.NewSystemHandler(updateService, lockService)
@@ -334,7 +348,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewOpsHandler,
 	ProvideSystemHandler,
 	admin.NewSubscriptionHandler,
-	admin.NewUsageHandler,
+	ProvideAdminUsageHandler,
 	admin.NewUserAttributeHandler,
 	admin.NewErrorPassthroughHandler,
 	admin.NewTLSFingerprintProfileHandler,

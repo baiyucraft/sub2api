@@ -101,6 +101,12 @@
         "328_group_image_price_8k.sql",
         "329_usage_logs_image_billing_size_8k.sql"
       ]
+    },
+    {
+      "profile": "301",
+      "parent": "300",
+      "version": "0.2.32-baiyu",
+      "new_migrations": []
     }
   ]
 }

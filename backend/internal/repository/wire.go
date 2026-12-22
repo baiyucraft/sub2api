@@ -92,6 +92,8 @@ var ProviderSet = wire.NewSet(
 	NewIdempotencyRepository,
 	NewUsageCleanupRepository,
 	NewUsageExportRepository,
+	wire.Bind(new(service.UsageExportRepository), new(*UsageExportRepository)),
+	NewWalletLedgerWriter,
 	ProvideUsageExportObjectStore,
 	NewDashboardAggregationRepository,
 	NewExtraCostRepository,

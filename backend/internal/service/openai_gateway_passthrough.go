@@ -139,7 +139,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
 	requestedModel := reqModel
-	upstreamPassthroughModel := ""
 	if isOpenAIResponsesCompactPath(c) {
 		compactMappedModel := s.resolveOpenAICompactFallbackModel(account, reqModel)
 		if compactMappedModel != "" && compactMappedModel != reqModel {
@@ -148,15 +147,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, fmt.Errorf("set compact passthrough model: %w", setErr)
 			}
 			body = nextBody
-			upstreamPassthroughModel = compactMappedModel
 			attemptImageIntentInvalidated = true
 		}
 	}
 	if account != nil && account.IsOpenAI() {
 		wireModel := gjson.GetBytes(body, "model").String()
 		if gpt62ModelEffortSuffix(wireModel) != "" {
-			upstreamPassthroughModel = openai.GPT62ModelID(wireModel)
-			body = s.ReplaceModelInBody(body, upstreamPassthroughModel)
+			body = s.ReplaceModelInBody(body, openai.GPT62ModelID(wireModel))
 		}
 	}
 
@@ -389,6 +386,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	var upstreamIncomplete, clientDisconnect bool
 	var firstTokenMs *int
 	responseID := ""
+	upstreamPassthroughModel := ""
 	imageCount := 0
 	var imageOutputSizes []string
 	for {
@@ -399,14 +397,16 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				return nil, err
 			}
 		}
-		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+		actualModel := strings.TrimSpace(gjson.GetBytes(wireBody, "model").String())
 		if actualModel == "" {
-			actualModel = reqModel
+			actualModel = strings.TrimSpace(reqModel)
 		}
 		if isOpenAIResponsesCompactPath(c) && s.isCompactOutboundModelRestricted(c, actualModel) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "api_error", "message": "No available accounts"}})
 			return nil, fmt.Errorf("%w (channel pricing restriction)", ErrNoAvailableAccounts)
 		}
+		upstreamPassthroughModel = actualModel
+		beginUpstreamResponseModelObservation(c)
 		SetOpsUpstreamModel(c, actualModel)
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		syncOpenAIResponsesInstructionsEcho(c, body)
@@ -456,7 +456,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 				body = retryBody
-				upstreamPassthroughModel = fallbackModel
 				compactModelFallbackRetried = true
 				SetOpsUpstreamModel(c, fallbackModel)
 				logger.LegacyPrintf(
@@ -499,11 +498,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if result != nil {
 					noteDiscardedResponsesCost(ctx, c, account, upstreamPassthroughModel, resp, handleErr, result.usage)
 				}
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}
@@ -538,11 +536,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if result != nil {
 					noteDiscardedResponsesCost(ctx, c, account, upstreamPassthroughModel, resp, handleErr, result.usage)
 				}
-				if retryBody, fallbackModel, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
+				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
 					body = retryBody
-					upstreamPassthroughModel = fallbackModel
 					compactModelFallbackRetried = true
 					continue
 				}

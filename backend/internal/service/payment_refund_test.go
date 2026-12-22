@@ -582,6 +582,19 @@ func TestQueryAndFinalizeRefundFinalizesProviderStatuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			client := newPaymentConfigServiceTestClient(t)
+			_, err := client.ExecContext(ctx, `
+CREATE TABLE refund_receivables (
+    order_id INTEGER NOT NULL REFERENCES payment_orders(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    operation_id TEXT NOT NULL UNIQUE,
+    refund_amount NUMERIC NOT NULL,
+    deducted_amount NUMERIC NOT NULL,
+    receivable_amount NUMERIC NOT NULL,
+    currency TEXT NOT NULL,
+    status TEXT NOT NULL,
+    metadata TEXT NOT NULL
+)`)
+			require.NoError(t, err)
 			order := createPendingRefundOrderForTest(t, ctx, client, "query-finalize-"+tc.name)
 
 			var deducted float64
@@ -615,6 +628,29 @@ func TestQueryAndFinalizeRefundFinalizesProviderStatuses(t *testing.T) {
 			reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantStatus, reloaded.Status)
+
+			rows, err := client.QueryContext(ctx, `
+SELECT order_id, user_id, operation_id, refund_amount, deducted_amount, receivable_amount, currency, status
+FROM refund_receivables`)
+			require.NoError(t, err)
+			defer rows.Close()
+			if tc.status == payment.ProviderStatusSuccess && tc.wantDeduct < 100 {
+				require.True(t, rows.Next())
+				var orderID, userID int64
+				var operationID, currency, status string
+				var refundAmount, deductedAmount, receivableAmount float64
+				require.NoError(t, rows.Scan(&orderID, &userID, &operationID, &refundAmount, &deductedAmount, &receivableAmount, &currency, &status))
+				require.Equal(t, order.ID, orderID)
+				require.Equal(t, order.UserID, userID)
+				require.Equal(t, refundOperationID(&RefundPlan{OrderID: order.ID, RefundAmount: 100}), operationID)
+				require.Equal(t, 100.0, refundAmount)
+				require.Equal(t, tc.wantDeduct, deductedAmount)
+				require.Equal(t, 65.0, receivableAmount)
+				require.Equal(t, "CNY", currency)
+				require.Equal(t, "open", status)
+			}
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
 		})
 	}
 }

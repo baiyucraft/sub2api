@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "catalog_version": "2026-12-20",
+  "catalog_version": "2026-12-22",
   "version_contract": {
     "upstream_path": "backend/cmd/server/VERSION",
     "fork_suffix": "-baiyu",
@@ -214,18 +214,25 @@
         "compatibility_image": "production_current",
         "migration_source": "database_state"
       }
+    },
+    "301": {
+      "version": "0.2.32-baiyu",
+      "parent": "300",
+      "gate_schema": 2,
+      "new_migrations": [],
+      "release_policy": {
+        "compatibility_image": "production_current",
+        "migration_source": "database_state"
+      }
     }
   },
   "current_profile": {
-    "id": "300",
+    "id": "301",
     "status": "pending",
-    "version": "0.2.31-baiyu",
-    "parent": "299",
+    "version": "0.2.32-baiyu",
+    "parent": "300",
     "gate_schema": 2,
-    "new_migrations": [
-      "328_group_image_price_8k.sql",
-      "329_usage_logs_image_billing_size_8k.sql"
-    ],
+    "new_migrations": [],
     "release_policy": {
       "compatibility_image": "production_current",
       "migration_source": "database_state"
@@ -752,6 +759,7 @@
         "backend/internal/service/adaptive_scheduling_settings.go",
         "backend/internal/service/adaptive_scheduling_settings_test.go",
         "backend/internal/service/adaptive_selection.go",
+        "backend/internal/service/openai_model_mapping_test.go",
         "backend/internal/service/adaptive_selection_test.go",
         "backend/internal/service/admin_account.go",
         "backend/internal/service/concurrency_service.go",
@@ -837,6 +845,7 @@
         "backend/internal/service/adaptive_replay_test.go",
         "backend/internal/service/adaptive_review_test.go",
         "backend/internal/service/adaptive_scheduling_settings_test.go",
+        "backend/internal/service/openai_model_mapping_test.go",
         "backend/internal/service/adaptive_selection_test.go",
         "backend/internal/service/openai_account_scheduler_score_snapshot_test.go",
         "backend/internal/service/openai_account_scheduler_upstream_cost_test.go",
@@ -1741,6 +1750,7 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/no_account_error_test.go",
         "backend/internal/handler/gemini_interactions_fork_route_test.go",
         "backend/internal/handler/gemini_interactions_fork_strict_test.go",
         "backend/internal/handler/gateway_systemone_settlement_test.go",
@@ -1750,6 +1760,7 @@
         "backend/internal/handler/openai_gateway_ws_channel_routing_test.go"
       ],
       "invariants": [
+        "渠道映射后的模型参与选号失败分类。仅合成分组的无账号 503 可套用自定义响应，保留模型不存在、限流及其他失败分类。",
         "Interactions 与 System One 按渠道模型选号、按账号映射出站，费率、订阅与异步结算使用认证组。异常残流不得重试后重复计费或回写成功。",
         "渠道 A→B 单次生效，先按 B 过滤账号再应用优先池，账号 B→C 仍决定实际出站模型",
         "渠道定价预检使用映射前模型与渠道目标，按上游定价时使用实际出站模型",
@@ -1879,6 +1890,15 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/handler/wire.go",
+        "backend/internal/service/usage_export.go",
+        "backend/internal/handler/usage_export_wiring_test.go",
+        "backend/internal/service/wire.go",
+        "backend/internal/repository/wire.go",
+        "backend/cmd/server/wire_gen.go",
+        "backend/cmd/server/wire_gen_test.go",
+        "backend/internal/repository/usage_export_repo.go",
+
         "backend/internal/handler/admin/snapshot_cache.go",
         "backend/internal/handler/admin/dashboard_cache_invalidation.go",
         "backend/internal/handler/admin/dashboard_handler.go",
@@ -1904,6 +1924,9 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/usage_export_wiring_test.go",
+        "backend/cmd/server/wire_gen_test.go",
+
         "backend/internal/handler/admin/snapshot_cache_test.go",
         "backend/internal/handler/admin/dashboard_handler_cache_test.go",
         "backend/internal/handler/admin/user_platform_quotas_handler_test.go",
@@ -1916,6 +1939,8 @@
         "frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts"
       ],
       "invariants": [
+        "管理员用量导出由 Wire 提供任务仓库和配置的对象存储，保留额外成本服务。缺少对象存储时创建或下载返回配置错误。",
+
         "展示型统计按完整筛选、时间窗、时区、权限及响应分区隔离。同条件 60 秒内复用，15 分钟内可先返回成功旧值，后台并发上限 2、单次截止 20 秒。手动刷新等待查询，取消单个请求不影响共享查询，账本写入清缓存后旧结果不可回填。",
         "使用记录翻页只查明细，汇总同扫区分业务和托管监控。仪表盘基础卡片独立加载，排行榜按需。成本开关省略时兼容原行为，日级人工成本保留按日与归属口径。",
         "上游看板详情按卡片截止时间读取所选上游的流量或运营分区，同时保留完整详情合同、站内美元、历史归属、托管和错误去重。",
@@ -2206,6 +2231,7 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/service/openai_oauth_passthrough_test.go",
         "backend/internal/handler/openai_alpha_search_test.go",
         "backend/internal/handler/openai_responses_stream_only_usage_test.go",
         "backend/internal/service/openai_alpha_search_completion_test.go",
@@ -2221,6 +2247,7 @@
         "frontend/src/components/account/__tests__/EditAccountModal.spec.ts"
       ],
       "invariants": [
+        "每次 HTTP 透传尝试从实际请求体读取上游模型，重置响应模型观测。Compact 回退后按当次模型复核定价限制，保留首字计时和已丢弃请求的成本记录。",
         "仅绑定渠道和 Key 的 OpenAI API Key 账号在单账号编辑中启用，严格布尔且默认关闭，渠道同步保留账号 extra 与缓存投影。",
         "按实际账号改写原生 HTTP Responses 出站，普通与透传保持客户端响应模式，Chat Completions 回退、WebSocket、compact 与 input_tokens 走原协议。",
         "同步生成聚合受响应字节上限和流式空闲超时约束，缺失终态返回 JSON 错误，已确认的部分用量按失败请求结算一次。",
@@ -2297,7 +2324,41 @@
       ]
     },
     {
-      "id": "daily-activity-rewards", "title": "每日活动与独立邀请抽奖", "description": "用户端每日礼包、充值/消费抽奖和独立邀请达标抽奖；充值来源与邀请返利采用相同资格口径，活动门槛、机会、随机奖励与余额入账由后端权威计算，活动奖励不复用邀请返利账本。", "ownership": "fork", "risk_level": "high", "paths": ["Dockerfile", "backend/cmd/daily-activity-backfill/main.go", "backend/cmd/daily-activity-backfill/main_test.go", "backend/internal/service/daily_activity_service.go", "backend/internal/service/daily_activity_credits_test.go", "backend/internal/service/admin_service.go", "backend/internal/service/admin_user.go", "backend/internal/handler/user_handler.go", "backend/internal/server/routes/user.go", "backend/internal/service/payment_fulfillment.go", "backend/internal/service/payment_service.go", "backend/internal/handler/admin/setting_handler.go", "backend/internal/handler/admin/setting_handler_update.go", "backend/internal/handler/dto/settings.go", "backend/internal/service/setting_parse.go", "backend/internal/service/setting_update.go", "backend/internal/service/settings_view.go", "backend/migrations/260_daily_activity_rewards.sql", "backend/migrations/261_daily_activity_recharge_events.sql", "frontend/src/api/user.ts", "frontend/src/views/user/DailyActivitiesView.vue", "frontend/src/views/user/__tests__/DailyActivitiesView.spec.ts", "frontend/src/components/layout/AppSidebar.vue", "frontend/src/router/index.ts", "frontend/src/types/index.ts", "frontend/src/i18n/locales/zh/dashboard.ts", "frontend/src/i18n/locales/en/dashboard.ts", "frontend/src/views/admin/SettingsView.vue", "backend/migrations/289_activity_reward_costs.sql", "backend/internal/service/activity_reward_cost.go", "backend/internal/service/admin_user_history.go", "backend/internal/service/admin_activity_reward_history_test.go", "backend/internal/handler/admin/user_activity_reward_history_test.go", "frontend/src/components/admin/user/UserBalanceHistoryModal.vue", "frontend/src/components/admin/user/__tests__/UserBalanceHistoryModal.spec.ts", "frontend/src/views/admin/UsersView.vue", "frontend/src/views/admin/UsageView.vue", ".agents/skills/sub2api-production-deploy/scripts/release/backfill-activity-reward-costs.sh", "backend/internal/pkg/dailyactivity/spend.go", "backend/migrations/318_activity_spend_floors.sql"], "symbols": ["DailyActivityService", "SyncCredits", "daily-activity-backfill", "Summary", "OpenDailyGift", "Draw", "RecordAdminRecharge", "SyncInvitationMilestoneForInvitee", "activity_draw_requests", "activity_recharge_events", "DailyActivitiesView", "total_rewarded", "activity_reward_id", "backfill_activity_reward_costs", "SpendByDaySQL", "activity_spend_floors"], "api_routes": ["/user/activities/summary", "/user/activities/rewards", "/user/activities/daily-gift/open", "/user/activities/draw", "/admin/users/:id/balance-history"], "settings_keys": ["daily_activity_config", "daily_activity_started_at", "affiliate_admin_recharge_enabled"], "migration_files": ["260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "289_activity_reward_costs.sql", "318_activity_spend_floors.sql"], "required_tests": ["frontend/src/views/user/__tests__/DailyActivitiesView.spec.ts", "backend/cmd/daily-activity-backfill/main_test.go", "backend/internal/service/daily_activity_credits_test.go", "backend/internal/service/daily_activity_recharge_sources_test.go", "backend/internal/service/admin_service_update_balance_test.go", "backend/internal/service/payment_fulfillment_test.go", "backend/migrations/daily_activity_recharge_events_migration_test.go", "backend/internal/service/admin_activity_reward_history_test.go", "backend/internal/handler/admin/user_activity_reward_history_test.go", "frontend/src/components/admin/user/__tests__/UserBalanceHistoryModal.spec.ts", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile264_release_contract.py", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_activity_reward_cost_catchup.py", "backend/internal/service/daily_activity_cost_test.go", "backend/internal/service/activity_reward_cost_integration_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile296_release_contract.py"], "invariants": ["充值来源与邀请返利资格口径一致：成功 balance/subscription 订单和正数余额兑换码计入，支付自动兑换码只计订单一次", "管理员直接加款仅在正数 add 且 affiliate_admin_recharge_enabled 当时开启时计入；set/subtract 不计入，历史 admin_balance 不回溯猜测", "失败、取消、退款、并发码、订阅码和负数余额兑换码不计入", "充值和消费进度按 Asia/Shanghai 每日重置；永久机会按每个上海活动日分别 FLOOR 后累计，不能跨日合并金额再取整", "机会、邀请达标计数和奖励历史永久保留；已消费机会仍计入已发总数，机会索引必须从 0 连续", "运行时同步按累计应得与全历史已发差额自愈补齐，并对用户加行锁避免并发重复", "目标日补发默认 dry-run，apply 必须绑定包含用户级明细的 plan_sha256，并在事务锁内执行 postcheck；每日礼包只统计不自动领取或入账", "同一被邀请用户按 inviter_id/invitee_id 只计一次，累计达到配置次数才生成永久邀请抽奖机会", "消费抽奖沿用 actual_cost，显式 0 倍率消费不增加消费进度", "活动奖励独立于 AffiliateService 返利账本", "抽奖只接受活动类型、数量和幂等键，金额与随机结果由服务端决定", "活动首次启用时间之前的历史数据不追溯发奖", "并发抽奖不足指定次数时整体拒绝，不产生部分奖励", "管理员资金与权益流水统一查询 credited 领奖记录，保留零金额，累计领奖不随筛选分页变化；来源与原ID组成稳定标识，同时间统一按来源和原ID排序", "四类奖励的余额、机会、奖励记录及 activity_reward 额外成本同事务提交；成本金额等额，按实际领奖 created_at 的 Asia/Shanghai 自然日归属", "每条已入账奖励对应唯一 activity_reward_id 成本记录；历史补账与发布排空后显式 catch-up 只补成本，不再次增加余额，保留原用户、类型、时间、日期与规则activity-reward-cost-v1", "补账函数持有奖励表 SHARE lock 固定事实集并严格核验；check只读、apply须旧实例已排空与独立生产授权，不自动部署或修改容器", "活动消费下界按用户、上海活动日和覆盖起点保存，覆盖起点须与活动日一致，金额必须为有限正数。同一日的明细、聚合和已存下界取最大值，按已发机会去重。"]
+      "id": "daily-activity-rewards", "title": "每日活动与独立邀请抽奖", "description": "用户端每日礼包、充值/消费抽奖和独立邀请达标抽奖；充值来源与邀请返利采用相同资格口径，活动门槛、机会、随机奖励与余额入账由后端权威计算，活动奖励不复用邀请返利账本。", "ownership": "fork", "risk_level": "high", "paths": [
+        "backend/internal/handler/wire.go",
+        "backend/internal/service/wire.go",
+        "backend/internal/repository/wire.go",
+        "backend/cmd/server/wire_gen.go",
+        "backend/cmd/server/wire_gen_test.go",
+        "backend/internal/repository/user_repo.go",
+        "backend/internal/repository/user_repo_redeem_adjustment_test.go",
+        "backend/internal/repository/wallet_ledger_repo.go",
+        "backend/internal/repository/wallet_ledger_repo_test.go",
+        "backend/internal/repository/redeem_wallet_ledger_integration_test.go",
+        "backend/internal/service/redeem_service.go",
+        "backend/internal/service/redeem_rate_limit_test.go",
+        "backend/internal/service/redeem_admin_fulfillment_test.go",
+        "backend/internal/service/payment_order_lifecycle_test.go",
+        "backend/internal/service/payment_refund_test.go",
+        "backend/internal/service/redeem_subscription_ledger_test.go",
+        "backend/internal/service/redeem_subscription_reduction_lock_test.go",
+        "backend/internal/service/redeem_subscription_reduction_remainder_test.go",
+        "backend/internal/service/daily_activity_cost_test.go", "backend/internal/service/daily_activity_draw_reservations_test.go", "backend/internal/service/payment_fulfillment_test.go", "Dockerfile", "backend/cmd/daily-activity-backfill/main.go", "backend/cmd/daily-activity-backfill/main_test.go", "backend/internal/service/daily_activity_service.go", "backend/internal/service/daily_activity_credits_test.go", "backend/internal/service/admin_service.go", "backend/internal/service/admin_user.go", "backend/internal/handler/user_handler.go", "backend/internal/server/routes/user.go", "backend/internal/service/payment_refund.go", "backend/internal/service/payment_fulfillment.go", "backend/internal/service/payment_service.go", "backend/internal/handler/admin/setting_handler.go", "backend/internal/handler/admin/setting_handler_update.go", "backend/internal/handler/dto/settings.go", "backend/internal/service/setting_parse.go", "backend/internal/service/setting_update.go", "backend/internal/service/settings_view.go", "backend/migrations/260_daily_activity_rewards.sql", "backend/migrations/261_daily_activity_recharge_events.sql", "frontend/src/api/user.ts", "frontend/src/views/user/DailyActivitiesView.vue", "frontend/src/views/user/__tests__/DailyActivitiesView.spec.ts", "frontend/src/components/layout/AppSidebar.vue", "frontend/src/router/index.ts", "frontend/src/types/index.ts", "frontend/src/i18n/locales/zh/dashboard.ts", "frontend/src/i18n/locales/en/dashboard.ts", "frontend/src/views/admin/SettingsView.vue", "backend/migrations/289_activity_reward_costs.sql", "backend/internal/service/activity_reward_cost.go", "backend/internal/service/admin_user_history.go", "backend/internal/service/admin_activity_reward_history_test.go", "backend/internal/handler/admin/user_activity_reward_history_test.go", "frontend/src/components/admin/user/UserBalanceHistoryModal.vue", "frontend/src/components/admin/user/__tests__/UserBalanceHistoryModal.spec.ts", "frontend/src/views/admin/UsersView.vue", "frontend/src/views/admin/UsageView.vue", ".agents/skills/sub2api-production-deploy/scripts/release/backfill-activity-reward-costs.sh", "backend/internal/pkg/dailyactivity/spend.go", "backend/migrations/318_activity_spend_floors.sql"], "symbols": ["DailyActivityService", "SyncCredits", "daily-activity-backfill", "Summary", "OpenDailyGift", "Draw", "RecordAdminRecharge", "SyncInvitationMilestoneForInvitee", "activity_draw_requests", "activity_recharge_events", "DailyActivitiesView", "total_rewarded", "activity_reward_id", "backfill_activity_reward_costs", "SpendByDaySQL", "activity_spend_floors"], "api_routes": ["/user/activities/summary", "/user/activities/rewards", "/user/activities/daily-gift/open", "/user/activities/draw", "/admin/users/:id/balance-history"], "settings_keys": ["daily_activity_config", "daily_activity_started_at", "affiliate_admin_recharge_enabled"], "migration_files": ["260_daily_activity_rewards.sql", "261_daily_activity_recharge_events.sql", "289_activity_reward_costs.sql", "318_activity_spend_floors.sql"], "required_tests": [
+        "backend/cmd/server/wire_gen_test.go",
+        "backend/internal/repository/user_repo_redeem_adjustment_test.go",
+        "backend/internal/repository/wallet_ledger_repo_test.go",
+        "backend/internal/repository/redeem_wallet_ledger_integration_test.go",
+        "backend/internal/service/redeem_rate_limit_test.go",
+        "backend/internal/service/redeem_admin_fulfillment_test.go",
+        "backend/internal/service/payment_order_lifecycle_test.go",
+        "backend/internal/service/payment_refund_test.go",
+        "backend/internal/service/redeem_subscription_ledger_test.go",
+        "backend/internal/service/redeem_subscription_reduction_lock_test.go",
+        "backend/internal/service/redeem_subscription_reduction_remainder_test.go",
+        "backend/internal/service/daily_activity_draw_reservations_test.go", "frontend/src/views/user/__tests__/DailyActivitiesView.spec.ts", "backend/cmd/daily-activity-backfill/main_test.go", "backend/internal/service/daily_activity_credits_test.go", "backend/internal/service/daily_activity_recharge_sources_test.go", "backend/internal/service/admin_service_update_balance_test.go", "backend/internal/service/payment_fulfillment_test.go", "backend/migrations/daily_activity_recharge_events_migration_test.go", "backend/internal/service/admin_activity_reward_history_test.go", "backend/internal/handler/admin/user_activity_reward_history_test.go", "frontend/src/components/admin/user/__tests__/UserBalanceHistoryModal.spec.ts", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile264_release_contract.py", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_activity_reward_cost_catchup.py", "backend/internal/service/daily_activity_cost_test.go", "backend/internal/service/activity_reward_cost_integration_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile296_release_contract.py"], "invariants": [
+        "生产 Wire 为每日活动、兑换、管理、注册和支付注入同一账本写入器。订阅重放复用已持久化的分配身份和恢复来源。",
+        "负余额兑换保留余额下限，按本次实际变动记账。订阅兑换用兑换记录 ID 标识，账本备注映射最多 500 个字符，保留源凭证。",
+        "奖励余额逐笔更新并返回前后值，成本失败须回滚。已写订阅分配审计的订单重试时不得重复续期，仅启用财务账本时读取待投影的既有订阅。", "充值来源与邀请返利资格口径一致：成功 balance/subscription 订单和正数余额兑换码计入，支付自动兑换码只计订单一次", "管理员直接加款仅在正数 add 且 affiliate_admin_recharge_enabled 当时开启时计入；set/subtract 不计入，历史 admin_balance 不回溯猜测", "失败、取消、退款、并发码、订阅码和负数余额兑换码不计入", "充值和消费进度按 Asia/Shanghai 每日重置；永久机会按每个上海活动日分别 FLOOR 后累计，不能跨日合并金额再取整", "机会、邀请达标计数和奖励历史永久保留；已消费机会仍计入已发总数，机会索引必须从 0 连续", "运行时同步按累计应得与全历史已发差额自愈补齐，并对用户加行锁避免并发重复", "目标日补发默认 dry-run，apply 必须绑定包含用户级明细的 plan_sha256，并在事务锁内执行 postcheck；每日礼包只统计不自动领取或入账", "同一被邀请用户按 inviter_id/invitee_id 只计一次，累计达到配置次数才生成永久邀请抽奖机会", "消费抽奖沿用 actual_cost，显式 0 倍率消费不增加消费进度", "活动奖励独立于 AffiliateService 返利账本", "抽奖只接受活动类型、数量和幂等键，金额与随机结果由服务端决定", "活动首次启用时间之前的历史数据不追溯发奖", "并发抽奖不足指定次数时整体拒绝，不产生部分奖励", "管理员资金与权益流水统一查询 credited 领奖记录，保留零金额，累计领奖不随筛选分页变化；来源与原ID组成稳定标识，同时间统一按来源和原ID排序", "四类奖励的余额、机会、奖励记录及 activity_reward 额外成本同事务提交；成本金额等额，按实际领奖 created_at 的 Asia/Shanghai 自然日归属", "每条已入账奖励对应唯一 activity_reward_id 成本记录；历史补账与发布排空后显式 catch-up 只补成本，不再次增加余额，保留原用户、类型、时间、日期与规则activity-reward-cost-v1", "补账函数持有奖励表 SHARE lock 固定事实集并严格核验；check只读、apply须旧实例已排空与独立生产授权，不自动部署或修改容器", "活动消费下界按用户、上海活动日和覆盖起点保存，覆盖起点须与活动日一致，金额必须为有限正数。同一日的明细、聚合和已存下界取最大值，按已发机会去重。"]
     },
     {
       "id": "extra-cost-ledger", "title": "管理员额外成本流水与活动奖励成本", "description": "人工额外成本与活动奖励自动成本使用追加式流水合并到管理员成本汇总及趋势；活动奖励按实际入账日等额记账并关联用户与奖励编号。", "ownership": "fork", "risk_level": "high", "paths": ["backend/migrations/262_extra_cost_entries.sql", "backend/internal/repository/extra_cost_repo.go", "backend/internal/service/extra_cost.go", "backend/internal/handler/admin/extra_cost_handler.go", "frontend/src/components/admin/usage/ExtraCostsDialog.vue", "frontend/src/components/admin/usage/AccountCostAmount.vue", "frontend/src/components/admin/usage/UsageStatsCards.vue", "frontend/src/views/admin/DashboardView.vue", "frontend/src/views/admin/UsageView.vue", "backend/migrations/289_activity_reward_costs.sql", "backend/internal/service/activity_reward_cost.go"], "symbols": ["ExtraCostEntry", "ExtraCostService", "Reverse", "usage_account_cost", "extra_cost", "total_account_cost"], "api_routes": ["/admin/extra-costs", "/admin/extra-costs/:id/reverse"], "settings_keys": [], "migration_files": ["262_extra_cost_entries.sql", "289_activity_reward_costs.sql"], "required_tests": ["backend/internal/server/api_contract_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_release_core.py", "frontend/src/components/admin/usage/__tests__/ExtraCostsDialog.spec.ts", "frontend/src/components/admin/usage/__tests__/UsageStatsCards.spec.ts", "frontend/src/views/admin/__tests__/DashboardView.spec.ts", "frontend/src/views/admin/__tests__/UsageView.spec.ts"], "invariants": ["金额沿用管理员账号成本美元口径，发生日按 Asia/Shanghai 归属", "原记录不可编辑或删除，纠错通过追加等额冲正记录完成", "额外成本只合并到管理员账号成本汇总和趋势，不写入 usage_logs", "不得影响用户余额、订阅、配额、利润控制或用户/分组/渠道统计", "新增和冲正后必须清理相关仪表盘与用量缓存", "成本摘要默认只显示合计，悬浮或聚焦展示用量成本加额外成本；只有用量总消费保留成本前缀，仪表盘两处不显示前缀", "原生金额输入兼容数字与字符串，零有效且输入不得创建流水", "category=activity_reward 自动记录不得手工新增或冲正，历史人工成本仍使用既有追加与冲正合同", "自动奖励成本提交后清理仪表盘、成本趋势和用量汇总缓存；在额度与用户统计中保持既有隔离", "领奖金额沿用既有美元成本口径，含零金额记录；created_at及北京cost_date必须与来源奖励完全一致"]
@@ -2841,6 +2902,7 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/service/openai_codex_minimax_image_test.go",
         "backend/internal/service/upstream_config.go",
         "backend/internal/service/upstream_config_test.go",
         "backend/migrations/315_upstream_key_platform_catalog.sql",
@@ -2867,6 +2929,7 @@
       "settings_keys": [],
       "migration_files": ["315_upstream_key_platform_catalog.sql"],
       "required_tests": [
+        "backend/internal/service/openai_codex_minimax_image_test.go",
         "backend/internal/service/upstream_config_test.go",
         "backend/migrations/platform_check_constraints_drop_migration_test.go",
         "backend/internal/repository/migrations_schema_integration_test.go",
@@ -2881,6 +2944,7 @@
         "backend/internal/pkg/typesafe/systemone_test.go"
       ],
       "invariants": [
+        "MiniMax 自适应协议尚未探测时走 Chat Completions，探测确认支持后走 Responses。显式指定协议时遵从配置，各路径均保留远程图片 URL。",
         "具体平台身份由 domain 目录统一，主动探针能力独立显式注册；Cline/Command Code 不能仅因目录登记就宣称支持 fork 主动探针",
         "绑定 Key 的实际 base_url 优先，缺失时不得向官方默认端点发送第三方凭据；最终 URL 保留自定义前缀并避免重复协议版本段",
         "CN adaptive 原生 Responses/Anthropic 只接受 supported 能力证据，unknown/not_configured/unsupported 回落 Chat；by_model 按显式协议、规则和目录独立解析，不受 CN 能力门禁影响",
@@ -2958,7 +3022,8 @@
         "backend/migrations/328_group_image_price_8k.sql",
         "backend/migrations/329_usage_logs_image_billing_size_8k.sql",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py",
-        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile300_release_contract.py"
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile300_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile301_release_contract.py"
       ],
       "symbols": [
         "PROFILES",
@@ -3164,6 +3229,7 @@
         "backend/migrations/ollama_cloud_platform_migration_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile299_release_contract.py",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile300_release_contract.py",
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile301_release_contract.py",
         "backend/migrations/wallet_ledger_foundation_migration_test.go",
         "backend/migrations/financial_ledgers_migration_test.go",
         "backend/migrations/admin_balance_adjustments_migration_test.go",
@@ -3178,6 +3244,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_release.py"
       ],
       "invariants": [
+        "301 继承 300，官方 0.2.32 未增加 SQL。从 298 停机升级仍须按实际已用目录顺序处理 319–329，冻结 300 和所有历史摘要。",
         "300 继承 299，官方 253 按原字节重编号 328，329 补 8K 新写入约束并保留视频例外。按数据库实际状态续办，要求停机，不新增在线模板。",
         "296 到 298 空计划停机仅可显式选择签名绑定的数据库期初。已验 296 发布快照必需，daily 可选。旧历史仍不可独立核实。停写后核对可见增量及交接前后实存值，保留 120 秒、脏数据阻断和原写者恢复。",
         "当前 profile275 为0.2.18-baiyu、parent274，仅新增302；官方246迁移原字节重编号，Gemini/Antigravity存量生图开关开启，composite不在范围内。274及全部旧SQL/profile/checksum冻结；275继承301停旧写者与coordinated_restore约束，未知276拒绝；恢复敏感blob未分类仍阻断正式发布。",
@@ -3416,7 +3483,7 @@
         "仅生产 release-state 常规保留全局最新一个可验证的完整有效点。按历史三件或五件合同核对原签名 Gate、终态、实包、回执、时间和引用。保护当前、上一发布、受阻、未决、未知、失败、回退、占用和显式依赖。受阻点不充抵有效名额，影响未界定时停止。用 slot-identity.sh 核在服身份。v4 计划绑定 inventory_sha256 和退役凭据，核对 retention_limit、restore_status 和 exception_ids。plan_restore_ids 和 restore_ids 分列盘点时和留存的同包还原证明。unknown_ids 属于保护集合，unlisted_unknown_count 非零时禁止清理。最新点仅证完整性时，另保留最近有同包真实还原证明的有效点及与其时段重叠的实证点。缺证明确标注，证据冲突阻断，保护最后恢复依据。dry-run 和 apply 绑定同一 plan_sha256 与 cutoff_epoch，锁内重验并逐点留凭。candidate、日备、异地、演练、计费、镜像及签名验收规则不变。",
         "cleanup-production-duplicate-backups 单独核对带发布号的 automated 旧副本与受保护的独立 release-state 原件，当前、回退、计费及未决引用均保护。原件、日备和异地包保持原位。仅凭同一 dry-run 计划及截止秒可在锁内执行并留凭。",
         "backup-retention-clean.sh 的 retire-readback-parts 模式只退役已提交还原证明目录中可从完整密文逐字节重建的读回分片，保留原包及凭据。migration_peak.py 只在独立演练中记录观测值，不能用样本替代签名或放宽发布容量。",
-        "298 到 300 精确停机计划在容量报告中另算 256 MiB 预算，保留正式容量判定和 10 GiB 安全余量。独立恢复空间不足可经 full-dr-cache 预演后按同一计划单次回收演练机私有构建缓存，核实设备和保护对象并复测。",
+        "298 到 300 或 301 的精确停机计划在容量报告中另算 256 MiB 预算，保留正式容量判定和 10 GiB 安全余量。独立恢复空间不足可经 full-dr-cache 预演后按同一计划单次回收演练机私有构建缓存，核实设备和保护对象并复测。",
         "日常备份由 sub2api-backup.service 在全局锁下运行 /usr/local/sbin/sub2api-backup，采用在线 Redis RDB、PostgreSQL 导出快照及配置/data 采集，校验、加密后经 /etc/sub2api-daily-upload.json 路由上传；不停止 active app、Nginx、PostgreSQL 或 Redis。生产端只轮换纯时间戳 daily 文件并保留最新两份，release ID 资产不匹配该轮换模式。",
         "备份机 /usr/local/sbin/sub2api-backup-receiver 仅将 upload baseline 转交旧 /usr/local/libexec/sub2api-backup-receiver-legacy；兼容 upload daily 接收但不执行旧轮换。新 scheduled upload/confirm 协议按文件名、长度、SHA-256 确认，confirm 后调用 /usr/local/libexec/sub2api-daily-retention，以同名 VERIFIED_DAILY_NAME 和同摘要 VERIFIED_DAILY_SHA256 生成、应用同一 plan_sha256 的清理计划；调度清理保留本轮确认包和最新一组，其余符合规则的历史 daily 可清理。独立手工调用未设置 VERIFIED_DAILY_NAME/VERIFIED_DAILY_SHA256 时沿用 15 天与 MINIMUM_KEEP_DAILY=2 的默认保留策略。",
         "daily receive 与 retention 只接受普通单链接文件并校验 SHA-256；daily 文件属主须与 daily 目录属主一致，不要求固定 root 属主。测试登记：test_daily_backup.py、test_daily_receive.py、test_backup_retention_clean.py；在线备份与协议使用真实 Git Bash/本地离线夹具，远端服务由桩隔离，离线通过不声称现场备份或部署完成。",
@@ -3638,7 +3705,7 @@
       "id": "smtp-recipient-routing", "title": "按收件域名切换 SMTP 发件账号", "description": "保留主 SMTP 作为默认发件账号，按精确或 *.domain 收件规则选择 QQ SMTP；QQ 早期 SMTP 阶段失败回退主 SMTP，DATA 阶段不重复发送。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/email_service.go", "backend/internal/service/domain_constants.go", "backend/internal/service/settings_view.go", "backend/internal/service/setting_parse.go", "backend/internal/service/setting_update.go", "backend/internal/handler/dto/settings.go", "backend/internal/handler/admin/setting_handler.go", "backend/internal/handler/admin/setting_handler_update.go", "backend/internal/handler/admin/setting_handler_email.go", "backend/internal/handler/admin/setting_handler_audit.go", "frontend/src/views/admin/SettingsView.vue", "frontend/src/api/admin/settings.ts", "frontend/src/i18n/locales/zh/admin/settings.ts", "frontend/src/i18n/locales/en/admin/settings.ts"], "symbols": ["EmailService.SendEmail", "GetSMTPRoutingConfig", "normalizeSMTPRecipientDomains", "smtpRecipientDomainMatches", "smtpSendError"], "api_routes": ["/admin/settings", "/admin/settings/test-smtp", "/admin/settings/send-test-email"], "settings_keys": ["smtp_recipient_routing_enabled", "smtp_recipient_routing_domains", "smtp_qq_host", "smtp_qq_port", "smtp_qq_username", "smtp_qq_password", "smtp_qq_from", "smtp_qq_from_name", "smtp_qq_use_tls"], "migration_files": [], "required_tests": ["backend/internal/service/email_service_routing_test.go", "backend/internal/service/email_service_smtp_test.go", "frontend/src/views/admin/__tests__/SettingsView.spec.ts"], "invariants": ["未命中、路由关闭或 QQ 配置不完整时只发送主 SMTP", "精确域名与单层前缀通配符大小写不敏感，非法规则不匹配", "QQ connect/TLS/auth/MAIL/RCPT 阶段失败才允许回退，DATA 已开始时不重复发送", "settings GET 不返回任何 SMTP 密码，空密码更新保留旧值", "所有业务邮件调用方只经过 EmailService 统一获得路由，生产不发送真实邮件"]
     },
     {
-      "id": "channel-monitor-shutdown-guard", "title": "渠道监控停机生命周期保护", "description": "停机前取消 V1 探针。停机发布候选的本站托管探针等待公网身份验真。用户端自动刷新失败时保留最近状态。", "ownership": "fork", "risk_level": "high", "paths": [
+      "id": "channel-monitor-shutdown-guard", "title": "渠道监控停机生命周期保护", "description": "停机前取消 V1 探针。停机发布候选的本站托管探针等待公网身份验真。用户端自动刷新失败时保留最近状态。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/channel_monitor_runner_lock_test.go",
         "backend/cmd/server/wire.go",
         "backend/internal/server/release_monitor.go",
         "backend/internal/service/wire.go",
@@ -3651,11 +3718,11 @@
         "backend/internal/service/wire_release_activation_test.go",
         "backend/internal/handler/image_task_handler_test.go","backend/internal/service/channel_monitor_service.go", "backend/internal/service/channel_monitor_probe_context.go", "backend/internal/service/channel_monitor_runner.go", "backend/internal/service/channel_monitor_const.go", "backend/cmd/server/main.go", "backend/cmd/server/shutdown.go", "frontend/src/views/user/ChannelStatusV1View.vue", "backend/internal/service/channel_monitor_release_ready.go", "backend/internal/service/channel_monitor_manual_run.go", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/compose-contract.sh", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/switch.sh", ".agents/skills/sub2api-production-deploy/scripts/maintenance/release/expose.sh"], "symbols": [
         "StopReleaseActivation",
-        "BeginAsyncImageRequest","persistCheckResultsIfAllowed", "channelMonitorPersistenceTimeout", "ChannelMonitorRunner.Quiesce", "monitorStartupProbeDelay", "PrepareShutdownFunc", "ChannelStatusV1View.reload", "channelMonitorManagedProbeDelay", "write_release_activation_marker"], "api_routes": ["/channel-monitors"], "settings_keys": [], "migration_files": [], "required_tests": [
+        "BeginAsyncImageRequest","persistCheckResultsIfAllowed", "channelMonitorPersistenceTimeout", "ChannelMonitorRunner.Quiesce", "monitorStartupProbeDelay", "PrepareShutdownFunc", "ChannelStatusV1View.reload", "channelMonitorManagedProbeDelay", "write_release_activation_marker"], "api_routes": ["/channel-monitors"], "settings_keys": [], "migration_files": [], "required_tests": ["backend/internal/service/channel_monitor_runner_lock_test.go",
         "backend/cmd/server/release_runtime_test.go",
         "backend/internal/server/release_monitor_test.go",
         "backend/internal/service/wire_release_activation_test.go",
-        "backend/internal/handler/image_task_handler_test.go","backend/internal/service/channel_monitor_retry_test.go", "backend/internal/service/channel_monitor_persistence_test.go", "backend/internal/service/channel_monitor_runner_test.go", "frontend/src/views/user/__tests__/ChannelStatusV1View.spec.ts", "backend/internal/service/channel_monitor_release_ready_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_maintenance_shell_guards.py"], "invariants": [
+        "backend/internal/handler/image_task_handler_test.go","backend/internal/service/channel_monitor_retry_test.go", "backend/internal/service/channel_monitor_persistence_test.go", "backend/internal/service/channel_monitor_runner_test.go", "frontend/src/views/user/__tests__/ChannelStatusV1View.spec.ts", "backend/internal/service/channel_monitor_release_ready_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_maintenance_shell_guards.py"], "invariants": ["启动缓冲结束后同一监控的多实例共享一次探测。锁服务报错时仍执行探测。显式编辑按原合同立即调度。",
         "受管与普通进程均保持单写者。终止关闭激活准入，等待已接纳的启动和异步图片任务，先停用量生产者再停计费缓存。可逆槽排空保留恢复能力。","定时和手动后台任务随 runner Quiesce 取消。写库继承父任务取消，已提交历史保留，历史写入失败时不更新 last_checked_at。", "常规启动的存量首轮延迟 5 秒。停机候选通过公网健康及实例身份验真后原子写入就绪文件，本站托管模型探针按监控 ID 在 20 秒内错开首轮。", "自动刷新失败不清空或改写最近一次真实渠道状态，手动刷新仍提示错误"]
     },
     {
@@ -3740,6 +3807,7 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/handler/openai_responses_tools_failover_test.go",
         "backend/internal/service/openai_gateway_upstream_errors.go",
         "backend/internal/service/openai_gateway_passthrough.go",
         "backend/internal/service/ratelimit_service.go",
@@ -3806,6 +3874,7 @@
       "settings_keys": ["codex_image_generation_bridge", "codex_image_generation_explicit_tool_policy", "upstream_pool_mode_retry_status_codes", "strip_optional_image_tools"],
       "migration_files": ["303_group_strip_optional_image_tools.sql"],
       "required_tests": [
+        "backend/internal/handler/openai_responses_tools_failover_test.go",
         "backend/internal/service/openai_image_permission_test.go",
         "backend/internal/service/openai_image_request_policy_test.go",
         "backend/internal/service/openai_image_request_forward_test.go",
@@ -3846,6 +3915,7 @@
         "backend/internal/service/openai_image_intent_hint_test.go"
       ],
       "invariants": [
+        "Responses 在换号预算耗尽时返回最近的真实上游失败，后续本地工具兼容性检查不能覆盖它。仅有工具不兼容时保留客户端错误，不写入上游故障。",
         "上游绑定账号无手动覆盖时自动跟随权限快照；同步不得覆盖管理员既有 bridge 或 explicit-tool 覆盖；普通账号保留旧继承语义",
         "LCodex专用权限同步已退场；历史lcodex_image_pricing_snapshot中negative/stale negative仍须拒绝图片，不能因provider退场自动回退unknown并放行；DeriveUpstreamKeyImagePricingForAccount仓储hydration仅对旧provider=lcodex只读补齐，保留raw fallback，混合快照Sub2API优先且不被旧快照覆盖；回归绑定openai_image_request_policy_test.go的TestOpenAIImagePolicyRetiredLCodexSnapshotFallback并覆盖nil参数；upstream_key_image_pricing_test.go继续承担Sub2API定价回归；不改写历史快照",
         "permission allowed 不是 Hosted 注入开关；注入仍由账号、渠道、全局 bridge 及分组准入控制；明确 negative 在成功刷新 allowed 前保持拒绝，包括 stale negative；失败、缺失、非法或 unavailable 快照保留旧证据并标记 stale，历史读取失败阻止该次同步写入；unknown 或 stale positive 仅作能力回退",
@@ -4534,6 +4604,7 @@
         "frontend/src/composables/__tests__/useModelWhitelist.spec.ts"
       ],
       "invariants": [
+        "HTTP 透传在构造出站请求前去除 GPT 6.2 的推理档位后缀，结果记录最终发出的模型。",
         "6.2模型后缀及账户映射后派生effort服从现有分组上限、reject/clamp和单次映射；显式effort优先，不改变旧模型语义。",
         "生成目录和推理级别采用上游内嵌描述；Ultra 继续作为客户端编排，独立于 Ultrafast 服务档位；原始 API effort 不接受 none/minimal/ultra。",
         "过期本地回退不得覆盖实时目录，账号明确提供的窗口与能力优先。",

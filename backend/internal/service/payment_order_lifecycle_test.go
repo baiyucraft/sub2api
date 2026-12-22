@@ -364,6 +364,8 @@ func TestVerifyOrderByOutTradeNoRetriesZeroAmountPaidQueryOnce(t *testing.T) {
 	require.Equal(t, 2, provider.queryCalls)
 	require.Equal(t, OrderStatusCompleted, got.Status)
 	require.Equal(t, "upstream-trade-retry", got.PaymentTradeNo)
+	require.Equal(t, order.Amount, userRepo.getByIDUser.Balance)
+	require.Len(t, redeemRepo.useCalls, 1)
 }
 
 func TestVerifyOrderByOutTradeNoRejectsPaidQueryWithZeroAmount(t *testing.T) {
@@ -815,6 +817,9 @@ func TestVerifyOrderByOutTradeNoUsesOutTradeNoWhenPaymentTradeNoAlreadyExistsFor
 	require.NoError(t, err)
 	require.Equal(t, order.OutTradeNo, provider.lastQueryTradeNo)
 	require.Equal(t, "upstream-trade-existing", got.PaymentTradeNo)
+	require.Equal(t, OrderStatusCompleted, got.Status)
+	require.Equal(t, order.Amount, userRepo.getByIDUser.Balance)
+	require.Len(t, redeemRepo.useCalls, 1)
 }
 
 func TestPaymentOrderAllowsRegistryFallbackOnlyForLegacyOrdersWithoutPinnedProviderState(t *testing.T) {

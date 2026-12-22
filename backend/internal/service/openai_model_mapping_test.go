@@ -1,6 +1,10 @@
 package service
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+)
 
 func TestResolveOpenAIForwardModel(t *testing.T) {
 	tests := []struct {
@@ -296,6 +300,10 @@ func TestResolveOpenAIForwardMappedModels_CompactMappingPrecedence(t *testing.T)
 }
 
 func TestCanonicalOpenAIAccountSchedulingModelMatchesForwardSemantics(t *testing.T) {
+	original := xai.RuntimeModelMappingOptions()
+	t.Cleanup(func() { xai.SetRuntimeModelMappingOptions(original) })
+	xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{})
+
 	tests := []struct {
 		name    string
 		account *Account
@@ -330,6 +338,22 @@ func TestCanonicalOpenAIAccountSchedulingModelMatchesForwardSemantics(t *testing
 				t.Fatalf("canonical scheduling model = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCanonicalGrokSchedulingModelTracksCrossClientMapping(t *testing.T) {
+	original := xai.RuntimeModelMappingOptions()
+	t.Cleanup(func() { xai.SetRuntimeModelMappingOptions(original) })
+	account := &Account{Platform: PlatformGrok, Type: AccountTypeOAuth}
+	for _, enabled := range []bool{false, true, false} {
+		xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{EnableCrossClientMap: enabled, DefaultText: "grok-4.6"})
+		want := "gpt-5.6"
+		if enabled {
+			want = "grok-4.6"
+		}
+		if got := canonicalOpenAIAccountSchedulingModel(account, "gpt-5.6"); got != want {
+			t.Fatalf("cross-client mapping enabled=%v: got %q, want %q", enabled, got, want)
+		}
 	}
 }
 

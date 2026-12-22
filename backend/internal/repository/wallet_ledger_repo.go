@@ -137,7 +137,7 @@ WHERE wallet_ledger.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
 	result, err := exec.ExecContext(ctx, insert,
 		entry.UserID, entry.EventKind, entry.Direction, entry.Amount,
 		entry.EffectiveAt, entry.SourceType, entry.SourceID, entry.OperationID,
-		entry.ActorType, entry.ActorID, entry.Reason, entry.BalanceBefore, entry.BalanceAfter,
+		entry.ActorType, entry.ActorID, walletLedgerReason(entry.Reason), entry.BalanceBefore, entry.BalanceAfter,
 	)
 	if err != nil {
 		return fmt.Errorf("write wallet ledger: %w", err)
@@ -150,6 +150,19 @@ WHERE wallet_ledger.user_id IS NOT DISTINCT FROM EXCLUDED.user_id
 		return fmt.Errorf("wallet ledger operation id conflict: %s", entry.OperationID)
 	}
 	return nil
+}
+
+// walletLedgerReason bounds the projection to the ledger column's character limit.
+func walletLedgerReason(reason string) string {
+	const maxChars = 500
+	n := 0
+	for offset := range reason {
+		if n == maxChars {
+			return reason[:offset]
+		}
+		n++
+	}
+	return reason
 }
 
 func writeCostLedgerSQL(ctx context.Context, exec walletLedgerExec, entry service.CostLedgerEntry) error {

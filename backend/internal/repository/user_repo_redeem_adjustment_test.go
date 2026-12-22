@@ -24,13 +24,17 @@ func newRedeemAdjustmentRepoMock(t *testing.T) (*userRepository, sqlmock.Sqlmock
 	return newUserRepositoryWithSQL(client, db), mock
 }
 
+const redeemBalanceChangeQuery = `SELECT id, balance FROM users WHERE id = \$2 AND deleted_at IS NULL FOR UPDATE.*GREATEST\(previous.balance \+ \$1, 0\).*RETURNING previous.balance, users.balance`
+
 func TestApplyRedeemBalanceAdjustment_UsesAtomicFloor(t *testing.T) {
 	repo, mock := newRedeemAdjustmentRepoMock(t)
-	mock.ExpectExec(`UPDATE users SET balance = GREATEST\(balance \+ \$1, 0\), updated_at = NOW\(\) WHERE id = \$2 AND deleted_at IS NULL`).
+	mock.ExpectQuery(redeemBalanceChangeQuery).
 		WithArgs(-7.0, int64(42)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+		WillReturnRows(sqlmock.NewRows([]string{"before", "after"}).AddRow(4.0, 0.0))
 
-	require.NoError(t, repo.ApplyRedeemBalanceAdjustment(context.Background(), 42, -7))
+	change, err := repo.ApplyRedeemBalanceAdjustmentWithChange(context.Background(), 42, -7)
+	require.NoError(t, err)
+	require.Equal(t, service.BalanceChange{Old: 4, New: 0}, change)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -46,9 +50,9 @@ func TestApplyRedeemConcurrencyAdjustment_UsesAtomicFloor(t *testing.T) {
 
 func TestApplyRedeemAdjustment_MissingUser(t *testing.T) {
 	repo, mock := newRedeemAdjustmentRepoMock(t)
-	mock.ExpectExec(`UPDATE users SET balance = GREATEST\(balance \+ \$1, 0\), updated_at = NOW\(\) WHERE id = \$2 AND deleted_at IS NULL`).
+	mock.ExpectQuery(redeemBalanceChangeQuery).
 		WithArgs(-1.0, int64(404)).
-		WillReturnResult(sqlmock.NewResult(0, 0))
+		WillReturnRows(sqlmock.NewRows([]string{"before", "after"}))
 
 	err := repo.ApplyRedeemBalanceAdjustment(context.Background(), 404, -1)
 	require.ErrorIs(t, err, service.ErrUserNotFound)

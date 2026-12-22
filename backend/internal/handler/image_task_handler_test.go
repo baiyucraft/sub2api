@@ -84,7 +84,13 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	router.POST("/v1/images/generations/async", h.Submit)
 	router.GET("/v1/images/tasks/:task_id", h.Get)
 
-	before := service.PendingReleaseSettlements().PendingUsageTasks
+	// Earlier gateway tests can still have queued usage writes. Let them
+	// finish before asserting ownership of the process-wide counter.
+	require.Eventually(t, func() bool {
+		return service.PendingReleaseSettlements().PendingUsageTasks == 0
+	}, time.Second, 10*time.Millisecond, "prior usage tasks did not drain")
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	requestCtx, cancelRequest := context.WithCancel(context.Background())
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations/async", strings.NewReader(`{"model":"gpt-image-1","prompt":"cat"}`)).WithContext(requestCtx)
 	req.Header.Set("Content-Type", "application/json")
@@ -93,7 +99,7 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	require.Equal(t, http.StatusAccepted, w.Code)
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	require.Equal(t, "3", w.Header().Get("Retry-After"))
-	require.Equal(t, before+1, service.PendingReleaseSettlements().PendingUsageTasks)
+	require.Equal(t, int64(1), service.PendingReleaseSettlements().PendingUsageTasks)
 
 	var accepted struct {
 		TaskID  string `json:"task_id"`
@@ -108,11 +114,14 @@ func TestAsyncImageHandlerSubmitAndPoll(t *testing.T) {
 	// The detached background request must survive completion of/cancellation
 	// from the short submission request.
 	cancelRequest()
-	close(release)
-	require.Eventually(t, func() bool {
-		got, err := tasks.Get(context.Background(), service.ImageTaskOwner{UserID: 7, APIKeyID: 9}, accepted.TaskID)
-		return err == nil && got.Status == service.ImageTaskStatusCompleted && service.PendingReleaseSettlements().PendingUsageTasks == before
-	}, time.Second, 10*time.Millisecond)
+	unblock()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), time.Second)
+	defer cancelDrain()
+	require.NoError(t, service.WaitForAsyncImageRequests(drainCtx))
+	require.Zero(t, service.PendingReleaseSettlements().PendingUsageTasks)
+	got, err := tasks.Get(context.Background(), service.ImageTaskOwner{UserID: 7, APIKeyID: 9}, accepted.TaskID)
+	require.NoError(t, err)
+	require.Equal(t, service.ImageTaskStatusCompleted, got.Status)
 
 	pollReq := httptest.NewRequest(http.MethodGet, accepted.PollURL, nil)
 	pollWriter := httptest.NewRecorder()

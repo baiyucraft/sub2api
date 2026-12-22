@@ -398,6 +398,9 @@ func validatePaymentRedeemCode(o *dbent.PaymentOrder, code *RedeemCode) error {
 	if code.Type != RedeemTypeBalance {
 		return fmt.Errorf("payment redeem code type mismatch for order %d: got %s", o.ID, code.Type)
 	}
+	if code.AdjustmentKind != nil && !redeemAdjustmentCountsAsRecharge(code) {
+		return fmt.Errorf("payment redeem code adjustment kind mismatch for order %d: got %q", o.ID, *code.AdjustmentKind)
+	}
 	if math.IsNaN(code.Value) || math.IsInf(code.Value, 0) || math.Abs(code.Value-o.Amount) > 1e-8 {
 		return fmt.Errorf("payment redeem code amount mismatch for order %d: expected %.8f, got %.8f", o.ID, o.Amount, code.Value)
 	}
@@ -451,7 +454,7 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 	case redeemActionRedeem:
 		// Code exists but unused — skip creation, proceed to redeem
 	}
-	if _, err := s.redeemService.redeemForPaymentFulfillment(ctx, o.UserID, o.RechargeCode); err != nil {
+	if _, err := s.redeemService.redeemForPaymentFulfillment(ctx, o); err != nil {
 		return fmt.Errorf("redeem balance: %w", err)
 	}
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
@@ -681,19 +684,19 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 
 	txCtx := dbent.NewTxContext(ctx, tx)
 	txClient := tx.Client()
-	alreadyAssigned, err := hasPaymentSubscriptionAssignmentAudit(txCtx, txClient, o.ID)
+	assignmentAudit, err := findPaymentSubscriptionAssignmentAudit(txCtx, txClient, o.ID)
 	if err != nil {
 		return fmt.Errorf("check subscription assignment audit: %w", err)
 	}
 
-	recoveredFromNote := false
-	var assignedSubscription *UserSubscription
-	if !alreadyAssigned {
+	assignment := paymentSubscriptionAssignmentDetails{GroupID: groupID, ValidityDays: days}
+	if assignmentAudit == nil {
+		var assignedSubscription *UserSubscription
 		orderNote := paymentSubscriptionOrderNote(o.ID)
 		existing, lookupErr := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
 		switch {
 		case lookupErr == nil && existing != nil && hasPaymentSubscriptionOrderNote(existing.Notes, orderNote):
-			recoveredFromNote = true
+			assignment.RecoveredFromNote = true
 			assignedSubscription = existing
 		case lookupErr != nil && !errors.Is(lookupErr, ErrSubscriptionNotFound):
 			return fmt.Errorf("check existing subscription assignment: %w", lookupErr)
@@ -711,11 +714,10 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 			}
 		}
 
-		detail, _ := json.Marshal(map[string]any{
-			"groupID":           groupID,
-			"validityDays":      days,
-			"recoveredFromNote": recoveredFromNote,
-		})
+		if assignedSubscription != nil {
+			assignment.SubscriptionID = paymentInt64Ptr(assignedSubscription.ID)
+		}
+		detail, _ := json.Marshal(assignment)
 		if _, err := txClient.PaymentAuditLog.Create().
 			SetOrderID(strconv.FormatInt(o.ID, 10)).
 			SetAction("SUBSCRIPTION_ASSIGNED").
@@ -724,8 +726,8 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 			Save(txCtx); err != nil {
 			if dbent.IsConstraintError(err) {
 				_ = tx.Rollback()
-				claimed, checkErr := hasPaymentSubscriptionAssignmentAudit(ctx, s.entClient, o.ID)
-				if checkErr == nil && claimed {
+				claimed, checkErr := findPaymentSubscriptionAssignmentAudit(ctx, s.entClient, o.ID)
+				if checkErr == nil && claimed != nil {
 					return s.subscriptionSvc.invalidateSubscriptionCaches(o.UserID, groupID)
 				}
 			}
@@ -733,22 +735,37 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 		}
 	} else {
 		slog.Info("subscription already assigned for order, skipping", "orderID", o.ID, "groupID", groupID)
-		assignedSubscription, err = s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
-		if err != nil && !errors.Is(err, ErrSubscriptionNotFound) {
-			return fmt.Errorf("load assigned subscription: %w", err)
+		if s.financialLedgerWriter != nil {
+			if assignmentAudit.Action == "SUBSCRIPTION_ASSIGNED" && strings.TrimSpace(assignmentAudit.Detail) != "" {
+				// Reuse the original subscription identity and recovery metadata
+				// when replaying the same ledger operation.
+				if err := json.Unmarshal([]byte(assignmentAudit.Detail), &assignment); err != nil {
+					return fmt.Errorf("decode subscription assignment audit: %w", err)
+				}
+			}
+			if assignment.SubscriptionID == nil {
+				// Older assignment audits did not record the subscription ID.
+				assignedSubscription, err := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
+				if err != nil && !errors.Is(err, ErrSubscriptionNotFound) {
+					return fmt.Errorf("load assigned subscription: %w", err)
+				}
+				if assignedSubscription != nil {
+					assignment.SubscriptionID = paymentInt64Ptr(assignedSubscription.ID)
+				}
+			}
 		}
 	}
-	if s.financialLedgerWriter != nil && assignedSubscription != nil {
+	if s.financialLedgerWriter != nil && assignment.SubscriptionID != nil {
 		if err := s.financialLedgerWriter.WriteSubscriptionLedger(txCtx, SubscriptionLedgerEntry{
 			UserID:         o.UserID,
-			SubscriptionID: paymentInt64Ptr(int64(assignedSubscription.ID)),
+			SubscriptionID: assignment.SubscriptionID,
 			EventKind:      "subscription_purchase",
 			Quantity:       float64(days),
 			SourceType:     "payment_order",
 			SourceID:       paymentInt64Ptr(o.ID),
 			OperationID:    fmt.Sprintf("payment-order:%d:subscription-assignment", o.ID),
 			EffectiveAt:    paymentLedgerEffectiveAt(o),
-			MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"recovered_from_note":%t}`, groupID, recoveredFromNote),
+			MetadataJSON:   fmt.Sprintf(`{"group_id":%d,"recovered_from_note":%t}`, groupID, assignment.RecoveredFromNote),
 		}); err != nil {
 			return fmt.Errorf("write subscription ledger: %w", err)
 		}
@@ -765,15 +782,29 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 	return nil
 }
 
-func hasPaymentSubscriptionAssignmentAudit(ctx context.Context, client *dbent.Client, orderID int64) (bool, error) {
-	count, err := client.PaymentAuditLog.Query().
+// The assignment audit captures the original identity and local recovery decision
+// used by the subscription ledger. Earlier audits may omit these fields.
+type paymentSubscriptionAssignmentDetails struct {
+	GroupID           int64  `json:"groupID"`
+	ValidityDays      int    `json:"validityDays"`
+	RecoveredFromNote bool   `json:"recoveredFromNote"`
+	SubscriptionID    *int64 `json:"subscriptionID,omitempty"`
+}
+
+func findPaymentSubscriptionAssignmentAudit(ctx context.Context, client *dbent.Client, orderID int64) (*dbent.PaymentAuditLog, error) {
+	audit, err := client.PaymentAuditLog.Query().
 		Where(
 			paymentauditlog.OrderIDEQ(strconv.FormatInt(orderID, 10)),
 			paymentauditlog.ActionIn("SUBSCRIPTION_ASSIGNED", "SUBSCRIPTION_SUCCESS"),
 		).
-		Limit(1).
-		Count(ctx)
-	return count > 0, err
+		// SUBSCRIPTION_ASSIGNED carries the recovery decision and precedes the
+		// legacy SUBSCRIPTION_SUCCESS marker in ascending action order.
+		Order(paymentauditlog.ByAction(), paymentauditlog.ByID()).
+		First(ctx)
+	if dbent.IsNotFound(err) {
+		return nil, nil
+	}
+	return audit, err
 }
 
 func paymentSubscriptionOrderNote(orderID int64) string {

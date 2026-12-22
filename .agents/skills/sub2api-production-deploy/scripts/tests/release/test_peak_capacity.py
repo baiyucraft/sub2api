@@ -571,8 +571,11 @@ def profile_300_migration_inputs():
     return manifest, snapshot
 
 
-def test_profile_300_estimate_never_overrides_formal_preflight(doctor, tmp_path, profile_300_migration_inputs):
-    manifest, snapshot = profile_300_migration_inputs
+@pytest.mark.parametrize('target_profile', ['300', '301'])
+def test_estimate_never_overrides_formal_preflight(doctor, tmp_path, profile_300_migration_inputs, target_profile):
+    manifest, snapshot = deepcopy(profile_300_migration_inputs)
+    manifest['profile'] = target_profile
+    manifest['release_id'] = target_profile + manifest['release_id'][3:]
     (tmp_path / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
     (tmp_path / 'production-snapshot.json').write_text(json.dumps(snapshot), encoding='utf-8')
 
@@ -595,6 +598,8 @@ def test_profile_300_estimate_never_overrides_formal_preflight(doctor, tmp_path,
     assert report['nodes']['racknerd']['filesystems'][0]['reserve_bytes'] == 10 * GIB
     assert estimate['status'] == 'diagnostic_only' and estimate['estimated_sufficient'] is True
     assert estimate['estimates']['migration_bytes'] == 256 * 1024 ** 2
+    assert estimate['binding']['profile'] == target_profile
+    assert estimate['estimates']['migration_kind'] == f'profile_{target_profile}_estimate'
     assert estimate['binding']['target_commit'] == PROFILE_300_TARGET
     assert estimate['binding']['production_snapshot_sha256'] == snapshot_sha256(snapshot)
     assert len(estimate['binding']['pending']) == 11
@@ -606,13 +611,16 @@ def test_profile_300_estimate_never_overrides_formal_preflight(doctor, tmp_path,
         assert normal['phase_bytes'][phase] - proposed['phase_bytes'][phase] == 64 * GIB - 256 * 1024 ** 2
 
 
-@pytest.mark.parametrize('drift', ['profile', 'blue_green', 'target', 'source', 'source_image', 'full',
+@pytest.mark.parametrize('drift', ['profile', 'unreviewed', 'blue_green', 'target', 'source', 'source_image', 'full',
                                    'snapshot_digest', 'snapshot_order', 'plan_order', 'pending_applied',
                                    'pending_checksum', 'checksum_policy'])
 def test_profile_300_estimate_rejects_plan_or_identity_drift(profile_300_migration_inputs, drift):
     manifest, snapshot = deepcopy(profile_300_migration_inputs)
     if drift == 'profile':
         manifest['profile'] = '301'
+    elif drift == 'unreviewed':
+        manifest['profile'] = '302'
+        manifest['release_id'] = '302' + manifest['release_id'][3:]
     elif drift == 'blue_green':
         manifest['deployment_mode'] = 'blue-green'
     elif drift == 'target':
@@ -641,8 +649,8 @@ def test_profile_300_estimate_rejects_plan_or_identity_drift(profile_300_migrati
         snapshot['plan'] = plan_migrations(manifest['migration_catalog'], snapshot['schema_migrations'])
         manifest['production_snapshot_sha256'] = snapshot_sha256(snapshot)
         manifest['catalog_sha256'] = snapshot['plan']['catalog_sha256']
-    assert capacity.profile_300_migration_budget_binding(manifest, snapshot) is None
-    assert capacity.estimate_profile_300_migration_capacity(PROFILE, {}, manifest, snapshot) is None
+    assert capacity.migration_319_329_budget_binding(manifest, snapshot) is None
+    assert capacity.estimate_migration_319_329_capacity(PROFILE, {}, manifest, snapshot) is None
 
 
 @pytest.mark.parametrize('separate', [True, False])

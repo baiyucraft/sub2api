@@ -1068,24 +1068,34 @@ func (r *userRepository) UpdateBalance(ctx context.Context, id int64, amount flo
 }
 
 func (r *userRepository) ApplyRedeemBalanceAdjustment(ctx context.Context, id int64, delta float64) error {
+	_, err := r.ApplyRedeemBalanceAdjustmentWithChange(ctx, id, delta)
+	return err
+}
+
+// ApplyRedeemBalanceAdjustmentWithChange returns the balance immediately before
+// and after applying the floor-at-zero redemption rule.
+func (r *userRepository) ApplyRedeemBalanceAdjustmentWithChange(ctx context.Context, id int64, delta float64) (service.BalanceChange, error) {
 	const updateSQL = `
+		WITH previous AS (
+			SELECT id, balance
+			FROM users
+			WHERE id = $2 AND deleted_at IS NULL
+			FOR UPDATE
+		)
 		UPDATE users
-		SET balance = GREATEST(balance + $1, 0), updated_at = NOW()
-		WHERE id = $2 AND deleted_at IS NULL
+		SET balance = GREATEST(previous.balance + $1, 0), updated_at = NOW()
+		FROM previous
+		WHERE users.id = previous.id
+		RETURNING previous.balance, users.balance
 	`
-	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(ctx, updateSQL, delta, id)
+	change, ok, err := scanBalanceChange(ctx, clientFromContext(ctx, r.client), updateSQL, delta, id)
 	if err != nil {
-		return err
+		return service.BalanceChange{}, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return err
+	if !ok {
+		return service.BalanceChange{}, service.ErrUserNotFound
 	}
-	if affected == 0 {
-		return service.ErrUserNotFound
-	}
-	return nil
+	return change, nil
 }
 
 // DeductBalance 扣除用户余额

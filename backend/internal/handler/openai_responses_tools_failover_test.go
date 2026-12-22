@@ -117,6 +117,45 @@ func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 	}
 }
 
+func TestResponsesSolToolsFailurePriority(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name         string
+		capabilities []bool
+		statuses     []int
+		wantIDs      []int64
+		wantStatus   int
+	}{
+		{"incompatible_then_upstream", []bool{false, true}, []int{503}, []int64{2}, 503},
+		{"upstream_then_incompatible", []bool{true, false}, []int{503}, []int64{1}, 503},
+		{"latest_upstream", []bool{true, true}, []int{502, 503}, []int64{1, 2}, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var responses []*http.Response
+			for _, status := range tc.statuses {
+				responses = append(responses, &http.Response{
+					StatusCode: status,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable","type":"server_error"}}`)),
+				})
+			}
+			upstream := newAstraProCapturedUpstream(responses...)
+			h, repo := newSolToolsFailoverHandler(t, solToolsTestAccounts(tc.capabilities...), upstream)
+			h.maxAccountSwitches = 1
+			c, rec := newAstraProFailoverContext(t, solToolsTestRequest(false))
+
+			h.Responses(c)
+
+			_, ids, _ := upstream.snapshot()
+			require.Equal(t, tc.wantIDs, ids)
+			require.Equal(t, 2, repo.selectorCalls())
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+			require.Equal(t, tc.wantStatus, c.GetInt(service.OpsUpstreamStatusCodeKey))
+		})
+	}
+}
+
 func TestResponsesSolPlainTextStillUsesChatAccount(t *testing.T) {
 	upstream := newAstraProCapturedUpstream(&http.Response{
 		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},

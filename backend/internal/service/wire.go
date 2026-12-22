@@ -395,6 +395,8 @@ func ProvideAuthService(
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 	authCacheInvalidator APIKeyAuthCacheInvalidator,
 	mcpOAuthService *MCPOAuthService,
+	ledgerWriter FinancialLedgerWriter,
+	extraCostService *ExtraCostService,
 ) *AuthService {
 	svc := NewAuthService(
 		entClient,
@@ -413,6 +415,7 @@ func ProvideAuthService(
 	)
 	svc.SetTencentCaptchaService(tencentCaptchaService)
 	svc.SetAliyunCaptchaService(aliyunCaptchaService)
+	svc.SetSignupAccounting(ledgerWriter, extraCostService)
 	svc.SetAuthCacheInvalidator(authCacheInvalidator)
 	if mcpOAuthService != nil {
 		svc.SetMCPGrantRevoker(mcpOAuthService)
@@ -1385,7 +1388,7 @@ var ProviderSet = wire.NewSet(
 	NewAccountService,
 	NewProxyService,
 	NewProxyIPGroupAdminService,
-	NewRedeemService,
+	ProvideRedeemService,
 	NewPromoService,
 	NewUsageService,
 	ProvideUsageExportService,
@@ -1394,7 +1397,7 @@ var ProviderSet = wire.NewSet(
 	NewBillingService,
 	ProvideBillingCacheService,
 	NewAnnouncementService,
-	NewAdminService,
+	ProvideAdminService,
 	NewGatewayService,
 	ProvideOpenAIGatewayService,
 	wire.Bind(new(PluginAccountDirectory), new(*OpenAIGatewayService)),
@@ -1501,7 +1504,7 @@ var ProviderSet = wire.NewSet(
 	NewModelPlazaService,
 	NewContentModerationService,
 	NewAffiliateService,
-	NewDailyActivityService,
+	ProvideDailyActivityService,
 	ProvidePaymentConfigService,
 	ProvidePaymentService,
 	ProvidePaymentOrderExpiryService,
@@ -1543,11 +1546,107 @@ func ProvideBalanceNotifyService(emailService *EmailService, settingRepo Setting
 	return svc
 }
 
+// ProvideAdminService creates the admin service with its wallet and cost dual writes.
+func ProvideAdminService(
+	cfg *config.Config,
+	userRepo UserRepository,
+	groupRepo AdminGroupRepository,
+	accountRepo AdminAccountRepository,
+	upstreamConfigRepo UpstreamConfigRepository,
+	proxyRepo ProxyRepository,
+	apiKeyRepo APIKeyRepository,
+	redeemCodeRepo RedeemCodeRepository,
+	userGroupRateRepo UserGroupRateRepository,
+	userRPMCache UserRPMCache,
+	billingCacheService *BillingCacheService,
+	proxyProber ProxyExitInfoProber,
+	proxyLatencyCache ProxyLatencyCache,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	entClient *dbent.Client,
+	settingService *SettingService,
+	defaultSubAssigner DefaultSubscriptionAssigner,
+	userSubRepo UserSubscriptionRepository,
+	privacyClientFactory PrivacyClientFactory,
+	runtimeBlocker AccountRuntimeBlocker,
+	sub2APIRateSync Sub2APIUpstreamRateSyncTrigger,
+	affiliateService *AffiliateService,
+	dailyActivityService *DailyActivityService,
+	compositeRouteRepo CompositeModelRouteRepository,
+	compositeResolver *CompositeRouteResolver,
+	channelCacheInvalidator ChannelCacheInvalidator,
+	proxyIPGroupRepo ProxyIPGroupRepository,
+	billingService *BillingService,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	ledgerWriter FinancialLedgerWriter,
+	extraCostService *ExtraCostService,
+) AdminService {
+	// NewAdminService always returns an *adminServiceImpl.
+	svc := NewAdminService(
+		cfg,
+		userRepo,
+		groupRepo,
+		accountRepo,
+		upstreamConfigRepo,
+		proxyRepo,
+		apiKeyRepo,
+		redeemCodeRepo,
+		userGroupRateRepo,
+		userRPMCache,
+		billingCacheService,
+		proxyProber,
+		proxyLatencyCache,
+		authCacheInvalidator,
+		entClient,
+		settingService,
+		defaultSubAssigner,
+		userSubRepo,
+		privacyClientFactory,
+		runtimeBlocker,
+		sub2APIRateSync,
+		affiliateService,
+		dailyActivityService,
+		compositeRouteRepo,
+		compositeResolver,
+		channelCacheInvalidator,
+		proxyIPGroupRepo,
+		billingService,
+		userPlatformQuotaRepo,
+	).(*adminServiceImpl)
+	svc.SetWalletLedgerWriter(ledgerWriter)
+	svc.SetExtraCostService(extraCostService)
+	return svc
+}
+
+// ProvideRedeemService creates the redeem service with its wallet and subscription ledger writer.
+func ProvideRedeemService(
+	redeemRepo RedeemCodeRepository,
+	userRepo UserRepository,
+	subscriptionService *SubscriptionService,
+	cache RedeemCache,
+	billingCacheService *BillingCacheService,
+	entClient *dbent.Client,
+	authCacheInvalidator APIKeyAuthCacheInvalidator,
+	affiliateService *AffiliateService,
+	ledgerWriter FinancialLedgerWriter,
+) *RedeemService {
+	svc := NewRedeemService(redeemRepo, userRepo, subscriptionService, cache, billingCacheService, entClient, authCacheInvalidator, affiliateService)
+	svc.SetWalletLedgerWriter(ledgerWriter)
+	return svc
+}
+
+// ProvideDailyActivityService creates the activity service with its reward ledger writer.
+func ProvideDailyActivityService(db *sql.DB, settings *SettingService, ledgerWriter FinancialLedgerWriter) *DailyActivityService {
+	svc := NewDailyActivityService(db, settings)
+	svc.SetWalletLedgerWriter(ledgerWriter)
+	return svc
+}
+
 // ProvidePaymentService creates PaymentService and attaches notification email delivery.
-func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, dailyActivityService *DailyActivityService) *PaymentService {
+func ProvidePaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService, notificationEmailService *NotificationEmailService, dailyActivityService *DailyActivityService, ledgerWriter FinancialLedgerWriter) *PaymentService {
 	svc := NewPaymentService(entClient, registry, loadBalancer, redeemService, subscriptionSvc, configService, userRepo, groupRepo, affiliateService)
 	svc.SetNotificationEmailService(notificationEmailService)
 	svc.SetDailyActivityService(dailyActivityService)
+	svc.SetFinancialLedgerWriter(ledgerWriter)
 	return svc
 }
 
