@@ -11,7 +11,7 @@ description: 面向 Sub2API fork 的构建、开发门禁、应用与独立插�
 
 Profile 297 起，申请自动发布时使用 `release.py deploy-auto`，明确蓝绿使用 `release.py deploy-blue-green`。两者都要求目标为当前 HEAD，证据不足即暂停，不会自动停机。296 缺内部探针时，需要单独授权 `deploy-downtime` 升级到支持探针及后台锁的版本后，重新按真实活动镜像签发蓝绿 Gate。操作前阅读 [蓝绿发布与恢复](references/blue-green.md)、[双实例容量与持续核验](references/blue-green-watchdog.md) 和 [VM 演练](references/bluegreen-vm.md)。
 
-发布前按[预检与失败处理](references/release-runner-lifecycle.md#预检与失败处理)核对签名恢复证据、容量和构建依赖。发布后核对 `release-report.json` 与 `verify-result`，再按[只读业务抽验](references/postrelease-business.md)核对折扣和抽奖资格。
+发布前按[预检与失败处理](references/release-runner-lifecycle.md#预检与失败处理)核对签名恢复证据、容量和构建依赖。日常发布在核对 `release-report.json`、`verify-result` 和发布后 doctor，完成[适用的只读业务抽验](references/postrelease-business.md)及正常清理后收口。上线后版本基线演练须另行明确授权。
 
 普通停机发布完成最终 SHA 的适用业务回归并推送后，运行一次 `release.py deploy-downtime`。默认使用 HEAD 完整 SHA、当前登记的 profile 和 downtime。存在本地 `.release/deploy.local.json` 时复用 `schema/profile/mode` 并核对 `commit`，`deploy-downtime` 仅在未指定 `--config`、`--commit` 和 `--profile`、本地配置为停机模式且登记版本已过期时，核实旧提交属于 HEAD 历史，再同时选用当前登记版本与完整 HEAD。在启动时再次比对 HEAD。显式指定的目标、当前版本配置及其他命令沿用原有校验。后台 worker 在同一把锁下运行本地 doctor。原 `release.py deploy-follow --recovery-gate-mode auto --lang zh-CN --heartbeat 60` 也可用。配置不能改变迁移、发布限制或恢复门禁。具体命令和验收见 [下次发布只调整输入](references/release-runner-lifecycle.md#下次发布只调整输入)。
 
@@ -28,7 +28,7 @@ Profile 297 起，申请自动发布时使用 `release.py deploy-auto`，明确�
 ## 不可违反的边界
 
 - 读取 `.ssh.local` 只能作为连接输入；禁止输出、提交或记录密码、私钥、token、`.env`、完整环境变量、展开后的 Compose 和原始连接资料。
-- 用户已授权发布或恢复演练时，所需的新备份加密 identity 由执行器自行准备：优先复用权限合格且可证明匹配的专用 identity；缺失时自动生成唯一的新 age X25519 identity，用其公开 recipient 加密新建备份，不再询问用户是否生成、要求用户提供私钥或指定存放路径。私钥持久保存在工作区外的用户专属安全存储，隔离恢复环境仅使用受控副本；生成、权限、持久保管、加解密自检及新资产真实恢复均需验证。新 key 不能解密旧密文；本次未取得旧资产匹配 key 时保留旧资产并报告其恢复验证未完成，当前发布采用新建备份继续验证。普通停机回退使用已校验的临时明文恢复包，无需提供解密私钥。备份 key 与 VM Gate/DR Ed25519 签名信任根分别管理，本条不授权替换签名信任根、改写旧证据或绕过门禁。完整规则见 [备份密钥自动准备](references/backup-and-restore.md#备份密钥自动准备)。
+- 用户已授权发布或恢复演练时，所需的新备份加密 identity 由执行器自行准备。优先复用权限合格且可证明匹配的专用 identity。缺失时自动生成唯一的新 age X25519 identity，用其公开 recipient 加密新建备份，无需用户提供私钥或指定存放路径。私钥持久保存在工作区外的用户专属安全存储，隔离恢复环境仅使用受控副本。验证密钥生成、权限、持久保管和加解密自检。新资产的真实恢复按适用发布门禁或独立授权演练的合同验证。新 key 不能解密旧密文。未取得旧资产匹配 key 时，保留旧资产并报告其恢复验证未完成，当前发布采用新建备份继续验证。普通停机回退使用已校验的临时明文恢复包，无需提供解密私钥。备份 key 与 VM Gate/DR Ed25519 签名信任根分别管理，本条不授权替换签名信任根、改写旧证据或绕过门禁。完整规则见 [备份密钥自动准备](references/backup-and-restore.md#备份密钥自动准备)。
 - 生产节点的发布命令、状态检查、镜像与恢复包传输必须使用 `.ssh.local` 中配置的 SSH 路由；当配置指定 SSH 中继时，必须使用其中登记的 relay observer、listen address 和端口。禁止静默回退到本机 SOCKS、legacy relay 或直连；配置不完整或路由失败时必须停止。
 - 远程写操作须在用户已授权的范围内执行；用户已明确授权部署或恢复演练时，必要的准备、门禁、切换和收口连续执行，不逐阶段重复询问。新增范围的写操作另行授权；只读核验采用字段白名单。
 - 生产旧容器在 candidate 构建、传输和验证完成前保持运行。
@@ -202,8 +202,8 @@ Profile 265 的兼容审阅绑定 `aeb410bccc524164bdafbd3db865d4f5f588aced` →
 4. 对需要 VM 门禁的改动，导入同一镜像、验证 VM 本地数据边界和容器行为；前后端混合改动的真实浏览器联调直接使用 VM Gate，不启动本机后端。
 5. 后端/数据库/fork/配置发布前执行生产备份门禁；不兼容迁移使用不会自动恢复写入的维护备份路径。
 6. 应用发布只切换 `sub2api` 容器；运维资产只执行获批的目标操作。两者都按适用范围完成 生产节点 直连和 中继节点 PROXY v2 验收。
-7. 适用的应用发布在生产通过后处理版本基线：`candidate -> 实际 PostgreSQL/Redis 隔离恢复 -> verified`。`ops-readonly-assets` 和不涉及应用/恢复点的 `ops-control-assets` 明确记录 `not_applicable`。
-8. 按 [final-report.md](references/final-report.md) 输出脱敏结果；基线失败时只能报告 `partial`。
+7. 完成生产验真、发布后 doctor、适用业务抽验和正常清理。
+8. 按 [final-report.md](references/final-report.md) 输出脱敏结果。日常发布填写 `baseline_status=not_required` 和 `baseline_blocker=not_applicable`。原始机器报告中的 `postrelease_dr_baseline_unproven` 原样保留。它仅表示该报告未取得基线证明，不列入日常发布待办，不触发演练或影响发布结论。既有或已启动的独立演练按实况单列。
 
 ## 浏览器验收服务路由
 
@@ -359,8 +359,8 @@ jq -cS '.manifest.migration_sha256' | sha256sum
 
 ### 生产成功与灾备基线
 
-- `verify-result=verified` 只证明生产切换成功。完整发布还需要真实隔离恢复、PostgreSQL/Redis 与 TTL 对账、签名 evidence 和 verified pointer 晋升。
-- 新备份缺少解密 identity 时执行器自动生成并验证，不再要求用户提供；缺仓库化恢复 helper、自动准备失败或真实恢复未完成时，将版本基线报告为 `partial` 并保留 candidate。旧密文缺原 key 另报历史恢复能力缺口；禁止用 synthetic evidence 冒充真实恢复或 verified 基线。
+- 常规发布按 `verify-result`、发布后 doctor、适用业务抽验和正常清理收口。生产备份、日备保留、发布前适用的专项或 Full DR/VM Gate，以及已消费发布的后置收口均执行对应合同。
+- 另行明确授权版本基线演练后，按[版本基线状态机](references/backup-and-restore.md#版本基线状态机)完成新采集、传输、隔离恢复、独立审阅、签发和晋升。演练未安排时按正常生命周期处理 VM，无需预留 VM、安排续查或自动重试。既有或已启动的演练保留原证据、candidate 和已验证指针，按真实状态单列。
 
 ### 一次性收口清单
 
@@ -376,7 +376,7 @@ jq -cS '.manifest.migration_sha256' | sha256sum
 - 候选目录和晋升 staging 必须用显式 `install` 建立 owner、mode、link count；不要用 `cp -a` 作为安全合同。锁文件、candidate pointer、verified pointer、临时目录和旧 verified 目标都要分别检查 canonical path、权限和 checksum。
 - 远端 runner 隐藏 stderr 时，不能凭空重试写操作，也不能为了诊断放宽生产 allowlist。只允许在一次性测试环境启用受控诊断，先从 committed marker、pointer、checksum 和进程状态重建事实，再决定是否继续。
 - 测试中的文件集合排序固定使用 `LC_ALL=C sort`（含 `sort -z`），文件集合、字段 allowlist 必须与真实输出顺序和合同一致；测试误报也必须修复后重跑完整集成，不能把“晋升已成功但断言失败”当作未提交而重复晋升。
-- bootstrap 的 synthetic evidence 只能验证 verifier、trust 和 signer 安装；真实基线必须使用独立 drill ID、真实 candidate checksum，并在 VM/隔离环境完成解密、镜像 ID、Compose、PostgreSQL、Redis、migration、计数和临时材料销毁。任一缺失都只能报告 `partial`。
+- bootstrap 的 synthetic evidence 只能验证 verifier、trust 和 signer 安装。独立版本基线演练必须使用唯一 drill ID、真实 candidate checksum，并在 VM 或隔离环境完成解密、镜像 ID、Compose、PostgreSQL、Redis、migration、计数和临时材料销毁。演练已开始但任一验证未完成时，演练状态记为 `partial`。
 
 ## 相关文档
 

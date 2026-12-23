@@ -37,7 +37,7 @@ Compose 备份必须保存完整的文件引用闭包：基础 Compose、`.env` 
 生产节点
   ├─ 生产 PostgreSQL / Redis / Sub2API
   ├─ 生成本地加密 daily 包
-  ├─ 生成发布 recovery point 和版本基线 candidate
+  ├─ 生成发布 recovery point，另行授权演练时才生成版本基线 candidate
   └─ 受限上传 artifact + checksum
              |
              v
@@ -70,7 +70,7 @@ ${deployment.backup_upload.node}
 
 ### 版本基线
 
-生产验收后生成 image/config 与 recovery point 引用的加密 candidate。candidate 只有完成实际 PostgreSQL/Redis 隔离恢复后，才可原子晋升为 `verified`。
+日常发布无需新增版本基线。仅在另行授权演练时，按[版本基线状态机](#版本基线状态机)生成包含 image/config 与 recovery point 引用的加密 candidate。完成 PostgreSQL/Redis 真实隔离恢复、独立审阅和签发后，才可原子晋升为 `verified`。
 
 纯前端发布可以免除新的数据库协调恢复点，但不能免除 Compose 备份、candidate image ID 和回滚镜像记录。
 
@@ -230,6 +230,8 @@ OK <name> <sha256>
 `backup-recipient.txt`；正式 `backup.sh` 再次核对指纹，显式用于本次备份。
 这不改变 daily recipient，也不把解密 identity 复制到生产或备份机。
 
+下列版本基线步骤仅用于另行明确授权的演练。日常发布完成生产验真、适用业务抽验和正常清理后收口。
+
 停机发布的四文件恢复点晋升，与版本基线的七文件 candidate 是两个合同。
 `full-recovery-capture.sh` 在停机切换完成、candidate 已成为运行镜像后，以
 `CAPTURE_PURPOSE=postrelease`、同一正式 `RELEASE_ID` 和
@@ -280,10 +282,10 @@ candidate-created
 11. VM 把白名单结果写入固定 `dr-evidence/<release-id>/<drill-id>/evidence.json`；文件必须包含严格 schema、候选与迁移 checksum、全部恢复断言、时间字段以及 Redis TTL 对账等式。只允许通过 `/usr/local/libexec/sub2api-sign-dr-evidence` 使用既有 signer 身份签名，禁止直接调用私钥。
 12. 操作端使用仓库 trust key验签，备份机再次核对 evidence/signature checksum、candidate pointer 和全部绑定字段；任一不一致停止。
 
-postrelease collector 的执行串必须保持为：
+独立版本基线演练按以下顺序执行。
 
 ```text
-停机切换完成
+独立演练授权已核实，正式发布与运行镜像已复核
   -> CAPTURE_PURPOSE=postrelease fresh full-recovery-capture
   -> stage-dr-baseline-candidate (artifact + receipt + Gate + candidate archive)
   -> full_recovery_drill optional postrelease_candidate
@@ -299,7 +301,7 @@ postrelease collector 的执行串必须保持为：
 13. 全部通过后原子晋升 candidate 并原子更新 `verified` pointer。
 14. 晋升完成前保留旧 verified baseline。
 
-任何步骤失败：旧 verified 不变，报告 `partial: production healthy, disaster-recovery baseline incomplete`，不得报告完整成功。
+任何步骤失败时，独立演练记为 `partial` 并记录实际阻塞。保留旧 `verified`、已有 candidate 和原始证据。
 
 ### 真实恢复的前置阻断
 
@@ -555,7 +557,7 @@ backup-host-space-clean.sh dry-run
 2. 生成前选定与一次性 Guest、Gate 临时目录及单台 VM 生命周期分离的安全保管位置；需要向隔离恢复环境传入私钥时使用受控副本并单独验证其权限。私钥不得进入 Git、工作区 `.tmp`、日志、终端输出、生产机、中继节点 或异地备份机，也不得作为命令行参数或完整环境输出。
 3. 登记 key 版本、生成时间、recipient 与 identity 的 SHA-256、权限检查结果和私有存储引用。公开报告和演练证据只保留版本、指纹、布尔状态及时间，不暴露私钥或存储连接资料；私有引用用于后续自动定位，不能只依靠当前进程记忆。
 4. 使用新 key 做一次小型临时加密/解密自检并核对字节，随后销毁测试明文和隔离环境中的临时私钥副本。自检只证明 key 可用，不能作为真实 PostgreSQL/Redis 恢复、full DR 或版本基线通过的证据。
-5. 只将公开 recipient 传给新建备份的受控加密步骤，使用唯一资产身份，并将 key 版本与 recipient 指纹绑定到新资产来源证据；现有已签 manifest 不回写。新资产须绑定当前生产 image、完整 Compose/config 闭包与一致的 PostgreSQL/Redis 快照，再进入真实隔离恢复、独立审阅、受信签名和原子晋升。生成 key 不代表这些入口已实现或门禁已通过。
+5. 只将公开 recipient 传给新建备份的受控加密步骤。使用唯一资产身份，将 key 版本与 recipient 指纹绑定到新资产来源证据，保留现有已签 manifest 原字节。新资产须绑定当前生产 image、完整 Compose/config 闭包与一致的 PostgreSQL/Redis 快照。发布前适用的恢复门禁及独立授权的演练须完成各自要求的真实隔离恢复和独立审阅，版本基线经受信签名后方可原子晋升。
 6. 新 identity 无法解密旧密文。旧 key 缺失时，保留旧密文及原证据，明确记录历史恢复能力缺口；为当前发布新建并验证备份，不能把新 key 指纹写入旧 manifest 或将旧资产标为已恢复。更换既有 daily/生产备份 recipient 属于单独的密钥轮换，不能借一次演练静默修改。
 7. 新 key 的持久主副本不属于 Gate/Guest 临时清理范围，至少保留到所有引用资产按既有 retention 合同退役。新基线真实恢复、独立签名和原子晋升完成前保留旧 verified 指针与旧 key；旧 key 的后续保留仍由其引用资产决定。
 
@@ -582,7 +584,7 @@ python -m release.backup_keys
 
 ### Full DR 与发布后基线的可重跑调度串
 
-以下顺序只记录入口和依赖，私有路径以执行器实际 root-only staging 为准；命令不会把 key、identity 或原始请求写入终端：
+以下命令使用执行器的 root-only staging，终端仅记录允许输出的摘要。发布前分类要求 Full DR 时，按以下顺序执行。
 
 ```text
 backup_keys
@@ -593,6 +595,13 @@ backup_keys
   -> full_recovery_authorization request (collector receipt + 独立 approval)
   -> full_recovery_authorization sign / sign-full-recovery-review.sh (同一签发入口二选一)
   -> deploy-follow --full-recovery-evidence (VM Gate / downtime deploy)
+  -> verify-result、发布后 doctor、适用业务抽验、正常清理
+```
+
+另行明确授权上线后版本基线演练时，按以下顺序执行。
+
+```text
+复核正式 release 和运行镜像
   -> fresh CAPTURE_PURPOSE=postrelease full-recovery-capture.sh
   -> stage-dr-baseline-candidate.sh <release-id> <private-stage> <artifact-sha256>
   -> full_recovery_drill run (配置含 postrelease_candidate；同 Guest docker load/inspect)

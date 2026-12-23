@@ -313,7 +313,7 @@ signed image/迁移/业务不变量
 6. 无论继续候选还是恢复旧版，都要恢复 backup units；成功候选还要恢复自动同步。
 7. 最终必须由当前 commit 中已实现、经过测试并有明确命令/参数的 runner/reconciliation 入口原子 consume/reconcile active claim 并更新结构化状态。禁止手工改 JSON、删除 marker 或伪造 `verified`。不满足 claim-only 条件时保持 `blocked_reconciliation`，先完成现场审计，不用一次性脚本代替。
 
-人工 reconciliation 完成发布至少要求：运行 image 等于 signed candidate、迁移与业务不变量通过、生产开关符合计划、direct/中继节点 health 通过、streaming 与 usage attribution 明确记录 `not_checked`、backup timer 与自动同步恢复、claim 已消费且 post-deploy doctor 通过。若真实隔离恢复未完成，整体仍报告 `partial: production healthy, disaster-recovery baseline incomplete`。
+人工 reconciliation 完成发布至少要求运行 image 等于 signed candidate、迁移与业务不变量通过、生产开关符合计划、direct/中继节点 health 通过、streaming 与 usage attribution 明确记录 `not_checked`、backup timer 与自动同步恢复、claim 已消费且 post-deploy doctor 通过。发布前适用的恢复门禁按原合同核验。独立授权的发布后演练按实际恢复和签发状态单列。
 
 ## 故障预检表
 
@@ -462,7 +462,7 @@ Redis 延迟注入的 150 秒启动观察预算从本次 `redis_restored.started
 
 `request` 和 `sign` 处理实际 collector receipt 与完成后的独立审阅批准。`sign-full-recovery-review.sh` 使用既有固定 Ed25519 身份。完整证据仍由 `recovery_evidence.py` 重算 Git、分类、资产与全部真实恢复字段。实际 Guest 失败保留 root-only 诊断。
 
-Guest manifest 必须绑定实际 Docker 版本、离线 daemon 配置和 Compose 插件字节，provisioning 显式核验 UTC zoneinfo；capture release 命名空间不得冒充真实生产 source commit/profile/version。发布后基线另用 fresh postrelease capture 和同 Guest candidate-load receipt，独立 findings 绑定 exact bundle/engine/rootfs/time，保留旧晋升器 TTL 等式与旧 `verified`。执行顺序与 runtime 前置基准见 [Full DR 与发布后基线调度串](backup-and-restore.md#full-dr-与发布后基线的可重跑调度串)；这些前置观察不证明真实恢复或基线晋升。
+Guest manifest 必须绑定实际 Docker 版本、离线 daemon 配置和 Compose 插件字节，provisioning 显式核验 UTC zoneinfo。capture release 命名空间不得冒充真实生产 source commit/profile/version。另行授权的发布后版本基线演练使用 fresh postrelease capture 和同 Guest candidate-load receipt。独立 findings 绑定 exact bundle/engine/rootfs/time，保留旧晋升器 TTL 等式与旧 `verified`。按[调度顺序](backup-and-restore.md#full-dr-与发布后基线的可重跑调度串)核验 runtime 前置条件，再分别取得实际恢复和晋升证据。
 
 ### probe_config_identity 与恢复前认证
 

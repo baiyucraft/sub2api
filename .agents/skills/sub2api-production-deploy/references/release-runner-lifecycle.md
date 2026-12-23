@@ -197,7 +197,7 @@ python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py clea
    - 放弃续办时执行 `reconcile-before-claim-preserve <release_id>`，随后 `verify-before-claim-preserve <release_id>` 核实释放及 VM 保持运行。
    - 同 Gate 续办使用 `resume-before-claim <release_id>`，要求签名、时效、目标和执行器仍匹配。新证据保存在 `before-claim-resume/`，原失败记录保留。中断后保留现场对账，禁止重复执行或移除尝试目录。
    - 续办中断后先按原 ID 执行 `reconcile-inspect`。仍无领取且现场与原观察相符时用 `close-before-claim <release_id>` 收口。已领取且允许恢复时用 `rollback <release_id> --mode recover`。已消费且生产验证成功时用 `finalize-consumed <release_id> --preserve-running-vm` 核实终态。共享 owner 已提交而终态回执缺失时，按既有提交证明核对后补回执。若续办新建的暂存目录归属无法核实，即使目录为空也保留租约和原件。意图或回执损坏、消费状态不明、需要协调灾备时同样停止自动收口。
-6. 从 `release-report.json` 查看分段时长、迁移、镜像、备份、失败阶段和待核项。以签名、原生 `verify-result` 及发布后 doctor 判定结果。按[只读业务抽验](postrelease-business.md)核对实际切流后样本，证据不足时记录缺项。
+6. 从 `release-report.json` 查看分段时长、迁移、镜像、备份、失败阶段和待核项。以签名、原生 `verify-result` 及发布后 doctor 判定结果。按[只读业务抽验](postrelease-business.md)核对适用的实际切流后样本，证据不足时记录缺项。正常清理完成后收口。版本基线演练需要独立明确授权，日常发布无需为该演练预留 VM、安排续查或自动重试。
 
 普通发布不携带上一轮的 `--full-recovery-evidence`，也不调用 `.tmp/full-dr-*` 中的临时 driver。实际分类要求 full 时，先按 [Full DR 调度依赖](backup-and-restore.md#full-dr-与发布后基线的可重跑调度串) 完成当前目标、当前 helper 和新真实恢复资产的独审与受信签名，再将验真的新证据传给同一 `deploy-follow`；本次临时调度器仍绑定本代输入，尚不是可直接替换配置复用的正式入口。
 
@@ -250,7 +250,7 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py verify-recove
 
 `downtime_seconds` 单列请求等待、排空与停写、切换前检查、迁移与启动、重开入口、双路验真和收尾。`drain_to_reopen` 和 `stopped_to_reopen` 优先从停写回执中的 UTC `drain_started_at` 和 `stopped_at` 分别算至 `nginx_reloaded`，`downtime_timing_source` 为 `utc_receipt`。回执缺失或无效时用 `downtime_draining` 和 `downtime_stopped` 的阶段时间估算，明确标为 `stage_estimate`。生产历史按秒记录，零秒表示两个事件处于同一秒，区间端点缺失或倒序返回 `null`。这些区间有重叠，不能相加估算公网中断时间。
 
-`migrations.profile_new` 与 `migrations.gate_pending` 分别列出版本增量与本次候选迁移计划。`verification` 只有在现有验真入口及镜像、claim 证据一致时才标为 `verified`。`outstanding` 记录未验项目，发布后 DR 基线另行核对。报告只用于复盘，验收仍需原始签名和收据。
+`migrations.profile_new` 与 `migrations.gate_pending` 分别列出版本增量与本次候选迁移计划。`verification` 只有在现有验真入口及镜像、claim 证据一致时才标为 `verified`。`outstanding` 原样保留，日常发布按[最终报告约定](final-report.md#版本基线)处理其中的基线证明标签。验收仍需原始签名和收据。
 
 `failure` 汇总失败阶段、类别、退出码和处理建议。`full_dr_export` 表示按目标提交导出恢复工具包，`vm_validate` 表示 VM 子进程。生产发布保留异常发生时的阶段，另列最终生产状态，子进程退出码与远端退出码分开记录。报告不收集命令行、异常原文、原始日志或远端输出。
 

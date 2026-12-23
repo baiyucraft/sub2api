@@ -283,6 +283,12 @@ post_deploy_doctor_status: pass | fail | not_required | not_checked
 
 ## 版本基线
 
+日常发布填写 `baseline_status=not_required` 和 `baseline_blocker=not_applicable`。发布结果按生产验真、适用业务抽验和正常清理判定，未执行独立演练不计为发布失败或 `partial`。
+
+原始 `release-report.json` 中自动生成的 `postrelease_dr_baseline_unproven` 保留原字节。该标签仅表示原报告未取得基线证明，不列入日常发布待办，不触发演练，不使发布变为 `partial`。
+
+另行明确授权的演练使用下列字段。既有或已启动的演练单列实际状态，保留原始证据和 candidate。
+
 ```text
 baseline_candidate:
 baseline_candidate_sha256:
@@ -298,15 +304,9 @@ verified_pointer_promoted: pass | fail | not_checked
 baseline_status: verified | partial | not_required | not_checked
 ```
 
-如果生产健康但基线创建、上传或实际恢复失败，必须写：
+独立演练中，创建、上传、实际恢复、验证或晋升失败时，记录演练自身的 `partial` 及实际阻塞。原子晋升完成前保留旧 `verified` 指针。演练结果单独报告。
 
-```text
-partial: production healthy, disaster-recovery baseline incomplete
-```
-
-旧 verified 在原子晋升完成前必须保持不变。
-
-`baseline_blocker` 只允许使用上述脱敏枚举，不记录远端错误原文、路径、命令、secret 或自由文本。`baseline_status=verified` 时必须为 `none`；`baseline_status=partial` 时必须是一个具体阻断枚举。
+`baseline_blocker` 使用上述脱敏枚举，省略远端错误原文、路径、命令、secret 和自由文本。`baseline_status=verified` 时填写 `none`。`baseline_status=partial` 时填写实际阻断对应的枚举。
 
 ## RPO、RTO 与遗留项
 

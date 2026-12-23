@@ -195,7 +195,7 @@ daily 备份状态至少区分：
 - 最近一次真实恢复演练是否通过。
 - 最近一次 `full` 演练时间、下一次到期时间、实测 RTO、helper bundle SHA-256 与是否逾期。
 
-版本基线必须区分：
+另行明确授权的版本基线演练按以下状态记录。日常发布填写 `baseline_status=not_required` 和 `baseline_blocker=not_applicable`。
 
 ```text
 candidate -> restore pending -> restore passed -> verified
@@ -209,7 +209,7 @@ candidate 已上传不等于 verified。
 | 现象 | 状态表达 | 处理原则 |
 | --- | --- | --- |
 | 生产节点 direct 通过，中继节点 未测或失败 | 线路降级或未知 | 不报告生产完全健康，先修复/核验 中继节点 |
-| 生产健康，baseline 恢复失败 | `partial` | 保留旧 verified，停止灾备晋升 |
+| 生产验真通过，独立版本基线演练恢复失败 | 演练 `partial` | 保留旧 `verified`、candidate 和失败证据，停止晋升 |
 | 备份成功但无 Healthchecks | 外部告警不完整 | 如实报告，不伪装成完整监控 |
 | 旧快照健康但本次无法连接 | `unknown/stale` | 重新建立观测，不继承旧结论 |
 | VM 磁盘不足 | `degraded/failed` | 停止构建或导入，不执行 prune 破坏性清理 |

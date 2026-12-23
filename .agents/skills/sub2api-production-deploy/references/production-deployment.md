@@ -334,18 +334,9 @@ SSH 中断或脚本报错时，先从远端重新读取 committed marker、`.env
 
 ## 版本基线
 
-生产验收完成后，按 [backup-and-restore.md](backup-and-restore.md) 执行：
+日常发布在生产验真、适用业务抽验和正常清理完成后收口，填写 `baseline_status=not_required` 和 `baseline_blocker=not_applicable`。生产备份、日备保留和发布前适用的恢复门禁按各自合同执行。
 
-```text
-candidate -> 上传 -> 隔离环境真实恢复 PostgreSQL/Redis
-          -> manifest/count/checksum 验证 -> 原子晋升 verified
-```
-
-candidate 创建、上传、解密、镜像加载、PG/Redis 恢复、计数校验或原子晋升任一步失败，都保留旧 verified，并报告：
-
-```text
-partial: production healthy, disaster-recovery baseline incomplete
-```
+另行明确授权版本基线演练后，按[版本基线状态机](backup-and-restore.md#版本基线状态机)创建 candidate、传输、进行真实隔离恢复、独立审阅、签发和晋升。既有或已启动的演练按真实状态单列。在签发与原子晋升通过前，保留已有 candidate、原始证据和旧 `verified` 指针。
 
 ## 停止条件
 
