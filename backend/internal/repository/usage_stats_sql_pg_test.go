@@ -202,3 +202,48 @@ func TestUsageStatsPostgresDailyAttribution(t *testing.T) {
 	require.Zero(t, empty.TotalRequests)
 	require.NotNil(t, empty.AccountCostBreakdown)
 }
+
+func TestUsageStatsPostgresPendingMonitorLookups(t *testing.T) {
+	db, ctx := usageStatsTestDB(t)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	// A temporary sequence observes scans even across the report savepoint.
+	// The unpriced attempt has a matching gateway row, but needs no lookup.
+	_, err = tx.ExecContext(ctx, `
+ CREATE TEMP SEQUENCE usage_probes;
+ CREATE TEMP VIEW usage_logs AS
+ SELECT id AS request_id FROM (VALUES ('seen'), ('seen'), (NULL)) AS u(id)
+ WHERE nextval('pg_temp.usage_probes') > 0;
+ CREATE TEMP TABLE upstream_operational_cost_entries(
+  request_id text, source text DEFAULT 'channel_monitor', status text DEFAULT 'unknown',
+  reason text DEFAULT 'local_gateway_usage_pending', cost_cny numeric, occurred_at timestamptz,
+  account_id bigint, group_id bigint, provider text, model text, protocol text, http_status int,
+  upstream_config_id bigint, upstream_key_id bigint, currency text, to_cny_rate numeric,
+  account_rate_multiplier numeric, usage jsonb, base_cost numeric);
+ INSERT INTO upstream_operational_cost_entries(request_id) VALUES ('seen'), ('missing');
+ INSERT INTO upstream_operational_cost_entries(source,status,reason,currency,base_cost)
+ VALUES ('external_search','unknown','missing_conversion','USD',2);
+ `)
+	require.NoError(t, err)
+	repo := newUsageLogRepositoryWithSQL(nil, tx)
+	check := func(wantLookup bool, wantOperational float64) {
+		t.Helper()
+		var costs usagestats.AccountCostBreakdown
+		require.NoError(t, repo.addUsageOperationalLedgerCosts(ctx, UsageLogFilters{}, &costs))
+		require.Equal(t, 2.0, costs.USD.BusinessCost)
+		require.Equal(t, wantOperational, costs.USD.OperationalCost)
+		var called bool
+		require.NoError(t, tx.QueryRowContext(ctx, "SELECT is_called FROM pg_temp.usage_probes").Scan(&called))
+		require.Equal(t, wantLookup, called)
+	}
+	check(false, 0)
+	_, err = tx.ExecContext(ctx, `
+ INSERT INTO upstream_operational_cost_entries(request_id,status,cost_cny)
+ VALUES ('seen','billed',90), ('missing','estimated',3), ('missing','billed',4), ('','estimated',5);
+ INSERT INTO upstream_operational_cost_entries(request_id,status,cost_cny,usage,base_cost,account_rate_multiplier,to_cny_rate)
+ VALUES ('converted','estimated',0,'{"pricing":{"basis":"effective_token_price"}}',4,0.5,2);
+ `)
+	require.NoError(t, err)
+	check(true, 14)
+}

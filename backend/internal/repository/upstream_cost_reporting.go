@@ -103,8 +103,14 @@ func (r *usageLogRepository) addUsageOperationalLedgerCosts(ctx context.Context,
 		return nil
 	}
 	var args []any
-	ledgerCondition := []string{"oc.status <> 'quota_only'",
-		"NOT (" + localMonitorLedger + " AND EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id))"}
+	// Only this sum can discard unpriced pending monitors. Their source,
+	// reason and unknown status rule out all pricing fallbacks. Keep the
+	// all-time gateway lookup behind CASE for attempts that can add cost.
+	ledgerCondition := []string{"oc.status <> 'quota_only'", `CASE
+    WHEN (` + localMonitorLedger + `) IS NOT TRUE THEN true
+    WHEN oc.status = 'unknown' AND oc.cost_cny IS NULL THEN false
+    ELSE NOT EXISTS (SELECT 1 FROM usage_logs ul WHERE ul.request_id = oc.request_id)
+  END`}
 	appendCondition := func(column, operator string, value any) {
 		args = append(args, value)
 		ledgerCondition = append(ledgerCondition, fmt.Sprintf("oc.%s %s $%d", column, operator, len(args)))
