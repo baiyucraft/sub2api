@@ -1905,6 +1905,9 @@
         "backend/internal/handler/admin/dashboard_snapshot_v2_handler.go",
         "backend/internal/handler/admin/usage_handler.go",
         "backend/internal/handler/admin/usage_query_cache.go",
+        "backend/internal/pkg/usagestats/admin_timing.go",
+        "backend/internal/repository/upstream_cost_reporting.go",
+        "backend/internal/repository/extra_cost_repo.go",
         "backend/internal/handler/admin/upstream_config_handler.go",
         "backend/internal/handler/admin/user_handler.go",
         "backend/internal/repository/usage_log_repo_stats.go",
@@ -1919,7 +1922,7 @@
         "frontend/src/views/admin/UsersView.vue",
         "frontend/src/components/admin/user/UserPlatformQuotaModal.vue"
       ],
-      "symbols": ["LoadReport", "InvalidateDashboardQueryCaches", "GetSnapshotV2", "BatchUserPlatformQuotas"],
+      "symbols": ["LoadReport", "InvalidateDashboardQueryCaches", "GetSnapshotV2", "BatchUserPlatformQuotas", "WithAdminTiming"],
       "api_routes": ["/admin/usage/stats", "/admin/dashboard/stats", "/admin/dashboard/snapshot-v2", "/admin/dashboard/users-usage", "/admin/upstream-dashboard", "/admin/upstream-dashboard/:id", "/admin/users/platform-quotas/batch"],
       "settings_keys": [],
       "migration_files": [],
@@ -1928,6 +1931,8 @@
         "backend/cmd/server/wire_gen_test.go",
 
         "backend/internal/handler/admin/snapshot_cache_test.go",
+        "backend/internal/handler/admin/usage_stats_timing_test.go",
+        "backend/internal/repository/usage_log_repo_stats_chunk_test.go",
         "backend/internal/handler/admin/dashboard_handler_cache_test.go",
         "backend/internal/handler/admin/user_platform_quotas_handler_test.go",
         "backend/internal/repository/upstream_cost_reporting_integration_test.go",
@@ -1940,6 +1945,7 @@
       ],
       "invariants": [
         "管理员用量导出由 Wire 提供任务仓库和配置的对象存储，保留额外成本服务。缺少对象存储时创建或下载返回配置错误。",
+        "仅管理端用量统计启用请求和分窗 SQL 计时。关联号由服务端生成，只记录合法日期、时间边界、阶段、耗时、错误类别、已读行数和缓存及响应状态。保留请求取消、共享快照与各项成本的合并口径。",
 
         "展示型统计按完整筛选、时间窗、时区、权限及响应分区隔离。同条件 60 秒内复用，15 分钟内可先返回成功旧值，后台并发上限 2、单次截止 20 秒。手动刷新等待查询，取消单个请求不影响共享查询，账本写入清缓存后旧结果不可回填。",
         "使用记录翻页只查明细，汇总同扫区分业务和托管监控。仪表盘基础卡片独立加载，排行榜按需。成本开关省略时兼容原行为，日级人工成本保留按日与归属口径。",

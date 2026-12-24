@@ -137,7 +137,10 @@ SELECT COALESCE(SUM(amount_usd) FILTER (WHERE NOT operational), 0),
   FROM cost_rows`
 
 	var business, operational float64
-	if err := scanSingleRow(ctx, r.sql, query, args, &business, &operational); err != nil {
+	timing := usagestats.AdminTiming{Stage: "operational_cost_sum", Started: time.Now()}
+	err := scanSingleRow(ctx, r.sql, query, args, &business, &operational)
+	timing.RecordSingleRow(ctx, err)
+	if err != nil {
 		return fmt.Errorf("sum operational ledger costs: %w", err)
 	}
 	costs.USD.BusinessCost += business

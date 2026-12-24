@@ -10,6 +10,7 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -298,7 +299,9 @@ func (r *extraCostRepository) Sum(ctx context.Context, start, end *time.Time) (f
 		args = append(args, end.Format("2006-01-02"))
 	}
 	var sum float64
+	timing := usagestats.AdminTiming{Stage: "extra_cost_sum", Started: time.Now()}
 	err := r.queryRowContext(ctx, "SELECT COALESCE(SUM(amount), 0) FROM extra_cost_entries WHERE "+strings.Join(where, " AND "), args...).Scan(&sum)
+	timing.RecordSingleRow(ctx, err)
 	return sum, err
 }
 

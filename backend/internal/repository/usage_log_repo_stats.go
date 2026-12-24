@@ -1207,6 +1207,7 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 		return r.getStatsWithFiltersWindow(ctx, filters, true)
 	}
 
+	batch := usagestats.AdminTiming{Stage: "window_queries", Started: time.Now()}
 	parts := make([]*UsageStats, len(windows))
 	g, gctx := errgroup.WithContext(ctx)
 	sem := make(chan struct{}, usageStatsChunkConcurrency)
@@ -1232,10 +1233,14 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
+	err := g.Wait()
+	batch.Record(ctx, err)
+	if err != nil {
 		return nil, err
 	}
+	merge := usagestats.AdminTiming{Stage: "merge_windows", Started: time.Now()}
 	merged := mergeUsageStats(parts)
+	merge.Record(ctx, nil)
 	if filters.IncludeAccountCostBreakdown {
 		if merged.AccountCostBreakdown == nil {
 			merged.AccountCostBreakdown = &usagestats.AccountCostBreakdown{}
@@ -1449,8 +1454,14 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 
 	stats := &UsageStats{}
 	var totalAccountCost float64
+	scanned := 0
+	timing := usagestats.AdminTiming{
+		Stage: "usage_grouping_sets", Started: time.Now(), Rows: &scanned,
+		WindowStart: filters.StartTime, WindowEnd: filters.EndTime,
+	}
 	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
+		timing.Record(ctx, err)
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
@@ -1482,8 +1493,10 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 			dest = append(dest, &business, &operational)
 		}
 		if err := rows.Scan(dest...); err != nil {
+			timing.Record(ctx, err)
 			return nil, err
 		}
+		scanned++
 
 		totalTokens := inputTokens + outputTokens + cacheCreationTokens + cacheReads
 
@@ -1520,7 +1533,9 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 			})
 		}
 	}
-	if err := rows.Err(); err != nil {
+	err = rows.Err()
+	timing.Record(ctx, err)
+	if err != nil {
 		return nil, err
 	}
 

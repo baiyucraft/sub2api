@@ -9,6 +9,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -18,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // UsageHandler handles admin usage-related requests
@@ -239,6 +241,26 @@ func (h *UsageHandler) List(c *gin.Context) {
 // Stats handles getting usage statistics with filters
 // GET /api/v1/admin/usage/stats
 func (h *UsageHandler) Stats(c *gin.Context) {
+	h.stats(c, logger.L())
+}
+
+func (h *UsageHandler) stats(c *gin.Context, base *zap.Logger) {
+	request := usagestats.AdminTiming{Stage: "request", Started: time.Now()}
+	startDateStr := c.Query("start_date")
+	endDateStr := c.Query("end_date")
+	ctx := usagestats.WithAdminTiming(c.Request.Context(), base, startDateStr, endDateStr)
+	var requestErr error
+	defer func() {
+		request.Status = c.Writer.Status()
+		request.Record(ctx, requestErr)
+	}()
+	fail := func(err error) {
+		requestErr = err
+		// Preserve the response envelope without logging a driver error or its arguments.
+		code, status := infraerrors.ToHTTP(err)
+		response.ErrorWithDetails(c, code, status.Message, status.Reason, status.Metadata)
+	}
+
 	// Parse filters - same as List endpoint
 	var userID, apiKeyID, accountID, groupID, upstreamConfigID int64
 	if userIDStr := c.Query("user_id"); userIDStr != "" {
@@ -341,9 +363,6 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	now := timezone.NowInUserLocation(userTZ)
 	var startTime, endTime time.Time
 
-	startDateStr := c.Query("start_date")
-	endDateStr := c.Query("end_date")
-
 	if startDateStr != "" && endDateStr != "" {
 		var err error
 		startTime, err = timezone.ParseInUserLocation("2006-01-02", startDateStr, userTZ)
@@ -373,6 +392,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		endTime = now
 	}
 
+	request.WindowStart, request.WindowEnd = &startTime, &endTime
 	// Build filters and call GetStatsWithFilters
 	filters := usagestats.UsageLogFilters{
 		UserID:                      userID,
@@ -398,23 +418,27 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	mode := reportSnapshotMode(c)
 	// nocache: 绕过缓存直接回源,刷新者本人拿最新;不回写缓存(管理台"我刷新我自己拿最新"语义,非全局失效)。
 	if parseBoolQueryWithDefault(c.Query("nocache"), false) {
-		s, err := h.usageService.GetStatsWithFilters(c.Request.Context(), filters)
+		request.Cache = "bypass"
+		s, err := h.usageService.GetStatsWithFilters(ctx, filters)
 		if err != nil {
-			response.ErrorFrom(c, err)
+			fail(err)
 			return
 		}
 		stats = s
 		c.Header("X-Usage-Stats-Cache", "bypass")
 	} else if mode != "" {
-		entry, hit, err := usageStatsReportCache.LoadReport(c.Request.Context(), usageStatsCacheKey(filters)+"|"+c.Query("timezone"), mode, func(ctx context.Context) (any, error) {
+		load := usagestats.AdminTiming{Stage: "snapshot_load", Started: time.Now()}
+		entry, hit, err := usageStatsReportCache.LoadReport(ctx, usageStatsCacheKey(filters)+"|"+c.Query("timezone"), mode, func(ctx context.Context) (any, error) {
 			data, err := h.usageService.GetStatsWithFilters(ctx, filters)
 			if err != nil {
 				return nil, err
 			}
 			return h.addUsageExtraCost(ctx, filters, data)
 		})
+		load.Record(ctx, err)
+		request.Cache = cacheStatusValue(hit)
 		if err != nil {
-			response.ErrorFrom(c, err)
+			fail(err)
 			return
 		}
 		writeReportSnapshotHeaders(c, entry)
@@ -422,17 +446,20 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		response.Success(c, entry.Payload)
 		return
 	} else {
-		s, hit, err := h.getStatsCached(c.Request.Context(), filters)
+		load := usagestats.AdminTiming{Stage: "cache_load", Started: time.Now()}
+		s, hit, err := h.getStatsCached(ctx, filters)
+		load.Record(ctx, err)
+		request.Cache = cacheStatusValue(hit)
 		if err != nil {
-			response.ErrorFrom(c, err)
+			fail(err)
 			return
 		}
 		stats = s
 		c.Header("X-Usage-Stats-Cache", cacheStatusValue(hit))
 	}
-	stats, err = h.addUsageExtraCost(c.Request.Context(), filters, stats)
+	stats, err = h.addUsageExtraCost(ctx, filters, stats)
 	if err != nil {
-		response.ErrorFrom(c, err)
+		fail(err)
 		return
 	}
 	response.Success(c, stats)
