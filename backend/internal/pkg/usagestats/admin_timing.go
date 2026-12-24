@@ -32,6 +32,12 @@ func WithAdminTiming(ctx context.Context, base *zap.Logger, startDate, endDate s
 	return context.WithValue(ctx, adminTimingKey{}, log)
 }
 
+// IsAdminStats identifies the handler's request scope, including shared refreshes.
+// It does not depend on the logger's level or whether any records are emitted.
+func IsAdminStats(ctx context.Context) bool {
+	return ctx.Value(adminTimingKey{}) != nil
+}
+
 // AdminTiming carries only allowlisted measurements. WindowEnd is exclusive.
 type AdminTiming struct {
 	Stage       string

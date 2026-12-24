@@ -9,6 +9,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestSplitUsageStatsWindowsPreservesCrossDayBoundaries(t *testing.T) {
@@ -102,7 +103,7 @@ func newUsageStatsRowsWithBreakdown() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"inbound_grouped", "upstream_grouped", "inbound_endpoint", "upstream_endpoint",
 		"requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
-		"cost", "actual_cost", "account_cost", "avg_duration_ms", "business_cost", "operational_cost",
+		"cost", "actual_cost", "account_cost", "avg_duration_ms", "business_cost", "operational_cost", "day_no",
 	})
 }
 
@@ -124,11 +125,11 @@ func TestGetStatsWithFiltersLongWindowPropagatesSegmentQueryFailure(t *testing.T
 func TestGetStatsWithFiltersLongWindowAddsOperationalLedgerOnceAfterMerge(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
-	mock.MatchExpectationsInOrder(false)
-	mock.ExpectQuery(`GROUP BY GROUPING SETS`).
-		WillReturnRows(newUsageStatsRowsWithBreakdown().AddRow(1, 1, nil, nil, 1, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 1.25, 0.75))
-	mock.ExpectQuery(`GROUP BY GROUPING SETS`).
-		WillReturnRows(newUsageStatsRowsWithBreakdown().AddRow(1, 1, nil, nil, 1, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 2.0, 1.0))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT oc.request_id.*LEFT JOIN monitor_requests.*generate_series.*GROUP BY GROUPING SETS`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnRows(newUsageStatsRowsWithBreakdown().
+			AddRow(1, 1, nil, nil, 1, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 1.25, 0.75, 2).
+			AddRow(1, 1, nil, nil, 1, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 2.0, 1.0, 1))
 	mock.ExpectQuery(`(?s)FROM cost_rows`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"business", "operational"}).AddRow(3.5, 1.25))
@@ -144,5 +145,47 @@ func TestGetStatsWithFiltersLongWindowAddsOperationalLedgerOnceAfterMerge(t *tes
 	require.NotNil(t, stats.AccountCostBreakdown)
 	require.InDelta(t, 6.75, stats.AccountCostBreakdown.USD.BusinessCost, 1e-9)
 	require.InDelta(t, 3.0, stats.AccountCostBreakdown.USD.OperationalCost, 1e-9)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAdminUsageStatsBoundedCalendarAndLedgerFailure(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := &usageLogRepository{sql: db}
+	ctx := usagestats.WithAdminTiming(context.Background(), zap.NewNop(), "", "")
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	edge := start.AddDate(0, 0, usageStatsBatchDays)
+	end := edge.AddDate(0, 0, 2)
+	for i, pattern := range []string{`width_bucket`, `generate_series`} {
+		mock.ExpectBegin()
+		mock.ExpectExec("SET LOCAL jit = off").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectQuery(pattern).WithArgs([]time.Time{start, edge}[i], []time.Time{edge, end}[i], sqlmock.AnyArg()).WillReturnRows(newUsageStatsRowsWithBreakdown())
+		mock.ExpectRollback()
+	}
+	failure := errors.New("ledger read failed")
+	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL jit = off").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("FROM cost_rows").WithArgs(start, end).WillReturnError(failure)
+	mock.ExpectRollback()
+	stats, err := repo.GetStatsWithFilters(ctx, UsageLogFilters{StartTime: &start, EndTime: &end, IncludeAccountCostBreakdown: true})
+	require.Nil(t, stats)
+	require.ErrorIs(t, err, failure)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAdminUsageStatsLocalSettingFailure(t *testing.T) {
+	db, mock := newSQLMock(t)
+	ctx := usagestats.WithAdminTiming(context.Background(), zap.NewNop(), "", "")
+	failure := errors.New("setting failed")
+	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL jit = off").WillReturnError(failure)
+	mock.ExpectRollback()
+	require.ErrorIs(t, withUsageStatsSQL(ctx, db, func(sqlExecutor) error { t.Fatal("read after setup failure"); return nil }), failure)
+	require.NoError(t, mock.ExpectationsWereMet())
+	// Wrappers without a transaction contract must not receive a bare SET.
+	q := struct{ sqlExecutor }{db}
+	mock.ExpectQuery("SELECT 1").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+	var one int
+	require.NoError(t, withUsageStatsSQL(ctx, q, func(x sqlExecutor) error { return scanSingleRow(ctx, x, "SELECT 1", nil, &one) }))
+	require.Equal(t, 1, one)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

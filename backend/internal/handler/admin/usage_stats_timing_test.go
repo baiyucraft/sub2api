@@ -45,20 +45,29 @@ func adminAggregateRows() *sqlmock.Rows {
 		AddRow(1, 1, nil, nil, 90, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 1.25, 0.75)
 }
 
+func expectAdminReportSQL(mock sqlmock.Sqlmock, pattern string) *sqlmock.ExpectedQuery {
+	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL jit = off").WillReturnResult(sqlmock.NewResult(0, 0))
+	query := mock.ExpectQuery(pattern)
+	mock.ExpectRollback()
+	return query
+}
+
 func TestAdminUsageStatsTimingWindowsAndCosts(t *testing.T) {
 	mock, logs, run := adminStatsFixture(t)
-	mock.MatchExpectationsInOrder(false)
-	for range 2 {
-		mock.ExpectQuery("GROUP BY GROUPING SETS").WillReturnRows(adminAggregateRows())
-	}
-	mock.ExpectQuery("FROM cost_rows").WillReturnRows(sqlmock.NewRows([]string{"business", "operational"}).AddRow(3.5, 1.25))
-	mock.ExpectQuery("FROM extra_cost_entries").WithArgs("2026-12-01", "2026-12-03").
+	expectAdminReportSQL(mock, "GROUP BY GROUPING SETS").WillReturnRows(
+		sqlmock.NewRows([]string{"in_group", "out_group", "in", "out", "requests", "input", "output",
+			"created", "read", "cost", "actual", "account", "duration", "business", "operational", "day_no"}).
+			AddRow(1, 1, nil, nil, 90, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 1.25, 0.75, 2).
+			AddRow(1, 1, nil, nil, 90, 2, 3, 4, 5, 6.0, 5.0, 4.0, 20.0, 1.25, 0.75, 1))
+	expectAdminReportSQL(mock, "FROM cost_rows").WillReturnRows(sqlmock.NewRows([]string{"business", "operational"}).AddRow(3.5, 1.25))
+	expectAdminReportSQL(mock, "FROM extra_cost_entries").WithArgs("2026-12-01", "2026-12-03").
 		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(2.5))
 	rec := run(context.Background(), "start_date=2026-12-01&end_date=2026-12-02&timezone=Asia%2FShanghai&nocache=1")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Contains(t, rec.Body.String(), `"total_account_cost":10.5`)
 	require.NoError(t, mock.ExpectationsWereMet())
-	require.Equal(t, 7, logs.Len())
+	require.Equal(t, 6, logs.Len())
 	var windows []string
 	var stages []string
 	trace := logs.All()[0].ContextMap()["stats_trace_id"]
@@ -79,13 +88,14 @@ func TestAdminUsageStatsTimingWindowsAndCosts(t *testing.T) {
 			require.Equal(t, "2026-12-03T00:00:00+08:00", fields["window_end"])
 		case "usage_grouping_sets":
 			windows = append(windows, fields["window_start"].(string))
-			require.EqualValues(t, 1, fields["rows"])
+			require.EqualValues(t, 2, fields["rows"])
+			require.Equal(t, "2026-12-03T00:00:00+08:00", fields["window_end"])
 		case "operational_cost_sum", "extra_cost_sum":
 			require.EqualValues(t, 1, fields["rows"])
 		}
 	}
-	require.ElementsMatch(t, []string{"2026-12-01T00:00:00+08:00", "2026-12-02T00:00:00+08:00"}, windows)
-	require.ElementsMatch(t, []string{"usage_grouping_sets", "usage_grouping_sets", "window_queries",
+	require.ElementsMatch(t, []string{"2026-12-01T00:00:00+08:00"}, windows)
+	require.ElementsMatch(t, []string{"usage_grouping_sets", "window_queries",
 		"merge_windows", "operational_cost_sum", "extra_cost_sum", "request"}, stages)
 }
 
@@ -111,7 +121,7 @@ func TestAdminUsageStatsTimingErrorsAndCancellation(t *testing.T) {
 				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
 				defer cancel()
 			default:
-				mock.ExpectQuery("GROUP BY GROUPING SETS").WillReturnError(test.err)
+				expectAdminReportSQL(mock, "GROUP BY GROUPING SETS").WillReturnError(test.err)
 			}
 			rec := run(ctx, "nocache=1&user_id=123&api_key_id=456&account_id=789&request_id=secret-filter&model=secret-model")
 			require.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -155,7 +165,7 @@ func TestAdminUsageStatsTimingPartialRows(t *testing.T) {
 	mock, logs, run := adminStatsFixture(t)
 	rows := adminAggregateRows().AddRow(0, 1, "private", nil, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11).
 		RowError(1, errors.New("partial result"))
-	mock.ExpectQuery("GROUP BY GROUPING SETS").WillReturnRows(rows)
+	expectAdminReportSQL(mock, "GROUP BY GROUPING SETS").WillReturnRows(rows)
 	rec := run(context.Background(), "nocache=1")
 	require.Equal(t, http.StatusInternalServerError, rec.Code)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -167,7 +177,7 @@ func TestAdminUsageStatsTimingPartialRows(t *testing.T) {
 
 func TestAdminUsageStatsTimingSnapshotHit(t *testing.T) {
 	mock, logs, run := adminStatsFixture(t)
-	mock.ExpectQuery("GROUP BY GROUPING SETS").WillReturnRows(adminAggregateRows())
+	expectAdminReportSQL(mock, "GROUP BY GROUPING SETS").WillReturnRows(adminAggregateRows())
 	const query = "start_date=2026-01-02&end_date=2026-01-02&user_id=872834&snapshot_mode="
 	require.Equal(t, http.StatusOK, run(context.Background(), query+"refresh").Code)
 	require.NoError(t, mock.ExpectationsWereMet())

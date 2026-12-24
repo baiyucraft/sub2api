@@ -14,7 +14,9 @@ import (
 // pricing rules here so cards, detail buckets and site totals use the same rows.
 const managedMonitorUsageJoin = `LEFT JOIN api_keys mk ON mk.id = ul.api_key_id AND mk.purpose = 'managed_monitor'`
 const localMonitorLedger = `oc.source = 'channel_monitor' AND oc.reason = 'local_gateway_usage_pending' AND oc.request_id <> ''`
-const managedMonitorUsage = `ul.operational_monitor_id IS NOT NULL OR mk.id IS NOT NULL OR EXISTS (
+const managedMonitorTag = `ul.operational_monitor_id IS NOT NULL OR mk.id IS NOT NULL`
+const usageStatsOperational = managedMonitorTag + ` OR mr.request_id IS NOT NULL`
+const managedMonitorUsage = managedMonitorTag + ` OR EXISTS (
     SELECT 1 FROM upstream_operational_cost_entries oc
      WHERE ` + localMonitorLedger + ` AND oc.request_id = ul.request_id
 )`
@@ -138,7 +140,9 @@ SELECT COALESCE(SUM(amount_usd) FILTER (WHERE NOT operational), 0),
 
 	var business, operational float64
 	timing := usagestats.AdminTiming{Stage: "operational_cost_sum", Started: time.Now()}
-	err := scanSingleRow(ctx, r.sql, query, args, &business, &operational)
+	err := withUsageStatsSQL(ctx, r.sql, func(q sqlExecutor) error {
+		return scanSingleRow(ctx, q, query, args, &business, &operational)
+	})
 	timing.RecordSingleRow(ctx, err)
 	if err != nil {
 		return fmt.Errorf("sum operational ledger costs: %w", err)

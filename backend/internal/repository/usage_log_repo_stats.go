@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -19,11 +20,9 @@ import (
 )
 
 const (
-	// A single GROUPING SETS query is fast for the short windows used by the
-	// usage view. Longer windows can retain a large scoped relation while the
-	// endpoint dimensions are materialized. Keep each database read bounded and
-	// combine the exact aggregates in memory instead of extending the snapshot
-	// timeout for every report.
+	// Keep the existing daily split for reports without attribution. Batch
+	// attributed days in one query with a bounded array of local midnights.
+	usageStatsBatchDays        = 366
 	usageStatsChunkWindow      = 24 * time.Hour
 	usageStatsChunkConcurrency = 4
 )
@@ -1192,48 +1191,22 @@ func splitUsageStatsWindows(start, end time.Time) []usageStatsWindow {
 	return windows
 }
 
-// GetStatsWithFilters gets usage statistics with optional filters. The short
-// window path intentionally retains the established SQL and its query shape.
-// Longer windows are split so a single refresh cannot hold a large aggregate
-// relation until the report snapshot deadline.
+// GetStatsWithFilters preserves the original local-day merge, including the
+// per-day duration average weighted by that day's request count.
 func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
 	if filters.StartTime == nil || filters.EndTime == nil || !filters.EndTime.After(*filters.StartTime) ||
 		filters.EndTime.Sub(*filters.StartTime) <= usageStatsChunkWindow {
-		return r.getStatsWithFiltersWindow(ctx, filters, true)
+		return r.getStatsWithFiltersWindow(ctx, filters)
 	}
 
 	windows := splitUsageStatsWindows(*filters.StartTime, *filters.EndTime)
 	if len(windows) <= 1 {
-		return r.getStatsWithFiltersWindow(ctx, filters, true)
+		return r.getStatsWithFiltersWindow(ctx, filters)
 	}
 
 	batch := usagestats.AdminTiming{Stage: "window_queries", Started: time.Now()}
 	parts := make([]*UsageStats, len(windows))
-	g, gctx := errgroup.WithContext(ctx)
-	sem := make(chan struct{}, usageStatsChunkConcurrency)
-	for i, window := range windows {
-		i, window := i, window
-		g.Go(func() error {
-			select {
-			case sem <- struct{}{}:
-			case <-gctx.Done():
-				return gctx.Err()
-			}
-			defer func() { <-sem }()
-
-			segmentFilters := filters
-			start, end := window.start, window.end
-			segmentFilters.StartTime = &start
-			segmentFilters.EndTime = &end
-			stats, err := r.getStatsWithFiltersWindow(gctx, segmentFilters, false)
-			if err != nil {
-				return fmt.Errorf("usage stats segment %s to %s: %w", start.Format(time.RFC3339), end.Format(time.RFC3339), err)
-			}
-			parts[i] = stats
-			return nil
-		})
-	}
-	err := g.Wait()
+	err := r.queryUsageStatsWindows(ctx, filters, windows, parts)
 	batch.Record(ctx, err)
 	if err != nil {
 		return nil, err
@@ -1250,6 +1223,49 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 		}
 	}
 	return merged, nil
+}
+
+func (r *usageLogRepository) queryUsageStatsWindows(ctx context.Context, filters UsageLogFilters, windows []usageStatsWindow, parts []*UsageStats) error {
+	if filters.IncludeAccountCostBreakdown {
+		for first := 0; first < len(windows); first += usageStatsBatchDays {
+			last := min(first+usageStatsBatchDays, len(windows))
+			filters.StartTime, filters.EndTime = &windows[first].start, &windows[last-1].end
+			if err := r.readUsageStats(ctx, filters, windows[first:last], parts[first:last]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	limit := usageStatsChunkConcurrency
+	if _, pooled := r.sql.(*sql.DB); !pooled || dbent.TxFromContext(ctx) != nil {
+		// A caller-owned transaction has one connection and one savepoint stack.
+		limit = 1
+	}
+	sem := make(chan struct{}, limit)
+	for i, window := range windows {
+		i, window := i, window
+		g.Go(func() error {
+			select {
+			case sem <- struct{}{}:
+			case <-gctx.Done():
+				return gctx.Err()
+			}
+			defer func() { <-sem }()
+
+			segmentFilters := filters
+			start, end := window.start, window.end
+			segmentFilters.StartTime = &start
+			segmentFilters.EndTime = &end
+			stats, err := r.getStatsWithFiltersWindow(gctx, segmentFilters)
+			if err != nil {
+				return fmt.Errorf("usage stats segment %s to %s: %w", start.Format(time.RFC3339), end.Format(time.RFC3339), err)
+			}
+			parts[i] = stats
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 func mergeUsageStats(parts []*UsageStats) *UsageStats {
@@ -1355,7 +1371,21 @@ func sortedEndpointStats(values map[string]EndpointStat) []EndpointStat {
 	return result
 }
 
-func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filters UsageLogFilters, includeOperationalLedger bool) (*UsageStats, error) {
+func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
+	parts := make([]*UsageStats, 1)
+	if err := r.readUsageStats(ctx, filters, nil, parts); err != nil {
+		return nil, err
+	}
+	stats := parts[0]
+	if stats.AccountCostBreakdown != nil {
+		if err := r.addUsageOperationalLedgerCosts(ctx, filters, stats.AccountCostBreakdown); err != nil {
+			return nil, err
+		}
+	}
+	return stats, nil
+}
+
+func usageStatsQuery(filters UsageLogFilters, windows []usageStatsWindow) (string, []any) {
 	conditions := make([]string, 0, 9)
 	args := make([]any, 0, 9)
 
@@ -1405,14 +1435,20 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 
 	source := "usage_logs ul " + buildWhere(conditions)
 	rowCostColumns, aggregateCostColumns := "", ""
-	var breakdown *usagestats.AccountCostBreakdown
 	if filters.IncludeAccountCostBreakdown {
-		breakdown = &usagestats.AccountCostBreakdown{}
 		source = "(SELECT * FROM usage_logs " + buildWhere(conditions) + ") ul " + managedMonitorUsageJoin
 		rowCostColumns = `, CASE WHEN ` + usageHasAccountCostSQL + ` THEN ` + usageAccountCostSQL + ` END AS priced_cost,
 			` + managedMonitorUsage + ` AS operational`
 		aggregateCostColumns = `, COALESCE(SUM(priced_cost) FILTER (WHERE NOT operational), 0),
 			COALESCE(SUM(priced_cost) FILTER (WHERE operational), 0)`
+	}
+	if len(windows) != 0 {
+		starts := make([]string, len(windows))
+		for i, window := range windows {
+			starts[i] = window.start.Format(time.RFC3339Nano)
+		}
+		args = append(args, pq.Array(starts))
+		return usageStatsDailyQuery(source, len(args), len(windows)), args
 	}
 	query := fmt.Sprintf(`
 		WITH scoped AS (
@@ -1452,20 +1488,83 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 		)
 	`, rowCostColumns, source, aggregateCostColumns)
 
-	stats := &UsageStats{}
-	var totalAccountCost float64
+	return query, args
+}
+
+// Match request IDs across the entire ledger, including attempts outside the
+// requested dates. DISTINCT keeps duplicates from multiplying usage rows.
+// Aggregate once per day/path before computing the four grouping sets.
+func usageStatsDailyQuery(source string, startsArg, days int) string {
+	// A small calendar gives the planner the actual number of days instead
+	// of one estimated group per distinct created_at. For up to a week, use
+	// half-open index ranges. For longer periods allow a parallel scan with
+	// binary search over the same starts. The end is the last filter argument.
+	starts := fmt.Sprintf("$%d::timestamptz[]", startsArg)
+	dayMatch := "d.day_id = width_bucket(ul.created_at, " + starts + ")"
+	if days <= 7 {
+		dayMatch = fmt.Sprintf(`ul.created_at >= (%[1]s)[d.day_id]
+				AND ul.created_at < COALESCE((%[1]s)[d.day_id + 1], $%[2]d)`, starts, startsArg-1)
+	}
+	return fmt.Sprintf(`
+		WITH monitor_requests AS (
+			SELECT DISTINCT oc.request_id
+			FROM upstream_operational_cost_entries oc WHERE `+localMonitorLedger+`
+		), paths AS (
+			SELECT d.day_id AS day_no, ul.inbound_endpoint, ul.upstream_endpoint,
+				COUNT(*) AS requests, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+				SUM(cache_creation_tokens) AS cache_creation_tokens, SUM(cache_read_tokens) AS cache_read_tokens,
+				SUM(total_cost) AS cost, SUM(actual_cost) AS actual_cost,
+				SUM(`+usageAccountCostSQL+`) AS account_cost,
+				SUM(duration_ms) AS duration, COUNT(duration_ms) AS timed,
+				SUM(`+usageAccountCostSQL+`) FILTER (WHERE (`+usageHasAccountCostSQL+`) AND NOT (`+usageStatsOperational+`)) AS business,
+				SUM(`+usageAccountCostSQL+`) FILTER (WHERE (`+usageHasAccountCostSQL+`) AND (`+usageStatsOperational+`)) AS operational
+			FROM %s
+			LEFT JOIN monitor_requests mr ON mr.request_id = ul.request_id
+			JOIN generate_series(1, cardinality(%s)) d(day_id) ON %s
+			GROUP BY 1, 2, 3
+		), normalized AS (
+			SELECT paths.*,
+				COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown') AS inbound,
+				COALESCE(NULLIF(TRIM(upstream_endpoint), ''), 'unknown') AS upstream
+			FROM paths
+		)
+		SELECT GROUPING(inbound), GROUPING(upstream), inbound, upstream,
+			SUM(requests), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cache_creation_tokens), 0), COALESCE(SUM(cache_read_tokens), 0),
+			COALESCE(SUM(cost), 0), COALESCE(SUM(actual_cost), 0), COALESCE(SUM(account_cost), 0),
+			COALESCE(SUM(duration)::numeric / NULLIF(SUM(timed), 0), 0),
+			COALESCE(SUM(business), 0), COALESCE(SUM(operational), 0), day_no
+		FROM normalized
+		GROUP BY GROUPING SETS ((), (inbound), (upstream), (inbound, upstream)), day_no
+	`, source, starts, dayMatch)
+}
+
+func (r *usageLogRepository) readUsageStats(ctx context.Context, filters UsageLogFilters, windows []usageStatsWindow, parts []*UsageStats) error {
+	query, args := usageStatsQuery(filters, windows)
+	for i := range parts {
+		parts[i] = &UsageStats{TotalAccountCost: new(float64)}
+		if filters.IncludeAccountCostBreakdown {
+			parts[i].AccountCostBreakdown = &usagestats.AccountCostBreakdown{}
+		}
+	}
 	scanned := 0
 	timing := usagestats.AdminTiming{
 		Stage: "usage_grouping_sets", Started: time.Now(), Rows: &scanned,
 		WindowStart: filters.StartTime, WindowEnd: filters.EndTime,
 	}
-	rows, err := r.sql.QueryContext(ctx, query, args...)
-	if err != nil {
-		timing.Record(ctx, err)
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
+	err := withUsageStatsSQL(ctx, r.sql, func(q sqlExecutor) error {
+		rows, err := q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		return scanUsageStats(rows, parts, len(windows) > 0, &scanned)
+	})
+	timing.Record(ctx, err)
+	return err
+}
 
+func scanUsageStats(rows *sql.Rows, parts []*UsageStats, daily bool, scanned *int) error {
 	for rows.Next() {
 		var (
 			inboundGrouped, upstreamGrouped                                      int
@@ -1489,15 +1588,22 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 			&accountCost,
 			&averageDurationMs,
 		}
-		if breakdown != nil {
+		if parts[0].AccountCostBreakdown != nil {
 			dest = append(dest, &business, &operational)
 		}
-		if err := rows.Scan(dest...); err != nil {
-			timing.Record(ctx, err)
-			return nil, err
+		day := 1
+		if daily {
+			dest = append(dest, &day)
 		}
-		scanned++
-
+		if err := rows.Scan(dest...); err != nil {
+			return err
+		}
+		if day < 1 || day > len(parts) {
+			return errors.New("invalid usage stats day")
+		}
+		*scanned++
+		stats := parts[day-1]
+		breakdown := stats.AccountCostBreakdown
 		totalTokens := inputTokens + outputTokens + cacheCreationTokens + cacheReads
 
 		switch {
@@ -1514,7 +1620,8 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 			stats.TotalCacheTokens = cacheCreationTokens + cacheReads
 			stats.TotalCost = cost
 			stats.TotalActualCost = actualCost
-			totalAccountCost = accountCost
+			*stats.TotalAccountCost = accountCost
+			stats.TotalTokens = totalTokens
 			stats.AverageDurationMs = averageDurationMs
 		case inboundGrouped == 0 && upstreamGrouped == 1:
 			stats.Endpoints = append(stats.Endpoints, EndpointStat{
@@ -1533,12 +1640,10 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 			})
 		}
 	}
-	err = rows.Err()
-	timing.Record(ctx, err)
-	if err != nil {
-		return nil, err
+	if err := rows.Err(); err != nil || daily {
+		return err
 	}
-
+	stats := parts[0]
 	sortEndpointStats := func(values []EndpointStat) {
 		sort.Slice(values, func(i, j int) bool {
 			if values[i].Requests != values[j].Requests {
@@ -1551,18 +1656,7 @@ func (r *usageLogRepository) getStatsWithFiltersWindow(ctx context.Context, filt
 	sortEndpointStats(stats.UpstreamEndpoints)
 	sortEndpointStats(stats.EndpointPaths)
 
-	stats.TotalAccountCost = &totalAccountCost
-	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
-	if breakdown != nil {
-		if includeOperationalLedger {
-			if err := r.addUsageOperationalLedgerCosts(ctx, filters, breakdown); err != nil {
-				return nil, err
-			}
-		}
-		stats.AccountCostBreakdown = breakdown
-	}
-
-	return stats, nil
+	return nil
 }
 
 // AccountUsageHistory represents daily usage history for an account

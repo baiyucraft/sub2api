@@ -300,7 +300,10 @@ func (r *extraCostRepository) Sum(ctx context.Context, start, end *time.Time) (f
 	}
 	var sum float64
 	timing := usagestats.AdminTiming{Stage: "extra_cost_sum", Started: time.Now()}
-	err := r.queryRowContext(ctx, "SELECT COALESCE(SUM(amount), 0) FROM extra_cost_entries WHERE "+strings.Join(where, " AND "), args...).Scan(&sum)
+	query := "SELECT COALESCE(SUM(amount), 0) FROM extra_cost_entries WHERE " + strings.Join(where, " AND ")
+	err := withUsageStatsSQL(ctx, r.executor(ctx), func(q sqlExecutor) error {
+		return scanSingleRow(ctx, q, query, args, &sum)
+	})
 	timing.RecordSingleRow(ctx, err)
 	return sum, err
 }
