@@ -376,8 +376,8 @@ func openAIResponsesRequiredCapability(imageIntent bool, platform string) servic
 }
 
 // openAIResponsesRequiredCapabilityForRequest returns the endpoint capability
-// required by an image or Responses request. needsResponses includes both the
-// legacy /responses/compact endpoint and native remote compaction v2.
+// required by an image or Responses request. Compaction and encrypted history
+// need native Responses because Chat Completions cannot carry that state.
 func openAIResponsesRequiredCapabilityForRequest(imageIntent bool, needsResponses bool, platform string) service.OpenAIEndpointCapability {
 	if needsResponses && platform == service.PlatformOpenAI {
 		return service.OpenAIEndpointCapabilityResponses
@@ -572,6 +572,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	service.MarkOpenAIRequestBodyJSONValidated(c)
+	// Keep the session owner for native compaction and encrypted conversation
+	// history. The marker is request-scoped and does not bypass the scheduler's
+	// account, model, permission, RPM, or capacity checks.
+	needsResponses := legacyCompact || nativeV2 || service.HasOpenAIEncryptedConversationHistory(body)
+	if needsResponses {
+		c.Request = c.Request.WithContext(service.WithOpenAIStickySessionAffinity(c.Request.Context()))
+	}
 
 	// 单次只读扫描顶层校验与路由字段，避免对大请求体重复调用 gjson.GetBytes。
 	ingressFields := parseOpenAIResponsesIngressFields(body)
@@ -833,7 +840,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 仅对 OpenAI 平台生效：Grok 生图走独立的 forwardGrokResponses 路径，不应被过滤。
 	// 复用前置权限与并发阶段在未修改 body 上确认的显式生图意图，避免大 tools 请求重复扫描。
 	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
-	needsResponses := nativeV2 || legacyCompact
 	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
 	requiredTransport := service.OpenAIUpstreamTransportAny
 	if videoRead {
@@ -1183,9 +1189,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
-		// 跨 passthrough 边界的 failover：从 Kiro 等透传账号切到 Bedrock 等非透传账号前，
-		// 从不可变的 canonical forwardBody 派生本次尝试 body 并整块剔除上游私有的加密
-		// reasoning item（含耦合的 id/summary），避免非透传上游 400 拒绝 Kiro reasoning 形态。
 		attemptChannelBody := poolPolicyBody
 		attemptCtx := attemptPolicy.AttemptCtx
 		if isPoolAttempt {
@@ -1193,7 +1196,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			attemptCtx = service.WithChannelRoutingModel(attemptCtx, apiKey.GroupID, reqModel, attemptPolicy.Mapping)
 			attemptCtx = service.WithOpenAIForwardModel(attemptCtx, openAIChannelForwardModel(attemptPolicy.Mapping, reqModel), legacyCompact)
 		}
-		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, attemptChannelBody, account, &passthroughFailoverState)
+		// 加密错误换号必须携带完整历史。普通跨模式切换才使用上游专属的推理项兼容处理。
+		attemptBody := attemptChannelBody
+		if encryptedContentFailedAccountID == 0 {
+			attemptBody = h.deriveOpenAIForwardAttemptBody(reqLog, attemptChannelBody, account, &passthroughFailoverState)
+		}
 		cacheAttemptCtx := h.withSchedulingProtectionSendAdmission(service.ContextWithSelectionProfitGate(attemptCtx, selection), apiKey.GroupID, sessionHash, selection)
 		cacheAttemptCtx = service.WithUpstreamCacheGuardSamplingDiagnostics(cacheAttemptCtx, apiKey.GroupID, c, body, reqStream)
 		if reqStream && service.UpstreamCacheGuardTextRequest(c.Request.URL.Path, body) {
@@ -2621,6 +2628,11 @@ func normalizeCodexCallOutputBootstrap(body []byte, isCandidate func(map[string]
 		if !ok || !isCandidate(item) {
 			continue
 		}
+		// Converting a sealed bootstrap output to user text would drop its
+		// encrypted fields and the link to the originating tool.
+		if item["encrypted_content"] != nil || item["encrypted_function_args"] != nil {
+			continue
+		}
 		output, ok := item["output"].(string)
 		if !ok {
 			continue
@@ -3923,6 +3935,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 	firstMessageToolCoverage := service.AnalyzeToolCallOutputContextCoverageBytes(firstMessage)
 	previousResponseCanMove := !firstMessageToolCoverage.HasFunctionCallOutput || firstMessageToolCoverage.ContextCoversAllCallIDs
+	needsResponses := service.HasOpenAIEncryptedConversationHistory(firstMessage) || service.HasCompactionTriggerInInput(firstMessage)
+	if needsResponses {
+		ctx = service.WithOpenAIStickySessionAffinity(ctx)
+	}
 	reqLog = reqLog.With(
 		zap.Bool("ws_ingress", true),
 		zap.String("session_initial_model", reqModel),
@@ -4223,10 +4239,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 与 HTTP Responses 路径保持一致：生图意图请求要求账号支持 Responses API（#4417）。
 	// WSv2 传输本身已隐含 Responses 支持，此处为防御性对齐。
 	// 使用 IsExplicitImageGenerationIntent 排除被动 namespace 声明（#4476）。
-	requiredCapability := service.OpenAIEndpointCapabilityChatCompletions
-	if imageIntent && requestPlatform == service.PlatformOpenAI {
-		requiredCapability = service.OpenAIEndpointCapabilityResponses
-	}
+	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
 
 	// 分组利润控制：WS 桥按连接装配定价上下文并装门（选号与抢槽共用该
 	// ctx）。连接内不重选号，但每个 turn 开始经 BeforeTurn 重新冻结 pricingAt
@@ -4963,9 +4976,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					ctx = h.openAIImageRoutingContext(ctx, c, apiKey.Group, wsForwardModel, retryPayload)
 					c.Request = c.Request.WithContext(ctx)
 					imageIntent = openAIImageCapabilityRequested(ctx)
-					requiredCapability = service.OpenAIEndpointCapabilityChatCompletions
-					if imageIntent && requestPlatform == service.PlatformOpenAI {
-						requiredCapability = service.OpenAIEndpointCapabilityResponses
+					needsResponses = service.HasOpenAIEncryptedConversationHistory(retryPayload) || service.HasCompactionTriggerInInput(retryPayload)
+					requiredCapability = openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
+					if needsResponses {
+						ctx = service.WithOpenAIStickySessionAffinity(ctx)
 					}
 					ctx = service.WithGatewayInputTokenEstimate(ctx, service.EstimateGatewayInputTokens(retryPayload, "responses"))
 					c.Request = c.Request.WithContext(ctx)

@@ -67,7 +67,8 @@ func (s *OpenAIGatewayService) selectWithCacheGuardPreference(ctx context.Contex
 	eligible := make([]Account, 0, len(accounts))
 	selectedAccountAvailable := false
 	for _, a := range accounts {
-		if _, excluded := base[a.ID]; excluded {
+		// A full shared target cannot keep a session or influence its fallback tiers.
+		if _, excluded := base[a.ID]; excluded || openAICapacityTargetExcluded(ctx, &a) {
 			continue
 		}
 		if veto, _ := openAIProfitControlEligibilityVetoReason(ctx, &a); veto {
@@ -126,14 +127,14 @@ func (s *OpenAIGatewayService) selectWithCacheGuardPreference(ctx context.Contex
 			}
 		}
 		p.Tiers = jointTTFTOnlyTiers(eligible, groupID)
-		if sessionHash != "" && !p.AffinityExpired {
-			p.KeepAccountID, _ = s.getStickySessionAccountID(ctx, groupID, sessionHash)
-		}
 		p.PriorityReallocationAllowed = !cacheActive
 	}
 	// Cache preferences alone may not have a durable session record yet. The
 	// official binding is authoritative, including when cache is disabled.
-	if p.KeepAccountID == 0 && sessionHash != "" && !p.AffinityExpired {
+	owner := openAIStickySessionOwner(ctx, base)
+	if owner > 0 {
+		p.KeepAccountID = owner
+	} else if p.KeepAccountID == 0 && sessionHash != "" && !p.AffinityExpired {
 		p.KeepAccountID, _ = s.getStickySessionAccountID(ctx, groupID, sessionHash)
 	}
 	p = s.jointSessionPreference(ctx, p, *groupID, model, cacheGuardOpenAIProtocol(transport), eligible, qualities, cfg, priority)
@@ -309,7 +310,9 @@ func (s *OpenAIGatewayService) selectWithCacheGuardPreference(ctx context.Contex
 		}
 		return result, decision, err
 	}
-	if p.KeepAccountID > 0 && !p.Migration {
+	// Try the encrypted history owner before a soft migration. A rejected
+	// owner leaves the ordinary protection tiers and capacity checks intact.
+	if p.KeepAccountID > 0 && (!p.Migration || owner > 0) {
 		result, decision, err := selectOld()
 		if !openAITTFTGuardShouldFailOpen(result, err) {
 			s.attachProtectionSelection(result, *groupID, model, cfg)
@@ -343,7 +346,7 @@ func (s *OpenAIGatewayService) selectWithCacheGuardPreference(ctx context.Contex
 			result.ReleaseFunc()
 		}
 	}
-	if p.Migration && p.KeepAccountID > 0 {
+	if p.Migration && p.KeepAccountID > 0 && owner == 0 {
 		result, decision, err := selectOld()
 		if !openAITTFTGuardShouldFailOpen(result, err) {
 			s.attachProtectionSelection(result, *groupID, model, cfg)

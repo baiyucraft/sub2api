@@ -114,7 +114,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	)
 
 	payload := s.buildOpenAIWSCreatePayload(reqBody, account)
-	payloadStrategy, removedKeys := applyOpenAIWSRetryPayloadStrategy(payload, attempt)
+	// A recovered response must still provide the requested encrypted history
+	// for the next turn, even across an additional transport reconnect.
+	payloadStrategy := "full"
+	var removedKeys []string
+	if attempt > 1 && lastFailureReason != openAIWSFallbackReasonInvalidEncryptedContent && !openAIEncryptedRecoveryTried(ctx, c) {
+		payloadStrategy, removedKeys = applyOpenAIWSRetryPayloadStrategy(payload, attempt)
+	}
 	turnState := ""
 	turnMetadata := ""
 	if c != nil && c.Request != nil {
@@ -800,6 +806,16 @@ readLoop:
 			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, message, "")
 		}
 
+		// A failed terminal can be the only error frame. Recover only before
+		// output and only if the request has a portable reasoning summary.
+		if eventType == "response.failed" && !wroteDownstream && !hasSemanticOutput && !clientDisconnected &&
+			!openAIEncryptedRecoveryTried(ctx, c) && isOpenAIStreamInvalidEncryptedContent(message, eventType) {
+			msg := openAIWSFallbackReasonInvalidEncryptedContent + " " + extractOpenAISSEErrorMessage(message)
+			if shouldRecoverOpenAIEncryptedHistory(msg) && recoverableOpenAIEncryptedHistoryItem(reqBody["input"], msg) != nil {
+				lease.MarkBroken()
+				return nil, wrapOpenAIWSFallback(openAIWSFallbackReasonInvalidEncryptedContent, errors.New(msg))
+			}
+		}
 		if eventType == "error" {
 			s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), message)
 			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)
@@ -849,7 +865,7 @@ readLoop:
 			}
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
-			if !wroteDownstream && !hasSemanticOutput && canFallback {
+			if !wroteDownstream && !hasSemanticOutput && !clientDisconnected && canFallback {
 				return nil, wrapOpenAIWSFallback(fallbackReason, errors.New(errMsg))
 			}
 			statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)

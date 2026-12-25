@@ -378,7 +378,21 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
+	httpInvalidEncryptedContentRetryTried := openAIEncryptedRecoveryTried(ctx, c)
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	recoverEncryptedStream := func(resp *http.Response, streamErr error) (bool, error) {
+		next, changed, err := recoverOpenAIStreamEncryptedHistory(ctx, c, body, streamErr, httpInvalidEncryptedContentRetryTried)
+		if err != nil || changed {
+			_ = resp.Body.Close()
+		}
+		if changed {
+			body = next
+			rejectedFieldRetryState.remember(body)
+			httpInvalidEncryptedContentRetryTried = true
+			markOpenAIEncryptedRecovery(c)
+		}
+		return changed, err
+	}
 	forceUpstreamStream := shouldForceOpenAIResponsesUpstreamStream(c, account)
 	var forwardErr error
 	var resp *http.Response
@@ -450,6 +464,23 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				continue
 			}
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(probeBody)))
+			if isCodexHTTPResponsesStream(c, account) && isOpenAIInvalidEncryptedContentError(resp.StatusCode, upstreamMsg, probeBody) {
+				stopEncryptedRetry := httpInvalidEncryptedContentRetryTried || ctx.Err() != nil || openAIStreamClientOutputStarted(c, false)
+				if !stopEncryptedRetry {
+					nextBody, changed, recoverErr := recoverOpenAIEncryptedHistory(body, extractUpstreamErrorCode(probeBody)+" "+upstreamMsg)
+					if recoverErr != nil {
+						return nil, recoverErr
+					}
+					if changed {
+						body = nextBody
+						rejectedFieldRetryState.remember(body)
+						httpInvalidEncryptedContentRetryTried = true
+						markOpenAIEncryptedRecovery(c)
+						continue
+					}
+				}
+				return nil, s.newOpenAIInvalidEncryptedContentError(c, account, true, resp.Header.Get("x-request-id"), probeBody, upstreamMsg, stopEncryptedRetry)
+			}
 			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
 			); retry {
@@ -498,6 +529,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if result != nil {
 					noteDiscardedResponsesCost(ctx, c, account, upstreamPassthroughModel, resp, handleErr, result.usage)
 				}
+				if changed, recoveryErr := recoverEncryptedStream(resp, handleErr); recoveryErr != nil {
+					return nil, recoveryErr
+				} else if changed {
+					continue
+				}
 				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
 				); retry {
@@ -535,6 +571,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if handleErr != nil && (!forceUpstreamStream || result == nil) {
 				if result != nil {
 					noteDiscardedResponsesCost(ctx, c, account, upstreamPassthroughModel, resp, handleErr, result.usage)
+				}
+				if changed, recoveryErr := recoverEncryptedStream(resp, handleErr); recoveryErr != nil {
+					return nil, recoveryErr
+				} else if changed {
+					continue
 				}
 				if retryBody, _, retry := s.applyOpenAIPassthroughCompactFallbackFromSignal(
 					c, account, requestedModel, body, handleErr, compactModelFallbackRetried, resp,
@@ -944,15 +985,7 @@ func isOpenAIInvalidEncryptedContentError(statusCode int, upstreamMsg string, bo
 		return false
 	}
 	code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(body)))
-	if code == "invalid_encrypted_content" {
-		return true
-	}
-	if code == "thinking_signature_invalid" {
-		lowerMsg := strings.ToLower(strings.TrimSpace(upstreamMsg))
-		return strings.Contains(lowerMsg, "encrypted content") &&
-			(strings.Contains(lowerMsg, "could not be verified") || strings.Contains(lowerMsg, "could not be decrypted"))
-	}
-	return false
+	return matchesOpenAIEncryptedContentError(code, upstreamMsg)
 }
 
 // sanitizeOpenAIPassthroughClientErrorText 脱敏透传错误字段，除常规敏感参数外，
@@ -1980,14 +2013,30 @@ func isOpenAIStreamInvalidEncryptedContent(payload []byte, eventType string) boo
 	if code == "" && eventType == "error" {
 		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "code").String()))
 	}
-	return code == string(OpenAIInvalidEncryptedContentReason) && gjson.ValidBytes(payload)
+	if !gjson.ValidBytes(payload) {
+		return false
+	}
+	return matchesOpenAIEncryptedContentError(code, extractOpenAISSEErrorMessage(payload))
 }
 
-func (s *OpenAIGatewayService) newOpenAIInvalidEncryptedContentError(c *gin.Context, account *Account, passthrough bool, upstreamRequestID string, payload []byte, message string, outputStarted bool) *UpstreamFailoverError {
+func matchesOpenAIEncryptedContentError(code, upstreamMsg string) bool {
+	if code == string(OpenAIInvalidEncryptedContentReason) {
+		return true
+	}
+	message := strings.ToLower(upstreamMsg)
+	if strings.Contains(message, "encrypted function output content could not be decrypted or decoded") {
+		return true
+	}
+	return code == "thinking_signature_invalid" && strings.Contains(message, "encrypted content") &&
+		(strings.Contains(message, "could not be verified") || strings.Contains(message, "could not be decrypted"))
+}
+
+func (s *OpenAIGatewayService) newOpenAIInvalidEncryptedContentError(c *gin.Context, account *Account, passthrough bool, upstreamRequestID string, payload []byte, message string, stopRetry bool) *UpstreamFailoverError {
 	act := NextAccountRetry
-	if outputStarted {
+	if stopRetry {
 		act = NextAccountStop
 	}
+	message = sanitizeOpenAIPassthroughClientErrorText(account, message)
 	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "stream_failed", payload, message)
 	return &UpstreamFailoverError{
 		StatusCode:        http.StatusBadGateway,
@@ -1999,6 +2048,18 @@ func (s *OpenAIGatewayService) newOpenAIInvalidEncryptedContentError(c *gin.Cont
 		ClientMessage:     message,
 		StreamFailedFrame: &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: payload, Message: message},
 	}
+}
+
+func recoverOpenAIStreamEncryptedHistory(ctx context.Context, c *gin.Context, body []byte, err error, tried bool) ([]byte, bool, error) {
+	var failure *UpstreamFailoverError
+	if !errors.As(err, &failure) || failure.Reason != OpenAIInvalidEncryptedContentReason || failure.NextAccountAction != NextAccountRetry {
+		return body, false, nil
+	}
+	if tried || ctx.Err() != nil || openAIStreamClientOutputStarted(c, false) || failure.StreamFailedFrame == nil || failure.StreamFailedFrame.Delivered {
+		failure.NextAccountAction = NextAccountStop
+		return body, false, nil
+	}
+	return recoverOpenAIEncryptedHistory(body, string(OpenAIInvalidEncryptedContentReason)+" "+failure.ClientMessage)
 }
 
 // ApplyOpenAIStreamFailedFrameRule applies the error passthrough rules to the
@@ -2370,6 +2431,16 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 	if account == nil || IsResponseCommitted(c) {
 		return nil
 	}
+	if isCodexHTTPResponsesStream(c, account) && isOpenAIStreamInvalidEncryptedContent(payload, terminalType) {
+		if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
+			return nil
+		}
+		requestID := ""
+		if resp != nil {
+			requestID = resp.Header.Get("x-request-id")
+		}
+		return s.newOpenAIInvalidEncryptedContentError(c, account, passthrough, requestID, payload, message, openAIStreamClientOutputStarted(c, false))
+	}
 	shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
 	if terminalType == "error" {
 		shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
@@ -2612,6 +2683,16 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			eventType := effectiveOpenAISSEEventType(dataBytes, rawEventType)
 			createdAtTracker.Observe(dataBytes, eventType)
+			if invalidEncryptedError != nil && sawBareError && !sawResponseFailed && isOpenAIWSTerminalEvent(eventType) {
+				sawBareError = false
+				sawFailedEvent = false
+				failedRequestScoped = false
+				suppressCurrentEvent = false
+				bareErrorPayload = nil
+				bareErrorAccountSideEffectsPending = false
+				failedMessage = ""
+				invalidEncryptedError = nil
+			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && eventType != "response.failed" {
 				suppressCurrentEvent = true
 			}
@@ -2657,9 +2738,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				invalidEncryptedContent := codexHTTPResponses && !cyberHit && isOpenAIStreamInvalidEncryptedContent(dataBytes, eventType)
-				if invalidEncryptedContent && eventType == "response.failed" {
+				if invalidEncryptedContent {
 					invalidEncryptedError = s.newOpenAIInvalidEncryptedContentError(c, account, true, upstreamRequestID, dataBytes, failedMessage, outputStarted)
-					if !outputStarted {
+					if !outputStarted && eventType == "response.failed" {
 						return resultWithUsage(), invalidEncryptedError
 					}
 				}
@@ -2823,11 +2904,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		// 空等期间只能靠 keepalive 维持，白白拉长尾延迟。usage 已在 terminal 事件中解析。
 		// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 		// 必须继续读取，不适用提前结束。
-		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError || invalidEncryptedError != nil) {
+		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError || (invalidEncryptedError != nil && sawResponseFailed)) {
 			break
 		}
 	}
-	ensureResponseFailedTerminal()
+	if invalidEncryptedError == nil || invalidEncryptedError.NextAccountAction == NextAccountStop {
+		ensureResponseFailedTerminal()
+	}
 	if invalidEncryptedError != nil {
 		invalidEncryptedError.StreamFailedFrame.Delivered = failureDelivered && !clientDisconnected
 		return resultWithUsage(), invalidEncryptedError

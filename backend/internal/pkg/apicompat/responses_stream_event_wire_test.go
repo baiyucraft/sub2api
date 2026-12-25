@@ -2,6 +2,7 @@ package apicompat
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -49,6 +50,32 @@ func TestWire_FunctionCallItemAlwaysComplete(t *testing.T) {
 		require.Containsf(t, item, k, "function_call item missing %q", k)
 	}
 	require.Equal(t, "", item["arguments"])
+}
+
+func TestWire_FunctionCallPreservesEncryptedFields(t *testing.T) {
+	for _, eventType := range []string{"response.output_item.added", "response.output_item.done"} {
+		for _, tc := range []struct{ name, fields string }{
+			{"omitted", ""},
+			{"content_only", `,"encrypted_content":"opaque+/="`},
+			{"null", `,"encrypted_function_args":null`},
+			{"empty_array", `,"encrypted_function_args":[]`},
+			{"nonempty_array", `,"encrypted_function_args":["cmd","opts"],"encrypted_content":"opaque+/="`},
+		} {
+			t.Run(eventType+"/"+tc.name, func(t *testing.T) {
+				payload := `{"type":"` + eventType + `","sequence_number":1,"output_index":0,"item":{
+					"type":"function_call","id":"fc_1","call_id":"call_a","namespace":"tools","name":"exec",
+					"arguments":"{\"cmd\": \"pwd\", \"opts\":[1,true]}"` + tc.fields + `}}`
+				var event ResponsesStreamEvent
+				require.NoError(t, json.Unmarshal([]byte(payload), &event))
+
+				sse, err := ResponsesEventToSSE(event)
+				require.NoError(t, err)
+				data, ok := strings.CutPrefix(sse, "event: "+eventType+"\ndata: ")
+				require.True(t, ok)
+				require.JSONEq(t, payload, data)
+			})
+		}
+	}
 }
 
 // TestWire_MessageItemContentAlwaysArray guards content:[] presence.

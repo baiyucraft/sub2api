@@ -117,6 +117,17 @@ func TestOpenAIWSEventShouldParseUsageTerminalEvents(t *testing.T) {
 	require.False(t, openAIWSMessageShouldParseUsage("response.output_text.delta", []byte(`{"type":"response.output_text.delta","usage":{}}`)))
 }
 
+func TestOpenAIWSEncryptedToolErrorWithoutCode(t *testing.T) {
+	for _, event := range []string{
+		`{"type":"error","message":"Encrypted function output content could not be decrypted or decoded."}`,
+		`{"type":"error","error":{"message":"Encrypted function output content could not be decrypted or decoded."}}`,
+		`{"type":"response.failed","response":{"error":{"message":"Encrypted function output content could not be decrypted or decoded."}}}`,
+	} {
+		reason, _ := classifyOpenAIWSErrorEvent([]byte(event))
+		require.Equal(t, openAIWSFallbackReasonInvalidEncryptedContent, reason)
+	}
+}
+
 func TestOpenAIWSErrorEventHelpers_ConsistentWithWrapper(t *testing.T) {
 	message := []byte(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_request","message":"invalid input"}}`)
 	codeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(message)

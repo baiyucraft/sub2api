@@ -3063,13 +3063,17 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBase(
 	}
 
 	var stickyAccountID int64
+	var stickyAffinity bool
 	if sessionHash != "" && s.cache != nil {
-		if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil && accountID > 0 {
+		if owner := openAIStickySessionOwner(ctx, excludedIDs); owner > 0 {
+			stickyAccountID, stickyAffinity = owner, true
+		} else if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil && accountID > 0 {
 			stickyAccountID = accountID
 		}
 	}
 	adaptiveSticky(ctx, stickyAccountID)
-	stickyWeighted := s.isOpenAIAdvancedSchedulerStickyWeightedEnabled(ctx)
+	// Only a bound, non-excluded owner gets a direct try in selectBySessionHash.
+	stickyWeighted := s.isOpenAIAdvancedSchedulerStickyWeightedEnabled(ctx) && !stickyAffinity
 	subscriptionPriority := s.isOpenAIAdvancedSchedulerSubscriptionPriorityEnabled(ctx)
 	stickyPreviousAccountID := int64(0)
 	if stickyWeighted && previousResponseCanMove && strings.TrimSpace(previousResponseID) != "" && platform == PlatformOpenAI {
@@ -3086,7 +3090,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBase(
 		StickyWeighted:              stickyWeighted,
 		SubscriptionPriority:        subscriptionPriority,
 		PreserveStickyBinding:       cacheGuardTentativeSelection(ctx) || openAITTFTGuardExcludedAccount(ctx, stickyAccountID) || preserveStickyBinding,
-		DisableStickyEscape:         cacheGuardKeepSession(ctx),
+		DisableStickyEscape:         cacheGuardKeepSession(ctx) || stickyAffinity,
 		RequirePrivacySet:           s.openAIGroupRequiresPrivacySet(ctx, groupID),
 		PreviousResponseID:          previousResponseID,
 		PreviousResponseCanMove:     previousResponseCanMove,

@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type httpUpstreamSequenceRecorder struct {
@@ -1467,11 +1468,14 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 		wsRequestMu.Unlock()
 		if attempt == 1 {
 			_ = conn.WriteJSON(map[string]any{
-				"type": "error",
-				"error": map[string]any{
-					"code":    "invalid_encrypted_content",
-					"type":    "invalid_request_error",
-					"message": "The encrypted content could not be verified.",
+				"type": "response.failed",
+				"response": map[string]any{
+					"status": "failed",
+					"error": map[string]any{
+						"code":    "invalid_encrypted_content",
+						"type":    "invalid_request_error",
+						"message": "invalid_encrypted_content for rs_1",
+					},
 				},
 			})
 			return
@@ -1537,7 +1541,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 		},
 	}
 
-	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_encrypted","input":[{"type":"reasoning","encrypted_content":"gAAA"},{"type":"compaction","encrypted_content":"cAAA"},{"type":"input_text","text":"hello"}]}`)
+	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_encrypted","include":["reasoning.encrypted_content"],"input":[{"type":"reasoning","id":"rs_1","encrypted_content":"gAAA","summary":[{"type":"summary_text","text":"keep me"}]},{"type":"compaction","encrypted_content":"cAAA"},{"type":"input_text","text":"hello"}]}`)
 	result, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -1554,12 +1558,18 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversOnce(t 
 	require.True(t, gjson.GetBytes(requests[0], "previous_response_id").Exists(), "首轮请求应保留 previous_response_id")
 	require.True(t, gjson.GetBytes(requests[0], `input.0.encrypted_content`).Exists(), "首轮请求应保留 encrypted reasoning")
 	require.True(t, gjson.GetBytes(requests[0], `input.1.encrypted_content`).Exists(), "首轮请求应保留 encrypted compaction")
-	require.False(t, gjson.GetBytes(requests[1], "previous_response_id").Exists(), "恢复重试应移除 previous_response_id")
-	require.False(t, gjson.GetBytes(requests[1], `input.0.encrypted_content`).Exists(), "恢复重试应移除 encrypted reasoning item")
-	require.Equal(t, "input_text", gjson.GetBytes(requests[1], `input.0.type`).String())
+	require.Equal(t, "reasoning.encrypted_content", gjson.GetBytes(requests[0], "include.0").String())
+	expected, err := sjson.DeleteBytes(requests[0], "input.0.encrypted_content")
+	require.NoError(t, err)
+	require.JSONEq(t, string(expected), string(requests[1]))
+	require.Equal(t, "resp_prev_encrypted", gjson.GetBytes(requests[1], "previous_response_id").String())
+	require.False(t, gjson.GetBytes(requests[1], `input.0.encrypted_content`).Exists())
+	require.Equal(t, "keep me", gjson.GetBytes(requests[1], `input.0.summary.0.text`).String())
+	require.Equal(t, "cAAA", gjson.GetBytes(requests[1], `input.1.encrypted_content`).String())
+	require.Equal(t, "hello", gjson.GetBytes(requests[1], `input.2.text`).String())
 }
 
-func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWithoutReasoningItem(t *testing.T) {
+func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWithoutSummary(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	var wsAttempts atomic.Int32
@@ -1591,7 +1601,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 			"error": map[string]any{
 				"code":    "invalid_encrypted_content",
 				"type":    "invalid_request_error",
-				"message": "The encrypted content could not be verified.",
+				"message": "invalid_encrypted_content for rs_1",
 			},
 		})
 	}))
@@ -1641,12 +1651,12 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 		},
 	}
 
-	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_encrypted","input":[{"type":"input_text","text":"hello"}]}`)
+	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_encrypted","input":[{"type":"reasoning","id":"rs_1","encrypted_content":"gAAA"},{"type":"input_text","text":"hello"}]}`)
 	result, err := svc.Forward(context.Background(), c, account, body)
 	require.Error(t, err)
 	require.Nil(t, result)
 	require.Nil(t, upstream.lastReq, "invalid_encrypted_content 不应回退 HTTP")
-	require.Equal(t, int32(1), wsAttempts.Load(), "缺少 reasoning encrypted item 时应跳过自动恢复重试")
+	require.Equal(t, int32(1), wsAttempts.Load(), "无摘要的纯密文不能触发自动恢复重试")
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, strings.ToLower(rec.Body.String()), "encrypted content")
 
@@ -1655,7 +1665,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentSkipsRecoveryWi
 	wsRequestMu.Unlock()
 	require.Len(t, requests, 1)
 	require.True(t, gjson.GetBytes(requests[0], "previous_response_id").Exists())
-	require.False(t, gjson.GetBytes(requests[0], `input.0.encrypted_content`).Exists())
+	require.True(t, gjson.GetBytes(requests[0], `input.0.encrypted_content`).Exists())
 }
 
 func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversSingleObjectInputAndKeepsSummary(t *testing.T) {
@@ -1773,7 +1783,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentRecoversSingleO
 	require.True(t, gjson.GetBytes(requests[1], `input.summary.0.text`).Exists(), "恢复重试应保留 reasoning summary")
 	require.False(t, gjson.GetBytes(requests[1], `input.encrypted_content`).Exists(), "恢复重试只应移除 encrypted_content")
 	require.Equal(t, "reasoning", gjson.GetBytes(requests[1], `input.type`).String())
-	require.False(t, gjson.GetBytes(requests[1], `previous_response_id`).Exists(), "恢复重试应移除 previous_response_id")
+	require.Equal(t, "resp_prev_encrypted", gjson.GetBytes(requests[1], `previous_response_id`).String())
 }
 
 func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousResponseIDForFunctionCallOutput(t *testing.T) {
@@ -1875,7 +1885,7 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousRe
 		},
 	}
 
-	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_function_call","input":[{"type":"reasoning","encrypted_content":"gAAA"},{"type":"function_call_output","call_id":"call_123","output":"ok"}]}`)
+	body := []byte(`{"model":"gpt-5.3-codex","stream":false,"previous_response_id":"resp_prev_function_call","input":[{"type":"reasoning","encrypted_content":"gAAA","summary":[{"type":"summary_text","text":"keep me"}]},{"type":"function_call_output","call_id":"call_123","output":"ok"}]}`)
 	result, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -1890,8 +1900,9 @@ func TestOpenAIGatewayService_Forward_WSv2InvalidEncryptedContentKeepsPreviousRe
 	require.True(t, gjson.GetBytes(requests[0], "previous_response_id").Exists(), "首轮请求应保留 previous_response_id")
 	require.True(t, gjson.GetBytes(requests[1], "previous_response_id").Exists(), "function_call_output 恢复重试不应移除 previous_response_id")
 	require.False(t, gjson.GetBytes(requests[1], `input.0.encrypted_content`).Exists(), "恢复重试应移除 reasoning encrypted_content")
-	require.Equal(t, "function_call_output", gjson.GetBytes(requests[1], `input.0.type`).String(), "清洗后应保留 function_call_output 作为首个输入项")
-	require.Equal(t, "call_123", gjson.GetBytes(requests[1], `input.0.call_id`).String())
-	require.Equal(t, "ok", gjson.GetBytes(requests[1], `input.0.output`).String())
+	require.Equal(t, "keep me", gjson.GetBytes(requests[1], `input.0.summary.0.text`).String())
+	require.Equal(t, "function_call_output", gjson.GetBytes(requests[1], `input.1.type`).String())
+	require.Equal(t, "call_123", gjson.GetBytes(requests[1], `input.1.call_id`).String())
+	require.Equal(t, "ok", gjson.GetBytes(requests[1], `input.1.output`).String())
 	require.Equal(t, "resp_prev_function_call", gjson.GetBytes(requests[1], "previous_response_id").String())
 }

@@ -401,6 +401,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// EOF dispatches the final SSE event even without a trailing blank line.
 			completeGuardedEvent(true)
 		}
+		if invalidEncryptedError != nil && invalidEncryptedError.NextAccountAction == NextAccountRetry {
+			return resultWithUsage(), invalidEncryptedError
+		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareErrorAccountSideEffectsPending {
 			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
 			bareErrorAccountSideEffectsPending = false
@@ -593,9 +596,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			var upstreamFailureCacheEvidence *UpstreamCacheUsageEvidence
 			if codexFailureTerminal && sawBareError && !sawResponseFailed &&
-				(eventType == "response.completed" || eventType == "response.done") {
-				// A later successful terminal is authoritative over a pending bare
-				// error. Keep its usage and terminal visible to the client.
+				(eventType == "response.completed" || eventType == "response.done" ||
+					(invalidEncryptedError != nil && isOpenAIWSTerminalEvent(eventType))) {
+				// An authoritative terminal supersedes a provisional encrypted
+				// error. Classify a later response.failed on its own merits.
 				sawBareError = false
 				sawFailedEvent = false
 				failedRequestScoped = false
@@ -604,6 +608,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				bareErrorPayload = nil
 				bareErrorAccountSideEffectsPending = false
 				failedMessage = ""
+				invalidEncryptedError = nil
 			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed && eventType != "response.failed" {
 				suppressCurrentEvent = true
@@ -671,9 +676,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					})
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
-				if invalidEncryptedContent && !cyberHit && eventType == "response.failed" {
+				if invalidEncryptedContent && !cyberHit {
 					invalidEncryptedError = s.newOpenAIInvalidEncryptedContentError(c, account, false, upstreamRequestID, dataBytes, failedMessage, outputStarted)
-					if !outputStarted {
+					if !outputStarted && eventType == "response.failed" {
 						sawFailedEvent = true
 						streamEarlyErr = invalidEncryptedError
 						return
@@ -981,7 +986,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// Terminal 事件完整写出后直接结束，不等上游 EOF（见下方异步循环同款说明）。
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
-			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError || invalidEncryptedError != nil) {
+			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError || (invalidEncryptedError != nil && sawResponseFailed)) {
 				return finalizeStream()
 			}
 		}
@@ -1085,7 +1090,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			// 靠 keepalive 维持，白白拉长尾延迟。usage 已在 terminal 事件中解析。
 			// Codex bare error 序列（error 后可能跟 response.failed 或翻盘的 completed）
 			// 必须继续读取，不适用提前结束。
-			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError || invalidEncryptedError != nil) {
+			if sawTerminalEvent && !eventInProgress && (!codexFailureTerminal || !sawBareError || (invalidEncryptedError != nil && sawResponseFailed)) {
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}

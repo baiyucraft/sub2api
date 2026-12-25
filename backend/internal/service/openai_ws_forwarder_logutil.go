@@ -213,6 +213,13 @@ func parseOpenAIWSErrorEventFields(message []byte) (code string, errType string,
 		return "", "", ""
 	}
 	values := gjson.GetManyBytes(message, "error.code", "error.type", "error.message")
+	if !values[0].Exists() && !values[1].Exists() && !values[2].Exists() {
+		// Responses also emits a flat error event or a response.failed envelope.
+		values = gjson.GetManyBytes(message, "response.error.code", "response.error.type", "response.error.message")
+		if !values[0].Exists() && !values[1].Exists() && !values[2].Exists() {
+			return strings.TrimSpace(gjson.GetBytes(message, "code").String()), "", strings.TrimSpace(gjson.GetBytes(message, "message").String())
+		}
+	}
 	return strings.TrimSpace(values[0].String()), strings.TrimSpace(values[1].String()), strings.TrimSpace(values[2].String())
 }
 

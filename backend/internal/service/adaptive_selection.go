@@ -190,7 +190,7 @@ func adaptiveSelect(ctx context.Context, r *adaptiveRequest, groupID *int64, mod
 		}
 		return baseline, decision, nil
 	}
-	if r.health == nil {
+	if r.health == nil || (a.ID > 0 && a.ID == openAIStickySessionOwner(ctx, excluded)) {
 		return fallback()
 	}
 	// The sticky fast path can finish without listing the pool. Only materialize

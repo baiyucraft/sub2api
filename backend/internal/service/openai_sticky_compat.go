@@ -15,6 +15,41 @@ import (
 
 type openAILegacySessionHashContextKey struct{}
 type openAIEncryptedContentRetryKey struct{}
+type openAIStickySessionAffinityContextKey struct{}
+type openAIStickySessionOwnerKey struct{}
+
+// WithOpenAIStickySessionAffinity keeps a request on its existing sticky
+// account while retaining the normal account compatibility and hard-capacity
+// checks. It is used for conversation states whose encrypted or native
+// compaction material is only valid on the account that produced it.
+func WithOpenAIStickySessionAffinity(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, openAIStickySessionAffinityContextKey{}, true)
+}
+
+// Resolve the marker per selection. Failover can change both the group and
+// the exclusions while reusing the same request context.
+func (s *OpenAIGatewayService) withOpenAIStickySessionOwner(ctx context.Context, groupID *int64, sessionHash string, excluded map[int64]struct{}) context.Context {
+	affinity, _ := ctx.Value(openAIStickySessionAffinityContextKey{}).(bool)
+	if !affinity || strings.TrimSpace(sessionHash) == "" {
+		return ctx
+	}
+	id, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
+	if _, blocked := excluded[id]; err != nil || id <= 0 || blocked {
+		return ctx
+	}
+	return context.WithValue(ctx, openAIStickySessionOwnerKey{}, id)
+}
+
+func openAIStickySessionOwner(ctx context.Context, excluded map[int64]struct{}) int64 {
+	id, _ := ctx.Value(openAIStickySessionOwnerKey{}).(int64)
+	if _, blocked := excluded[id]; blocked {
+		return 0
+	}
+	return id
+}
 
 // WithOpenAIEncryptedContentRetry defers sticky updates while testing an alternate account.
 func WithOpenAIEncryptedContentRetry(ctx context.Context) context.Context {

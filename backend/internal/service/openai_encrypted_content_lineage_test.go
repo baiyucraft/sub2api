@@ -9,23 +9,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCollectOpenAIEncryptedContentDigestsRaw(t *testing.T) {
+func TestCollectOpenAIEncryptedContentDigestsForError(t *testing.T) {
 	t.Parallel()
 
-	digests := collectOpenAIEncryptedContentDigestsRaw([]byte(`{"input":[
-		{"type":"reasoning","encrypted_content":"cipher-a"},
-		{"type":"compaction","encrypted_content":"cipher-b"},
-		{"type":"input_text","text":"hello"},
-		{"type":"reasoning"},
-		{"type":"message","encrypted_content":"cipher-alien"}
-	]}`))
-	// 剥离端处理不了的类型（message）不收摘要，否则该摘要永远命中却剥不掉。
-	require.Equal(t, []string{
-		openAIEncryptedContentDigest("cipher-a"),
-		openAIEncryptedContentDigest("cipher-b"),
-	}, digests)
-
-	require.Nil(t, collectOpenAIEncryptedContentDigestsRaw([]byte(`{"model":"gpt-5"}`)))
+	body := []byte(`{"input":[
+		{"type":"reasoning","id":"rs_a","encrypted_content":"cipher-a","summary":[{"text":"portable"}]},
+		{"type":"reasoning","id":"rs_b","encrypted_content":"cipher-b"},
+		{"type":"compaction","id":"cmp_1","encrypted_content":"cipher-c"},
+		{"type":"message","id":"msg_1","encrypted_content":"cipher-d"}
+	]}`)
+	require.Equal(t, []string{openAIEncryptedContentDigest("cipher-a")},
+		collectOpenAIEncryptedContentDigestsForError(body, "invalid_encrypted_content for rs_a"))
+	for _, message := range []string{
+		"invalid_encrypted_content", "invalid_encrypted_content for rs_b", "invalid_encrypted_content for cmp_1",
+		"invalid_encrypted_content for msg_1", "invalid_encrypted_content for rs_a and rs_b",
+	} {
+		require.Empty(t, collectOpenAIEncryptedContentDigestsForError(body, message), message)
+	}
 }
 
 func TestStripOpenAIInvalidEncryptedContentItems(t *testing.T) {
@@ -39,7 +39,7 @@ func TestStripOpenAIInvalidEncryptedContentItems(t *testing.T) {
 		t.Parallel()
 		reqBody := map[string]any{
 			"input": []any{
-				map[string]any{"type": "reasoning", "id": "rs_1", "encrypted_content": "stale-cipher", "summary": []any{}},
+				map[string]any{"type": "reasoning", "id": "rs_1", "encrypted_content": "stale-cipher", "summary": []any{map[string]any{"text": "portable summary"}}},
 				map[string]any{"type": "reasoning", "id": "rs_2", "encrypted_content": "fresh-cipher"},
 				map[string]any{"type": "input_text", "text": "hello"},
 			},
@@ -59,7 +59,7 @@ func TestStripOpenAIInvalidEncryptedContentItems(t *testing.T) {
 		require.Equal(t, "fresh-cipher", second["encrypted_content"], "新密文不得误删")
 	})
 
-	t.Run("compaction_removed_entirely", func(t *testing.T) {
+	t.Run("compaction_is_preserved", func(t *testing.T) {
 		t.Parallel()
 		reqBody := map[string]any{
 			"input": []any{
@@ -68,13 +68,13 @@ func TestStripOpenAIInvalidEncryptedContentItems(t *testing.T) {
 			},
 		}
 		stripped := stripOpenAIInvalidEncryptedContentItems(reqBody, invalid)
-		require.Equal(t, 1, stripped)
+		require.Zero(t, stripped)
 		input, ok := reqBody["input"].([]any)
 		require.True(t, ok)
-		require.Len(t, input, 1)
+		require.Len(t, input, 2)
 		survivor, ok := input[0].(map[string]any)
 		require.True(t, ok)
-		require.Equal(t, "input_text", survivor["type"])
+		require.Equal(t, "compaction", survivor["type"])
 	})
 
 	t.Run("no_hit_no_change", func(t *testing.T) {
@@ -97,14 +97,14 @@ func TestStripOpenAIInvalidEncryptedContentFromReplayItems(t *testing.T) {
 
 	t.Run("rewrites_hit_items_and_shares_the_rest", func(t *testing.T) {
 		t.Parallel()
-		original := json.RawMessage(`{"type":"reasoning","id":"rs_1","encrypted_content":"stale-cipher"}`)
+		original := json.RawMessage(`{"type":"reasoning","id":"rs_1","encrypted_content":"stale-cipher","summary":[{"text":"portable summary"}]}`)
 		clean := json.RawMessage(`{"type":"input_text","text":"hello"}`)
 		compaction := json.RawMessage(`{"type":"compaction","encrypted_content":"stale-cipher"}`)
 		items := []json.RawMessage{original, clean, compaction}
 
 		next, stripped := stripOpenAIInvalidEncryptedContentFromReplayItems(items, invalid)
-		require.Equal(t, 2, stripped)
-		require.Len(t, next, 2, "compaction 命中项应整项删除")
+		require.Equal(t, 1, stripped)
+		require.Len(t, next, 3, "compaction 命中项应保留")
 		var rewritten map[string]any
 		require.NoError(t, json.Unmarshal(next[0], &rewritten))
 		require.Equal(t, "rs_1", rewritten["id"])
@@ -113,6 +113,7 @@ func TestStripOpenAIInvalidEncryptedContentFromReplayItems(t *testing.T) {
 		// 未命中项正文共享；原命中项正文不被修改（整体替换语义）。
 		require.Same(t, &clean[0], &next[1][0])
 		require.Contains(t, string(original), "stale-cipher")
+		require.Contains(t, string(next[2]), "stale-cipher")
 	})
 
 	t.Run("miss_returns_original_header", func(t *testing.T) {
@@ -131,7 +132,7 @@ func TestStripOpenAIInvalidEncryptedContentRaw(t *testing.T) {
 		openAIEncryptedContentDigest("stale-cipher"): {},
 	}
 	payload := []byte(`{"model":"gpt-5","input":[
-		{"type":"reasoning","id":"rs_1","encrypted_content":"stale-cipher"},
+		{"type":"reasoning","id":"rs_1","encrypted_content":"stale-cipher","summary":[{"text":"portable summary"}]},
 		{"type":"reasoning","id":"rs_2","encrypted_content":"fresh-cipher"},
 		{"type":"input_text","text":"hello"}
 	],"stream":true}`)
@@ -161,6 +162,40 @@ func TestStripOpenAIInvalidEncryptedContentRaw(t *testing.T) {
 		require.Zero(t, count)
 		require.Same(t, &cleanPayload[0], &unchanged[0], "未命中时应原样返回，不重编码")
 	})
+}
+
+func TestOpenAIEncryptedContentLineageRechecksSummaryOnReplay(t *testing.T) {
+	t.Parallel()
+	first := []byte(`{"input":{"type":"reasoning","id":"rs_old","encrypted_content":"stale","summary":"portable"}}`)
+	digests := collectOpenAIEncryptedContentDigestsForError(first, "invalid_encrypted_content for rs_old")
+	require.Len(t, digests, 1)
+	invalid := map[string]struct{}{digests[0]: {}}
+
+	const sealed = `{"type":"reasoning","id":"rs_sealed","encrypted_content":"stale"}`
+	const blank = `{"type":"reasoning","id":"rs_blank","encrypted_content":"stale","summary":[{"text":" "}]}`
+	const portable = `{"type":"reasoning","id":"rs_ok","encrypted_content":"stale","summary":[{"summary_text":"keep"}]}`
+	const expected = `{"type":"reasoning","id":"rs_ok","summary":[{"summary_text":"keep"}]}`
+
+	// The same digest may occur in both portable and sealed history items.
+	body := []byte(`{"input":[` + sealed + "," + portable + "," + blank + `]}`)
+	next, stripped, err := stripOpenAIInvalidEncryptedContentRaw(body, invalid)
+	require.NoError(t, err)
+	require.Equal(t, 1, stripped)
+	require.JSONEq(t, `{"input":[`+sealed+","+expected+","+blank+`]}`, string(next))
+
+	items := []json.RawMessage{json.RawMessage(sealed), json.RawMessage(portable), json.RawMessage(blank)}
+	replay, stripped := stripOpenAIInvalidEncryptedContentFromReplayItems(items, invalid)
+	require.Equal(t, 1, stripped)
+	require.Same(t, &items[0][0], &replay[0][0])
+	require.JSONEq(t, expected, string(replay[1]))
+	require.Equal(t, portable, string(items[1]))
+	require.Same(t, &items[2][0], &replay[2][0])
+
+	sealedOnly := []byte(`{"input":` + sealed + `}`)
+	next, stripped, err = stripOpenAIInvalidEncryptedContentRaw(sealedOnly, invalid)
+	require.NoError(t, err)
+	require.Zero(t, stripped)
+	require.Same(t, &sealedOnly[0], &next[0])
 }
 
 func TestOpenAIWSStateStoreInvalidEncryptedContentLineage(t *testing.T) {

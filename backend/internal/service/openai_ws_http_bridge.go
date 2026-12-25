@@ -644,10 +644,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if !markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil) {
 			MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, resp.Header.Get("x-request-id"))
 		}
-		if resp.StatusCode == http.StatusBadRequest &&
-			extractUpstreamErrorCode(respBody) == openAIWSFallbackReasonInvalidEncryptedContent {
+		if msg := extractUpstreamErrorMessage(respBody); isOpenAIInvalidEncryptedContentError(resp.StatusCode, msg, respBody) {
 			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-				c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
+				c, body, openAIWSFallbackReasonInvalidEncryptedContent+" "+msg, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
 			)
 		}
 		retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, respBody)
@@ -785,10 +784,18 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	defer putSSEScannerBuf64K(scanBuf)
 
 	pendingSSEEventType := ""
+	markEncryptedRejection := func(payload []byte, eventType, msg string) {
+		if isOpenAIStreamInvalidEncryptedContent(payload, eventType) {
+			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
+				c, body, openAIWSFallbackReasonInvalidEncryptedContent+" "+msg, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
+			)
+		}
+	}
 	finalizeBareError := func() error {
 		if !bareErrorPending {
 			return nil
 		}
+		markEncryptedRejection(bareErrorPayload, "error", bareErrorMessage)
 		if !failureAccountSideEffectsApplied {
 			failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, mappedModel, resp.Header, bareErrorPayload)
 		}
@@ -914,11 +921,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				if account.Platform == PlatformGrok {
 					statusCode = openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 				}
-				if reason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMessage); reason == openAIWSFallbackReasonInvalidEncryptedContent {
-					s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
-						c, body, "ingress_ws_http_bridge_invalid_encrypted_lineage_mark", account.ID, turn,
-					)
-				}
+			}
+			if eventType == "response.failed" || !officialOpenAIResponses {
+				markEncryptedRejection(upstreamMessage, eventType, errMessage)
 			}
 			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
 			if account.Platform == PlatformGrok && eventType == "error" {

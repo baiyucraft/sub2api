@@ -1198,6 +1198,55 @@ func TestProxyOpenAIWSHTTPBridgeTurnBareErrorFollowedByCompletedUsesCompleted(t 
 	require.Equal(t, "response.completed", gjson.GetBytes(writes[1], "type").String())
 }
 
+func TestProxyOpenAIWSHTTPBridgeTurnEncryptedHistoryFollowsTerminal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const bare = `data: {"type":"error","error":{"code":"invalid_encrypted_content","message":"The encrypted content for rs_old could not be verified."}}` + "\n\n"
+	const completed = `data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}}` + "\n\n"
+	const failed = `data: {"type":"response.failed","response":{"id":"resp_failed","status":"failed","error":{"code":"invalid_encrypted_content","message":"The encrypted content for rs_old could not be verified."}}}` + "\n\n"
+	const toolFailure = `data: {"type":"response.failed","response":{"id":"resp_tool","status":"failed","error":{"code":"invalid_encrypted_content","message":"Encrypted function output content could not be decrypted or decoded."}}}` + "\n\n"
+	for _, tc := range []struct {
+		name   string
+		stream string
+		mark   bool
+	}{
+		{"success supersedes error", bare + completed, false},
+		{"confirmed rejection", failed, true},
+		{"error at EOF", bare, true},
+		{"tool failure supersedes reasoning error", bare + toolFailure, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.stream))}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			account := &Account{ID: 113, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			c.Set(openAIWSIngressSessionHashContextKey, "bridge-session")
+			payload := []byte(`{"type":"response.create","model":"gpt-5","input":[{"type":"reasoning","id":"rs_old","summary":[{"type":"summary_text","text":"saved plan"}],"encrypted_content":"opaque-old"}]}`)
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 2, nil, func([]byte) error { return nil })
+			require.NotNil(t, result)
+			// A relayed terminal carries the failure in-band. Only EOF after
+			// a standalone error needs the bridge to synthesize the failure.
+			if tc.stream == bare {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			if strings.HasSuffix(tc.stream, completed) {
+				require.Equal(t, "response.completed", result.UpstreamTerminalEvent)
+			} else {
+				require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
+			}
+			digests := svc.sessionInvalidEncryptedContentDigests(0, "bridge-session")
+			if tc.mark {
+				require.Len(t, digests, 1)
+				require.Contains(t, digests, openAIEncryptedContentDigest("opaque-old"))
+			} else {
+				require.Empty(t, digests)
+			}
+		})
+	}
+}
+
 func TestProxyOpenAIWSHTTPBridgeTurnStagesMetadataAndRelaysKeepaliveBeforeCapacityFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	preamble := strings.Join([]string{

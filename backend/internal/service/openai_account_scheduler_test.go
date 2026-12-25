@@ -1355,6 +1355,144 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedSessionIn
 	}
 }
 
+func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyAffinityUsesSessionOwnerFirst(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	groupID := int64(1010712)
+	owner := Account{
+		ID: 37121, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 20,
+		GroupIDs: []int64{groupID},
+	}
+	preferred := Account{
+		ID: 37122, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0,
+		GroupIDs:      []int64{groupID},
+		AccountGroups: []AccountGroup{{GroupID: groupID, SchedulerPreferred: true}},
+	}
+	cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{
+		"openai:encrypted_history_owner": owner.ID,
+	}}
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.LBTopK = 2
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Queue = 0.7
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate = 0.8
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT = 0.5
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.SessionSticky = 0
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: []Account{owner, preferred}},
+		cache:              cache,
+		cfg:                cfg,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true", "true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+	}
+
+	selection, decision, err := svc.SelectAccountWithScheduler(
+		WithOpenAIStickySessionAffinity(context.Background()),
+		&groupID,
+		"",
+		"encrypted_history_owner",
+		"gpt-5.1",
+		nil,
+		OpenAIUpstreamTransportAny,
+		false,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, owner.ID, selection.Account.ID)
+	require.Equal(t, openAIAccountScheduleLayerSessionSticky, decision.Layer)
+	require.True(t, decision.StickySessionHit)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyAffinityFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bound    bool
+		excluded bool
+		capacity bool
+		compact  bool
+	}{
+		{name: "unbound"},
+		{name: "excluded_owner", bound: true, excluded: true},
+		{name: "capacity_excluded_owner", bound: true, capacity: true},
+		{name: "compact_unbound", compact: true},
+		{name: "compact_excluded_owner", compact: true, bound: true, excluded: true},
+		{name: "compact_capacity_excluded_owner", compact: true, bound: true, capacity: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			group := int64(100)
+			svc, ctx, _, cache := cacheGuardSelectionFixture(t, true, []float64{90, 90, 90}, nil, false, time.Time{}, nil)
+			accounts := svc.accountRepo.(schedulerTestOpenAIAccountRepo).accounts
+			owner, slow, healthy := &accounts[0], &accounts[1], &accounts[2]
+			// The slow account would win the preferred pool without TTFT protection.
+			slow.AccountGroups = []AccountGroup{{GroupID: group, SchedulerPreferred: true}}
+			critical := 60_000
+			svc.ReportOpenAIAccountScheduleResultForGroup(&group, slow, "gpt-test", true, &critical)
+			key := svc.openAISessionCacheKey("conversation")
+			if tc.bound {
+				cache.sessionBindings[key] = owner.ID
+			} else {
+				svc.ReportOpenAIAccountScheduleResultForGroup(&group, owner, "gpt-test", true, &critical)
+			}
+			var excluded map[int64]struct{}
+			if tc.excluded {
+				excluded = map[int64]struct{}{owner.ID: {}}
+				ctx = WithOpenAIEncryptedContentRetry(ctx)
+			}
+			if tc.capacity {
+				ctx = WithOpenAICapacityExcludedTargets(ctx, map[string]struct{}{owner.SchedulingConcurrencyTarget().Key(): {}})
+			}
+			selection, decision, err := svc.SelectAccountWithScheduler(WithOpenAIStickySessionAffinity(ctx), &group, "", "conversation", "gpt-test", excluded, OpenAIUpstreamTransportAny, tc.compact)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			if selection.ReleaseFunc != nil {
+				defer selection.ReleaseFunc()
+			}
+			require.True(t, selection.Acquired)
+			require.Equal(t, healthy.ID, selection.Account.ID)
+			require.False(t, decision.StickySessionHit)
+			if !tc.compact {
+				require.True(t, selection.cacheGuardProtectedSelection)
+			}
+			if tc.excluded {
+				require.Equal(t, map[int64]struct{}{owner.ID: {}}, excluded)
+				require.Equal(t, owner.ID, cache.sessionBindings[key])
+			}
+		})
+	}
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyAffinityOwnerProtection(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compact=%t", compact), func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			group := int64(100)
+			svc, ctx, _, _ := cacheGuardSelectionFixture(t, true, []float64{60, 90}, map[int64]bool{1: true}, true, time.Time{}, nil)
+			owner, err := svc.accountRepo.GetByID(ctx, 1)
+			require.NoError(t, err)
+			critical := 60_000
+			svc.ReportOpenAIAccountScheduleResultForGroup(&group, owner, "gpt-test", true, &critical)
+			selection, decision, err := svc.SelectAccountWithScheduler(WithOpenAIStickySessionAffinity(ctx), &group, "", "conversation", "gpt-test", nil, OpenAIUpstreamTransportAny, compact)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			if selection.ReleaseFunc != nil {
+				defer selection.ReleaseFunc()
+			}
+			require.True(t, selection.Acquired)
+			require.Equal(t, owner.ID, selection.Account.ID)
+			require.True(t, decision.StickySessionHit)
+			require.False(t, selection.IsSchedulingProtectionMigration())
+		})
+	}
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_AccountModelRouteOnlyUsesClaimingAccount(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 

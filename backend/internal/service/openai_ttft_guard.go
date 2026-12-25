@@ -638,6 +638,9 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	if requiredImageCapability == "" {
 		ctx = s.withOpenAIProfitControlGate(ctx, groupID)
 	}
+	if NormalizeOpenAICompatiblePlatform(platform) == PlatformOpenAI {
+		ctx = s.withOpenAIStickySessionOwner(ctx, groupID, sessionHash, excludedIDs)
+	}
 	if selection, decision, err, handled := s.selectWithCacheGuardPreference(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost); handled {
 		return selection, decision, err
 	}
@@ -721,6 +724,11 @@ func (s *OpenAIGatewayService) openAITTFTGuardExclusions(
 	callerExcluded map[int64]struct{},
 ) map[int64]struct{} {
 	health, ttft := s.openAIGuardExclusionParts(ctx, groupID, platform, requestedModel, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, callerExcluded)
+	// Only the bound owner may keep encrypted history despite slow TTFT.
+	// Health and caller exclusions remain independent.
+	if owner := openAIStickySessionOwner(ctx, callerExcluded); owner > 0 {
+		delete(ttft, owner)
+	}
 	return mergeOpenAIExcludedAccountIDs(health, ttft)
 }
 

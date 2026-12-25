@@ -231,7 +231,8 @@ func normalizeOpenAIAPIKeyCodexAgentContext(c *gin.Context, account *Account, bo
 	changed := false
 	var encodeErr error
 	input.ForEach(func(_, item gjson.Result) bool {
-		if !apicompat.IsCodexAgentContextOutput(item) {
+		// The external-text format cannot represent a sealed agent result.
+		if !apicompat.IsCodexAgentContextOutput(item) || hasOpenAIEncryptedHistoryValue(item) {
 			items = append(items, item.Raw)
 			return true
 		}
