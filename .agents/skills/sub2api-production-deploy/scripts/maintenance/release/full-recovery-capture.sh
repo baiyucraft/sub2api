@@ -41,12 +41,168 @@ _required_5=$(stat -c '%u:%g:%a' "$output_dir")
 [[ $work_root == /var/lib/sub2api/recovery-capture && ! -L $work_root ]]
 _required_6=$(realpath -e /var/lib/sub2api)
 [[ -d /var/lib/sub2api && ! -L /var/lib/sub2api && ${_required_6} == /var/lib/sub2api ]]
-if [[ ! -e $work_root ]]; then mkdir -m 700 "$work_root"; fi
-_required_8=$(realpath -e -- "$work_root")
-_required_7=$(stat -c '%u:%g:%a' "$work_root")
-[[ -d $work_root && ${_required_8} == "$work_root" && ${_required_7} == 0:0:700 ]]
-exec 9>/run/lock/sub2api-backup-global.lock
-flock -n 9
+ensure_work_root() {
+  if [[ ! -e $work_root ]]; then mkdir -m 700 "$work_root"; fi
+  _required_8=$(realpath -e -- "$work_root")
+  _required_7=$(stat -c '%u:%g:%a' "$work_root")
+  [[ -d $work_root && ${_required_8} == "$work_root" && ${_required_7} == 0:0:700 ]]
+}
+
+capacity_recheck=
+backup_lock=/run/lock/sub2api-backup-global.lock
+if [[ -v CAPTURE_CAPACITY_POLICY || -v CAPTURE_CAPACITY_DEVICE || -v CAPTURE_CAPACITY_BLOCK_BYTES ||
+      -v CAPTURE_CAPACITY_BOOT_SHA256 || -v CAPTURE_CAPACITY_SAMPLE_NS ||
+      -v CAPTURE_CAPACITY_PEAK_BYTES || -v CAPTURE_CAPACITY_REQUIRED_INODES ]]; then
+  [[ $capture_purpose == pre_gate && ${CAPTURE_CAPACITY_POLICY:-} == full-dr-capture-v1 ]]
+  [[ -f $backup_lock && ! -L $backup_lock ]]
+  exec 9<"$backup_lock"
+  flock -n 9
+  capacity_recheck=$(python3 -I -S -B - "$backup_lock" "$deploy_dir" "$work_root" "$output_dir" <<'CAPTURE_CAPACITY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+
+
+def number(key, pattern=r"[1-9][0-9]{0,18}"):
+    value = os.environ["CAPTURE_CAPACITY_" + key]
+    if not re.fullmatch(pattern, value):
+        raise ValueError("invalid budget")
+    return int(value)
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True, stderr=subprocess.DEVNULL,
+                                   timeout=20).strip()
+
+
+def canonical(path):
+    if str(path.resolve(strict=True)) != str(path) or not path.is_dir():
+        raise ValueError("invalid storage path")
+    return path
+
+
+def postgres_storage():
+    container = docker("inspect", "-f", "{{.Id}}", "sub2api-postgres")
+    if not re.fullmatch(r"[a-f0-9]{64}", container):
+        raise ValueError("invalid postgres identity")
+    pg_storage = docker(
+        "exec", container, "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+        "-U", "sub2api", "-d", "sub2api", "-c", "SHOW data_directory",
+        "-c", "SELECT current_setting('temp_tablespaces') || ':' || t.spcname "
+        "FROM pg_database d JOIN pg_tablespace t ON t.oid=d.dattablespace "
+        "WHERE d.datname=current_database()",
+        "-c", "SELECT count(*) FROM pg_tablespace WHERE spcname NOT IN ('pg_default','pg_global')",
+    )
+    guest_name, temp_space, custom_spaces = pg_storage.splitlines()
+    if temp_space != ":pg_default" or custom_spaces != "0":
+        raise ValueError("unverified postgres tablespace storage")
+    guest = Path(guest_name)
+    if (guest.anchor != "/" or str(guest) != guest_name or not guest_name.isprintable()
+            or ".." in guest.parts or guest == Path("/")):
+        raise ValueError("invalid postgres path")
+    mounts = json.loads(docker("inspect", "-f", "{{json .Mounts}}", container))
+    paths = []
+    for directory in (guest, guest / "pg_wal"):
+        matches = [(Path(mount["Destination"]), mount) for mount in mounts
+                   if Path(mount["Destination"]) in (directory, *directory.parents)]
+        depth = max(len(dest.parts) for dest, _ in matches)
+        (dest, mount), = [(dest, mount) for dest, mount in matches if len(dest.parts) == depth]
+        if mount["Type"] not in ("bind", "volume"):
+            raise ValueError("invalid postgres mount")
+        host = canonical(Path(mount["Source"]) / directory.relative_to(dest))
+        info = host.stat()
+        if (docker("exec", container, "readlink", "-f", str(directory)) != str(directory)
+                or docker("exec", container, "stat", "-Lc", "%d:%i", str(directory))
+                != f"{info.st_dev}:{info.st_ino}"):
+            raise ValueError("postgres mount identity changed")
+        paths.append(host)
+    if docker("inspect", "-f", "{{.Id}}", "sub2api-postgres") != container:
+        raise ValueError("postgres container changed")
+    return paths
+
+
+def recheck():
+    lock, deploy, work, output = map(Path, sys.argv[1:])
+    lock_stat, open_stat = lock.lstat(), os.fstat(9)
+    if (lock.resolve(strict=True) != lock or not stat.S_ISREG(lock_stat.st_mode)
+            or (lock_stat.st_uid, lock_stat.st_gid, lock_stat.st_nlink,
+                stat.S_IMODE(lock_stat.st_mode)) != (0, 0, 1, 0o644)
+            or (lock_stat.st_dev, lock_stat.st_ino) != (open_stat.st_dev, open_stat.st_ino)):
+        raise ValueError("backup lock identity changed")
+    device = number("DEVICE", r"(?:0|[1-9][0-9]{0,19})")
+    block = number("BLOCK_BYTES", r"[1-9][0-9]{0,5}")
+    peak = number("PEAK_BYTES")
+    inodes = number("REQUIRED_INODES")
+    sample = number("SAMPLE_NS")
+    reserve = 1 << 30
+    if block & (block - 1) or peak % block or reserve % block:
+        raise ValueError("invalid allocation budget")
+    boot = hashlib.sha256(Path("/proc/sys/kernel/random/boot_id").read_bytes()).hexdigest()
+    if boot != os.environ["CAPTURE_CAPACITY_BOOT_SHA256"]:
+        raise ValueError("sizing boot changed")
+    docker_root = Path(docker("info", "-f", "{{.DockerRootDir}}"))
+    redis_fields = docker("inspect", "-f", "{{json .Mounts}}\n{{json .HostConfig.Tmpfs}}\n"
+                          "{{json .GraphDriver}}", "sub2api-redis")
+    redis_mounts, redis_tmpfs, redis_driver = map(json.loads, redis_fields.splitlines())
+    if redis_tmpfs:
+        raise ValueError("unverified redis temporary storage")
+    redis_tmp, redis_root_device, redis_tmp_device = docker(
+        "exec", "sub2api-redis", "sh", "-ec",
+        "readlink -f /tmp; stat -Lc '%d' / /tmp",
+    ).splitlines()
+    if redis_tmp != "/tmp" or not redis_root_device.isdecimal() or redis_root_device != redis_tmp_device:
+        raise ValueError("unverified redis RDB output filesystem")
+    redis_storage = []
+    upper = ((redis_driver or {}).get("Data") or {}).get("UpperDir")
+    if upper:
+        redis_storage.append(Path(upper))
+    for mount in redis_mounts:
+        if mount["RW"]:
+            if mount["Type"] not in ("bind", "volume"):
+                raise ValueError("unverified redis storage")
+            redis_storage.append(Path(mount["Source"]))
+    paths = [Path("/"), docker_root, Path("/var/lib/containerd"), deploy / "releases",
+             work if os.path.lexists(work) else work.parent, output, *postgres_storage(), *redis_storage]
+    available = []
+    available_inodes = []
+    for path in paths:
+        path = canonical(path)
+        info = path.stat()
+        fs = os.statvfs(path)
+        if info.st_dev != device or fs.f_frsize != block:
+            raise ValueError("storage layout changed")
+        available.append(fs.f_bavail * block)
+        available_inodes.append(fs.f_favail)
+    checked = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if not 0 <= checked - sample <= 300_000_000_000:
+        raise ValueError("sizing sample expired")
+    required = peak + reserve
+    if min(available) < required or min(available_inodes) < inodes:
+        raise ValueError("insufficient capture bytes or inodes")
+    return dict(policy="full-dr-capture-v1", device=device, block_bytes=block,
+                boot_sha256=boot, sample_ns=sample, checked_ns=checked, peak_bytes=peak,
+                reserve_bytes=reserve, required_bytes=required, available_bytes=min(available),
+                required_inodes=inodes, available_inodes=min(available_inodes))
+
+
+try:
+    print(json.dumps(recheck(), separators=(",", ":"), sort_keys=True))
+except (KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError):
+    raise SystemExit("capture_stage=capacity_recheck") from None
+CAPTURE_CAPACITY
+  )
+  ensure_work_root
+else
+  ensure_work_root
+  exec 9>"$backup_lock"
+  flock -n 9
+fi
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 work="$work_root/.full-$release_id-$stamp"
@@ -55,6 +211,7 @@ artifact="$output_dir/sub2api-$stamp.tar.age"
 receipt="$output_dir/$release_id-capture-receipt.json"
 [[ ! -e $work && ! -L $work && ! -e $plain && ! -L $plain && ! -e $artifact && ! -L $artifact && ! -e $receipt && ! -L $receipt && ! -e $receipt.tmp && ! -L $receipt.tmp ]]
 mkdir -m 700 "$work"
+if [[ -n $capacity_recheck ]]; then export TMPDIR="$work"; fi
 snapshot_in=
 snapshot_pid=
 redis_path=/tmp/sub2api-full-recovery-$release_id.rdb
@@ -319,11 +476,13 @@ artifact_size=$(stat -c '%s' "$artifact")
 capture_stage=receipt
 _required_arg_6=$(sha256sum "$work/database/sub2api.dump" | awk '{print $1}')
 _required_arg_5=$(sha256sum "$work/redis/dump.rdb" | awk '{print $1}')
-python3 - "$receipt" "$release_id" "$pre_image_id" "$plain_sha" "$artifact_sha" "$artifact_size" "$stamp" "$(<"$compose_root/.recovery-compose-render.sha256")" "${_required_arg_6}" "${_required_arg_5}" "$capture_purpose" <<'PY'
+python3 - "$receipt" "$release_id" "$pre_image_id" "$plain_sha" "$artifact_sha" "$artifact_size" "$stamp" "$(<"$compose_root/.recovery-compose-render.sha256")" "${_required_arg_6}" "${_required_arg_5}" "$capture_purpose" "$capacity_recheck" <<'PY'
 import json, os, sys
-path, release, image, plain, artifact, size, stamp, compose, pg, redis, purpose = sys.argv[1:]
+path, release, image, plain, artifact, size, stamp, compose, pg, redis, purpose, capacity_recheck = sys.argv[1:]
 doc = {"schema": 1, "kind": "encrypted-production-baseline-capture", "release_id": release, "pre_switch_image_id": image, "recovery_point_sha256": plain, "artifact_sha256": artifact, "artifact_bytes": int(size), "captured_at": stamp, "compose_render_sha256": compose, "postgres_dump_sha256": pg, "redis_rdb_sha256": redis, "postgres_consistency": "single_export_snapshot", "postgres_globals_consistency": "independent_catalog_read", "redis_consistency": "single_rdb_snapshot", "cross_store_writes_frozen": False}
 doc.update(capture_purpose=purpose, captured_image_id=image)
+if capacity_recheck:
+    doc["capacity_recheck"] = json.loads(capacity_recheck)
 tmp = path + ".tmp"
 fd = os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as stream:

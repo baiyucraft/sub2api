@@ -207,6 +207,16 @@ OK <name> <sha256>
 - 受限入口校验助手身份后只转交标准输入。助手再验调用 UID、帧、age 头、长度、EOF 和摘要，依次独占晋升锁及保留锁。在 `releases/.upload-<release_id>` 内写入私有临时文件。未完成时按原请求核对已落盘前缀，仅续写余量。已完整接收或已晋升的重传仍须读完输入并复验现存四件。拒绝冲突、异常链接、跨挂载或暂存与目标并存。残留目录需对账，不得手工覆盖或先删后试。
 - 另由受信 root 晋升脚本核对助手并调用 `--promote <release_id> <name> <sha256> <size> <minimum> <next_daily>`，标准输入为空。锁内复验后在同一挂载上无覆盖改名为 `releases/<profile>/<release_id>`，同步父目录并回读文件身份、摘要及实余空间。已有完全相同目标只复验。禁止向上传账号授权晋升。独立异地加密副本和本地协调恢复点都必须保留，晋升成功仅证明收存完整。
 
+### 独立演练 Guest 临时存储
+
+经独立授权的发布前 Guest 可用 `guest_restore_capacity` 显式选择 `guest-private-temporary-storage-v1`，配置同时固定剩余待写预算 `required_free_bytes` 及分配单位 `allocation_unit`。原始密文已经复制到本轮私有 `/opt/sub2api-full-recovery-input/artifact.tar.age`。解密并核验完整档案后，只在同挂载、同设备、root 私有父目录下，通过 Linux `RENAME_NOREPLACE` 将 Guest 副本移到本轮状态目录的 `recovery-point.age`，复核 inode、单链接、所有者、权限、大小和签名授权中的密文 SHA-256，再同步两个父目录和校验文件。本机和 VM 外层原件继续留存，未匹配该授权分支的演练继续执行原操作。
+
+发布前生产基线采集可以启用 `full-dr-capture-v1`。调用方持既有生产发布锁，传入 `CAPTURE_CAPACITY_POLICY`、`CAPTURE_CAPACITY_DEVICE`、`CAPTURE_CAPACITY_BLOCK_BYTES`、`CAPTURE_CAPACITY_BOOT_SHA256`、`CAPTURE_CAPACITY_SAMPLE_NS`、`CAPTURE_CAPACITY_PEAK_BYTES` 和 `CAPTURE_CAPACITY_REQUIRED_INODES`。采集助手在拿到全局备份锁后、建工作目录及导出前复核同设备、分配单位、可用字节及 inode。路径涵盖系统根、Docker、containerd、发布目录、工作根、输出目录、PostgreSQL 数据和 WAL，以及 Redis 可写挂载及 RDB 临时落点。PostgreSQL 必须使用默认表空间，临时排序文件留在当次工作目录。预算样本必须属于当次启动且至多 300 秒前，实际可用量至少覆盖待写峰值及 1 GiB。成功的采集收据附带 `capacity_recheck` 实测值。导出独立核算并在同等互斥下检查。既有调用省略整组输入以继续原合同。
+
+首次正式 `restore.sh` 前，Guest 先完成恢复准备和重启上下文核验，读取归档 Compose 摘要、迁移清单与核心行数，再确认本轮 `source-inventory` 的 inode、挂载及独占文件树，移除并同步父目录。明文 tar 保留给正式还原和已有中断复验。发生目录替换、跨挂载、目标已存在、校验错误或中断时停止，保留现有证据。恢复收口复验该临时目录仍不存在。
+
+Guest 写出只读动作收据 `guest-temporary-storage.json`，按演练、release、目标提交、helper 闭包、rootfs 和 boot 身份关联密文移动、临时提取清理、分配字节和首次还原前的实测余量。外层在销毁 Guest 前另存收据。验收须用同一最终提交核对外层密文摘要、Guest 记录及真实恢复阶段的同盘余量，独立审阅后才可依实测调整峰值估算。正式恢复阶段的检查点、中断续跑和签名审阅仍使用原合同。
+
 执行要求：
 
 - 上传前先核验 receiver 实际允许的 transport class 和文件名；不得反复用不被接受的 release 名碰撞接口。

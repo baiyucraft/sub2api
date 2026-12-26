@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse, base64, errno, hashlib, importlib, json, os, re, shutil, stat, subprocess, sys, threading, time, uuid
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -15,6 +16,8 @@ ROOT=Path("/var/lib/sub2api-full-recovery-drills")
 FIELDS=frozenset({"schema","drill_id","backend","fixture_kind","release_id","artifact_sha256","pre_image_id","recovery_helper_bundle_sha256","approved_identity_sha256","approved_recipient_sha256","artifact_path","identity_path","authorization_path","guest_manifest_path","guest_manifest_sha256","redis_health_budget_seconds"})
 RECEIPT=frozenset({"schema","type","drill_id","created_at","completed_at","source","measurements","recovery_helper_bundle_sha256"})
 CURRENT_GUEST_STAGE="guest_entry"
+GUEST_INPUT=Path("/opt/sub2api-full-recovery-input/artifact.tar.age")
+TEMPORARY_STORAGE_POLICY="guest-private-temporary-storage-v1"
 class FullDrillBlocked(RuntimeError): pass
 def need(ok,msg):
     if not ok: raise FullDrillBlocked(msg)
@@ -33,11 +36,12 @@ def read_json(path,private=False):
     value=json.loads(path.read_bytes(),object_pairs_hook=unique,parse_constant=no_fraction,parse_float=no_fraction)
     need(isinstance(value,dict),"JSON object required")
     return value
-def sha(p):
+def sha_stream(stream):
     h=hashlib.sha256()
-    with open(p,"rb") as f:
-        for b in iter(lambda:f.read(1024*1024),b""): h.update(b)
+    for block in iter(lambda:stream.read(1024*1024),b""): h.update(block)
     return h.hexdigest()
+def sha(p):
+    with open(p,"rb") as stream: return sha_stream(stream)
 def mod(n):
     if __package__: return importlib.import_module("."+n,__package__)
     if n=="recovery_evidence":
@@ -57,7 +61,8 @@ def sf(p,private=False):
 def sd(p):
     i=p.lstat(); need(stat.S_ISDIR(i.st_mode) and p.is_absolute() and p.resolve()==p and i.st_uid==0 and stat.S_IMODE(i.st_mode)==0o700,"unsafe directory")
 def cfg(d):
-    need(isinstance(d,dict) and set(d) in (FIELDS,FIELDS|{"postrelease_candidate"}),"full drill fields")
+    need(isinstance(d,dict) and set(d) in (FIELDS,FIELDS|{"postrelease_candidate"},
+                                          FIELDS|{"guest_restore_capacity"}),"full drill fields")
     need(type(d["schema"]) is int and d["schema"]==1 and d["backend"]==BACKEND and d["fixture_kind"]=="encrypted-production-baseline","synthetic fixture forbidden")
     need(isinstance(d["drill_id"],str) and DRILL.fullmatch(d["drill_id"]) and isinstance(d["release_id"],str) and RELEASE.fullmatch(d["release_id"]),"identity")
     for k in ("artifact_sha256","recovery_helper_bundle_sha256","approved_identity_sha256","approved_recipient_sha256","guest_manifest_sha256"): need(isinstance(d[k],str) and SHA.fullmatch(d[k]),"fingerprint")
@@ -68,6 +73,15 @@ def cfg(d):
     if "postrelease_candidate" in d:
         candidate=d["postrelease_candidate"]
         need(candidate=={"archive":"/opt/sub2api-full-recovery-input/baseline/candidate.tar.gz","gate":"/opt/sub2api-full-recovery-input/baseline/gate.json","signature":"/opt/sub2api-full-recovery-input/baseline/gate.sig"},"postrelease candidate input paths")
+    if "guest_restore_capacity" in d:
+        capacity=d["guest_restore_capacity"]
+        need(d["artifact_path"]==str(GUEST_INPUT) and isinstance(capacity,dict)
+             and set(capacity)=={"policy","required_free_bytes","allocation_unit"}
+             and capacity["policy"]==TEMPORARY_STORAGE_POLICY,"Guest restore capacity contract")
+        block, required = capacity["allocation_unit"], capacity["required_free_bytes"]
+        need(type(block) is int and 0 < block <= 524288 and block & (block - 1) == 0
+             and type(required) is int and block <= required < 2**63 and required % block == 0,
+             "Guest restore capacity budget")
     return d
 def probe():
     tools={x:bool(shutil.which(x)) for x in ("systemd-nspawn","docker","ip","python3")}; b=["missing_"+x for x,v in tools.items() if not v]
@@ -463,6 +477,143 @@ def remove_helper_caches(root):
         shutil.rmtree(cache)
 
 
+def compact_guest_storage(config, approval):
+    return (approval.get("intended_use") == "offline-full-dr-only"
+            and "guest_restore_capacity" in config
+            and "postrelease_candidate" not in config and config["artifact_path"] == str(GUEST_INPUT))
+
+
+def guest_restore_capacity(state, capacity):
+    fs = os.statvfs(state)
+    available = fs.f_bavail * fs.f_frsize
+    needed = capacity["required_free_bytes"]
+    need(fs.f_frsize == capacity["allocation_unit"] and available >= needed,
+         "Guest capacity before restore is insufficient or changed")
+    return {"state_allocation_unit": fs.f_frsize, "state_free_bytes_before_restore": available,
+            "state_required_bytes_before_restore": needed}
+
+
+def mount_id(fd):
+    lines = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+    value, = [line.split()[1] for line in lines if line.startswith("mnt_id:")]
+    return int(value)
+
+
+@contextmanager
+def private_directory_fd(path):
+    sd(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    try:
+        info = os.fstat(fd)
+        need(os.path.samestat(info, path.lstat()) and info.st_uid == info.st_gid == 0
+             and stat.S_IMODE(info.st_mode) == 0o700, "Guest temporary directory changed")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def rename_exclusive(source_fd, source, dest_fd, dest):
+    import ctypes
+
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if rename(source_fd, os.fsencode(source), dest_fd, os.fsencode(dest), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def move_guest_ciphertext(artifact, state, expected):
+    """Relocate only the verified private Guest copy on its existing mount."""
+    need(artifact == GUEST_INPUT, "unexpected Guest temporary ciphertext path")
+    begin = time.monotonic_ns()
+    name = "recovery-point.age"
+    with private_directory_fd(artifact.parent) as incoming, private_directory_fd(state) as destination:
+        descriptor = os.open(artifact.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=incoming)
+        with os.fdopen(descriptor, "rb") as stream:
+            source = os.fstat(stream.fileno())
+            filesystem = mount_id(incoming)
+            need(filesystem == mount_id(destination) == mount_id(stream.fileno())
+                 and source.st_dev == os.fstat(incoming).st_dev == os.fstat(destination).st_dev,
+                 "Guest ciphertext and state use different mounts")
+            need(stat.S_ISREG(source.st_mode) and source.st_uid == source.st_gid == 0
+                 and source.st_nlink == 1 and stat.S_IMODE(source.st_mode) in {0o400, 0o600}
+                 and source.st_size == expected["artifact_bytes"], "Guest temporary ciphertext identity differs")
+            digest = sha_stream(stream)
+            need(digest == expected["artifact_sha256"], "Guest ciphertext digest differs before move")
+            unchanged = os.stat(artifact.name, dir_fd=incoming, follow_symlinks=False)
+            need(os.path.samestat(source, unchanged) and unchanged.st_nlink == 1
+                 and unchanged.st_size == source.st_size and unchanged.st_mode == source.st_mode
+                 and unchanged.st_uid == unchanged.st_gid == 0 and unchanged.st_mtime_ns == source.st_mtime_ns,
+                 "Guest ciphertext changed before move")
+            rename_exclusive(incoming, artifact.name, destination, name)
+            moved = os.stat(name, dir_fd=destination, follow_symlinks=False)
+            need(os.path.samestat(source, moved) and moved.st_mode == source.st_mode,
+                 "Guest ciphertext identity differs during move")
+            os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
+            installed = os.stat(name, dir_fd=destination, follow_symlinks=False)
+            need(os.path.samestat(source, installed) and installed.st_nlink == 1
+                 and installed.st_size == source.st_size and stat.S_IMODE(installed.st_mode) == 0o600
+                 and installed.st_uid == installed.st_gid == 0 and installed.st_mtime_ns == source.st_mtime_ns
+                 and installed.st_blocks == source.st_blocks
+                 and os.path.samestat(os.fstat(incoming), artifact.parent.lstat())
+                 and os.path.samestat(os.fstat(destination), state.lstat())
+                 and not os.path.lexists(artifact), "Guest ciphertext identity differs after move")
+            stream.seek(0)
+            need(sha_stream(stream) == digest,
+                 "Guest ciphertext digest differs after move")
+            os.fsync(incoming)
+            private_write(state / (name + ".sha256"), (digest + "  " + name + "\n").encode(), 0o600)
+            os.fsync(destination)
+            return {"started_monotonic_ns": begin, "completed_monotonic_ns": time.monotonic_ns(),
+                    "device": source.st_dev, "mount_id": filesystem, "source_inode": source.st_ino,
+                    "destination_inode": installed.st_ino, "source_mode": stat.S_IMODE(source.st_mode),
+                    "destination_mode": stat.S_IMODE(installed.st_mode), "source_links": source.st_nlink,
+                    "destination_links": installed.st_nlink, "bytes": source.st_size,
+                    "allocated_bytes": installed.st_blocks * 512, "sha256": digest,
+                    "source_absent": True, "parents_synced": True}
+
+
+def remove_guest_inventory(out, identity, ciphertext):
+    """Remove the owned extraction only after its last reference has been read."""
+    inventory = out / "source-inventory"
+    begin = time.monotonic_ns()
+    with private_directory_fd(out) as parent, private_directory_fd(inventory) as tree:
+        info = os.fstat(tree)
+        filesystem = mount_id(tree)
+        need(os.path.samestat(info, identity) and filesystem == mount_id(parent),
+             "Guest inventory identity changed")
+        need(info.st_dev == ciphertext["device"] and filesystem == ciphertext["mount_id"],
+             "Guest inventory and recovery state use different mounts")
+        allocated, files = 0, 0
+        nomount(inventory)
+        for _, directories, members, fd in os.fwalk(".", dir_fd=tree, follow_symlinks=False):
+            need(mount_id(fd) == filesystem, "Guest inventory has a different mount")
+            allocated += os.fstat(fd).st_blocks * 512
+            for name in directories:
+                item = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                need(stat.S_ISDIR(item.st_mode) and item.st_dev == info.st_dev
+                     and item.st_uid == item.st_gid == 0, "Guest inventory includes an unsafe directory")
+            for name in members:
+                item = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                need(stat.S_ISREG(item.st_mode) and item.st_nlink == 1 and item.st_uid == item.st_gid == 0,
+                     "Guest inventory includes an unsafe entry")
+                allocated += item.st_blocks * 512
+                files += 1
+        nomount(inventory)
+        need(os.path.samestat(info, os.stat(inventory.name, dir_fd=parent, follow_symlinks=False)),
+             "Guest inventory changed before removal")
+        need(shutil.rmtree.avoids_symlink_attacks, "descriptor-based Guest removal is unavailable")
+        pinned_inventory = Path(f"/proc/self/fd/{parent}") / inventory.name
+        need(os.path.samestat(info, pinned_inventory.lstat()), "Guest inventory descriptor differs")
+        shutil.rmtree(pinned_inventory)
+        need(not os.path.lexists(pinned_inventory) and not os.path.lexists(inventory),
+             "Guest inventory remains after removal")
+        os.fsync(parent)
+        return {"started_monotonic_ns": begin, "completed_monotonic_ns": time.monotonic_ns(),
+                "device": info.st_dev, "mount_id": filesystem, "inode": info.st_ino,
+                "allocated_bytes": allocated, "file_count": files, "absent": True, "parent_synced": True}
+
+
 def guest_run():
     os.umask(0o077)
     config_path=Path("/etc/sub2api-full-recovery.json"); proof_path=Path("/etc/sub2api-full-recovery-host.json")
@@ -496,6 +647,8 @@ def guest_run():
     for name in ("artifact_sha256","pre_image_id","approved_identity_sha256","approved_recipient_sha256","guest_manifest_sha256"):
         need(approval[name]==d[name],"approved source differs from config")
     need(approval["collector_sha256"]==sha(Path(__file__).resolve()),"approved collector differs")
+    compact = compact_guest_storage(d, approval)
+    need("guest_restore_capacity" not in d or compact, "Guest capacity optimization requires authorized pre-Gate isolation")
     guest_api=mod('full_recovery_guest')
     manifest=guest_api.approved_manifest(Path(d['guest_manifest_path']),approval)
     stage("guest_prepare_system")
@@ -515,17 +668,31 @@ def guest_run():
     except Exception as error:
         _write_failure_marker(out, "guest_decrypt_source", error)
         raise
-    stage("guest_extract_source")
     private_write(state/"recovery-point.tar.sha256",(sha(point)+"  recovery-point.tar\n").encode(),0o600)
-    with artifact.open("rb") as inp,(state/"recovery-point.age").open("xb") as dst:
-        shutil.copyfileobj(inp,dst)
-    os.chmod(state/"recovery-point.age",0o600)
-    private_write(state/"recovery-point.age.sha256",(sha(artifact)+"  recovery-point.age\n").encode(),0o600)
+    if compact:
+        stage("guest_move_ciphertext")
+        storage = {"schema": 1, "policy": TEMPORARY_STORAGE_POLICY, "drill_id": d["drill_id"],
+                   "release_id": d["release_id"], "target_commit": approval["target_commit"],
+                   "helper_bundle_sha256": d["recovery_helper_bundle_sha256"],
+                   "rootfs_identity_sha256": proof["rootfs_identity_sha256"],
+                   "guest_boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                   "guest_namespaces": {name: isolated["namespaces"][name]["guest"] for name in NAMESPACES}}
+        storage["ciphertext"] = move_guest_ciphertext(artifact, state, expected)
+        private_write(out / "guest-ciphertext-move.json", canon(storage))
+        with private_directory_fd(out) as evidence:
+            os.fsync(evidence)
+    else:
+        with artifact.open("rb") as inp,(state/"recovery-point.age").open("xb") as dst:
+            shutil.copyfileobj(inp,dst)
+        os.chmod(state/"recovery-point.age",0o600)
+        private_write(state/"recovery-point.age.sha256",(sha(artifact)+"  recovery-point.age\n").encode(),0o600)
+    stage("guest_extract_source")
     inventory=out/"source-inventory"
     source_api.extract_archive(point,inventory,release_id=d["release_id"],pre_image_id=d["pre_image_id"])
+    inventory_identity = inventory.lstat() if compact else None
     stage("guest_prepare_source")
     guest_api.prepare_source(manifest,approval,inventory,source,h,env,raw,stage=stage)
-    stage("guest_restore_phases")
+    stage("guest_load_source_inventory")
     render_before=(inventory/"config/app/.recovery-compose-render.sha256").read_text().strip()
     need(SHA.fullmatch(render_before),"archive Compose render missing")
     migrations_before=b"".join(line+b"\n" for line in (inventory/"metadata/postgres.txt").read_bytes().splitlines() if re.fullmatch(rb"[^|]+\.sql\|[0-9a-f]{64}",line))
@@ -534,6 +701,19 @@ def guest_run():
     need(counts_before,"archive count evidence missing")
     cp=Path(env["RELEASE_DIR"])/"recovery-checkpoints"
     need(not cp.exists() and not cp.is_symlink(),"preexisting checkpoints")
+    if compact:
+        stage("guest_remove_source_inventory")
+        storage["inventory"] = remove_guest_inventory(out, inventory_identity, storage["ciphertext"])
+        storage["plaintext_sha256"] = source["archive_inventory"]["recovery_point_sha256"]
+        need(sha(point) == storage["plaintext_sha256"], "Guest plaintext changed before restore")
+        need(not os.path.lexists(inventory), "Guest inventory present before restore")
+        storage.update(guest_restore_capacity(state, d["guest_restore_capacity"]))
+        storage["restore_ready_monotonic_ns"] = time.monotonic_ns()
+        private_write(out / "guest-temporary-storage.json", canon(storage))
+        with private_directory_fd(out) as evidence:
+            os.fsync(evidence)
+        need(not os.path.lexists(inventory), "Guest inventory reappeared before restore")
+    stage("guest_restore_phases")
     events=[]
     def invoke(name,interrupt=None):
         invocation=dict(env)
@@ -607,7 +787,11 @@ def guest_run():
     # Source counts stay independent of the deterministic canary boundary.
     measured={"isolation":isolated,"compose":{"closure_restored":render_before==render_after,"render_before_sha256":render_before,"render_after_sha256":render_after,"old_image_id":d["pre_image_id"],"restored_image_id":image},"postgres":{"restore_verified":migrations_before==migrations_after and counts_before==counts_after,"dump_sha256":source["archive_inventory"]["postgres_dump_sha256"],"migrations_before_sha256":hashlib.sha256(migrations_before).hexdigest(),"migrations_after_sha256":hashlib.sha256(migrations_after).hexdigest(),"rowcounts_before_sha256":hashlib.sha256(counts_before).hexdigest(),"rowcounts_after_sha256":hashlib.sha256(counts_after).hexdigest()},"redis":{"restore_verified":redis.get("redis_ttl_reconciliation")=="verified","rdb_sha256":source["archive_inventory"]["redis_rdb_sha256"],**counts,"persistent_before":counts["backup_dbsize"]-counts["backup_expiring"],"persistent_after":counts["restored_dbsize"]-counts["restored_expiring"],"health_wait_ms":wait,"health_budget_ms":d["redis_health_budget_seconds"]*1000,"ttl_reconciled":redis.get("redis_ttl_reconciliation")=="verified","lazy_expiry_observed":lazy_before>lazy_after,"source_observation":source_observation,"boundary_probe":boundary_probe},"faults":{"app_healthy_interrupt":app_fault,"cleanup_before_interrupt":cleanup_fault,"stale_ingress":{"recovery_restored_and_applied_observed":stale_observed,"live_health_reverified":replay==0,"applied_removed":not (ingress/"applied").exists()}},"checkpoints":checkpoints}
     need(not point.exists() and not Path("/opt/sub2api/releases/.active-release").exists(),"formal cleanup incomplete")
-    shutil.rmtree(inventory); identity.unlink()
+    if compact:
+        need(not os.path.lexists(inventory), "Guest inventory reappeared after restore")
+    else:
+        shutil.rmtree(inventory)
+    identity.unlink()
     measured["cleanup"]={"plaintext_destroyed":not point.exists() and not inventory.exists() and not identity.exists() and not staged_identity.exists(),"active_claim_cleared":not Path("/opt/sub2api/releases/.active-release").exists(),"stale_ingress_removed":not (ingress/"applied").exists()}
     candidate_status=collect_candidate(d,proof,approval,out)
     document={"schema":1,"type":"sub2api-full-recovery-measurements","drill_id":d["drill_id"],"created_at":started,"completed_at":int(time.time()),"source":source,"measurements":measured,"recovery_helper_bundle_sha256":d["recovery_helper_bundle_sha256"]}
@@ -637,6 +821,9 @@ def execute(rootfs: Path, document: dict[str, Any], timeout: int = 7200) -> dict
     out=rootfs/"opt/sub2api-full-recovery"; need(not out.exists() and not out.is_symlink(),"preexisting Guest evidence"); out.mkdir(mode=0o700)
     raw=rootfs.parent/"guest.raw.log"
     started=int(time.time()); clock_started=time.monotonic()
+    restore_capacity = document.get("guest_restore_capacity")
+    if restore_capacity:
+        vm_boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     with raw.open("xb") as stream:
         os.chmod(raw,0o600)
         child=subprocess.Popen(nspawn(rootfs,document),stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C.UTF-8"})
@@ -671,6 +858,36 @@ def execute(rootfs: Path, document: dict[str, Any], timeout: int = 7200) -> dict
     foreign_after=foreign_resources(rootfs.parent/"foreign-after.fingerprints.json"); need(foreign_before==foreign_after,"foreign host resources changed; Guest retained")
     # Preserve the actual Guest measurements before any owned destruction.
     private_write(rootfs.parent/"guest-measurements.json",canon(receipt))
+    storage_path = out / "guest-temporary-storage.json"
+    if restore_capacity:
+        storage = read_json(storage_path, True)
+        move_receipt = read_json(out / "guest-ciphertext-move.json", True)
+        cipher = storage.get("ciphertext", {})
+        inventory = storage.get("inventory", {})
+        need(storage.get("policy") == TEMPORARY_STORAGE_POLICY
+             and storage.get("drill_id") == document["drill_id"] and storage.get("release_id") == document["release_id"]
+             and storage.get("rootfs_identity_sha256") == proof["rootfs_identity_sha256"]
+             and storage.get("helper_bundle_sha256") == document["recovery_helper_bundle_sha256"]
+             and isinstance(storage.get("guest_boot_id"), str)
+             and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", storage["guest_boot_id"])
+             and storage.get("guest_namespaces") == {name: isolated["namespaces"][name]["guest"] for name in NAMESPACES}
+             and all(storage.get(key) == value for key, value in move_receipt.items())
+             and cipher.get("sha256") == document["artifact_sha256"]
+             and cipher.get("source_inode") == cipher.get("destination_inode")
+             and cipher.get("source_absent") is True and cipher.get("parents_synced") is True
+             and inventory.get("absent") is True and inventory.get("parent_synced") is True
+             and all(cipher.get(key) == inventory.get(key) for key in ("device", "mount_id"))
+             and storage.get("state_allocation_unit") == restore_capacity["allocation_unit"]
+             and storage.get("state_required_bytes_before_restore") == restore_capacity["required_free_bytes"]
+             and type(storage.get("state_free_bytes_before_restore")) is int
+             and storage["state_free_bytes_before_restore"] >= restore_capacity["required_free_bytes"]
+             and storage.get("plaintext_sha256") == receipt["source"]["archive_inventory"]["recovery_point_sha256"]
+             and vm_boot_id == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+             and not os.path.lexists(out / "source-inventory"), "Guest temporary storage receipt differs")
+        storage["vm_boot_id"] = vm_boot_id
+        private_write(rootfs.parent / storage_path.name, canon(storage))
+        with private_directory_fd(rootfs.parent) as evidence:
+            os.fsync(evidence)
     helper_log=out/"helpers.raw.log"; sf(helper_log,True)
     private_write(rootfs.parent/"helpers.raw.log",helper_log.read_bytes(),0o600)
     candidate_status=preserve_candidate(rootfs,out,receipt,document)
