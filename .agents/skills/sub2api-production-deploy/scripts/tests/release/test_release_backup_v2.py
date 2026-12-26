@@ -37,7 +37,7 @@ release_id=299-aaaaaaaaaaaa-1-bbbbbbbb
 RELEASE_DIR=/opt/sub2api/releases/$release_id
 BACKUP_ATTEMPT_ID=$release_id-1
 RELEASE_TRANSPORT_V2=1 RELEASE_LOCK_HELD=true RELEASE_STATE_DEVICE=1 RELEASE_STATE_UNIT=4096 RELEASE_CAPTURE_BYTES=65536
-RELEASE_MINIMUM_FREE_BYTES=5905580032 RELEASE_NEXT_DAILY_BYTES=100 RELEASE_PRODUCTION_FLOOR=10737418240
+RELEASE_MINIMUM_FREE_BYTES=1073741824 RELEASE_NEXT_DAILY_BYTES=100 RELEASE_PRODUCTION_FLOOR=1073741824
 BACKUP_UPLOAD_USER=fake BACKUP_UPLOAD_HOST=fixture.invalid BACKUP_UPLOAD_PORT=22 BACKUP_UPLOAD_KEY=/fixture
 manifest_schema=2 deployment_mode=downtime active_claim=fixture candidate_image_id=candidate
 state_dir=$PWD/state
@@ -67,8 +67,8 @@ stat() {
 }
 df() {
   local free=999999999999
-  if [[ $case_name == space && -e state/recovery-point.age ]]; then free=10737418239; fi
-  if [[ $case_name == short ]]; then free=$((10737418240 + RELEASE_CAPTURE_BYTES - 1)); fi
+  if [[ $case_name == space && -e state/recovery-point.age ]]; then free=$((RELEASE_PRODUCTION_FLOOR - 1)); fi
+  if [[ $case_name == short ]]; then free=$((1073741824 + RELEASE_CAPTURE_BYTES - 1)); fi
   printf 'fixture\nfs 1 1 %s\n' "$free"
 }
 sync() { :; }
@@ -109,7 +109,7 @@ tar() {
 }
 ssh() {
   local command=${!#}
-  if [[ $command == "check release-v2 $release_id 5905580032 100" ]]; then
+  if [[ $command == "check release-v2 $release_id 1073741824 100" ]]; then
     printf 'check\n' >> checks
     if [[ $case_name == real_timeout ]]; then printf '2340000\n' > fixture-ms; fi
     [[ $case_name != refused ]] || return 13
@@ -118,7 +118,7 @@ ssh() {
   fi
   read -r op protocol rid name digest size floor daily <<<"$command"
   [[ $op == upload && $protocol == release-v2 && $rid == "$release_id" &&
-      $floor == 5905580032 && $daily == "$size" && $size -gt 100 ]] || return 2
+      $floor == 1073741824 && $daily == "$size" && $size -gt 100 ]] || return 2
   actual=$(sha256sum) || return 3
   [[ ${actual%% *} == "$digest" && $(command stat -c %s state/recovery-point.age) == "$size" ]] || return 4
   printf '%s\n' "$command" >> sends

@@ -19,6 +19,7 @@ from pathlib import Path
 from . import billing_baseline
 from .bootstrap import bootstrap_trust, install_vm_validator
 from .backup_maintenance import ensure_backup_capacity
+from .capacity_policy import capacity_v1, verify_managed_backup_capacity
 from .atomic import atomic_write, canonical_json, read_replaceable_text
 from .doctor import NODES, ReleaseDoctor
 from .environment import pin_deployment_environment
@@ -498,8 +499,11 @@ def vm_validate(args: argparse.Namespace) -> None:
             else:
                 admission.enter_context(vm_guard())
             runner = doctor._ssh()
+            if capacity_v1(initial_manifest):
+                verify_managed_backup_capacity(runner, doctor.environment)
             install_vm_validator(runner)
-            ensure_backup_capacity(runner, doctor.environment, profile["minimum_backup_free_bytes"], run_dir, identifier)
+            ensure_backup_capacity(runner, doctor.environment, profile["minimum_backup_free_bytes"], run_dir, identifier,
+                                   **({"fixed_reserve": True} if capacity_v1(initial_manifest) else {}))
             doctor.run(("vm", "dmit", "backup"))
             if recovery_release_id is None:
                 bootstrap = bootstrap_production(args.profile, runner)
@@ -692,6 +696,7 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
             logger.emit(stage="doctor", script="release.cli", event="stage_started", message="Release doctor started")
         # The worker checked this checkout under the same lock before VM startup.
         doctor = local_doctor
+        fixed_reserve = False
         if doctor is None:
             doctor = ReleaseDoctor(args.profile, args.commit)
             doctor.run(("local",))
@@ -706,16 +711,22 @@ def deploy(args: argparse.Namespace, acquire_lock: bool = True, *, local_doctor:
                 else:
                     manifest = json.loads(read_replaceable_text(manifest_path))
                 preflight_recovery(args, doctor, manifest, run_dir)
+                fixed_reserve = capacity_v1(manifest)
         elif doctor.commit != args.commit or doctor.profile["name"] != args.profile:
             raise RuntimeError("local doctor does not match the worker target")
+        else:
+            fixed_reserve = doctor.fixed_capacity_reserve
         runner = doctor._ssh()
+        if fixed_reserve:
+            verify_managed_backup_capacity(runner, doctor.environment)
         install_vm_validator(runner)
         if logger:
             logger.emit(
                 stage="vm_release_unit", script="release.cli", event="stage_finished",
                 message="Existing VM release unit updated atomically", exit_code=0,
             )
-        ensure_backup_capacity(runner, doctor.environment, get_profile(args.profile)["minimum_backup_free_bytes"], RUN_ROOT / identifier, identifier)
+        ensure_backup_capacity(runner, doctor.environment, get_profile(args.profile)["minimum_backup_free_bytes"],
+                               RUN_ROOT / identifier, identifier, **({"fixed_reserve": True} if fixed_reserve else {}))
         doctor.run(("vm", "dmit", "backup"))
         if logger:
             logger.emit(stage="doctor", script="release.cli", event="nodes_verified", message="Local, VM, DMIT and backup checks verified")

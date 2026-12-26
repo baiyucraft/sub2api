@@ -78,15 +78,15 @@ ${deployment.backup_upload.node}
 
 生产的 `sub2api-backup.service` 在既有全局备份锁 `sub2api-backup-global.lock` 下运行 `/usr/local/sbin/sub2api-backup`，脚本来源是 `scripts/daily/backup.sh`。上传目标、专用 SSH key 路径和端口来自仅 root 可读的 `/etc/sub2api-daily-upload.json`，省略端口时使用 22。
 
-1. 核对当前 active 槽位、容器身份及 Nginx 和应用健康。整个备份期间应用、Nginx、PostgreSQL 和 Redis 保持在线。
-2. 在线采集配置和 data。取得 PostgreSQL 的调度 outbox 清理锁后采集并校验 Redis RDB，再导出 PostgreSQL 只读事务快照并释放清理锁。数据库 dump 与数据库元数据查询共用导出快照，globals 独立读取。包内声明 `backup_capture=online` 和 `cross_store_writes_frozen=false`。
-3. 在私有临时目录生成并校验 `SHA256SUMS`，使用已登记的生产 recipient 加密。生产包写入 `/opt/sub2api/backups/automated`，退出时清理临时文件。
-4. 发出 `upload scheduled <name> <sha256> <size>`。上传成功后复验本地 SHA-256 和在线状态，再发出 `confirm scheduled <name> <sha256> <size>`。确认返回后再次核对在线状态。两份收据都必须匹配文件名、摘要和字节数，且备份机至少有 5 GiB 可用空间。
+1. 核对当前 active 槽位、容器身份及 Nginx 和应用健康。新发送器在生产归档文件系统核对 1 GiB（`1073741824` B）最低余量。整个备份期间应用、Nginx、PostgreSQL 和 Redis 保持在线。
+2. 在线采集配置和 data，复制前按文件实际分配粒度预留。取得 PostgreSQL 的调度 outbox 清理锁后采集并校验 Redis RDB。根据 Redis 已用内存估算容器临时文件上界并设置文件大小上限，按实测 RDB 字节数复核生产归档盘后再复制。导出 PostgreSQL 只读事务快照并释放调度清理锁，数据库 dump 和元数据查询共用该快照，globals 独立读取。PG dump 逐块检查待写分配量，包内声明 `backup_capture=online` 和 `cross_store_writes_frozen=false`。
+3. 在私有临时目录生成并校验 `SHA256SUMS`。暂存树仍在盘上时先算 tar 和 age 封装的并存峰值，再用已登记的生产 recipient 加密，密文流逐块复核可用空间后落盘。生产包写入 `/opt/sub2api/backups/automated`，退出时清理临时文件。
+4. 新发送器在上传前发出 `check scheduled-v1`。收到精确的 `READY scheduled-v1 1073741824` 后，用 `upload scheduled-v1 <name> <sha256> <size>` 上传。复验本地 SHA-256、余量和在线状态后，用 `confirm scheduled-v1 <name> <sha256> <size>` 确认，再核对在线状态。两份收据都必须匹配文件名、摘要和字节数。新帧使用 1 GiB（`1073741824` B）备份余量，已包含上传余量。只有探测收到旧接收器约定的明确拒绝，才按原 5 GiB 门槛使用 `upload scheduled` 和 `confirm scheduled`。
 5. 确认通过后，仅轮换 `sub2api-YYYYMMDDTHHMMSSZ.tar.age` 格式的生产包，保留最新两份。带 release ID 的资产在轮换范围之外。上传或确认失败时保留生产副本和旧包，输出失败阶段。
 
-备份机唯一受限入口为 `/usr/local/sbin/sub2api-backup-receiver`，脚本来源是 `scripts/daily/receive.py`。只有 `upload baseline` 转交既有的 `/usr/local/libexec/sub2api-backup-receiver-legacy`。历史发布 transport 兼容 `upload daily`，新发布使用[受限 release-v2 接收](#受限接收与原子晋升)。两者均不触发 daily 轮换。
+备份机唯一受限入口为 `/usr/local/sbin/sub2api-backup-receiver`，脚本来源是 `scripts/daily/receive.py`。`upload baseline` 转交既有的 `/usr/local/libexec/sub2api-backup-receiver-legacy`。发布传输继续支持历史 `upload daily` 和[受限 release-v2 接收](#受限接收与原子晋升)，两者均不触发日备轮换。
 
-scheduled 模式在 retention 锁下验真。上传时核对空间、密文头、字节数和 SHA-256，再发布成对的密文与 `.sha256`。确认时重新读取同一对文件并核验内容，随后调用由 `release/backup-retention-clean.sh` 安装的 `/usr/local/libexec/sub2api-daily-retention`。清理计划绑定本次名称与摘要，确认该包为最新一组后，同一 `plan_sha256` 才允许 apply。备份机保留该组，旧包按[备份机容量清理合同](#备份机容量清理合同)处理。
+`scheduled-v1` 和旧 `scheduled` 分别按对应策略，在 retention 锁下验真。上传时核对待写空间、密文头、字节数和 SHA-256，再发布成对的密文与 `.sha256`。`scheduled-v1` 按实际分配粒度预留密文、校验文件及暂存目录，写入时复核剩余分配。确认时重新读取同一对文件并核验内容，复用由 `release/backup-retention-clean.sh` 安装的 `/usr/local/libexec/sub2api-daily-retention`。新帧传入 `MINIMUM_FREE_BYTES=1073741824`，旧帧沿用原门槛。清理计划绑定本次名称与摘要，确认该包为最新一组后，同一 `plan_sha256` 才允许 apply。备份机保留该组，旧包按[备份机容量清理合同](#备份机容量清理合同)处理。
 
 接收端使用 Python 3.11 或更高版本。调度清理按顺序独占晋升锁和 retention 锁，二者均由 root 持有，单链接。对 `.release-promotion.lock` 仅给受限上传用户添加读取 ACL，权限显示为 `0640`，所属组无读取权。`.backup-retention.lock` 使用 `0644`。正式发布期间继续冻结生产定时备份。新发布的暂存目录位于 `releases`，与 `daily` 隔离。
 
@@ -163,19 +163,35 @@ redis_restored_expiring_keys <= redis_backup_expiring_keys
 
 ## 受限接收与原子晋升
 
-签名 manifest schema 2 中 `maintenance/release/backup.sh`、`backup-upload.sh`、`promote-backup.sh` 的 SHA-256 与本地实字节和协议标记共同决定是否使用 `release-v2`。只凭 profile 不可切换协议。混用资产或握手失败即停，禁止回退 `upload daily`。旧闭包留用原工具和原容量预算。
+签名 manifest schema 2 中 `maintenance/release/backup.sh`、`backup-upload.sh`、`promote-backup.sh` 的 SHA-256 与本地实字节和协议标记共同决定是否使用 `release-v2`。容量策略由签名 helper 闭包版本决定。新闭包选择 `production-backup-capacity-v1`，生产和备份最低余量分别为 1 GiB（`1073741824` B），备份的 1 GiB 总额已包含上传余量。历史签名闭包按原工具、原预算和原验签合同执行。profile 编号不能单独切换协议或容量策略。混用资产、助手摘要漂移或握手失败即停，禁止回退 `upload daily`。
 
-`daily/receive.py`、`daily/release_transport.py` 和 `release/production_recovery_points.py` 各自独立变更均属恢复敏感变更，要求 `full`、独立恢复演练和签名审阅。手工指定 `full` 不能代替审阅。
+`daily/backup.sh`、`daily/receive.py`、`daily/release_transport.py`、容量策略、受管安装入口及 `release/production_recovery_points.py` 的恢复敏感变更沿用 `full` 分类、独立恢复演练和签名审阅。手工指定 `full` 不能代替审阅。历史签名证据按原合同验真。
 
 ### 接收端准备顺序
 
-1. 先核对备份机 Linux、Python 3.11+、`/proc/self/fdinfo` 和 `renameat2(RENAME_NOREPLACE)` 支持。`/srv/sub2api-backups` 及 `releases` 由 root 所有，组和其他用户不可写。`daily` 仍归非 root 受限上传用户，权限 `0700`。预置[两把锁及其权限](#每日备份)，保留既有 scheduled、daily 和 baseline 入口。
-2. 将同一受审版本的 `scripts/daily/release_transport.py` 安装为 `/usr/local/libexec/sub2api-release-transport-v2`，`root:root 0755`、普通单链接，父路径由 root 控制，禁止符号链接。从受信完整提交读取助手的 Git blob 原字节计算 SHA-256，不经文本管道或换行转换。将结果与同提交 `receive.py` 的 `RELEASE_HELPER_SHA256`、`backup-upload.sh` 和 `promote-backup.sh` 的 `helper_sha256` 逐一核对。安装后对目标文件复算同一摘要，任一不符即停。只给 `daily` 的属主通过 `/usr/bin/sudo -n -- /usr/local/libexec/sub2api-release-transport-v2` 无参数、非交互调用的权限。sudoers 必须显式限定空参数 `""`，不得准许任意参数、`--promote`、解释器或 shell。保留 `SUDO_UID` 并保证标准输入字节透明。
-3. 再用 `scripts/daily/receive.py` 更新唯一强制命令 `/usr/local/sbin/sub2api-backup-receiver`，核对受限账号、无参数授权和旧协议兼容。最后启用匹配的签名发布资产。助手和接收器需单独安装核验，仓库登记不会更新远端。回退前先核对未决上传和晋升结果，禁止用旧流程接管新暂存目录。
+1. 先核对备份机 Linux、Python 3.11+、`/proc/self/fdinfo` 和 `renameat2(RENAME_NOREPLACE)` 支持。`/srv/sub2api-backups` 及 `releases` 由 root 所有，组和其他用户不可写。`daily` 仍归非 root 受限上传用户，权限 `0700`。预置[两把锁及其权限](#每日备份)，保留既有 `scheduled`、`upload daily` 和 `upload baseline` 入口。
+2. 在备份机先安装 `/usr/local/libexec/sub2api-release-transport-capacity-v1`，保留旧 `/usr/local/libexec/sub2api-release-transport-v2`。两个助手均为 `root:root 0755` 的普通单链接文件，父路径由 root 控制，禁止符号链接。按受信完整提交的 Git blob 原字节计算 SHA-256，并用相应版本的接收器、`backup-upload.sh`、`promote-backup.sh` 及安装后的目标文件逐一核对摘要，任一不符即停。核对 `daily` 属主对新助手的非交互 sudo 权限，sudoers 中该命令必须显式限定空参数 `""`，不得准许任意参数、`--promote`、解释器或 shell。保留 `SUDO_UID` 及标准输入原字节。核对原日备轮换器支持 `MINIMUM_FREE_BYTES`。
+3. 在备份机使用 `visudo -f /etc/sudoers.d/sub2api-backup-capacity-v1` 安装受限授权。该文件为 `root:root 0440)，只含下方一行，将 `<upload-user>` 替换为 `daily` 的实际属主。先校验全局 sudoers，再更新唯一强制命令 `/usr/local/sbin/sub2api-backup-receiver`。安装器复核该文件原字节、全局语法、指定账户可无参调用两代助手，且带 `--promote` 受拒。最后更新生产 `/usr/local/sbin/sub2api-backup` 发送器，再启动使用匹配签名资产的发布。两端更换脚本时核对原字节及 `root:root 0755`，保留同目录的 `.<basename>.before-capacity-v1` 原件和 `.<basename>.capacity-v1.receipt` 安装记录。
+
+```sudoers
+<upload-user> ALL=(root) NOPASSWD: /usr/local/libexec/sub2api-release-transport-capacity-v1 ""
+```
+
+将完整目标提交的受信 Git 原字节暂存到两端的私有目录，以下 `$scripts` 指向该提交的 `scripts` 子目录。按所注节点依次执行，同一批次先完成独立 Full DR 和审阅签名。安装器在备份机依次持晋升锁和 retention 锁，在生产机依次持 production-release 锁和全局备份锁，再确认无活动 claim。外层排除并发发布，安装命令自身取得这些锁。正式发布在生产写入前重新核验两端受管资产，脚本混装或摘要漂移即停。
+
+```bash
+# 备份机，先安装助手，再按上文安装并校验空参数 sudoers。
+python3 -I -B "$scripts/release/install_backup_capacity.py" backup-helper "$scripts"
+python3 -I -B "$scripts/release/install_backup_capacity.py" backup-receiver "$scripts"
+# 生产机，备份机接收入口验真后执行。
+python3 -I -B "$scripts/release/install_backup_capacity.py" production "$scripts"
+```
+
+回退前先对账未决上传和晋升结果，确认当前运行不再要求新协议。生产执行 `production "$scripts" --rollback`，随后备份机执行 `backup-receiver "$scripts" --rollback`，均通过同一个安装器。原 `release-v2` 助手保留原位，新暂存目录按原版本核对。
 
 ### 一次生成与传输
 
-`backup_upload_init` 在全局备份锁内、采集前完成下列握手。`minimum` 为备份机最低余量加 512 MiB，`next_daily` 为下次日备预留，容量均用十进制字节。以下为受限 SSH 的协议帧，响应必须精确匹配、仅一个末尾换行且退出码为零。
+`backup_upload_init` 在全局备份锁内、采集前完成下列握手。`minimum` 是签名闭包对应的备份总余量，新版本为 `1073741824` B，已包含上传余量。历史 `release-v2` 闭包按 profile 最低容量加 512 MiB。`next_daily` 单独预留，两个容量字段都使用十进制字节。响应必须精确匹配相应助手的摘要、仅有一个末尾换行且退出码为零。
 
 启用前核对发送端与受限上传脚本的超时约定。握手和每次发送前都须从同一截止时刻计算剩余秒数，以 `RELEASE_TRANSFER_TIMEOUT_SECONDS` 约束整次 SSH 调用。等待和重试消耗同一预算，不能只限制连接时间或重置整段时限。预算耗尽、字段无效或回执不明时不得推断成功。该值只在发送端使用，不增加远端协议字段。
 
@@ -367,7 +383,7 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 
 ### 迁移阶段的容量观测
 
-当生产快照、完整迁移目录、校验策略和签名资产对应已核对的 298 到 300 或 301 的停机计划时，容量报告的 `migration_capacity_estimate` 另列 256 MiB 预算下的逐盘结果。此项限定在 319–329 全部待执行、369 份既有记录匹配的情形。初次估算使用现有镜像，取得候选包后按实测归档和解包大小重算。预留 10 GiB 和下一轮日备的计算保持不变。
+当生产快照、完整迁移目录、校验策略和签名资产对应已核对的 298 到 300 或 301 的停机计划时，容量报告的 `migration_capacity_estimate` 另列 256 MiB 预算下的逐盘结果。此项限定在 319–329 全部待执行、369 份既有记录匹配的情形。初次估算使用现有镜像，取得候选包后按实测归档和解包大小重算。生产最低余量按签名闭包版本选取，下一轮日备继续单列预算。VM 和独立 Full DR 仍执行各自的容量与保护门禁。
 
 `diagnostic_only` 表示预算测算。发布执行器仍读取顶层状态。独立完整灾备另需校验新采集的压缩流、镜像和恢复库同盘峰值。
 
@@ -446,11 +462,11 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 固定策略：
 
 - 只检查 `${BACKUP_ROOT}/daily`。手工运行且未设置 `VERIFIED_DAILY_NAME` 和 `VERIFIED_DAILY_SHA256` 时，默认清理文件名时间早于 15 天且超出最低保留数量的 daily 包，默认至少保留最新 2 组完整包及其 `.sha256`。可用 `RETENTION_DAYS` 和 `MINIMUM_KEEP_DAILY` 调整，最小值均为 1。
-- scheduled confirm 成对传入 `VERIFIED_DAILY_NAME` 和 `VERIFIED_DAILY_SHA256`，并设置 `MINIMUM_KEEP_DAILY=1`。清理器要求本次确认包是最新一组，至少保留最新 1 组，并把经验证的其余历史组列为候选。计划绑定包及 sidecar 的身份和摘要，apply 前复核同一计划。
+- `scheduled-v1` 和旧 `scheduled` 的确认都成对传入 `VERIFIED_DAILY_NAME` 和 `VERIFIED_DAILY_SHA256`，并设置 `MINIMUM_KEEP_DAILY=1`。清理器要求本次确认包是最新一组，至少保留最新 1 组，并把经验证的其余历史组列为候选。计划绑定包及 sidecar 的身份和摘要，apply 前复核同一计划。新帧以 1 GiB（`1073741824` B）复核，旧帧使用原 5 GiB。
 - 不删除 `baseline`、`releases`、`candidate`、`verified`、`recovery`、`release-logs` 或备份机上的 profile 恢复包。生产机恢复点使用上方独立 retention 入口。
 - 只接受属主及属组与 daily 目录一致、非 symlink、单硬链接且 checksum 匹配的成对 daily 文件。
 - dry-run 生成候选文件、大小、mtime、checksum 和 `plan_sha256`；apply 必须携带同一 checksum，候选漂移即停止。
-- apply 使用独立锁，逐文件复核后删除；删除后必须重新核对可用空间达到 5 GiB。
+- apply 使用独立锁，逐文件复核后删除。删除后必须重新核对可用空间达到本次策略门槛。沿用默认设置的独立手工清理使用 5 GiB。
 - 禁止 `rm -rf`、`docker/system prune`、手工删除 profile 235，或把 VM 清理器套到备份机。
 
 标准流程：
@@ -463,7 +479,7 @@ backup-retention-clean.sh dry-run
   -> doctor --node backup
 ```
 
-如果没有超过 retention 窗口且超过保护下限的候选，或执行后仍无法达到 5 GiB，必须扩容备份机或进入人工 retention 审核，不得扩大自动删除范围。
+如果没有超过 retention 窗口且超过保护下限的候选，或执行后仍无法达到本次门槛，必须扩容备份机或进入人工 retention 审核，不得扩大自动删除范围。
 
 ### 备份机宿主日志清理合同
 
@@ -478,9 +494,9 @@ backup-retention-clean.sh dry-run
 - 只执行 `journalctl --rotate` 和容量有界的 `journalctl --vacuum-size=1G`。
 - `journalctl` 的 stdout/stderr 原文只追加到备份机 root-only `release-logs/maintenance/backup-host-space-clean.raw.log`，结构化 stdout 不混入进度文本。
 - 不读取日志内容，不删除 `/var/log` 其他文件，不触碰 `${BACKUP_ROOT}` 中的 daily、baseline、release、candidate、verified、恢复包或 release 日志。
-- dry-run 绑定根文件系统设备、1 GiB journal 上限、5 GiB 最低余量和 512 MiB 上传预留，生成 `plan_sha256`；apply 必须使用同一 checksum。
+- 宿主日志清理新计划 `backup-host-space-clean-v2` 绑定根文件系统设备、journal 上限（默认 1 GiB）和备份机 1 GiB（`1073741824` B）最低余量，上传余量已计入。apply 必须使用同版本 dry-run 的 `plan_sha256`。
 - apply 同时获取备份晋升、daily retention 和宿主清理锁；任一锁忙、路径为 symlink、设备不一致或计划漂移均停止。
-- 清理后必须同时满足 journal 容量上限容差，以及备份文件系统至少 `5 GiB + 512 MiB` 可用空间。
+- 清理后必须同时满足 journal 容量上限容差和备份文件系统至少 `1073741824` B 可用空间。
 
 标准流程：
 
@@ -492,7 +508,7 @@ backup-host-space-clean.sh dry-run
   -> doctor --node backup
 ```
 
-宿主日志清理不能替代备份 retention 或磁盘扩容。若 journal 已在 1 GiB 左右且空间仍不足，停止并扩容或单独审核 release retention；禁止降低 5 GiB 门槛。
+宿主日志清理不能替代备份 retention 或磁盘扩容。若 journal 已接近上限且空间仍不足，停止并扩容或单独审核 release retention。
 
 ### 备份机 release 证据清理合同
 
@@ -527,11 +543,11 @@ backup-host-space-clean.sh dry-run
 
 自动维护同时保护本次任务和当前在服 release。较新 profile 的备份可能已晋升但发布随后回退。清理计划预计能补足容量时，执行前在生产直连节点只读核对 `active-app`、运行镜像、健康状态、实例 ID、`.consumed/marker` 和已签名 Gate，排除 `.recovered`。将核实的 `active_release_id` 记入收据。身份不明、配置漂移或候选包含该 ID 时整份计划阻断，不改写候选集合或重新规划。需另行补足空间并对账。
 
-上传前轻量检查 `/srv/sub2api-backups` 实际余量，达到 profile 最低容量加 512 MiB 时跳过历史扫描。自动维护只运行既有 `backup-release-retention-clean.sh`，先 dry-run，严格核对策略、计划摘要、唯一候选 ID、数量和容量，再用原样摘要和确切 ID 集合 apply 一次。当前 release 不能进入候选，所有指针、恢复标记及完整性保护继续优先。
+上传前轻量检查 `/srv/sub2api-backups` 实际余量。新签名闭包的最低要求为 1 GiB（`1073741824` B，含上传余量），历史闭包仍使用 profile 最低容量加 512 MiB。达到该版本的最低要求时跳过历史扫描。自动维护只运行既有 `backup-release-retention-clean.sh`，先 dry-run，严格核对策略、计划摘要、唯一候选 ID、数量和容量，再用原样摘要和确切 ID 集合 apply 一次。当前 release 不能进入候选，所有指针、恢复标记及完整性保护继续优先。
 
 - `release/capacity.py` 从近 48 小时有效日备及新旧位置的发布密文估算，结合数据、日志、Redis 和增长量。缺可信样本时保守使用数据库等物理量及各端已知大包。发布估计 `E = base + growth`，下次日备 `D = max(E, daily + 2 × growth)`。按设备合并同阶段并存项，再取各阶段峰值，保留 inode 和配置余量。
-- `release-v2` 生产至少保留 10 GiB，在线工作目录与 tar 或 tar 与密文按两份发布载荷计算，回退解包按三份计算。`release_backup_phases` 将各盘载荷按分配粒度向上取整，再计工作目录、清单、收据和校验文件。另核镜像、候选、Redis、迁移和双实例开销。明文尚未清理时还要容纳下次日备的工作目录和两份日备载荷。采集前重测设备与余量，用新旧估计较大者提高预算。封存后再次核验，按原估计、实测 tar 和密文较大值复核后续开销，已落盘部分不重复扣减。
-- 备份机各盘保留 profile 最低容量加 512 MiB，最低为 5 GiB 加 512 MiB。`release_store_phases` 在 `releases` 计一份向上取整的密文、暂存目录与三个元数据文件，另计可能缺少的 profile 目录。封存后只为尚缺的目录留空间，接收端按剩余写入量独立复核。`daily` 所在设备另留 `max(初始 D, 采集前重估 D, artifact_size)`。同盘相加、分盘各验。写入前须逐盘按文件分配粒度核算，覆盖非整块密文、部分续传和日备预留，临界不足时应在落盘前拒绝。接收实现须在续传前缀比较后及后续每块追加前复查各盘余量、剩余分配及日备预留。双锁仅协调遵守同一锁的任务，外部写入仍可能在复查与写入之间抢占空间。发现不足或写入失败即停，保留已有数据对账，不得确认成功。晋升前后复查实际余量，无覆盖改名不再预留第二份密文。旧 `upload daily` 复制晋升仍另计准确 `artifact_size`，完全相同目标重验时不重复预留。新协议复测失败直接阻断，不在接收或晋升中追加清理。
+- `release-v2` 按签名闭包版本计生产最低余量。新闭包为 1 GiB（`1073741824` B），历史闭包沿用原生产门槛及峰值预算。在线工作目录与 tar 或 tar 与密文按两份发布载荷计算，回退解包按三份计算。`release_backup_phases` 将各盘载荷按分配粒度向上取整，再计工作目录、清单、收据和校验文件。另核镜像、候选、Redis、迁移和双实例开销。明文尚未清理时还要容纳下次日备的工作目录和两份日备载荷。采集前重测设备与余量，用新旧估计较大者提高预算。封存后再次核验，按原估计、实测 tar 和密文较大值复核后续开销，已落盘部分不重复扣减。
+- 备份机在版本对应的最低余量之外计算待写预算。`release_store_phases` 在 `releases` 计一份向上取整的密文、暂存目录与三个元数据文件，另计可能缺少的 profile 目录。封存后只为尚缺的目录留空间，接收端按剩余写入量独立复核。`daily` 所在设备另留 `max(初始 D, 采集前重估 D, artifact_size)` 向上取整的密文，新策略再计暂存目录和校验文件各一块。同盘相加、分盘各验。写入前须逐盘按文件分配粒度核算，覆盖非整块密文、部分续传和日备预留，临界不足时应在落盘前拒绝。接收实现须在续传前缀比较后及后续每块追加前复查各盘余量、剩余分配及日备预留。双锁仅协调遵守同一锁的任务，外部写入仍可能在复查与写入之间抢占空间。发现不足或写入失败即停，保留已有数据对账，不得确认成功。晋升前后复查实际余量，无覆盖改名不再预留第二份密文。旧 `upload daily` 复制晋升仍另计准确 `artifact_size`，完全相同目标重验时不重复预留。新协议复测失败直接阻断，不在接收或晋升中追加清理。
 
 每个 release 的本地运行目录保存 `backup-maintenance.json`，先记录计划和 apply 意图，再保存清理收据与实际容量复核；兼容既有固定最低容量身份，另记本次待写字节和实际要求。多入口复查保留既有 plan/apply 证据：旧复制路径此前未清理时可按准确待写量执行首次清理，已经清理成功则只复核容量，不追加第二次删除；`planned`、`applying` 或 `blocked` 收据必须先对账，不能自动重跑。候选不足、计划变化、配置变化、删除结果不明或清理后仍未达当前待写余量时在生产切换前阻断，禁止循环清理、放宽容量门槛或改删 daily/journal。
 

@@ -22,7 +22,9 @@ def test_backup_host_space_clean_has_bounded_journal_contract() -> None:
     assert "[[ $backup_root == /srv/sub2api-backups ]]" in text
     assert "[[ $journal_root == /var/log/journal ]]" in text
     assert "journal_max_bytes=${JOURNAL_MAX_BYTES:-1073741824}" in text
-    assert "upload_reserve_bytes=${UPLOAD_RESERVE_BYTES:-536870912}" in text
+    assert "minimum_free_bytes=1073741824" in text
+    assert "required_free_bytes=$minimum_free_bytes" in text
+    assert "UPLOAD_RESERVE_BYTES" not in text
     assert "[[ $backup_device == \"$journal_device\" ]]" in text
     assert "journalctl --rotate" in text
     assert 'journalctl --vacuum-size="$journal_max_bytes"' in text
@@ -36,7 +38,7 @@ def test_backup_host_space_clean_has_bounded_journal_contract() -> None:
 
 def test_backup_host_space_clean_binds_apply_to_plan() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
-    assert "schema=backup-host-space-clean-v1" in text
+    assert "schema=backup-host-space-clean-v2" in text
     assert '[[ $plan_sha256 =~ ^[0-9a-f]{64}$ && $plan_sha256 == "$plan_sha" ]]' in text
     assert 'flock -n 8' in text
     assert 'flock -n 7' in text
@@ -48,5 +50,5 @@ def test_backup_host_cleanup_is_documented() -> None:
     pitfalls = PITFALLS.read_text(encoding="utf-8")
     assert "备份机宿主日志清理合同" in reference
     assert "backup-host-space-clean.sh" in reference
-    assert "5 GiB + 512 MiB" in reference
+    assert "1073741824" in reference
     assert "上传前空间只贴着 5 GiB" in pitfalls

@@ -30,6 +30,9 @@ PAYLOAD = b"age-encryption.org/v1\nencrypted daily backup"
 DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
 UPLOAD = f"upload scheduled {NAME} {DIGEST} {len(PAYLOAD)}"
 CONFIRM = f"confirm scheduled {NAME} {DIGEST} {len(PAYLOAD)}"
+UPLOAD_CAPACITY = UPLOAD.replace("scheduled", "scheduled-v1")
+CONFIRM_CAPACITY = CONFIRM.replace("scheduled", "scheduled-v1")
+UNIT = 16384
 PROTECTION = (
     f"protected_name={NAME}\nprotected_sha256={DIGEST}\n"
     f"free_before={receive.FLOOR}\nfree_after={receive.FLOOR}\n"
@@ -54,6 +57,12 @@ class DailyReceiveTest(unittest.TestCase):
             portable_os.open.return_value = 91273
             portable_os.fsync.return_value = None
             portable_os.close.return_value = None
+            def allocated_fstat(fd):
+                info = os.fstat(fd)
+                blocks = (info.st_size + UNIT - 1) // UNIT * (UNIT // 512)
+                return SimpleNamespace(st_size=info.st_size, st_dev=info.st_dev, st_ino=info.st_ino, st_blocks=blocks)
+
+            portable_os.fstat.side_effect = allocated_fstat
             stack.enter_context(mock.patch.object(receive, "os", portable_os))
             original_stat = Path.stat
 
@@ -66,6 +75,7 @@ class DailyReceiveTest(unittest.TestCase):
                 return os.stat_result(fields)
 
             stack.enter_context(mock.patch.object(Path, "stat", private_folder_stat))
+        stack.enter_context(mock.patch.object(receive.os, "statvfs", return_value=SimpleNamespace(f_frsize=UNIT), create=True))
         if not hasattr(hashlib, "file_digest"):
             stack.enter_context(mock.patch.object(
                 hashlib, "file_digest", lambda stream, algorithm: hashlib.new(algorithm, stream.read()), create=True,
@@ -85,7 +95,53 @@ class DailyReceiveTest(unittest.TestCase):
 
             confirmed = receive.handle(CONFIRM, io.BytesIO())
             self.assertEqual(confirmed, f"OK confirm {NAME} {DIGEST} {len(PAYLOAD)} {receive.FLOOR + 65536}")
-            rotate.assert_called_once_with(NAME, DIGEST)
+            rotate.assert_called_once_with(NAME, DIGEST, receive.FLOOR)
+
+    def test_capacity_probe_and_exact_block_reservation_keep_legacy_floor(self) -> None:
+        floor = 1073741824
+        required = floor + 3 * UNIT  # one block each for archive, sidecar and staging directory
+        self.assertEqual(receive.handle("check scheduled-v1", io.BytesIO()), f"READY scheduled-v1 {floor}")
+        with self.assertRaises(ValueError):
+            receive.handle("check scheduled-v1", io.BytesIO(b"x"))
+        for command in (UPLOAD, f"upload daily {NAME} {DIGEST}"):
+            receive.shutil.disk_usage.return_value = self.usage(required)
+            with self.assertRaises(ValueError):
+                receive.handle(command, io.BytesIO(PAYLOAD))
+            self.assertEqual(list(self.folder.iterdir()), [])
+        receive.shutil.disk_usage.return_value = self.usage(required - 1)
+        with self.assertRaises(ValueError):
+            receive.handle(UPLOAD_CAPACITY, io.BytesIO(PAYLOAD))
+        self.assertEqual(list(self.folder.iterdir()), [])
+        receive.shutil.disk_usage.side_effect = [
+            self.usage(free) for free in (required, floor + 2 * UNIT, floor + UNIT, floor, floor)
+        ]
+        self.assertEqual(receive.handle(UPLOAD_CAPACITY, io.BytesIO(PAYLOAD)),
+                         f"OK upload {NAME} {DIGEST} {len(PAYLOAD)} {floor}")
+        receive.shutil.disk_usage.side_effect = None
+        with mock.patch.object(receive, "rotate") as rotate:
+            receive.shutil.disk_usage.return_value = self.usage(floor - 1)
+            with self.assertRaises(ValueError):
+                receive.handle(CONFIRM_CAPACITY, io.BytesIO())
+            rotate.assert_not_called()
+            receive.shutil.disk_usage.return_value = self.usage(floor)
+            self.assertEqual(receive.handle(CONFIRM_CAPACITY, io.BytesIO()),
+                             f"OK confirm {NAME} {DIGEST} {len(PAYLOAD)} {floor}")
+            rotate.assert_called_once_with(NAME, DIGEST, floor)
+
+    def test_capacity_drop_during_write_or_sidecar_never_publishes(self) -> None:
+        floor = receive.CAPACITY_FLOOR
+        chunk = 1024 * 1024
+        payload = PAYLOAD.ljust(chunk + 1, b"x")
+        digest = hashlib.sha256(payload).hexdigest()
+        command = f"upload scheduled-v1 {NAME} {digest} {len(payload)}"
+        first = floor + chunk + 3 * UNIT
+        for free_values in ((first, first - UNIT, floor + 2 * UNIT - 1),
+                            (first, first - UNIT, floor + 2 * UNIT, floor + UNIT, floor - 1)):
+            with self.subTest(free_values=free_values):
+                receive.shutil.disk_usage.side_effect = [self.usage(free) for free in free_values]
+                with self.assertRaises(ValueError):
+                    receive.handle(command, io.BytesIO(payload))
+                self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_upload_rejects_wrong_content_without_publishing_partial_files(self) -> None:
         for payload in (PAYLOAD[:-1], PAYLOAD + b"!", b"!" + PAYLOAD[1:]):
@@ -158,18 +214,22 @@ class DailyReceiveTest(unittest.TestCase):
             f"{PROTECTION}"
         )
 
-        with mock.patch.object(receive.subprocess, "check_output", side_effect=[dry_run, applied]) as cleaner:
-            receive.rotate(NAME, DIGEST)
-
-        self.assertEqual(cleaner.call_count, 2)
-        first, second = (call.args[0] for call in cleaner.call_args_list)
-        self.assertEqual(first, [receive.CLEANER, "dry-run"])
-        self.assertEqual(second, [receive.CLEANER, "apply", plan_sha])
-        for call in cleaner.call_args_list:
-            env = call.kwargs["env"]
-            self.assertEqual(env["VERIFIED_DAILY_NAME"], NAME)
-            self.assertEqual(env["VERIFIED_DAILY_SHA256"], DIGEST)
-            self.assertEqual(env["MINIMUM_KEEP_DAILY"], "1")
+        for floor in (5368709120, 1073741824):
+            replies = [reply.replace(str(receive.FLOOR), str(floor)) for reply in (dry_run, applied)]
+            with self.subTest(floor=floor), mock.patch.object(
+                receive.subprocess, "check_output", side_effect=replies,
+            ) as cleaner:
+                receive.rotate(NAME, DIGEST, floor)
+                self.assertEqual(cleaner.call_count, 2)
+                first, second = (call.args[0] for call in cleaner.call_args_list)
+                self.assertEqual(first, [receive.CLEANER, "dry-run"])
+                self.assertEqual(second, [receive.CLEANER, "apply", plan_sha])
+                for call in cleaner.call_args_list:
+                    self.assertEqual(call.kwargs["env"], {
+                        "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+                        "VERIFIED_DAILY_NAME": NAME, "VERIFIED_DAILY_SHA256": DIGEST,
+                        "MINIMUM_KEEP_DAILY": "1", "MINIMUM_FREE_BYTES": str(floor),
+                    })
 
     def test_rotation_rejects_apply_receipt_for_different_plan(self) -> None:
         dry_run = (
@@ -184,13 +244,13 @@ class DailyReceiveTest(unittest.TestCase):
         )
         with mock.patch.object(receive.subprocess, "check_output", side_effect=[dry_run, wrong_apply]):
             with self.assertRaises(ValueError):
-                receive.rotate(NAME, DIGEST)
+                receive.rotate(NAME, DIGEST, receive.FLOOR)
 
     def test_rotation_does_not_apply_an_invalid_plan(self) -> None:
         plan = "cleanup_mode=dry-run\ncleanup_status=ready\nplan_sha256=invalid\n"
         with mock.patch.object(receive.subprocess, "check_output", return_value=plan) as cleaner:
             with self.assertRaises(ValueError):
-                receive.rotate(NAME, DIGEST)
+                receive.rotate(NAME, DIGEST, receive.FLOOR)
         self.assertEqual(cleaner.call_count, 1)
         self.assertEqual(cleaner.call_args.args[0], [receive.CLEANER, "dry-run"])
 
@@ -202,7 +262,7 @@ class DailyReceiveTest(unittest.TestCase):
         for invalid in (plan.replace(NAME, "other"), plan.replace(DIGEST, "b" * 64), plan + PROTECTION):
             with mock.patch.object(receive.subprocess, "check_output", return_value=invalid) as cleaner:
                 with self.assertRaises(ValueError):
-                    receive.rotate(NAME, DIGEST)
+                    receive.rotate(NAME, DIGEST, receive.FLOOR)
                 self.assertEqual(cleaner.call_count, 1)
 
     def test_release_upload_preserves_receipt_and_never_rotates(self) -> None:
@@ -224,33 +284,39 @@ class DailyReceiveTest(unittest.TestCase):
 
     def test_release_helper_digest_matches_installed_contract(self):
         digest = hashlib.sha256(SCRIPT.with_name("release_transport.py").read_bytes()).hexdigest()
-        self.assertEqual(digest, receive.RELEASE_HELPER_SHA256)
+        self.assertEqual(digest, receive.CAPACITY_RELEASE_HELPER_SHA256)
+        self.assertEqual(receive.RELEASE_HELPER_SHA256, "8a32becd90172d17b8911d518986600d9e49ed8f46b92f832076d09f3754b07e")
         promote = (SCRIPT.parents[1] / "maintenance/release/promote-backup.sh").read_text()
         sender = (SCRIPT.parents[1] / "maintenance/release/backup-upload.sh").read_text()
         self.assertIn("helper_sha256=" + digest + "\n", promote)
         self.assertIn("helper_sha256=" + digest + "\n", sender)
-        self.assertIn("helper=" + str(receive.RELEASE_HELPER).replace("\\", "/") + "\n", promote)
+        self.assertIn("helper=" + str(receive.CAPACITY_RELEASE_HELPER).replace("\\", "/") + "\n", promote)
 
     def test_release_uses_fixed_argumentless_helper_and_no_daily_action(self):
         rid = "299-164cdfc48a8d-1797829201-00000000"
-        budget = "5905580032 8192"
-        for command, body, reply in (
-            (f"check release-v2 {rid} {budget}", b"", "READY release-v2 " + rid),
-            (f"upload release-v2 {rid} {NAME} {DIGEST} {len(PAYLOAD)} {budget}", PAYLOAD, f"OK {NAME} {DIGEST}"),
+        for minimum, helper, digest in (
+            (1073741824, receive.CAPACITY_RELEASE_HELPER, receive.CAPACITY_RELEASE_HELPER_SHA256),
+            (5905580032, receive.RELEASE_HELPER, receive.RELEASE_HELPER_SHA256),
+            (5905580033, receive.RELEASE_HELPER, receive.RELEASE_HELPER_SHA256),
         ):
-            with self.subTest(command=command), mock.patch.object(receive, "check_helper"), \
-                    mock.patch.object(receive.subprocess, "Popen") as start, mock.patch.object(receive, "rotate") as rotate:
-                proc = start.return_value.__enter__.return_value
-                proc.stdout = io.BytesIO((reply + "\n").encode())
-                proc.wait.return_value = 0
-                expected = reply if body else reply + " " + receive.RELEASE_HELPER_SHA256
-                self.assertEqual(receive.handle(command, io.BytesIO(body)), expected)
-                self.assertEqual(start.call_args.args[0], ["/usr/bin/sudo", "-n", "--", str(receive.RELEASE_HELPER)])
-                self.assertEqual(start.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
-                self.assertEqual(b"".join(call.args[0] for call in proc.stdin.write.call_args_list),
-                                 (command + "\n").encode() + body)
-                self.assertFalse(list(self.folder.iterdir()))
-                rotate.assert_not_called()
+            budget = f"{minimum} 8192"
+            for command, body, reply in (
+                (f"check release-v2 {rid} {budget}", b"", f"READY release-v2 {rid}"),
+                (f"upload release-v2 {rid} {NAME} {DIGEST} {len(PAYLOAD)} {budget}", PAYLOAD, f"OK {NAME} {DIGEST}"),
+            ):
+                with self.subTest(command=command), mock.patch.object(receive, "check_helper") as check, \
+                        mock.patch.object(receive.subprocess, "Popen") as start, mock.patch.object(receive, "rotate") as rotate:
+                    proc = start.return_value.__enter__.return_value
+                    proc.stdout = io.BytesIO((reply + "\n").encode())
+                    proc.wait.return_value = 0
+                    self.assertEqual(receive.handle(command, io.BytesIO(body)), reply if body else f"{reply} {digest}")
+                    check.assert_called_once_with(helper, digest)
+                    self.assertEqual(start.call_args.args[0], ["/usr/bin/sudo", "-n", "--", str(helper)])
+                    self.assertEqual(start.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+                    self.assertEqual(b"".join(c.args[0] for c in proc.stdin.write.call_args_list),
+                                     (command + "\n").encode() + body)
+                    self.assertFalse(list(self.folder.iterdir()))
+                    rotate.assert_not_called()
 
     def test_release_does_not_accept_helper_failures_or_legacy_fallback(self):
         rid = "299-164cdfc48a8d-1797829201-00000000"
@@ -261,7 +327,10 @@ class DailyReceiveTest(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     receive.handle(command, io.BytesIO())
             for invalid in (command + " extra", command.replace("check", "promote"),
-                            command.replace(rid, "/tmp/x"), "upload release-v2 --promote", command + "\n"):
+                            command.replace(rid, "/tmp/x"), "upload release-v2 --promote", command + "\n",
+                            command.replace("5905580032", "1073741823"),
+                            command.replace("5905580032", "1073741825"),
+                            command.replace("5905580032", "5905580031")):
                 with self.assertRaises(ValueError):
                     receive.handle(invalid, io.BytesIO())
             start.assert_not_called()

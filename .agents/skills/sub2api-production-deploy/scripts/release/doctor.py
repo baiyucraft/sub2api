@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import time
+from functools import cached_property
 from pathlib import Path
 
 import paramiko
@@ -13,6 +14,7 @@ import yaml
 
 from .atomic import read_replaceable_bytes
 from .capacity import check_peak_capacity
+from .capacity_policy import backup_free_bytes, commit_capacity_v1, rack_free_bytes
 from .manifest import RELEASE_ID, _git_output, migration_checksums, sha256_file, validate_commit, validate_image_id
 from .migration_planner import discover_migration_catalog
 from .environment import DeploymentEnvironment, load_deployment_environment
@@ -196,6 +198,10 @@ class ReleaseDoctor:
         if self.environment is None:
             raise RuntimeError("local deployment configuration is required")
         return check_peak_capacity(self._ssh(), self.environment, self.profile, run_dir, identifier, mode)
+
+    @cached_property
+    def fixed_capacity_reserve(self) -> bool:
+        return commit_capacity_v1(self.commit)
 
     def check_vm(self) -> dict[str, str]:
         if self.environment is None:
@@ -482,7 +488,7 @@ else
 fi
 [[ $backup_ssh_code != 255 ]]
 free_bytes=$(df -PB1 /var/lib/docker 2>/dev/null | awk 'NR==2{{print $4}}' || df -PB1 / | awk 'NR==2{{print $4}}')
-test "$free_bytes" -ge {profile['minimum_rack_free_bytes']}
+test "$free_bytes" -ge {rack_free_bytes(profile, self.fixed_capacity_reserve)}
 printf 'racknerd_ready=true\nracknerd_free_bytes=%s\nbackup_protocol_ready=true\nnginx_ingress_policy=%s\nproduction_migration_status=%s\nproduction_current_image_id=%s\nproduction_current_commit_sha=%s\nproduction_snapshot_b64=%s\n' "$free_bytes" "$nginx_ingress_policy" "$production_migration_status" "$active_image" "$production_current_commit_sha" "$snapshot_b64"
 """
         return self._run_racknerd_readonly(
@@ -552,7 +558,7 @@ test -d /srv/sub2api-backups
 test ! -L /srv/sub2api-backups
 test -w /srv/sub2api-backups
 free_bytes=$(df -PB1 /srv/sub2api-backups | awk 'NR==2{{print $4}}')
-test "$free_bytes" -ge {profile['minimum_backup_free_bytes']}
+test "$free_bytes" -ge {backup_free_bytes(profile, self.fixed_capacity_reserve, reserve=False)}
 printf 'backup_ready=true\\nbackup_free_bytes=%s\\n' "$free_bytes"
 """
         values = self._ssh().run(

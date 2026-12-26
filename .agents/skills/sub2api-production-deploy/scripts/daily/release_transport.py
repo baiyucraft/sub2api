@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path("/srv/sub2api-backups")
-FLOOR = 5 * 1024**3 + 512 * 1024**2
+FLOOR = 1073741824
 HEAD = b"age-encryption.org/v1\n"
 ARTIFACT = "artifact.tar.age"
 CHUNK = 1024 * 1024
@@ -126,7 +126,7 @@ def locked():
 
 
 def budgets(minimum, next_daily, size=0):
-    require(re.fullmatch(NUMBER, minimum) and int(minimum) >= FLOOR)
+    require(minimum == str(FLOOR))
     require(re.fullmatch(NUMBER, next_daily) and int(next_daily) >= size)
     return int(minimum), int(next_daily)
 
@@ -172,7 +172,9 @@ class SpaceBudget:
         release = self.mounts[ROOT / "releases"][0]
         unit = self.units[release]
         required = dict.fromkeys(available, self.floor)
-        required[daily] += allocated(self.daily, self.units[daily])
+        # The next scheduled-v1 upload also needs its staging directory and SHA-256 sidecar.
+        daily_unit = self.units[daily]
+        required[daily] += allocated(self.daily, daily_unit) + 2 * daily_unit
         required[release] += entries * unit + sum(outstanding(size, prior, unit) for size, prior in files)
         for device, free in available.items():
             require(free >= required[device])

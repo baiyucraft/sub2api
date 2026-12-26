@@ -7,15 +7,13 @@ plan_sha256=${2:-}
 backup_root=${BACKUP_ROOT:-/srv/sub2api-backups}
 journal_root=${JOURNAL_ROOT:-/var/log/journal}
 journal_max_bytes=${JOURNAL_MAX_BYTES:-1073741824}
-minimum_free_bytes=${MINIMUM_FREE_BYTES:-5368709120}
-upload_reserve_bytes=${UPLOAD_RESERVE_BYTES:-536870912}
+minimum_free_bytes=1073741824
 
 [[ $mode == dry-run || $mode == apply ]]
 [[ $backup_root == /srv/sub2api-backups ]]
 [[ $journal_root == /var/log/journal ]]
 [[ $journal_max_bytes =~ ^[0-9]+$ && $journal_max_bytes -ge 268435456 ]]
 [[ $minimum_free_bytes =~ ^[0-9]+$ ]]
-[[ $upload_reserve_bytes =~ ^[0-9]+$ ]]
 [[ -d $backup_root && ! -L $backup_root ]]
 [[ -d $journal_root && ! -L $journal_root ]]
 {
@@ -45,19 +43,18 @@ backup_device=$(stat -c '%d' "$backup_root")
 journal_device=$(stat -c '%d' "$journal_root")
 [[ $backup_device == "$journal_device" ]]
 
-required_free_bytes=$((minimum_free_bytes + upload_reserve_bytes))
+required_free_bytes=$minimum_free_bytes
 free_before=$(df -PB1 "$backup_root" | awk 'NR==2 {print $4}')
 journal_before=$(du -sbx "$journal_root" | awk '{print $1}')
 [[ $free_before =~ ^[0-9]+$ && $journal_before =~ ^[0-9]+$ ]]
 
 plan_document=$(printf '%s\n' \
-  'schema=backup-host-space-clean-v1' \
+  'schema=backup-host-space-clean-v2' \
   'action=journal-vacuum' \
   "backup_device=$backup_device" \
   "journal_device=$journal_device" \
   "journal_max_bytes=$journal_max_bytes" \
-  "minimum_free_bytes=$minimum_free_bytes" \
-  "upload_reserve_bytes=$upload_reserve_bytes")
+  "minimum_free_bytes=$minimum_free_bytes")
 plan_sha=$(printf '%s' "$plan_document" | sha256sum | awk '{print $1}')
 
 if [[ $mode == apply ]]; then

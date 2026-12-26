@@ -69,7 +69,7 @@ backup_upload_send artifact.tar.age {'a' * 64}
         env = dict(os.environ, BACKUP_UPLOAD_HOST="upload.example.test", BACKUP_UPLOAD_PORT="2202",
                    BACKUP_UPLOAD_USER="fixture", BACKUP_UPLOAD_KEY="/tmp/fixture-key",
                    RELEASE_DIR="/opt/sub2api/releases/" + release, BACKUP_ATTEMPT_ID=release + "-1",
-                   RELEASE_MINIMUM_FREE_BYTES="5905580032", RELEASE_NEXT_DAILY_BYTES="200",
+                   RELEASE_MINIMUM_FREE_BYTES="1073741824", RELEASE_NEXT_DAILY_BYTES="200",
                    RELEASE_TRANSFER_TIMEOUT_SECONDS="18",
                    HELPER_DIGEST=hashlib.sha256((SCRIPT_ROOT / "daily/release_transport.py").read_bytes()).hexdigest(),
                    RID=release, NAME="sub2api-20261215T123456Z.tar.age", SHA="a" * 64)
@@ -86,11 +86,11 @@ timeout() {
 ssh() {
     local request=${!#}
     case "$request" in
-        "check release-v2 $RID 5905580032 200")
+        "check release-v2 $RID 1073741824 200")
             printf 'checked\n' >&2
             [[ $(cat) == '' ]] || return 55
             printf 'READY release-v2 %s %s\n' "$RID" "$HELPER_DIGEST" ;;
-        "upload release-v2 $RID $NAME $SHA 7 5905580032 200")
+        "upload release-v2 $RID $NAME $SHA 7 1073741824 200")
             [[ $(cat) == payload ]] || return 56
             printf 'OK %s %s\n' "$NAME" "$SHA" ;;
         *) return 57 ;;

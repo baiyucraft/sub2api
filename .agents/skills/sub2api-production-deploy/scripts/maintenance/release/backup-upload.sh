@@ -15,7 +15,7 @@ backup_upload_validate() {
 backup_upload_budget() {
   [[ ${RELEASE_MINIMUM_FREE_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]] || return 1
   [[ ${RELEASE_NEXT_DAILY_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]] || return 1
-  (( RELEASE_MINIMUM_FREE_BYTES >= 5905580032 && RELEASE_NEXT_DAILY_BYTES >= $1 ))
+  (( RELEASE_MINIMUM_FREE_BYTES == 1073741824 && RELEASE_NEXT_DAILY_BYTES >= $1 ))
 }
 
 backup_upload_init() {
@@ -24,7 +24,7 @@ backup_upload_init() {
   if [[ ${RELEASE_DIR+x} || ${BACKUP_ATTEMPT_ID+x} ]]; then
     [[ -n ${RELEASE_DIR:-} ]] || return 1
     local release=${RELEASE_DIR##*/}
-    local helper_sha256=8a32becd90172d17b8911d518986600d9e49ed8f46b92f832076d09f3754b07e
+    local helper_sha256=aec8e27d2f739f17dfb53011fb1c276f2eb1448da004bd01f31f848a4b164773
     [[ $RELEASE_DIR == "/opt/sub2api/releases/$release" ]] || return 1
     [[ $release =~ ^[1-9][0-9]{2,8}-[0-9a-f]{12}-[0-9]{1,18}-[0-9a-f]{8}$ ]] || return 1
     [[ ${BACKUP_ATTEMPT_ID:-} == "$release"-[123] ]] || return 1

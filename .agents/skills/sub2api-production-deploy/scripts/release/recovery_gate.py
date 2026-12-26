@@ -652,7 +652,8 @@ _RECOVERY_RUNTIME_FILES = frozenset(
 _RECOVERY_CONTROL_FILES = frozenset({
     _SCRIPTS_PREFIX + suffix for suffix in (
         "release.py", "release/deploy_config.py", "release/__init__.py", "release/ssh.py", "release/process.py",
-        "release/capacity.py", "release/before_claim.py", "release/before_claim_probe.py", "release/release_report.py",
+        "release/capacity.py", "release/capacity_policy.py", "release/install_backup_capacity.py",
+        "release/before_claim.py", "release/before_claim_probe.py", "release/release_report.py",
         "release/migration_capacity_evidence.py", "release/vm_migration_capacity.py",
         "release/billing_baseline.py",
         "release/vm_only.py", "release/vm-only-switch.sh", "release/vm_build.py",
@@ -660,7 +661,7 @@ _RECOVERY_CONTROL_FILES = frozenset({
         "release/plugin_package.py", "release/plugin_state.py", "release/plugin_supervisor.py",
         "release/observer.py", "release/plugin_observer.py",
         "release/worker_errors.py", "release/terminal_receipt.py",
-        "daily/receive.py", "daily/release_transport.py",
+        "daily/backup.sh", "daily/receive.py", "daily/release_transport.py",
         "release/backfill-activity-reward-costs.sh", "release/backup-host-space-clean.sh",
         "logging/release_logging/events.py", "logging/release_logging/redact.py",
         "logging/release_logging/retention.py",

@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 
@@ -41,13 +42,33 @@ unset HEALTHCHECKS_URL
 trace() { printf '%s\n' "$*" >> "$FIXTURE_ROOT/calls"; }
 
 date() { printf '%s\n' 20261215T123456Z; }
+df() {
+  local free=$((1073741824 + 1048576))
+  [[ $* == "-PB1 -- $FIXTURE_ROOT/opt/sub2api/backups/automated" ]] || return 91
+  if [[ $FIXTURE_FAILURE == preflight || $FIXTURE_FAILURE == config && $stage == config ||
+        $FIXTURE_FAILURE == encrypt && $stage == encrypt ||
+        $FIXTURE_FAILURE == local-confirm && -f $FIXTURE_ROOT/uploaded.age ]]; then
+    free=1073741823
+  fi
+  printf 'Filesystem 1-blocks Used Available Capacity Mounted on\nfixture 4000000000 0 %s 0%% /\n' "$free"
+}
 stat() {
   case "$1 $2" in
+    '-Lc %d') printf '7\n';;
+    '-f -c') printf '4096\n';;
     '-c %u:%a') printf '0:700\n';;
     '-c %u:%a:%h') printf '0:600:1\n';;
     '-c %s') command stat "$@";;
     *) return 91;;
   esac
+}
+python3() {
+  [[ $1 == -I && $2 == -B && $3 == -c && $6 == 1073741824 && $7 == 7 && $8 == 4096 ]] || return 91
+  if [[ $5 == */sub2api.dump && $FIXTURE_FAILURE == database ]]; then
+    cat >/dev/null
+    return 1
+  fi
+  cat > "$5"
 }
 sync() { [[ $1 == -f && -s $2 ]]; }
 jq() {
@@ -109,6 +130,11 @@ redis() { return 91; }
 redis_command() {
   case "$*" in
     'mktemp -d /tmp/sub2api-daily.XXXXXXXX') printf '/tmp/sub2api-daily.ABC12345\n';;
+    'df -Pk /tmp/sub2api-daily.ABC12345')
+      local free=2097152
+      if [[ $FIXTURE_FAILURE == redis ]]; then free=1048576; fi
+      printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 4000000 0 %s 0%% /\n' "$free";;
+    'stat -c %s /tmp/sub2api-daily.ABC12345/dump.rdb') printf '18\n';;
     'redis-check-rdb /tmp/sub2api-daily.ABC12345/dump.rdb')
       trace 'redis redis-check-rdb'
       ;;
@@ -116,11 +142,16 @@ redis_command() {
     'sh -c '*)
       local provided
       IFS= read -r provided && [[ $provided == fixture-password ]] || return 91
+      if [[ $3 == *'ulimit -f'* ]]; then
+        [[ $5 == 67584 && $6 == /tmp/sub2api-daily.ABC12345/dump.rdb ]] || return 91
+        trace 'redis snapshot'
+        return
+      fi
       shift 4
       case "$*" in
         PING) printf 'PONG\n';;
         'GET sched:v2:outbox:watermark') printf '12\n';;
-        '--rdb /tmp/sub2api-daily.ABC12345/dump.rdb') trace 'redis snapshot';;
+        'INFO memory') printf 'used_memory:1048576\r\n';;
         'INFO server persistence keyspace') printf 'redis_version:fixture\n';;
         '--scan --pattern refresh_token:*'|'--scan --pattern token_family:*') printf 'fixture:key\n';;
         *) return 91;;
@@ -163,15 +194,31 @@ docker() {
   esac
 }
 age() {
-  [[ $# == 4 && $1 == -R && -f $2 && $3 == -o ]] || return 91
+  [[ $# == 2 && $1 == -R && -f $2 ]] || return 91
   cat > "$FIXTURE_ROOT/captured.tar" || return
-  printf 'fixture ciphertext\n' > "$4"
+  printf 'fixture ciphertext\n'
 }
 ssh() {
-  local action protocol name digest size extra
+  local action protocol name digest size extra free
   read -r action protocol name digest size extra <<< "${!#}"
   trace "ssh $action $protocol"
-  [[ $protocol == scheduled && -z $extra && $name == sub2api-20261215T123456Z.tar.age ]] || return 91
+  if [[ $action == check ]]; then
+    [[ $protocol == scheduled-v1 && -z $name && -z $(cat) ]] || return 91
+    case "$FIXTURE_RECEIVER" in
+      legacy) printf 'scheduled backup rejected\n' >&2; return 1;;
+      unavailable) printf 'fixture connection failure\n' >&2; return 255;;
+      malformed) printf 'READY scheduled-v1 5368709120\n'; return;;
+      *) printf 'READY scheduled-v1 1073741824\n'; return;;
+    esac
+  fi
+  if [[ $FIXTURE_RECEIVER == legacy ]]; then
+    [[ $protocol == scheduled ]] || return 91
+    free=5368709120
+  else
+    [[ $protocol == scheduled-v1 ]] || return 91
+    free=1073741824
+  fi
+  [[ -z $extra && $name == sub2api-20261215T123456Z.tar.age ]] || return 91
   case "$action" in
     upload)
       local actual
@@ -182,13 +229,14 @@ ssh() {
     confirm)
       [[ -f $FIXTURE_ROOT/uploaded.age && -z $(cat) ]] || return 91
       if [[ $FIXTURE_FAILURE == confirm ]]; then
-        printf 'OK confirm %s %064d %s 5368709120\n' "$name" 0 "$size"
+        printf 'OK confirm %s %064d %s %s\n' "$name" 0 "$size" "$free"
         return
       fi
       ;;
     *) return 91;;
   esac
-  printf 'OK %s %s %s %s 5368709120\n' "$action" "$name" "$digest" "$size"
+  if [[ $FIXTURE_FAILURE == low-receipt ]]; then free=$((free - 1)); fi
+  printf 'OK %s %s %s %s %s\n' "$action" "$name" "$digest" "$size" "$free"
 }
 """
 
@@ -230,13 +278,13 @@ class DailyBackupTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content.encode())
 
-    def run_backup(self, failure: str = "") -> subprocess.CompletedProcess:
+    def run_backup(self, failure: str = "", receiver: str = "capacity") -> subprocess.CompletedProcess:
         script = SCRIPT.read_text(encoding="utf-8")
         for path in ("/opt/sub2api", "/root/", "/etc/"):
             script = script.replace(path, '"$FIXTURE_ROOT"' + path)
         env = {name: value for name, value in os.environ.items()
                if name not in {"BASH_ENV", "ENV", "SHELLOPTS"} and not name.startswith("BASH_FUNC_")}
-        env.update(FIXTURE_COMMIT=COMMIT, FIXTURE_FAILURE=failure)
+        env.update(FIXTURE_COMMIT=COMMIT, FIXTURE_FAILURE=failure, FIXTURE_RECEIVER=receiver)
         result = subprocess.run(
             [BASH, "--noprofile", "--norc", "-s"],
             cwd=self.fixture,
@@ -281,7 +329,8 @@ class DailyBackupTest(unittest.TestCase):
             *self.health_calls(), "nginx -T", "postgres advisory-lock", "redis snapshot",
             "redis redis-check-rdb", "redis cleanup", "postgres export-snapshot", "postgres pg_dump",
             "postgres rollback", "postgres pg_restore --list", *self.health_calls(),
-            "ssh upload scheduled", *self.health_calls(), "ssh confirm scheduled", *self.health_calls(),
+            "ssh check scheduled-v1", "ssh upload scheduled-v1", *self.health_calls(),
+            "ssh confirm scheduled-v1", *self.health_calls(),
         ])
 
     def calls(self) -> list[str]:
@@ -292,8 +341,8 @@ class DailyBackupTest(unittest.TestCase):
         return ["docker inspect health", "systemctl is-active --quiet nginx",
                 "curl -fsS --max-time 8 http://127.0.0.1:18080/health"]
 
-    def assert_send_failure(self, stage: str, upload_calls: list[str]) -> None:
-        result = self.run_backup(stage)
+    def assert_backup_failure(self, failure: str, stage: str, upload_calls: list[str], receiver: str = "capacity") -> None:
+        result = self.run_backup(failure, receiver)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout.decode().strip(), f"daily_backup_failed={stage}", self.calls())
         self.assertEqual((self.backups / "LAST_FAILURE").read_text(), f"{STAMP} backup failed at {stage}\n")
@@ -301,10 +350,76 @@ class DailyBackupTest(unittest.TestCase):
         self.assertEqual([call for call in self.calls() if call.startswith("ssh ")], upload_calls)
 
     def test_upload_failure_preserves_previous_backups(self) -> None:
-        self.assert_send_failure("upload", ["ssh upload scheduled"])
+        self.assert_backup_failure("upload", "upload", ["ssh check scheduled-v1", "ssh upload scheduled-v1"])
 
     def test_invalid_confirmation_preserves_previous_backups(self) -> None:
-        self.assert_send_failure("confirm", ["ssh upload scheduled", "ssh confirm scheduled"])
+        self.assert_backup_failure("confirm", "confirm", [
+            "ssh check scheduled-v1", "ssh upload scheduled-v1", "ssh confirm scheduled-v1",
+        ])
+
+    def test_new_sender_uses_legacy_when_old_receiver_rejects_probe(self) -> None:
+        result = self.run_backup(receiver="legacy")
+        self.assertEqual(result.returncode, 0, self.calls())
+        self.assertEqual([call for call in self.calls() if call.startswith("ssh ")], [
+            "ssh check scheduled-v1", "ssh upload scheduled", "ssh confirm scheduled",
+        ])
+
+    def test_legacy_receipt_still_requires_five_gib(self) -> None:
+        self.assert_backup_failure("low-receipt", "upload", ["ssh check scheduled-v1", "ssh upload scheduled"], "legacy")
+
+    def test_capacity_receipt_requires_full_one_gib(self) -> None:
+        self.assert_backup_failure("low-receipt", "upload", ["ssh check scheduled-v1", "ssh upload scheduled-v1"])
+
+    def test_invalid_probe_never_triggers_an_upload(self) -> None:
+        for receiver in ("unavailable", "malformed"):
+            with self.subTest(receiver=receiver):
+                self.assert_backup_failure("", "upload", ["ssh check scheduled-v1"], receiver)
+                (self.backups / NAME).unlink()
+
+    def test_local_archive_capacity_blocks_configuration_redis_dump_and_encryption(self) -> None:
+        for stage in ("preflight", "config", "redis", "database", "encrypt"):
+            with self.subTest(stage=stage):
+                self.assert_backup_failure(stage, stage, [])
+                self.assertFalse((self.backups / NAME).exists())
+                self.assertFalse((self.fixture / "captured.tar").exists())
+
+    def test_local_capacity_rechecked_before_confirming_remote_archive(self) -> None:
+        self.assert_backup_failure("local-confirm", "confirm", ["ssh check scheduled-v1", "ssh upload scheduled-v1"])
+
+
+class DailyWriteBudgetTest(unittest.TestCase):
+    def test_stream_checks_remaining_allocations_before_writing_each_block(self) -> None:
+        script = SCRIPT.read_text(encoding="utf-8").split("python3 -I -B -c '\n", 1)[1].split("\n' ", 1)[0]
+        unit, floor = 4096, 1073741824
+        for filename in ("sub2api.dump", NAME):
+            for insufficient in (False, True):
+                with self.subTest(filename=filename, insufficient=insufficient):
+                    payload = b"x" * (1024 * 1024 + 1)
+                    output = io.BytesIO()
+                    output.close = lambda: None
+                    output_fd = 6
+                    output.fileno = lambda: output_fd
+                    free = [floor + 1024 * 1024, floor + unit - int(insufficient), floor]
+                    # statvfs free space is an integral block count.
+                    values = iter(free)
+                    fake_os = SimpleNamespace(
+                        fstat=lambda fd: SimpleNamespace(st_dev=7, st_size=output.tell(),
+                                                        st_blocks=output.tell() // 512),
+                        fstatvfs=lambda fd: SimpleNamespace(f_frsize=unit, f_bavail=next(values) // unit),
+                        fsync=lambda fd: None,
+                    )
+                    fake_sys = SimpleNamespace(argv=["-c", filename, str(floor), "7", str(unit)],
+                                               stdin=SimpleNamespace(buffer=io.BytesIO(payload)))
+                    namespace = {"__builtins__": dict(vars(__import__("builtins")),
+                                                       __import__=lambda name, *args: {"os": fake_os, "sys": fake_sys}[name]),
+                                 "open": lambda *args, **kwargs: output}
+                    if insufficient:
+                        with self.assertRaises(SystemExit):
+                            exec(compile(script, str(SCRIPT), "exec"), namespace)
+                        self.assertEqual(len(output.getvalue()), 1024 * 1024)
+                    else:
+                        exec(compile(script, str(SCRIPT), "exec"), namespace)
+                        self.assertEqual(output.getvalue(), payload)
 
 
 if __name__ == "__main__":

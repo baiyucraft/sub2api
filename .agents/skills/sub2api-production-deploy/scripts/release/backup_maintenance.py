@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from .atomic import atomic_write, canonical_json, read_replaceable_text
+from .capacity_policy import FIXED_FREE_BYTES, UPLOAD_RESERVE_BYTES
 from .environment import DeploymentEnvironment
 from .paths import RELEASE_PACKAGE_ROOT
 from .ssh import SSHRunner
 
 
-UPLOAD_RESERVE_BYTES = 512 * 1024 * 1024
 RELEASE_ID = re.compile(r"[1-9][0-9]*-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}")
 PLAN_FIELDS = frozenset({
     "cleanup_mode", "cleanup_status", "plan_sha256", "candidate_count", "candidate_bytes",
@@ -217,6 +217,7 @@ def ensure_backup_capacity(
     *,
     pending_write_bytes: int = 0,
     next_daily_bytes: int = 0,
+    fixed_reserve: bool = False,
 ) -> dict[str, Any]:
     """Perform one bounded, receipt-backed release-bundle cleanup if needed.
 
@@ -225,7 +226,7 @@ def ensure_backup_capacity(
     """
     if not RELEASE_ID.fullmatch(release_id) or type(minimum_free_bytes) is not int or minimum_free_bytes <= 0:
         raise ValueError("backup maintenance context is invalid")
-    base_required = minimum_free_bytes + UPLOAD_RESERVE_BYTES
+    base_required = FIXED_FREE_BYTES if fixed_reserve else minimum_free_bytes + UPLOAD_RESERVE_BYTES
     if (type(pending_write_bytes) is not int or pending_write_bytes < 0
             or type(next_daily_bytes) is not int or next_daily_bytes < 0
             or base_required + pending_write_bytes + next_daily_bytes >= 2 ** 63):

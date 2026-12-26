@@ -18,10 +18,10 @@ fi
 if [[ ${RELEASE_TRANSPORT_V2+x} || ${ARTIFACT_SIZE+x} ]]; then
   # A V2 upload is never looked up under daily, even when a legacy name matches.
   [[ ${RELEASE_TRANSPORT_V2:-} == 1 && ${ARTIFACT_SIZE:-} =~ ^[1-9][0-9]{0,17}$ ]]
-  [[ ${MINIMUM_FREE_BYTES:-} =~ ^[1-9][0-9]{0,17}$ && ${NEXT_DAILY_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]]
+  [[ ${MINIMUM_FREE_BYTES:-} == 1073741824 && ${NEXT_DAILY_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]]
   [[ $backup_root == /srv/sub2api-backups && $EUID == 0 ]]
-  helper=/usr/local/libexec/sub2api-release-transport-v2
-  helper_sha256=8a32becd90172d17b8911d518986600d9e49ed8f46b92f832076d09f3754b07e
+  helper=/usr/local/libexec/sub2api-release-transport-capacity-v1
+  helper_sha256=aec8e27d2f739f17dfb53011fb1c276f2eb1448da004bd01f31f848a4b164773
   [[ -f $helper && ! -L $helper && $(realpath -e -- "$helper") == "$helper" ]]
   [[ $(stat -c '%u:%g:%a:%h' -- "$helper") == 0:0:755:1 ]]
   for dir in /usr /usr/local /usr/local/libexec; do

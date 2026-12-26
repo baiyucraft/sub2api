@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 from .atomic import atomic_write, canonical_json, read_replaceable_text
-from .backup_maintenance import RELEASE_ID, UPLOAD_RESERVE_BYTES
+from .backup_maintenance import RELEASE_ID
+from .capacity_policy import CAPACITY_POLICY, backup_free_bytes, capacity_v1, rack_free_bytes
 from .bluegreen_peak import validate_peak
 from .environment import DeploymentEnvironment
 from .migration_capacity_evidence import (BASELINE_COMMIT as _BUDGET_SOURCE_COMMIT,
@@ -508,11 +509,15 @@ def release_transport_v2(manifest: dict) -> bool:
     names = ('backup.sh', 'backup-upload.sh', 'promote-backup.sh')
     signed = [assets.get(skill_asset_path('maintenance/release/' + name)) for name in names]
     if not any(signed):
+        if capacity_v1(manifest):
+            raise RuntimeError('missing release backup transport assets for the signed capacity policy')
         return False
     scripts = [(MAINTENANCE_ROOT / name).read_bytes() for name in names]
     matches = [hashlib.sha256(script).hexdigest() == digest for script, digest in zip(scripts, signed)]
     if not any(matches):
         # An older signed closure must still use its original, larger budget.
+        if capacity_v1(manifest):
+            raise RuntimeError('release backup transport differs from the signed capacity policy')
         return False
     if (not all(matches) or manifest.get('schema') != 2 or b'backup_upload_send_release ' not in scripts[0]
             or b'backup_upload_send_release()' not in scripts[1] or b'RELEASE_TRANSPORT_V2' not in scripts[2]):
@@ -520,7 +525,8 @@ def release_transport_v2(manifest: dict) -> bool:
     return True
 
 
-def release_store_phases(observed: dict, encrypted: int, daily: int, *, sealed: bool = False) -> dict:
+def release_store_phases(observed: dict, encrypted: int, daily: int, *, sealed: bool = False,
+                         fixed_reserve: bool = False) -> dict:
     units = allocation_units('backup', observed)
     block = units['releases']
     # Staging becomes the final directory. The profile can still be absent
@@ -531,8 +537,11 @@ def release_store_phases(observed: dict, encrypted: int, daily: int, *, sealed: 
     pending = missing * block
     if not sealed:
         pending += allocated(encrypted, block) + 4 * block
+    # scheduled-v1 has one private directory and one checksum sidecar.
+    daily_unit = units['daily']
+    daily_write = allocated(daily, daily_unit) + (2 * daily_unit if fixed_reserve else 0)
     return {'promotion': {'releases': pending},
-            'next_daily': {'releases': pending, 'daily': allocated(daily, units['daily'])}}
+            'next_daily': {'releases': pending, 'daily': daily_write}}
 
 
 def release_backup_phases(rack: dict, encrypted: int, daily: int, migration: int, *,
@@ -569,11 +578,11 @@ def release_backup_phases(rack: dict, encrypted: int, daily: int, migration: int
 
 def plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict | None = None,
                   migration: str = 'unknown', dual_instance: dict | None = None, *,
-                  transport_v2: bool = False) -> dict:
+                  transport_v2: bool = False, fixed_reserve: bool = False) -> dict:
     database = observations['racknerd']['database_bytes']
     migration_bytes = {'none': 0, 'empty_table': ARCHIVE_MARGIN}.get(migration, database)
     return _plan_capacity(profile, observations, mode, candidate, migration, migration_bytes, dual_instance,
-                          transport_v2=transport_v2)
+                          transport_v2=transport_v2, fixed_reserve=fixed_reserve)
 
 
 def estimate_migration_319_329_capacity(profile: dict, observations: dict, manifest: dict, snapshot: dict,
@@ -583,7 +592,7 @@ def estimate_migration_319_329_capacity(profile: dict, observations: dict, manif
     if binding is None or not release_transport_v2(manifest):
         return None
     result = _plan_capacity(profile, observations, 'full', candidate, f"profile_{binding['profile']}_estimate",
-                            MIGRATION_319_329_BUDGET_BYTES, None, transport_v2=True)
+                            MIGRATION_319_329_BUDGET_BYTES, None, transport_v2=True, fixed_reserve=capacity_v1(manifest))
     result['estimated_sufficient'] = result['status'] == 'verified'
     result['status'] = 'diagnostic_only'
     result['binding'] = binding
@@ -591,7 +600,10 @@ def estimate_migration_319_329_capacity(profile: dict, observations: dict, manif
 
 
 def _plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict | None, migration: str,
-                   migration_bytes: int, dual_instance: dict | None, *, transport_v2: bool) -> dict:
+                   migration_bytes: int, dual_instance: dict | None, *, transport_v2: bool,
+                   fixed_reserve: bool = False) -> dict:
+    if fixed_reserve and not transport_v2:
+        raise RuntimeError("fixed release capacity policy requires the signed release-v2 transport")
     rack = observations['racknerd']
     estimates = backup_estimates(rack, observations['backup'])
     encrypted, daily = estimates['encrypted_bytes'], estimates['next_daily_bytes']
@@ -601,6 +613,8 @@ def _plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict
     if candidate is not None:
         image = max(image, archive, candidate['unpacked_bytes'])
     estimates.update(image_bytes=image, archive_bytes=archive, migration_kind=migration, migration_bytes=migration_bytes)
+    if fixed_reserve:
+        estimates['capacity_policy'] = CAPACITY_POLICY
     installed = {'release': archive, 'docker': image, 'containerd': image}
     rack_phases = {
         'upload': {'release': 2 * archive},
@@ -614,7 +628,7 @@ def _plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict
         rack_phases['image_import'] = {**installed, 'temporary': allocated(image, units['temporary'])}
         for phase, costs in release_backup_phases(rack, encrypted, daily, migration_bytes).items():
             rack_phases[phase] = {**installed, **costs, 'docker': installed['docker'] + costs.get('docker', 0)}
-        backup_phases = release_store_phases(observations['backup'], encrypted, daily)
+        backup_phases = release_store_phases(observations['backup'], encrypted, daily, fixed_reserve=fixed_reserve)
     else:
         retained = {**installed, 'automated': encrypted, 'state': encrypted, 'database': migration_bytes}
         rack_phases.update({
@@ -632,8 +646,8 @@ def _plan_capacity(profile: dict, observations: dict, mode: str, candidate: dict
             for path, growth in dual_instance['additional_disk_bytes'].items():
                 costs[path] = costs.get(path, 0) + (allocated(growth, units[path]) if transport_v2 else growth)
     phases = {'racknerd': rack_phases, 'backup': backup_phases}
-    reserves = {'racknerd': profile['minimum_rack_free_bytes'],
-                'backup': profile['minimum_backup_free_bytes'] + UPLOAD_RESERVE_BYTES}
+    reserves = {'racknerd': rack_free_bytes(profile, fixed_reserve),
+                'backup': backup_free_bytes(profile, fixed_reserve, reserve=True)}
     vm_floor = 0
     if candidate is None:
         vm = observations['vm']
@@ -701,6 +715,7 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
         candidate = None
         peak = None
         transport_v2 = False
+        fixed_reserve = False
         if requires_profile(release_id.split('-')[0], 297):
             manifest = gate_manifest if candidate_size is not None else json.loads(read_replaceable_text(run_dir / 'manifest.json'))
             if (not isinstance(manifest, dict) or manifest.get('release_id') != release_id
@@ -708,6 +723,7 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
                     or manifest.get('deployment_mode') not in ('blue-green', 'downtime')):
                 raise RuntimeError('unproven capacity deployment identity')
             transport_v2 = release_transport_v2(manifest)
+            fixed_reserve = capacity_v1(manifest)
             if manifest['deployment_mode'] == 'blue-green':
                 if candidate_size is None:
                     report['dual_instance'] = {'status': 'pending_vm_peak'}
@@ -747,7 +763,8 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
             dual = dual_instance_budget(peak, measure_live_capacity(runner, nodes['racknerd']))
             report['dual_instance'] = dual
         migration = migration_kind(run_dir, release_id)
-        report.update(plan_capacity(profile, observed, mode, candidate, migration, dual, transport_v2=transport_v2))
+        report.update(plan_capacity(profile, observed, mode, candidate, migration, dual,
+                                    transport_v2=transport_v2, fixed_reserve=fixed_reserve))
         if release_id.split('-', 1)[0] in _BUDGET_PROFILES and mode == 'full' and transport_v2 and migration == 'unknown':
             try:
                 snapshot = json.loads(read_replaceable_text(run_dir / 'production-snapshot.json'))
@@ -763,7 +780,8 @@ def check_peak_capacity(runner: SSHRunner, environment: DeploymentEnvironment, p
                         if budget is not None:
                             kind, authority = budget
                             report.update(_plan_capacity(profile, observed, mode, candidate, kind,
-                                                         MIGRATION_319_329_BUDGET_BYTES, None, transport_v2=True))
+                                                         MIGRATION_319_329_BUDGET_BYTES, None, transport_v2=True,
+                                                         fixed_reserve=fixed_reserve))
                             report['migration_capacity'] = authority
     except Exception as error:
         report['error_type'] = type(error).__name__

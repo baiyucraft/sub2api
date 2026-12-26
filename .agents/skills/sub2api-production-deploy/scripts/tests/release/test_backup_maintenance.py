@@ -87,6 +87,23 @@ def test_capacity_above_reserve_skips_all_cleanup(tmp_path):
     assert receipt(tmp_path)["required_free_bytes"] == REQUIRED
 
 
+@pytest.mark.parametrize("shortfall", [0, 1])
+def test_fixed_reserve_includes_upload_margin_on_each_device(tmp_path, shortfall):
+    floor, daily_writes = 1073741824, 8192
+    runner, environment = context()
+    runner.run.side_effect = [storage(floor, daily=floor + daily_writes - shortfall, root=floor)]
+    if shortfall:
+        with pytest.raises(RuntimeError, match="insufficient separate daily storage"):
+            ensure_backup_capacity(runner, environment, MINIMUM, tmp_path, CURRENT,
+                                   fixed_reserve=True, next_daily_bytes=daily_writes)
+    else:
+        result = ensure_backup_capacity(runner, environment, MINIMUM, tmp_path, CURRENT,
+                                        fixed_reserve=True, next_daily_bytes=daily_writes)
+        assert result["status"] == "not_needed"
+        assert result["required_free_bytes"] == floor
+    runner.run_with_input.assert_not_called()
+
+
 def test_low_space_applies_exact_plan_and_checks_capacity(tmp_path):
     runner, environment = context()
     intents = []

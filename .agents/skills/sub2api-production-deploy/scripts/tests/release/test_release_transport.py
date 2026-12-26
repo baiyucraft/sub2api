@@ -27,10 +27,10 @@ NAME = "sub2api-20261215T123456Z.tar.age"
 DATA = transport.HEAD + b"synthetic test only" * 12
 SHA = hashlib.sha256(DATA).hexdigest()
 SIZE = len(DATA)
-FLOOR = 5905580032
-DAILY = 8192
-RESERVE = FLOOR + DAILY
 BLOCK = 4096
+FLOOR = 1073741824
+DAILY = 8192
+RESERVE = FLOOR + DAILY + 2 * BLOCK
 CHECK = f"check release-v2 {RID} {FLOOR} {DAILY}"
 UPLOAD = f"upload release-v2 {RID} {NAME} {SHA} {SIZE} {FLOOR} {DAILY}"
 PROMOTE = ["--promote", RID, NAME, SHA, str(SIZE), str(FLOOR), str(DAILY)]
@@ -225,7 +225,7 @@ def test_check_each_mib_before_writing_and_resume_the_only_partial(storage, monk
     chunk = 1024 * 1024
     upload, payload, args, ok = frames(size, size)
     unit = s.units.get(s.daily, BLOCK)
-    daily = ((size + unit - 1) // unit) * unit
+    daily = ((size + unit - 1) // unit + 2) * unit
     total = ((size + BLOCK - 1) // BLOCK + 5) * BLOCK
     charges = []
 
@@ -284,10 +284,10 @@ def test_live_partial_uses_measured_allocation_even_on_short_non_aligned_writes(
         part = next(s.stage.glob(".partial-*"), None)
         if part and part in s.sectors and part.stat().st_size == BLOCK + 1:
             writes.append(part.stat().st_size)
-            # 3 daily blocks, 4 remaining metadata/directory blocks, 1 payload
+            # 5 daily blocks, 4 remaining metadata/directory blocks, 1 payload
             # block beyond the first two, plus any unallocated prefix blocks.
-            return SimpleNamespace(free=FLOOR + (8 + extra) * BLOCK - 1)
-        return SimpleNamespace(free=FLOOR + 11 * BLOCK)
+            return SimpleNamespace(free=FLOOR + (10 + extra) * BLOCK - 1)
+        return SimpleNamespace(free=FLOOR + 13 * BLOCK)
 
     command = upload.rsplit(" ", 2)[0]
     part = s.stage / (".partial-" + hashlib.sha256(command.encode()).hexdigest())
@@ -308,8 +308,8 @@ def test_per_file_rounding_before_stage_and_through_promotion(storage, monkeypat
     # entries and file allocations against the same device after each write.
     s = storage
     upload, payload, args, ok = frames(1048577, 1052671)
-    exact = 5907705856
-    assert exact == FLOOR + 2 * 1052672 + 5 * BLOCK
+    exact = 1075875840
+    assert exact == FLOOR + 2 * 1052672 + 7 * BLOCK
 
     def usage(_):
         used = sum(BLOCK if p.is_dir() else ((p.stat().st_size + BLOCK - 1) // BLOCK) * BLOCK
@@ -325,12 +325,12 @@ def test_per_file_rounding_before_stage_and_through_promotion(storage, monkeypat
         assert not s.log
         return
     assert request(upload, payload) == ok
-    assert usage(None).free == FLOOR + 1052672 + BLOCK
+    assert usage(None).free == FLOOR + 1052672 + 3 * BLOCK
     assert request(upload, payload) == ok
-    assert promote(args).endswith("release_free_bytes=5906632704")
+    assert promote(args).endswith("release_free_bytes=1074802688")
     assert (s.target / transport.ARTIFACT).read_bytes() == payload
     assert request(upload, payload) == ok
-    assert promote(args).endswith("release_free_bytes=5906632704")
+    assert promote(args).endswith("release_free_bytes=1074802688")
 
 
 @pytest.mark.parametrize("prefix, sectors, needed", [
@@ -344,7 +344,7 @@ def test_resume_credits_only_allocated_prefix_blocks(storage, prefix, sectors, n
         request(upload, payload[:prefix])
     part, = s.stage.iterdir()
     s.sectors[part] = sectors  # st_blocks is in 512-byte units, including on 4 KiB filesystems.
-    s.free[s.releases] = FLOOR + (3 + needed + 4) * BLOCK - 1
+    s.free[s.releases] = FLOOR + (5 + needed + 4) * BLOCK - 1
     with pytest.raises(ValueError):
         request(upload, payload)
     assert part.read_bytes() == payload[:prefix]
@@ -365,7 +365,7 @@ def test_independent_granules_and_no_rebilling(storage, phase):
     if phase == "committed":
         promote(args)
     release_blocks = {"probe": 5, "upload": 7, "retry": 1, "promotion": 1, "committed": 0}[phase]
-    s.free.update({s.root: FLOOR, s.daily: FLOOR + 16384, s.releases: FLOOR + release_blocks * 2048})
+    s.free.update({s.root: FLOOR, s.daily: FLOOR + 3 * 16384, s.releases: FLOOR + release_blocks * 2048})
 
     def action():
         if phase == "probe":
@@ -717,6 +717,17 @@ def test_bad_budgets_and_size_fail_before_creating_paths(storage, invalid):
         with pytest.raises(ValueError):
             promote(args)
     assert not storage.stage.exists()
+
+
+@pytest.mark.parametrize("minimum", ["1073741823", "1073741825", "5368709120", "5905580032", "5905580033"])
+def test_capacity_helper_rejects_every_other_floor(storage, minimum):
+    with pytest.raises(ValueError):
+        request(CHECK.replace(str(FLOOR), minimum), b"")
+    with pytest.raises(ValueError):
+        request(UPLOAD.replace(str(FLOOR), minimum))
+    with pytest.raises(ValueError):
+        promote([*PROMOTE[:-2], minimum, str(DAILY)])
+    assert not list(storage.releases.iterdir())
 
 
 def test_privileged_arguments_and_lock_failures_are_closed(storage):

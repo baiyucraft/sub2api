@@ -17,12 +17,14 @@ from pathlib import Path
 
 from . import billing_baseline
 from .atomic import atomic_write, canonical_json
-from .backup_maintenance import UPLOAD_RESERVE_BYTES, ensure_backup_capacity
+from .backup_maintenance import ensure_backup_capacity
 from .capacity import (MIGRATION_319_329_BUDGET_BYTES, SIGNED_MIGRATION_CAPACITY,
                        allocated, allocation_units, backup_estimates, check_peak_capacity, dual_instance_budget,
                        filesystem_peaks, measure, measure_live_capacity, migration_capacity_covers_production,
                        promotion_reserve, release_backup_phases, release_store_phases, release_transport_v2,
                        signed_migration_capacity_record)
+from .capacity_policy import (CAPACITY_POLICY, FIXED_FREE_BYTES, backup_free_bytes, capacity_v1, rack_free_bytes,
+                              verify_managed_backup_capacity)
 from .environment import DeploymentEnvironment, deployment_role_nodes, load_deployment_environment
 from .gate import verify_gate
 from .manifest import committed_profile_contract, sha256_file, validate_image_id
@@ -938,7 +940,7 @@ exit "$code"
         env = quoted_env({
             "RELEASE_ID": self.release_id,
             "RELEASE_DIR": self.release_dir,
-            "MINIMUM_FREE_BYTES": self.profile["minimum_rack_free_bytes"],
+            "MINIMUM_FREE_BYTES": self._rack_free_bytes(),
         })
         prepared = self.run_remote(
             "racknerd",
@@ -959,7 +961,7 @@ exit "$code"
         env = quoted_env(
             {
                 "RELEASE_DIR": self.release_dir,
-                "MINIMUM_FREE_BYTES": self.profile["minimum_rack_free_bytes"],
+                "MINIMUM_FREE_BYTES": self._rack_free_bytes(),
             }
         )
         allowed = {
@@ -1097,7 +1099,7 @@ exit "$code"
         remote_env = quoted_env(
             {
                 "RELEASE_DIR": self.release_dir,
-                "MINIMUM_FREE_BYTES": self.profile["minimum_rack_free_bytes"],
+                "MINIMUM_FREE_BYTES": self._rack_free_bytes(),
             }
         )
         remote_values = self.run_remote(
@@ -1424,21 +1426,26 @@ printf 'phase=%s\\n' "$phase"
             raise RuntimeError("frozen application differs from signed baseline")
         self.stage("release_state_captured", values)
 
+    def _rack_free_bytes(self) -> int:
+        return rack_free_bytes(self.profile, capacity_v1(getattr(self, 'manifest', {})))
+
     def _transport_budget(self) -> tuple[int, int]:
         report = getattr(self, 'capacity_report', None)
         estimates = report.get('estimates') if isinstance(report, dict) else None
+        fixed_reserve = capacity_v1(self.manifest)
         if (not isinstance(estimates, dict) or report.get('status') != 'verified'
                 or report.get('release_id') != self.release_id or self.manifest.get('release_id') != self.release_id
                 or estimates.get('release_transport') != 'release-v2'
+                or estimates.get('capacity_policy') != (CAPACITY_POLICY if fixed_reserve else None)
                 or self.manifest.get('deployment_mode') != self.deployment_mode
                 or (self.deployment_mode != 'downtime' and not self.blue_green)):
             raise RuntimeError('unproven release-v2 capacity report')
         daily = estimates.get('next_daily_bytes')
-        floor = self.profile.get('minimum_backup_free_bytes')
-        rack_floor = self.profile.get('minimum_rack_free_bytes')
-        if (type(daily) is not int or not 0 < daily < 10 ** 18
-                or type(rack_floor) is not int or not 10 * 1024 ** 3 <= rack_floor < 10 ** 18
-                or type(floor) is not int or not 5 * 1024 ** 3 <= floor < 10 ** 18 - UPLOAD_RESERVE_BYTES):
+        floor = backup_free_bytes(self.profile, fixed_reserve, reserve=True)
+        rack_floor = self._rack_free_bytes()
+        if (type(daily) is not int or not 0 < daily < 10 ** 18 or
+                not (FIXED_FREE_BYTES if fixed_reserve else 10 * 1024 ** 3) <= rack_floor < 10 ** 18 or
+                not (FIXED_FREE_BYTES if fixed_reserve else 5905580032) <= floor < 10 ** 18):
             raise RuntimeError('invalid release-v2 daily reserve')
         candidate = report.get('candidate')
         kind = estimates.get('migration_kind')
@@ -1459,9 +1466,11 @@ printf 'phase=%s\\n' "$phase"
             node = report.get('nodes', {}).get(role, {})
             measurements = node.get('measurements', {})
             allocation_units(role, measurements)
-            if node.get('sufficient') is not True:
+            filesystems = node.get('filesystems', [])
+            if (node.get('sufficient') is not True or fixed_reserve and (
+                    not filesystems or any(device.get('reserve_bytes') != FIXED_FREE_BYTES for device in filesystems))):
                 raise RuntimeError('unproven release-v2 storage identity')
-        return floor + UPLOAD_RESERVE_BYTES, daily
+        return floor, daily
 
     def _check_release_storage(self, *, sealed: bool, actual: int = 0, plain: int = 0,
                                capture_daily: int = 0, extract: int = 0) -> tuple[int, int]:
@@ -1508,9 +1517,10 @@ printf 'phase=%s\\n' "$phase"
         for phase in costs.values():
             for name, amount in dual.get('additional_disk_bytes', {}).items():
                 phase[name] = phase.get(name, 0) + allocated(amount, rack[name + '_allocation_unit'])
-        production = filesystem_peaks('racknerd', rack, costs, self.profile['minimum_rack_free_bytes'],
+        production = filesystem_peaks('racknerd', rack, costs, self._rack_free_bytes(),
                                       inode_costs=dual.get('additional_disk_inodes'))
-        pending = release_store_phases(current['backup'], encrypted, daily, sealed=sealed)
+        pending = release_store_phases(current['backup'], encrypted, daily, sealed=sealed,
+                                       fixed_reserve=capacity_v1(self.manifest))
         backup = filesystem_peaks('backup', current['backup'], pending, floor)
         if not all(device['sufficient'] for device in production + backup):
             raise RuntimeError('insufficient release-v2 capture or promotion capacity')
@@ -1543,7 +1553,7 @@ printf 'phase=%s\\n' "$phase"
             rack = self.capacity_report['nodes']['racknerd']['measurements']
             backup_values.update(RELEASE_TRANSPORT_V2=1, RELEASE_MINIMUM_FREE_BYTES=minimum,
                                  RELEASE_NEXT_DAILY_BYTES=capture_daily,
-                                 RELEASE_PRODUCTION_FLOOR=self.profile['minimum_rack_free_bytes'],
+                                 RELEASE_PRODUCTION_FLOOR=self._rack_free_bytes(),
                                  RELEASE_CAPTURE_BYTES=capture_bytes, RELEASE_STATE_DEVICE=rack['state_device'],
                                  RELEASE_STATE_UNIT=rack['state_allocation_unit'])
         backup_env = quoted_env(backup_values)
@@ -1677,7 +1687,7 @@ printf 'phase=%s\\n' "$phase"
         # payload to releases, including on an idempotent promotion retry.
         if not v2:
             daily_reserve = promotion_reserve(capacity, int(artifact_size)) if capacity is not None else 0
-        minimum_free = self.profile['minimum_backup_free_bytes'] + (UPLOAD_RESERVE_BYTES if capacity is not None else 0)
+        minimum_free = backup_free_bytes(self.profile, capacity_v1(manifest), reserve=capacity is not None)
         if v2:
             if int(artifact_size) >= 10 ** 18:
                 raise RuntimeError('release-v2 backup artifact size is invalid')
@@ -2200,7 +2210,7 @@ observe_downtime_requests
         required = budget['required']
         if running:
             required = {**required, 'port': 0}
-        filesystems = filesystem_peaks('racknerd', observed, {'candidate': disk}, self.profile['minimum_rack_free_bytes'],
+        filesystems = filesystem_peaks('racknerd', observed, {'candidate': disk}, self._rack_free_bytes(),
                                        inode_costs=inodes)
         enough = (all(item['sufficient'] for item in filesystems) and
                   all(budget['available'][name] >= amount for name, amount in required.items()))
@@ -3124,6 +3134,9 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
     def execute(self) -> None:
         resume_preflight = getattr(self, "before_claim_guard", None) is not None
         try:
+            fixed_reserve = capacity_v1(getattr(self, 'manifest', {}))
+            if fixed_reserve:
+                verify_managed_backup_capacity(self.runner, self.environment)
             if resume_preflight:
                 self.before_claim_guard()
                 if self.manifest.get('schema') != 2:
@@ -3132,6 +3145,7 @@ if test -f {self.state_dir}/masked.committed && test ! -L {self.state_dir}/maske
                 ensure_backup_capacity(
                     self.runner, self.environment, self.profile["minimum_backup_free_bytes"],
                     self.gate_dir.parent, self.release_id,
+                    **({"fixed_reserve": True} if fixed_reserve else {}),
                 )
             if getattr(self, 'manifest', {}).get('schema') == 2:
                 self.capacity_report = check_peak_capacity(

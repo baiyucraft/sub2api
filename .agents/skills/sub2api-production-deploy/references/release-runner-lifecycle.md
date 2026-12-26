@@ -178,7 +178,7 @@ python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py depl
 
 停机只是部署模式，合入上游只是提交来源，两者本身都不要求 Full DR。profile 或版本接线可按明确的生产基线、前后 blob 和文件模式单独审阅；当剩余变更仅需针对性恢复验证（如存在 pending migration）时，走 `specialized`，仍须当前候选镜像、适用的真实隔离恢复和新签名 VM Gate。恢复算法、备份格式、信任链或其他未审敏感变化仍按原门禁判定。
 
-备份节点和 VM 分别复用已有自动容量维护；生产磁盘由独立维护入口处理，doctor 始终只读。runner 启动前为新 candidate、镜像、恢复点及临时文件预留增长余量；刚超过生产 doctor 的 10 GiB 门槛不能证明发布后仍满足门槛。需要生产空间维护时，绑定当前已上线、生产结果 verified 且 Gate consumed 的 release，使用同一次计划摘要：
+备份节点和 VM 分别复用已有自动容量维护，生产磁盘由独立维护入口处理，doctor 始终只读。新签名 helper 闭包选择 `production-backup-capacity-v1`，生产和备份最低余量均为 1 GiB（`1073741824` B），备份总额已含上传余量。历史签名闭包沿用原 profile 容量策略和验签。启动 runner 前按实际文件系统分配粒度复核 candidate、镜像、恢复点、临时文件与下一轮日备的并存增量。需要生产空间维护时，先绑定当前已上线、生产结果 verified 且 Gate consumed 的 release，再使用原计划摘要执行对应清理。
 
 ```text
 python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <当前已上线release_id> --mode dry-run
@@ -189,8 +189,10 @@ python -I -S -B .agents/skills/sub2api-production-deploy/scripts/release.py clea
 
 ### 预检与失败处理
 
+首次使用新容量策略前，按顺序核对备份机助手和限空参数 sudoers、备份机接收器、生产日备发送器。安装与联调见[接收端准备顺序](backup-and-restore.md#接收端准备顺序)。本次工具敏感变更沿用 `full` 分类和独立签名审阅，VM、独立 Full DR 的容量保护及适用的 256 MiB 迁移预算按原门禁执行。
+
 1. 按目标与生产快照分类。需要受信复审时，默认只查 `.tmp/full-dr-<profile>-<目标前12位>[-rN]/full-recovery-evidence.json`。核对签名、时效、完整提交、基线、在服镜像及工具范围。有多份不同的有效证明时用 `--full-recovery-evidence` 指明原件。显式路径无效时立即停止。按签名 `drill_id` 定位登记目录，核对接收方及身份双指纹和加解密自检。预检与正式使用之间有变化时重新评估。
-2. 查看 `capacity-preflight.json` 的生产、VM 与备份文件系统峰值。候选生成后，`capacity-production.json` 根据归档及解压实测值复核生产和备份节点。按同盘并存量预留下一份日备，清理候选在实际释放前计入占用。
+2. 查看 `capacity-preflight.json` 的生产、VM 与备份文件系统峰值。候选生成后，`capacity-production.json` 根据归档及解压实测值复核生产和备份节点。`release-v2` 先逐文件按块向上取整，再按设备合并同阶段的待写开销及下一份日备。清理候选在实际释放前计入占用。
 3. 五个构建角色先锁定平台与子摘要。命中缓存时核对镜像 ID 和仓库摘要，明确缺失才按摘要拉取一次。单次拉取最多 1800 秒，依赖预检共享 2880 秒。超时后先检查依赖阶段记录和租约，缓存命中仍要完成本轮构建和签名验证。
 4. 停机发布在在线备份期间按 10 秒窗口观察持续连接。它只能提示可能存在长请求。查看 `downtime_waiting_for_requests` 和 `downtime_requests_checked`，额外等待约 120 秒后进入正式排空，继续核实入口和写者状态。发布通知应在进入排空前完成。
 5. 原发布若仅从 `stage_assets` 进入 `failed_before_claim`，先用 `reconcile-inspect` 核实现场。对于受支持的 295、296 保留运行租约，核对原进程退出、双 owner、启动身份、基线和无领取无消费后，选择以下一个分支。每个命令均通过 `release.py` 运行，参数为原 release ID。

@@ -31,7 +31,7 @@ source "$assets_dir/recovery-compose.sh"
 [[ ${RELEASE_TRANSPORT_V2:-} == 1 && $manifest_schema == 2 && $backup_attempt_id == "$release_id-1" ]]
 [[ $deployment_mode == downtime || ${blue_green_v1:-false} == true ]]
 declare -F backup_upload_send_release >/dev/null
-[[ ${RELEASE_PRODUCTION_FLOOR:-} =~ ^[1-9][0-9]{0,17}$ && $RELEASE_PRODUCTION_FLOOR -ge 10737418240 ]]
+[[ ${RELEASE_PRODUCTION_FLOOR:-} == 1073741824 ]]
 [[ ${RELEASE_NEXT_DAILY_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]]
 recipient_file=${AGE_RECIPIENT_FILE:-/root/.config/sub2api-backup/age-recipient.txt}
 [[ -f $recipient_file && ! -L $recipient_file ]]
