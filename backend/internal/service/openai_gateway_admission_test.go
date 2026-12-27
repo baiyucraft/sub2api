@@ -295,13 +295,13 @@ func TestOpenAISchedulingAdmissionCandidatePoolsUseOneBatch(t *testing.T) {
 				selection = &AccountSelectionResult{Account: account}
 			case "load-batch":
 				svc.cfg.Gateway.Scheduling.LoadBatchEnabled = true
-				selection, err = svc.selectAccountWithLoadAwareness(context.Background(), nil, PlatformOpenAI, "", "gpt-5.1", nil, false, "", false, OpenAIUpstreamTransportAny)
+				selection, err = svc.selectAccountWithLoadAwareness(context.Background(), nil, PlatformOpenAI, "", "gpt-5.1", nil, false, "", "", false, OpenAIUpstreamTransportAny)
 			case "advanced":
 				selection, _, _, _, _, _, err = scheduler.selectByLoadBalance(context.Background(), req)
 			case "weighted-sticky":
 				req.StickyWeighted = true
 				req.StickyPreviousAccountID, req.StickyAccountID = accounts[0].ID, accounts[1].ID
-				selection, err = scheduler.tryFallbackToWeightedSticky(context.Background(), req)
+				selection, err = scheduler.tryFallbackToWeightedSticky(context.Background(), &req)
 			}
 			require.NoError(t, err)
 			require.NotNil(t, selection)

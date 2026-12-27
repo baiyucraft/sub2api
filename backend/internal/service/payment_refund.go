@@ -236,7 +236,7 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 		amt = o.Amount
 	}
 	orderCurrency := PaymentOrderCurrency(o)
-	if amt-o.Amount > paymentAmountToleranceForCurrency(orderCurrency) {
+	if paymentAmountExceedsByMoreThanTolerance(amt, o.Amount, orderCurrency) {
 		return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
 	}
 	ga := calculateGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
@@ -934,7 +934,7 @@ func (s *PaymentService) writeRefundReceivableTx(ctx context.Context, client *db
 		return nil
 	}
 	receivable := p.RefundAmount - p.BalanceToDeduct
-	if receivable <= paymentAmountToleranceForCurrency(PaymentOrderCurrency(p.Order)) {
+	if !paymentAmountExceedsByMoreThanTolerance(p.RefundAmount, p.BalanceToDeduct, PaymentOrderCurrency(p.Order)) {
 		return nil
 	}
 	query := `

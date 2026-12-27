@@ -1041,7 +1041,8 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		input.BillingModelSource,
 		result.UpstreamResponseModel,
 		result.UpstreamResponseModelConflict,
-		result.ImageCount > 0 || result.AudioUsage != nil || result.SearchCount > 0 || result.CacheStorageTokenHours > 0,
+		result.ImageCount > 0 || result.AudioUsage != nil || result.SearchCount > 0 || result.CacheStorageTokenHours > 0 ||
+			(result.geminiGroundingQueryCount > 0 && configuredGeminiGroundingPrice(apiKey) != nil),
 	); responseModel != "" && !strings.EqualFold(responseModel, strings.TrimSpace(billingModel)) {
 		if identified, responseChannelPriced := s.hasIdentifiedResponseModelPricing(ctx, responseModel, apiKey); identified &&
 			(!accountServesHostedModels(account) || !strings.Contains(strings.ToLower(responseModel), "claude") || responseChannelPriced) {
@@ -1370,12 +1371,21 @@ func (s *GatewayService) calculateRecordUsageCost(
 			applyUpstreamPriceFactor(tokenCost, result)
 		}
 	}
-	if result.SearchCount > 0 {
-		price := groupSearchPricePer1kFromAPIKey(apiKey)
-		if price != nil && *price == 0 {
-			logger.LegacyPrintf("service.gateway", "[Billing] search_price_per_1k explicit 0; search free group_model=%s count=%d", billingModel, result.SearchCount)
+	searchCount := result.SearchCount
+	var price *float64
+	if searchCount > 0 {
+		price = groupSearchPricePer1kFromAPIKey(apiKey)
+	} else if result.geminiGroundingQueryCount > 0 {
+		price = configuredGeminiGroundingPrice(apiKey)
+		if price != nil {
+			searchCount = result.geminiGroundingQueryCount
 		}
-		searchCost := s.billingService.CalculateSearchCost(result.SearchCount, price, multiplier)
+	}
+	if searchCount > 0 {
+		if price != nil && *price == 0 {
+			logger.LegacyPrintf("service.gateway", "[Billing] search_price_per_1k explicit 0; search free group_model=%s count=%d", billingModel, searchCount)
+		}
+		searchCost := s.billingService.CalculateSearchCost(searchCount, price, multiplier)
 		if searchCost != nil && (searchCost.TotalCost > 0 || searchCost.ActualCost > 0) {
 			if tokenCost == nil {
 				return searchCost

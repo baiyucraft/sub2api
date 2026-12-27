@@ -110,7 +110,7 @@ func TestGeminiNativeCompletedBeforeReadCancellation(t *testing.T) {
 				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 				c.Request = httptest.NewRequest(http.MethodPost, "/test", nil).WithContext(ctx)
 				svc := &GeminiMessagesCompatService{}
-				got, err := svc.handleNativeStreamingResponse(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(reader)}, time.Now(), oauth, &Account{ID: 13}, "test")
+				got, err := svc.handleNativeStreamingResponse(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(reader)}, time.Now(), oauth, &Account{ID: 13}, "test", nil)
 				require.NoError(t, err)
 				require.NotNil(t, got)
 				require.Equal(t, outcome == "complete", got.succeeded)
@@ -128,7 +128,7 @@ func TestGeminiNonStreamingCancellationBeforeDelivery(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/test", nil).WithContext(ctx)
 	svc := &GeminiMessagesCompatService{}
-	usage, succeeded, err := svc.handleNativeNonStreamingResponseWithCompletion(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":7}}`))}, false, nil, "test")
+	usage, succeeded, err := svc.handleNativeNonStreamingResponseWithCompletion(c, &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":7}}`))}, false, nil, "test", nil)
 	require.NoError(t, err)
 	require.False(t, succeeded)
 	require.Equal(t, 100, usage.InputTokens)

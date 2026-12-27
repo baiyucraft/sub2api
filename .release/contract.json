@@ -107,6 +107,12 @@
       "parent": "300",
       "version": "0.2.32-baiyu",
       "new_migrations": []
+    },
+    {
+      "profile": "302",
+      "parent": "301",
+      "version": "0.2.33-baiyu",
+      "new_migrations": []
     }
   ]
 }

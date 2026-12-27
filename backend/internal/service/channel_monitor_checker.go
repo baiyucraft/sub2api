@@ -840,7 +840,10 @@ func callProvider(ctx context.Context, provider, endpoint, apiKey, model, prompt
 		// protocol paths, including Chat Completions and Responses probes.
 		headers["X-OpenCode-Session"] = uuid.NewString()
 	}
-	full := joinURL(endpoint, monitorRequestPath(provider, endpoint, adapter, model, apiMode))
+	// Zhipu Chat recognizes only exact /paas/v4 and /v1 path segments.
+	// An arbitrary version-like relay prefix must retain the OpenAI /v1 path.
+	path := monitorRequestPath(provider, endpoint, adapter, model, apiMode)
+	full := joinMonitorURL(endpoint, path, provider != MonitorProviderZhipu || apiMode == MonitorAPIModeResponses)
 	var response monitorProviderResponse
 	var respBytes []byte
 	usesResponses := monitorUsesResponses(provider, apiMode)
@@ -1557,6 +1560,10 @@ func isZhipuOfficialHost(u *url.URL) bool {
 // joinURL 保留 base 的上游路径前缀，并避免重复追加已有的 API 路径前缀。
 // 使用 EscapedPath 匹配完整路径段，避免把 hostname 或编码斜杠当作路径。
 func joinURL(base, path string) string {
+	return joinMonitorURL(base, path, true)
+}
+
+func joinMonitorURL(base, path string, allowVersionSuffix bool) string {
 	base = strings.TrimRight(base, "/")
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
@@ -1566,6 +1573,16 @@ func joinURL(base, path string) string {
 		for end := strings.LastIndex(path, "/"); end > 0; end = strings.LastIndex(path[:end], "/") {
 			if strings.HasSuffix(basePath, path[:end]) {
 				return base + path[end:]
+			}
+		}
+		// base 以版本段结尾（如火山方舟 "/api/v3"）：与网关的 buildOpenAIEndpointURL
+		// 对齐，只追加去掉 "/v1" 前缀的相对路径，避免拼出 "…/api/v3/v1/chat/completions"。
+		// 仅对 OpenAI 协议路径生效，anthropic 的 "/v1/messages" 不适用（其 base 里的
+		// 版本假象段如 "/v10" 必须原样保留）。
+		if allowVersionSuffix && openAIBaseURLHasVersionSuffix(basePath) &&
+			(path == providerOpenAIPath || path == providerOpenAIResponsesPath) {
+			if rel := strings.TrimPrefix(path, "/v1"); rel != path {
+				return base + rel
 			}
 		}
 	}

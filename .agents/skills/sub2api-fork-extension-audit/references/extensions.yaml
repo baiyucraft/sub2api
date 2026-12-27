@@ -19,6 +19,16 @@
   },
   "upstream_overlap_reviews": [
     {
+      "id": "upstream-254-8k-usage-size",
+      "target_commit": "efc24fdc0bc22376cb0c5652960c4637269155b9",
+      "official_source_commit": "5ad22453032a4aca133cea84367cc86da03e8277",
+      "fork_source_commit": "af7cd7be08c50cdbe12b18eb12b8d0d8a9e0e75b",
+      "status": "upstream_covered",
+      "maintenance": "upstream",
+      "evidence": ["官方 254 与 fork 已发布的 329 仅首行注释不同，DDL 及约束语义相同", "保留 fork 历史 254、329 的文件名、原始字节、校验和以及 328 后执行顺序；不安装第二份 DDL"],
+      "required_tests": ["backend/internal/repository/image_size_8k_native_postgres_test.go", "backend/internal/repository/migrations_schema_integration_test.go", ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile302_release_contract.py"]
+    },
+    {
       "id": "upstream-pr-8906-gpt62-sol-astra",
       "target_commit": "2af3f1e15c98c893a89255a037f551046883b8c0",
       "official_merge_commit": "a4d3103cd5a075505da604a3d2d5243cbc51f4ea",
@@ -224,13 +234,23 @@
         "compatibility_image": "production_current",
         "migration_source": "database_state"
       }
+    },
+    "302": {
+      "version": "0.2.33-baiyu",
+      "parent": "301",
+      "gate_schema": 2,
+      "new_migrations": [],
+      "release_policy": {
+        "compatibility_image": "production_current",
+        "migration_source": "database_state"
+      }
     }
   },
   "current_profile": {
-    "id": "301",
+    "id": "302",
     "status": "pending",
-    "version": "0.2.32-baiyu",
-    "parent": "300",
+    "version": "0.2.33-baiyu",
+    "parent": "301",
     "gate_schema": 2,
     "new_migrations": [],
     "release_policy": {
@@ -356,6 +376,7 @@
     "318_activity_spend_floors.sql": "557b090a5cb5d8a8b95b998292445f31a67a625b55818bab46449577d741b6d3"
   },
   "migration_renames": {
+    "official_254_allow_8k_image_usage": "329_usage_logs_image_billing_size_8k.sql",
     "official_253_group_image_price_8k": "328_group_image_price_8k.sql",
     "fork_290_admin_balance_adjustments": "322_admin_balance_adjustments.sql",
     "official_243_ollama_cloud_channel_monitor_provider": "316_ollama_cloud_channel_monitor_provider.sql",
@@ -906,6 +927,7 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "frontend/src/views/admin/__tests__/AccountsView.selectAllResults.spec.ts",
         ".agents/skills/sub2api-production-deploy/scripts/perf/upstream-table/pg_cpu_sample.py",
         ".agents/skills/sub2api-production-deploy/scripts/perf/upstream-table/remote_job.py",
         ".agents/skills/sub2api-production-deploy/scripts/perf/upstream-table/prepare.py",
@@ -977,6 +999,7 @@
         "300_upstream_health_history_index.sql"
       ],
       "required_tests": [
+        "frontend/src/views/admin/__tests__/AccountsView.selectAllResults.spec.ts",
         ".agents/skills/sub2api-production-deploy/scripts/perf/upstream-table/test_tools.py",
         ".agents/skills/sub2api-production-deploy/scripts/perf/upstream-table/browser/smoke.js",
         ".agents/skills/sub2api-production-deploy/scripts/perf/upstream-table/browser/short-stability-start.js",
@@ -999,6 +1022,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile273_release_contract.py"
       ],
       "invariants": [
+        "普通批量读取与手工强制刷新分开组批，保留同账号在途去重、按需补刷与跨范围旧响应隔离。",
         "健康历史每Key最新24条，observed_at/id平局与展示顺序不变；软删除Key不复活；仅无持久历史有效Key读旧extra",
         "legacy与distribution先按身份分流，独立模式不受无关legacy故障影响；精确JSON分类/24h和7d计数/最新有分数证据及CAS保留，所有窗口evidence含未知嵌套数字保留Go float64解码失败语义，管理读取不推进探测或恢复",
         "质量v5与窗口/成功条件/NULL duration/错误去重不变；筛选和展示复用同一评估时间结果；隐藏且无筛选跳过计算",
@@ -1181,6 +1205,7 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/service/antigravity_stream_usage_regression_test.go",
         "backend/internal/service/upstream_cache_guard_runner_pg_export_test.go",
         "backend/internal/service/upstream_cache_guard_runner_pg_test.go",
         "backend/internal/service/upstream_cache_guard_refresh.go",
@@ -1435,6 +1460,7 @@
         "301_upstream_cache_guard_admissions.sql"
       ],
       "required_tests": [
+        "backend/internal/service/antigravity_stream_usage_regression_test.go",
         "backend/internal/service/upstream_cache_guard_runner_pg_export_test.go",
         "backend/internal/service/upstream_cache_guard_runner_pg_test.go",
         "backend/internal/service/upstream_cache_guard_refresh_test.go",
@@ -1541,6 +1567,7 @@
         "backend/internal/service/upstream_cache_usage_ws_seed_test.go"
       ],
       "invariants": [
+        "Antigravity 跨帧累加计费计数与原始缓存证据分离，只有输出数的尾帧保留已观测的输入与命中数，终态前断线保留事实且不计成功。",
         "账号窗口汇总在同一当前账号/Key范围内复用窄标量事实，账号与策略分别集合聚合，保持原17列、有效样本JSON类型、quality_since严格边界、trial与ordinary不同去重口径、空策略零指标及NextBoundary；不得用策略连接倍增账号指标或放宽恢复条件。",
         "后台刷新独享3秒预算，单worker每轮结束等待1秒且不补跑积压tick；pending健康检查独立500毫秒。关闭取消刷新但保留原5秒证据排空，发布前复核取消及策略代次；Fresh5秒/Available30秒和请求100毫秒预算不变，失败不续期旧快照。",
         "缓存展示优先识别原始unavailable，全部不可用显示暂不可用，部分不可用保留已知保护组并附提示；不可用不得归为样本不足。刷新失败按固定阶段分类记录首次及每60秒汇总，恢复记录一次，不输出SQL、原始错误、请求正文或会话凭据。",
@@ -1679,6 +1706,8 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        "backend/internal/service/gemini_native_grounding_billing_test.go",
+        "backend/internal/service/response_model_billing_test.go",
         "backend/internal/handler/gateway_claude_safeguard.go",
         "backend/internal/service/gateway_upstream_response.go",
         "backend/internal/service/gemini_image_generation_gate.go",
@@ -1702,6 +1731,8 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/service/gemini_native_grounding_billing_test.go",
+        "backend/internal/service/response_model_billing_test.go",
         "backend/internal/handler/async_video_billing_test.go",
         "backend/internal/service/gemini_messages_compat_service_test.go",
         "backend/internal/service/image_count_billing_switch_test.go",
@@ -1711,6 +1742,7 @@
         "backend/internal/handler/gemini_cached_contents_fork_billing_test.go"
       ],
       "invariants": [
+        "原生 Gemini 有已配置且实际计量的搜索查询附加费时固定基线 token 价格，响应模型不能借附加费改变价格。未配置或零搜索价仍沿用原采纳规则。",
         "8K 显式零价有效，缺档仅允许无标签的上下文区间再兜底。保留异常用量的缓存分项及费率快照，不能把结算成功解释为上游成功。",
         "预留使用渠道定制前的 API Key、订阅和客户端计费模型；目标路由身份不被修改",
         "定制模型没有价格时不得借用渠道或账号映射模型价格，未定价策略仍由官方配置决定",
@@ -1731,6 +1763,9 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/service/openai_request_filtered.go",
+        "backend/internal/handler/openai_request_filtered_test.go",
+        "backend/internal/handler/gateway_channel_routing_unit_test.go",
         "backend/internal/handler/gemini_interactions_handler.go",
         "backend/internal/service/gemini_interactions_service.go",
         "backend/internal/handler/gateway_systemone.go",
@@ -1750,6 +1785,7 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/openai_request_filtered_test.go",
         "backend/internal/handler/no_account_error_test.go",
         "backend/internal/handler/gemini_interactions_fork_route_test.go",
         "backend/internal/handler/gemini_interactions_fork_strict_test.go",
@@ -1760,6 +1796,7 @@
         "backend/internal/handler/openai_gateway_ws_channel_routing_test.go"
       ],
       "invariants": [
+        "Responses 的 request_filtered 换号保留获准账号快照，槽位后再核对实际账号、模型映射与可用性，映射改变时禁止重放。",
         "渠道映射后的模型参与选号失败分类。仅合成分组的无账号 503 可套用自定义响应，保留模型不存在、限流及其他失败分类。",
         "Interactions 与 System One 按渠道模型选号、按账号映射出站，费率、订阅与异步结算使用认证组。异常残流不得重试后重复计费或回写成功。",
         "渠道 A→B 单次生效，先按 B 过滤账号再应用优先池，账号 B→C 仍决定实际出站模型",
@@ -1963,6 +2000,9 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/service/upstream_operational_cost_http.go",
+        "backend/internal/service/upstream_health_probe_client_test.go",
+        "backend/internal/service/upstream_operational_cost_test.go",
         "deploy/config.example.yaml",
         "backend/internal/config/config.go",
         "backend/internal/config/operational_supplier_pricing*.go",
@@ -2036,6 +2076,7 @@
       "settings_keys": [],
       "migration_files": ["314_upstream_operational_costs.sql"],
       "required_tests": [
+        "backend/internal/service/upstream_health_probe_client_test.go",
         "backend/internal/config/operational_supplier_pricing_test.go",
         "backend/internal/service/upstream_operational_cost_test.go",
         "backend/internal/service/upstream_operational_cost_usage_test.go",
@@ -2050,6 +2091,7 @@
         "backend/internal/service/batch_image_settlement_test.go"
       ],
       "invariants": [
+        "Antigravity 流式探测从 gzip 请求副本有界解压读取模型，保留线上发送的原始压缩字节和终态后用量。",
         "运营成本按已发送的上游尝试记录，协议回退各自保留真实模型和用量，发送前取消及纯额度查询不入账。重放使用原尝试 ID，报表独立于用户账务。",
         "OpenAI 兼容流用量采集遵循网关 SSE 分帧和 usage 字段位置，支持同一调用内分帧计量和明确零值。按实际读到的可计价分项核算部分用量。HTTP 403、502、503 等失败无可计费用量时按 $0 汇总，其他无金额依据的尝试同样按 $0 汇总。对外明细以 no_charge 表示零成本，原账本保存具体原因及证据。",
         "托管 Key 依赖 purpose 和稳定监控 ID，同站请求依赖服务器关联 ID。缺少网关流水时保留待核对尝试，已有流水只统计一次，用户 1 的普通请求计入业务。",
@@ -2205,14 +2247,20 @@
     },
     {
       "id": "upstream-edit-policy", "title": "上游派生账号编辑白名单", "description": "上游派生账号的身份、Key、URL、代理、倍率和 Priority 受保护，只允许局部运行行为字段。", "ownership": "fork", "risk_level": "high", "paths": [
+        "frontend/src/components/account/CreateAccountModal.vue",
+        "frontend/src/components/account/__tests__/CreateAccountModal.upstreamName.spec.ts",
+        "frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts",
         "backend/internal/service/codex_video_read_bridge.go",
         "backend/internal/service/codex_video_read_apikey_relay_test.go",
         "backend/internal/service/account_test_service_typesafe.go",
         "frontend/src/components/account/BulkEditAccountModal.vue",
         "backend/internal/service/account_test_service_typesafe_test.go","backend/internal/service/upstream_account_edit_policy.go", "backend/internal/service/admin_upstream_account.go", "backend/internal/handler/admin/account_handler.go", "frontend/src/components/account/upstreamAccountEditPolicy.ts", "frontend/src/components/account/EditAccountModal.vue", "backend/internal/service/upstream_account_edit_policy_test.go", "frontend/src/components/account/__tests__/EditAccountModal.spec.ts"], "symbols": [
         "clearLegacyModelWhitelist","validateUpstreamAccountEditableUpdate", "upstreamAccountEditableCredentialKeys", "GeminiExplicitCacheUpstreamCredentialKey", "GeminiExplicitCacheUpstreamMaxTTLCredentialKey", "pickUpstreamAccountEditableCredentials", "mergeUpstreamAccountEditableCredentials"], "api_routes": ["/accounts"], "settings_keys": [], "migration_files": [], "required_tests": [
+        "frontend/src/components/account/__tests__/CreateAccountModal.upstreamName.spec.ts",
+        "frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts",
         "backend/internal/service/codex_video_read_apikey_relay_test.go",
         "backend/internal/service/account_test_service_typesafe_test.go","frontend/src/components/account/__tests__/EditAccountModal.spec.ts", "backend/internal/service/upstream_account_edit_policy_test.go"], "invariants": [
+        "上游创建沿用数值归一，仅提交本地并发等可写项，不发送隐藏的负载因子、优先级与倍率。编辑与批量提交继续各自的派生字段白名单。",
         "TypeSafe 和 Ollama Cloud 受管与批量映射替换同时移除旧 allowed_models，不扩大派生账号编辑权限。","普通账号编辑不受影响", "批量编辑不能扩大上游白名单", "Gemini显式缓存本地声明explicit_cache_upstream及explicit_cache_upstream_max_ttl_seconds在前后端派生账号credentials白名单同步准入；关闭时删除这两个本地键，保留继承的api_key/base_url和运行态元数据", "上游编辑payload只提交本地允许字段，不提交派生name/proxy_id/priority/rate_multiplier/concurrency/load_factor或继承Key/URL；身份/来源/代理/成本与能力同步仍由既有上游合同维护", "官方自动重置卡配置仅普通 OpenAI OAuth 母账号可编辑；Spark shadow、上游绑定派生账号及 upstream 模式不展示、不校验不可编辑的历史阈值、不提交三个配置键，运行态 codex_auto_reset_credit_state 始终由后端维护",
         "官方openai_passthrough_model_filter与openai_passthrough作为本地路由配置同步准入前后端上游编辑白名单；upstream入口可编辑和清除，普通入口的绑定账号高级设置只读，保存其他字段时保留既有配置；继承凭据与运行态字段仍拒绝。"
       ]
@@ -2798,7 +2846,9 @@
       "id": "upstream-cost-attribution", "title": "上游成本、倍率、余额与用量归因", "description": "基于官方账号 usage、余额与倍率数据链，fork 增加 upstream config、实际倍率、Priority、价格、usage 和 batch-image 的不可漂移快照归因。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/*rate*.go", "backend/internal/service/*balance*.go", "backend/internal/service/upstream_operations*.go", "backend/internal/repository/upstream_*rate*.go", "backend/internal/repository/upstream_*usage*.go", "backend/migrations/187_upstream_actual_balance_and_cost_groups.sql", "backend/migrations/195_upstream_scheduling_monitor_rates.sql"], "symbols": ["RateMultiplier", "Priority", "actual_rate_multiplier", "upstream_config_id"], "api_routes": ["/upstream-management"], "settings_keys": [], "migration_files": ["187_upstream_actual_balance_and_cost_groups.sql", "195_upstream_scheduling_monitor_rates.sql"], "required_tests": ["backend/internal/repository/account_repo_upstream_billing_probe_update_test.go"], "invariants": ["官方拥有基础账号用量与计费数据，fork 只拥有上游历史快照和归因扩展", "原始倍率不出现在产品 API", "usage 归因不随后续解绑改变", "同步失败保留上一份有效快照"]
     },
     {
-      "id": "channel-monitor-v2", "title": "Channel Monitor V2", "description": "基于官方渠道监控框架，fork 增加托管 Key、分组可见性、V2 被动聚合及 V1 同题重试、流式验答和手动后台检测。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/channel_monitor*.go", "backend/internal/service/setting_public.go", "backend/internal/service/setting_parse.go", "backend/internal/service/setting_update.go", "backend/internal/service/settings_view.go", "backend/internal/handler/admin/channel_monitor_handler.go", "backend/internal/handler/admin/setting_handler.go", "backend/internal/handler/admin/setting_handler_update.go", "backend/internal/handler/channel_monitor_user_handler.go", "backend/internal/handler/dto/channel_monitor.go", "backend/internal/handler/dto/settings.go", "backend/ent/schema/channel_monitor_history.go", "backend/migrations/216_channel_monitor_v2.sql", "backend/migrations/217_channel_monitor_mode.sql", "backend/migrations/252_channel_monitor_streaming_ttft.sql", "frontend/src/views/admin/ChannelMonitorView.vue", "frontend/src/views/admin/SettingsView.vue", "frontend/src/components/admin/monitor/MonitorRunResultDialog.vue", "frontend/src/components/admin/monitor/MonitorFormDialog.vue", "frontend/src/components/user/monitor/MonitorCard.vue", "frontend/src/components/user/monitor/MonitorTimeline.vue", "frontend/src/views/user/ChannelStatusView.spec.ts", "backend/internal/server/routes/admin.go", "frontend/src/api/admin/channelMonitor.ts"], "symbols": ["ManagedMonitor", "channel_monitor", "postRawMonitorStream", "setMonitorTTFT", "parseMonitorChatEvent", "parseMonitorResponsesEvent", "parseMonitorAnthropicEvent", "parseMonitorGeminiEvent", "TTFTMs", "channel_monitor_histories.ttft_ms", "ListRecentHistoryForMonitors", "NormalizeChannelMonitorTTFT", "rate trend", "channelMonitorRunnerTaskContext", "channelMonitorDegradedPolicy", "RetryCount", "AccountSwitchCount", "StartManualRun", "GetManualRun", "runCheckForModelWithRetry"], "api_routes": ["/channel-monitor", "/admin/settings", "/admin/channel-monitors/:id/run", "/admin/channel-monitors/:id/run-now", "/admin/channel-monitors/:id/run-now/:runID"], "settings_keys": ["channel_monitor_degraded_threshold_seconds", "channel_monitor_degraded_retry_tolerance", "channel_monitor_degraded_switch_tolerance", "channel_monitor_probe_first_timeout_seconds", "channel_monitor_probe_timeout_increment_seconds"], "migration_files": ["216_channel_monitor_v2.sql", "217_channel_monitor_mode.sql", "218_channel_monitor_v2_ignored_error_categories.sql", "228_channel_monitor_v2_privacy_defaults.sql", "252_channel_monitor_streaming_ttft.sql"], "required_tests": ["backend/internal/service/channel_monitor_sse_test.go", "backend/internal/service/channel_monitor_persistence_test.go", "backend/internal/service/channel_monitor_checker_body_test.go", "backend/internal/service/channel_monitor_retry_test.go", "backend/internal/service/channel_monitor_runner_test.go", "backend/internal/repository/channel_monitor_ttft_timeline_test.go", "backend/migrations/channel_monitor_streaming_ttft_migration_test.go", "frontend/src/components/user/__tests__/MonitorTimeline.ttft.spec.ts", "frontend/src/components/admin/monitor/__tests__/MonitorPrimaryModelCell.spec.ts", "frontend/src/views/admin/__tests__/ChannelMonitorView.duplicate.spec.ts", "frontend/src/views/admin/__tests__/SettingsView.spec.ts", "backend/internal/handler/admin/setting_handler_partial_payload_test.go"], "invariants": ["官方拥有基础监控 CRUD 和探测框架，fork 只拥有 managed Key、SSE/TTFT、降级、趋势与隐私扩展", "managed Key 生命周期与监控事务一致", "默认主动探针使用 SSE；首个非空文本记录 TTFT，且计时从 HTTP Do 前请求开始，latency_ms 继续表示完整耗时", "响应头前等待计入 TTFT；有首字最小保存 1ms；空/非可见事件不计首字", "HTTP 200 后断流保留 TTFT 但记录失败；空流、HTTP/传输错误和请求超时按失败记录", "replace body 显式 stream=false 保持 JSON 兼容且 TTFT 为空", "V1 定时和手动后台检测共享每渠道在途任务。写库从父任务派生独立 5 秒预算，探针超时仍可写入，调度取消停止在途写库，已提交历史保留。旧 /run 请求取消时结束等待。", "history写入失败不推进last_checked_at，MarkChecked失败保留已写历史", "监控SSE标准多行JSON优先，仅语法非法时兼容连续完整对象；独立data行DONE终止，字符串内容不改写；整个缓冲帧通过后才提交文本、TTFT和终止状态，不去重相同delta", "同帧终止后只允许usage等无文本元数据与重复终止，坏JSON、类型错误、协议错误及新增文本仍失败；非空Chat error不泄露正文；协议终止即结束读取。显式请求 include_usage 的 Chat 在同一预算内读取尾帧至 DONE 或 EOF。流式 1MiB 与非流式和非 2xx 的 64KiB 边界保持", "V1 重试成功统一标黄。首次成功超过现有整轮耗时或网关切号阈值时标黄。绿和黄均计入可用率，最终失败标红。旧重试容忍设置保留写入兼容。", "max_probe_attempts 限制每模型每轮的实际请求次数。每次复用同题、端点和请求体，使用独立请求 ID。本站托管 Key 通过公开网关按普通请求规则调度。", "V1 全局首次超时默认 60 秒（10–180），每次递增默认 30 秒（0–60），原子保存且省略时保留。整轮预算为各次完整请求限时加最多 30 秒退避，HEAD 另计。退避前后检查下一次预算，合法 Retry-After 无法容纳时保留当次错误。", "每模型每轮保存一条历史。整轮耗时包含重试和退避，TTFT 取最终尝试的可见首字。轮次与逐次日志保留耗时、结果、HTTP 状态、失败阶段、结束原因和切号数，调度记录完成及在途、繁忙跳过。", "history/latest/timeline/立即探测读取时 ttft_ms<=0 归一为 NULL，不修改历史行", "时间线 SQL 投影与 Scan 固定为 monitor_id,status,latency_ms,ttft_ms,ping_latency_ms,checked_at；前端按 status 显示绿/黄/红", "旧历史 ttft_ms=NULL 保持为空，不回填；V2 被动聚合不变", "临时连接错误、超时、未完成的流、408、429、临时 5xx 可重试。正常结束的空正文最多补一次。无可用账号、认证、余额、模型 404、参数错误、内容拦截、截断及完整答错立即结束。", "Responses 使用实际协议解码，包含 OpenCode Go。Gemini thought、心跳与纯用量均不计正文或首字。已读取的计费用量沿现有路径处理。"]
+      "id": "channel-monitor-v2", "title": "Channel Monitor V2", "description": "基于官方渠道监控框架，fork 增加托管 Key、分组可见性、V2 被动聚合及 V1 同题重试、流式验答和手动后台检测。", "ownership": "fork", "risk_level": "high", "paths": ["backend/internal/service/channel_monitor*.go", "backend/internal/service/setting_public.go", "backend/internal/service/setting_parse.go", "backend/internal/service/setting_update.go", "backend/internal/service/settings_view.go", "backend/internal/handler/admin/channel_monitor_handler.go", "backend/internal/handler/admin/setting_handler.go", "backend/internal/handler/admin/setting_handler_update.go", "backend/internal/handler/channel_monitor_user_handler.go", "backend/internal/handler/dto/channel_monitor.go", "backend/internal/handler/dto/settings.go", "backend/ent/schema/channel_monitor_history.go", "backend/migrations/216_channel_monitor_v2.sql", "backend/migrations/217_channel_monitor_mode.sql", "backend/migrations/252_channel_monitor_streaming_ttft.sql", "frontend/src/views/admin/ChannelMonitorView.vue", "frontend/src/views/admin/SettingsView.vue", "frontend/src/components/admin/monitor/MonitorRunResultDialog.vue", "frontend/src/components/admin/monitor/MonitorFormDialog.vue", "frontend/src/components/user/monitor/MonitorCard.vue", "frontend/src/components/user/monitor/MonitorTimeline.vue", "frontend/src/views/user/ChannelStatusView.spec.ts", "backend/internal/server/routes/admin.go", "frontend/src/api/admin/channelMonitor.ts"], "symbols": ["ManagedMonitor", "channel_monitor", "postRawMonitorStream", "setMonitorTTFT", "parseMonitorChatEvent", "parseMonitorResponsesEvent", "parseMonitorAnthropicEvent", "parseMonitorGeminiEvent", "TTFTMs", "channel_monitor_histories.ttft_ms", "ListRecentHistoryForMonitors", "NormalizeChannelMonitorTTFT", "rate trend", "channelMonitorRunnerTaskContext", "channelMonitorDegradedPolicy", "RetryCount", "AccountSwitchCount", "StartManualRun", "GetManualRun", "runCheckForModelWithRetry"], "api_routes": ["/channel-monitor", "/admin/settings", "/admin/channel-monitors/:id/run", "/admin/channel-monitors/:id/run-now", "/admin/channel-monitors/:id/run-now/:runID"], "settings_keys": ["channel_monitor_degraded_threshold_seconds", "channel_monitor_degraded_retry_tolerance", "channel_monitor_degraded_switch_tolerance", "channel_monitor_probe_first_timeout_seconds", "channel_monitor_probe_timeout_increment_seconds"], "migration_files": ["216_channel_monitor_v2.sql", "217_channel_monitor_mode.sql", "218_channel_monitor_v2_ignored_error_categories.sql", "228_channel_monitor_v2_privacy_defaults.sql", "252_channel_monitor_streaming_ttft.sql"], "required_tests": [
+        "backend/internal/service/channel_monitor_endpoint_test.go","backend/internal/service/channel_monitor_sse_test.go", "backend/internal/service/channel_monitor_persistence_test.go", "backend/internal/service/channel_monitor_checker_body_test.go", "backend/internal/service/channel_monitor_retry_test.go", "backend/internal/service/channel_monitor_runner_test.go", "backend/internal/repository/channel_monitor_ttft_timeline_test.go", "backend/migrations/channel_monitor_streaming_ttft_migration_test.go", "frontend/src/components/user/__tests__/MonitorTimeline.ttft.spec.ts", "frontend/src/components/admin/monitor/__tests__/MonitorPrimaryModelCell.spec.ts", "frontend/src/views/admin/__tests__/ChannelMonitorView.duplicate.spec.ts", "frontend/src/views/admin/__tests__/SettingsView.spec.ts", "backend/internal/handler/admin/setting_handler_partial_payload_test.go"], "invariants": [
+        "智谱 Chat 仅匹配完整的 /paas/v4 或 /v1 路径，类似 /v40 或编码斜杠仍按中转前缀处理。其他 OpenAI 兼容监控沿用官方版本段去重。","官方拥有基础监控 CRUD 和探测框架，fork 只拥有 managed Key、SSE/TTFT、降级、趋势与隐私扩展", "managed Key 生命周期与监控事务一致", "默认主动探针使用 SSE；首个非空文本记录 TTFT，且计时从 HTTP Do 前请求开始，latency_ms 继续表示完整耗时", "响应头前等待计入 TTFT；有首字最小保存 1ms；空/非可见事件不计首字", "HTTP 200 后断流保留 TTFT 但记录失败；空流、HTTP/传输错误和请求超时按失败记录", "replace body 显式 stream=false 保持 JSON 兼容且 TTFT 为空", "V1 定时和手动后台检测共享每渠道在途任务。写库从父任务派生独立 5 秒预算，探针超时仍可写入，调度取消停止在途写库，已提交历史保留。旧 /run 请求取消时结束等待。", "history写入失败不推进last_checked_at，MarkChecked失败保留已写历史", "监控SSE标准多行JSON优先，仅语法非法时兼容连续完整对象；独立data行DONE终止，字符串内容不改写；整个缓冲帧通过后才提交文本、TTFT和终止状态，不去重相同delta", "同帧终止后只允许usage等无文本元数据与重复终止，坏JSON、类型错误、协议错误及新增文本仍失败；非空Chat error不泄露正文；协议终止即结束读取。显式请求 include_usage 的 Chat 在同一预算内读取尾帧至 DONE 或 EOF。流式 1MiB 与非流式和非 2xx 的 64KiB 边界保持", "V1 重试成功统一标黄。首次成功超过现有整轮耗时或网关切号阈值时标黄。绿和黄均计入可用率，最终失败标红。旧重试容忍设置保留写入兼容。", "max_probe_attempts 限制每模型每轮的实际请求次数。每次复用同题、端点和请求体，使用独立请求 ID。本站托管 Key 通过公开网关按普通请求规则调度。", "V1 全局首次超时默认 60 秒（10–180），每次递增默认 30 秒（0–60），原子保存且省略时保留。整轮预算为各次完整请求限时加最多 30 秒退避，HEAD 另计。退避前后检查下一次预算，合法 Retry-After 无法容纳时保留当次错误。", "每模型每轮保存一条历史。整轮耗时包含重试和退避，TTFT 取最终尝试的可见首字。轮次与逐次日志保留耗时、结果、HTTP 状态、失败阶段、结束原因和切号数，调度记录完成及在途、繁忙跳过。", "history/latest/timeline/立即探测读取时 ttft_ms<=0 归一为 NULL，不修改历史行", "时间线 SQL 投影与 Scan 固定为 monitor_id,status,latency_ms,ttft_ms,ping_latency_ms,checked_at；前端按 status 显示绿/黄/红", "旧历史 ttft_ms=NULL 保持为空，不回填；V2 被动聚合不变", "临时连接错误、超时、未完成的流、408、429、临时 5xx 可重试。正常结束的空正文最多补一次。无可用账号、认证、余额、模型 404、参数错误、内容拦截、截断及完整答错立即结束。", "Responses 使用实际协议解码，包含 OpenCode Go。Gemini thought、心跳与纯用量均不计正文或首字。已读取的计费用量沿现有路径处理。"]
     },
     {
       "id": "group-preferred-account-pool",
@@ -2980,6 +3030,7 @@
       "ownership": "fork",
       "risk_level": "critical",
       "paths": [
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile302_release_contract.py",
         "backend/internal/repository/image_size_8k_native_postgres_test.go",
         ".release/contract.json",
         "backend/migrations/**",
@@ -3152,6 +3203,7 @@
         "329_usage_logs_image_billing_size_8k.sql"
       ],
       "required_tests": [
+        ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile302_release_contract.py",
         "backend/internal/repository/image_size_8k_native_postgres_test.go",
         "backend/migrations/profile_275_migrations_test.go",
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_profile275_release_contract.py",
@@ -3256,6 +3308,7 @@
         ".agents/skills/sub2api-production-deploy/scripts/tests/release/test_production_release.py"
       ],
       "invariants": [
+        "Profile 302 继承 301，版本 0.2.33-baiyu。官方 254 的 8K 约束由既有 329 等价覆盖，保留 380 项迁移目录原校验和，不再下发同一 DDL。",
         "301 继承 300，官方 0.2.32 未增加 SQL。从 298 停机升级仍须按实际已用目录顺序处理 319–329，冻结 300 和所有历史摘要。",
         "300 继承 299，官方 253 按原字节重编号 328，329 补 8K 新写入约束并保留视频例外。按数据库实际状态续办，要求停机，不新增在线模板。",
         "296 到 298 空计划停机仅可显式选择签名绑定的数据库期初。已验 296 发布快照必需，daily 可选。旧历史仍不可独立核实。停写后核对可见增量及交接前后实存值，保留 120 秒、脏数据阻断和原写者恢复。",
@@ -4553,6 +4606,9 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/service/openai_account_bound_history.go",
+        "backend/internal/service/openai_account_bound_history_test.go",
+        "backend/internal/service/openai_ws_forwarder_ingress_execution_scope_test.go",
         "backend/internal/handler/openai_delegation_bootstrap_test.go",
         "backend/internal/handler/openai_gateway_handler.go",
         "backend/internal/handler/openai_responses_invalid_encrypted_content_test.go",
@@ -4594,6 +4650,8 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/service/openai_account_bound_history_test.go",
+        "backend/internal/service/openai_ws_forwarder_ingress_execution_scope_test.go",
         "backend/internal/handler/openai_delegation_bootstrap_test.go",
         "backend/internal/handler/openai_responses_invalid_encrypted_content_test.go",
         "backend/internal/pkg/apicompat/responses_stream_event_wire_test.go",
@@ -4609,6 +4667,7 @@
         "backend/internal/service/openai_invalid_encrypted_content_test.go"
       ],
       "invariants": [
+        "同组同 Key 同账号仅共享明确命中的单项推理摘要值。未知或矛盾 ID 不回退，泛化错误只在本线程生效，成功终态丢弃待定错误。第三方 account-bound 兼容重试保留可读摘要与 call_id，拒绝丢弃压缩历史和文件引用，不污染失效记录。",
         "OpenAI 加密会话与原生压缩要求原生 Responses 能力，优先使用合格的原账号。模型、权限、健康、限流和容量检查继续生效，原账号被排除时恢复常规调度。",
         "同一 HTTP 请求的原账号恢复与加密错误换号共用一次重试。WS 恢复保留 previous_response_id 和 include。HTTP SSE 与 WS 的 HTTP 桥接以正式终态为准，先 error 后成功不得污染后续轮次。",
         "官方 Codex 客户端常规 HTTP Responses 的加密错误识别覆盖 HTTP 400、SSE error 和 response.failed。工具调用已送达时终止重试。",
@@ -4625,6 +4684,8 @@
       "ownership": "fork",
       "risk_level": "high",
       "paths": [
+        "backend/internal/handler/openai_responses_tools_failover_test.go",
+        "backend/internal/handler/composite_pool_cn_reasoning_policy_test.go",
         "backend/internal/handler/composite_platform.go",
         "backend/internal/handler/openai_gateway_handler.go",
         "backend/internal/service/openai_codex_models_service.go",
@@ -4668,6 +4729,8 @@
       "settings_keys": [],
       "migration_files": [],
       "required_tests": [
+        "backend/internal/handler/openai_responses_tools_failover_test.go",
+        "backend/internal/handler/composite_pool_cn_reasoning_policy_test.go",
         "backend/internal/pkg/openai/constants_test.go",
         "backend/internal/service/openai_gpt62_catalog_test.go",
         "backend/internal/service/openai_gpt62_request_test.go",
@@ -4676,6 +4739,7 @@
         "frontend/src/composables/__tests__/useModelWhitelist.spec.ts"
       ],
       "invariants": [
+        "账号别名引入 GPT-6.2 后缀时仍需执行一次分组档位映射，复合池的最终上限在单次尝试解析目标平台前绑定。",
         "HTTP 透传在构造出站请求前去除 GPT 6.2 的推理档位后缀，结果记录最终发出的模型。",
         "6.2模型后缀及账户映射后派生effort服从现有分组上限、reject/clamp和单次映射；显式effort优先，不改变旧模型语义。",
         "生成目录和推理级别采用上游内嵌描述；Ultra 继续作为客户端编排，独立于 Ultrafast 服务档位；原始 API effort 不接受 none/minimal/ultra。",

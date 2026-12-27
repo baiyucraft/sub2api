@@ -1370,8 +1370,8 @@ const usageBatchRequestTokenByAccountId = ref<Record<string, number>>({})
 const usageBatchCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
 const USAGE_BATCH_CACHE_TTL = 5 * 60 * 1000
 const pendingUsageBatchIds = new Set<number>()
+const pendingForcedUsageBatchIds = new Set<number>()
 let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
-let queuedUsageBatchForce = false
 let usageBatchRequestToken = 0
 let usageBatchGeneration = 0
 const inFlightUsageBatch = new Map<number, { token: number; force: boolean }>()
@@ -1413,14 +1413,12 @@ const handleAccountUsageLoaded = (accountID: number, usage: AccountUsageInfo) =>
   setUsageBatchState(accountID, usage, null)
 }
 
-const flushQueuedUsageBatch = async () => {
-  usageBatchFlushTimer = null
+const flushUsageBatchGroup = async (
+  accountIDs: number[],
+  force: boolean,
+  refreshKeys: Map<number, string>
+) => {
   const generation = usageBatchGeneration
-  const accountIDs = Array.from(pendingUsageBatchIds)
-  const force = queuedUsageBatchForce
-  const refreshKeys = new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
-  pendingUsageBatchIds.clear()
-  queuedUsageBatchForce = false
 
   if (accountIDs.length === 0) return
 
@@ -1492,6 +1490,19 @@ const flushQueuedUsageBatch = async () => {
   }
 }
 
+const flushQueuedUsageBatch = async () => {
+  usageBatchFlushTimer = null
+  const normalIDs = Array.from(pendingUsageBatchIds)
+  const forcedIDs = Array.from(pendingForcedUsageBatchIds)
+  const refreshKeys = new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
+  pendingUsageBatchIds.clear()
+  pendingForcedUsageBatchIds.clear()
+  await Promise.all([
+    flushUsageBatchGroup(normalIDs, false, refreshKeys),
+    flushUsageBatchGroup(forcedIDs, true, refreshKeys)
+  ])
+}
+
 const queueUsageBatchAccounts = (candidateAccounts: Account[], options?: { force?: boolean }) => {
   if (!isDesktopViewport.value) return
   if (hiddenColumns.has('usage')) return
@@ -1511,8 +1522,9 @@ const queueUsageBatchAccounts = (candidateAccounts: Account[], options?: { force
     const key = String(accountID)
 
     if (force) {
-      if (pendingUsageBatchIds.has(accountID)) {
-        queuedUsageBatchForce = true
+      if (pendingForcedUsageBatchIds.has(accountID)) continue
+      if (pendingUsageBatchIds.delete(accountID)) {
+        pendingForcedUsageBatchIds.add(accountID)
         continue
       }
       const inFlight = inFlightUsageBatch.get(accountID)
@@ -1522,6 +1534,7 @@ const queueUsageBatchAccounts = (candidateAccounts: Account[], options?: { force
       }
       usageBatchCache.delete(accountID)
     } else {
+      if (pendingForcedUsageBatchIds.has(accountID) || pendingUsageBatchIds.has(accountID)) continue
       const inFlight = inFlightUsageBatch.get(accountID)
       if (inFlight) {
         // Page changes prune visible state but must not restart upstream usage.
@@ -1543,13 +1556,14 @@ const queueUsageBatchAccounts = (candidateAccounts: Account[], options?: { force
         changed = true
         continue
       }
-      if (pendingUsageBatchIds.has(accountID) || nextLoading[key] === true) continue
+      if (nextLoading[key] === true) continue
     }
 
     nextErrors[key] = null
     nextLoading[key] = true
     nextTokens[key] = ++usageBatchRequestToken
-    pendingUsageBatchIds.add(accountID)
+    const batch = force ? pendingForcedUsageBatchIds : pendingUsageBatchIds
+    batch.add(accountID)
     changed = true
     queued = true
   }
@@ -1562,7 +1576,6 @@ const queueUsageBatchAccounts = (candidateAccounts: Account[], options?: { force
   }
 
   if (!queued) return
-  queuedUsageBatchForce = queuedUsageBatchForce || force
 
   if (usageBatchFlushTimer !== null) return
   usageBatchFlushTimer = setTimeout(() => {
@@ -1577,7 +1590,9 @@ const queueVisibleBatchedUsage = (options?: { force?: boolean }) => {
 const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
   // Initial row mounts arrive one-by-one. The first request collects every visible
   // eligible account so loading/error/token state and the HTTP call are committed once.
-  if (options?.force === true) {
+  // Once a row has a snapshot, use the refresh key from the cell that
+  // requested the update. The list may still hold the previous snapshot.
+  if (options?.force === true || usageBatchCache.has(account.id)) {
     queueUsageBatchAccounts([account], options)
     return
   }
@@ -2194,9 +2209,9 @@ watch(() => props.scope, (scope, previousScope) => {
     usageBatchFlushTimer = null
   }
   pendingUsageBatchIds.clear()
+  pendingForcedUsageBatchIds.clear()
   inFlightUsageBatch.clear()
   forcedUsageBatchFollowups.clear()
-  queuedUsageBatchForce = false
   usageBatchByAccountId.value = {}
   usageBatchErrorByAccountId.value = {}
   usageBatchLoadingByAccountId.value = {}
@@ -4065,6 +4080,7 @@ onUnmounted(() => {
     usageBatchFlushTimer = null
   }
   pendingUsageBatchIds.clear()
+  pendingForcedUsageBatchIds.clear()
   window.removeEventListener('scroll', handleScroll, true)
   window.removeEventListener('resize', handleViewportResize)
   document.removeEventListener('click', handleClickOutside)

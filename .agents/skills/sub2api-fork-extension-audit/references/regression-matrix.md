@@ -524,3 +524,10 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 
 - 官方目标为 bbdd6de93857a7c3c1a678488f9a963ba4406896。执行 test_profile296_release_contract.py 与 test_profile298_release_contract.py，验证 317、318 顺序及 297、298 的版本、父级和空迁移合同。
 - 运行网关、调度快照、Responses、WebSocket、账号管理和前端账号编辑回归。核对 video_read 直连资格、多轮预留与分轮计价、蓝绿结算交接、非流式断连、派生账号白名单、支付结果标题和静态资源重载。
+
+## 官方 0.2.33 与 Profile 302
+
+- Profile 合同执行 `test_profile300_release_contract.py`、`test_profile301_release_contract.py` 和 `test_profile302_release_contract.py`，核对当前及历史版本、380 项迁移目录、328 与 329 的顺序及 329 续办。`TestImageSize8KNativePostgres` 在独立 PostgreSQL 测试库验证 8K、视频例外、非法尺寸与既有 `NOT VALID` 行。
+- 流式转发交叉验证先心跳后切换、开始输出后终止、断线用量和图片零计费，覆盖 Responses、Messages、Chat、HTTP bridge 逐轮重放和现有加密历史恢复。
+- 上游管理覆盖派生账号编辑白名单、Codex MIME 输入能力归一、OAuth 重授权、创建与编辑数值输入、批量负载因子清除和账号用量自动刷新。管理员限定 Key 覆盖 Claude 重置查询权限及账号范围。
+- 交叉回归覆盖 `TestGeminiNativeGroundingResponseModelBilling` 的低价、免费和未配置分支，`TestAntigravityStreamCumulativeUsage` 的累计计费与缓存原始证据，`TestCallProvider_BasePath` 的智谱版本边界，`TestOpenAIEncryptedHistoryTargetsAreConsistent` 与 `TestOpenAIEncryptedPendingAttributionFollowsTerminal` 的单项匹配和跨线程终态，`TestResponsesAccountMappedGPT62SuffixAppliesGroupPolicyOnce` 的后缀映射。

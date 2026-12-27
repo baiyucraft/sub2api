@@ -44,7 +44,7 @@ func TestCacheGuardGeminiRealStreamRequiresUpstreamFinish(t *testing.T) {
 		body := `data: {"candidates":[{"content":{"parts":[{"text":"reply"}]}` + finish + `}],"usageMetadata":{"promptTokenCount":2000,"cachedContentTokenCount":1600}}` + "\n\n"
 		resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
 		service := &GeminiMessagesCompatService{}
-		result, err := service.handleNativeStreamingResponse(c, resp, time.Now(), false, nil, "test-request")
+		result, err := service.handleNativeStreamingResponse(c, resp, time.Now(), false, nil, "test-request", nil)
 		if err != nil || result == nil || result.usage == nil || result.usage.CacheUsageEvidence == nil {
 			t.Fatalf("stream failed: result=%+v error=%v", result, err)
 		}

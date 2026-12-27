@@ -61,7 +61,7 @@ func TestCacheGuardGeminiCanceledReadAfterTerminalPreservesDeliveredCompletion(t
 			svc := &GeminiMessagesCompatService{}
 			var usage *ClaudeUsage
 			if route == "native" {
-				result, err := svc.handleNativeStreamingResponse(c, resp, time.Now(), false, &Account{ID: 1}, "test-request")
+				result, err := svc.handleNativeStreamingResponse(c, resp, time.Now(), false, &Account{ID: 1}, "test-request", nil)
 				require.NoError(t, err)
 				require.True(t, result.clientDisconnect)
 				usage = result.usage
@@ -129,7 +129,7 @@ func TestCacheGuardGeminiBusinessStreamRequiresTerminalAndClientOutput(t *testin
 				var usage *ClaudeUsage
 				switch route {
 				case "native":
-					result, err := svc.handleNativeStreamingResponse(c, resp, time.Now(), false, nil, "test-request")
+					result, err := svc.handleNativeStreamingResponse(c, resp, time.Now(), false, nil, "test-request", nil)
 					require.NoError(t, err)
 					require.NotNil(t, result)
 					usage = result.usage

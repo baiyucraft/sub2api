@@ -25,10 +25,7 @@ func markOpenAIEncryptedRecovery(c *gin.Context) {
 	}
 }
 
-var (
-	openAIEncryptedErrorItemIDPattern = regexp.MustCompile(`\b(?:rs|cmp|amsg|msg|fc|fco|ctc|ctco|call)_[A-Za-z0-9_\-]+\b`)
-	openAIEncryptedToolErrorPattern   = regexp.MustCompile(`(?:function|tool)[\s_-]*(?:call[\s_-]*)?(?:output|result|arg)`)
-)
+var openAIEncryptedToolErrorPattern = regexp.MustCompile(`(?:function|tool)[\s_-]*(?:call[\s_-]*)?(?:output|result|arg)`)
 
 // HasOpenAIEncryptedConversationHistory reports whether a Responses request
 // contains encrypted conversation material that must stay attached to its
@@ -150,7 +147,7 @@ func shouldRecoverOpenAIEncryptedHistory(upstreamMsg string) bool {
 
 func recoverableOpenAIEncryptedHistoryItem(input any, upstreamMsg string) map[string]any {
 	var itemID string
-	for _, id := range openAIEncryptedErrorItemIDPattern.FindAllString(upstreamMsg, -1) {
+	for _, id := range extractOpenAIInvalidEncryptedItemIDs(upstreamMsg) {
 		if itemID != "" && itemID != id {
 			return nil
 		}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -183,8 +184,19 @@ func operationalHTTPRequestBody(req *http.Request) []byte {
 		return nil
 	}
 	defer body.Close()
-	data, err := io.ReadAll(io.LimitReader(body, 128<<10))
-	if err != nil {
+	// Antigravity streams send a gzip envelope. Observe only the cloned body
+	// and enforce the same budget on decompressed data.
+	var reader io.Reader = body
+	if strings.EqualFold(req.Header.Get("Content-Encoding"), "gzip") {
+		zr, err := gzip.NewReader(io.LimitReader(body, 128<<10))
+		if err != nil {
+			return nil
+		}
+		defer zr.Close()
+		reader = zr
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, (128<<10)+1))
+	if err != nil || len(data) > 128<<10 {
 		return nil
 	}
 	return data

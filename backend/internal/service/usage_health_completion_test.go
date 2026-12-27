@@ -147,7 +147,7 @@ func TestGeminiStreamCompletionControlsUsageHealthRecovery(t *testing.T) {
 				var succeeded, disconnected bool
 				switch route {
 				case "native":
-					got, err := parser.handleNativeStreamingResponse(c, resp, time.Now(), false, &Account{ID: 13}, "test")
+					got, err := parser.handleNativeStreamingResponse(c, resp, time.Now(), false, &Account{ID: 13}, "test", nil)
 					require.NoError(t, err)
 					usage, succeeded, disconnected = got.usage, got.succeeded, got.clientDisconnect
 				case "messages":

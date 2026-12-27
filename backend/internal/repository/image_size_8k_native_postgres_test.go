@@ -10,7 +10,7 @@ import (
 )
 
 func TestImageSize8KNativePostgres(t *testing.T) {
-	db := newNativePostgresTestDatabase(t, "image_size_8k")
+	db := newNativePostgresTestDatabase(t, "image_size_eight_k")
 	for _, query := range []string{
 		"CREATE TABLE groups (id BIGINT PRIMARY KEY, video_price_480p NUMERIC, video_price_720p NUMERIC, video_price_1080p NUMERIC)",
 		"CREATE TABLE usage_logs (image_count INT NOT NULL, billing_mode TEXT NOT NULL, image_size TEXT)",

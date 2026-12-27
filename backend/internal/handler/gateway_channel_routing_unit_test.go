@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -157,7 +158,16 @@ type gatewayChannelRoutingUpstream struct {
 }
 
 func (u *gatewayChannelRoutingUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
-	payload, err := io.ReadAll(req.Body)
+	var reader io.Reader = req.Body
+	if req.Header.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(reader)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		reader = zr
+	}
+	payload, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, err
 	}

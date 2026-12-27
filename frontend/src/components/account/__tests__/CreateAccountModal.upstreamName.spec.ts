@@ -274,11 +274,16 @@ describe('CreateAccountModal upstream account name', () => {
 
     expect(wrapper.get('[data-testid="upstream-account-name-preview"]').attributes('value')).toBe('钧澈-特惠')
 
+    const concurrency = wrapper.findAll('label').find(label => label.text() === 'admin.accounts.concurrency')!
+    const input = concurrency.element.parentElement!.querySelector('input')!
+    input.value = ''
+    input.dispatchEvent(new Event('input'))
     await wrapper.get('#create-account-form').trigger('submit')
     await flushPromises()
 
     expect(createAccountMock).toHaveBeenCalledWith(expect.objectContaining({
       name: '',
+      concurrency: 1,
       type: 'apikey',
       upstream_config_id: 1,
       upstream_key_id: 10,
@@ -286,6 +291,9 @@ describe('CreateAccountModal upstream account name', () => {
         pool_mode: expect.anything()
       })
     }))
+    for (const field of ['load_factor', 'priority', 'rate_multiplier']) {
+      expect(createAccountMock.mock.calls[0][0]).not.toHaveProperty(field)
+    }
   })
 
   it('submits pool mode settings for an upstream-bound account', async () => {

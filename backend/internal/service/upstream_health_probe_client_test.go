@@ -122,7 +122,11 @@ func (s *adaptiveProbeOptionalAnthropicStub) DoWithTLS(req *http.Request, proxyU
 
 func (s *upstreamHealthProbeHTTPStub) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	s.req = req
-	s.body, _ = io.ReadAll(req.Body)
+	body, err := readUpstreamRequestBody(req)
+	if err != nil {
+		return nil, err
+	}
+	s.body = body
 	s.requests = append(s.requests, req)
 	s.bodies = append(s.bodies, append([]byte(nil), s.body...))
 	status := s.statusCode

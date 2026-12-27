@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -212,4 +213,27 @@ func newSolToolsFailoverHandler(t *testing.T, accounts []service.Account, upstre
 	)
 	h.maxAccountSwitches = 10
 	return h, repo
+}
+
+func TestResponsesAccountMappedGPT62SuffixAppliesGroupPolicyOnce(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`{"model":"public-alias","input":"hello"}`, "high"},
+		{`{"model":"public-alias","input":"hello","reasoning":{"effort":"high"}}`, "low"},
+	} {
+		upstream := newAstraProCapturedUpstream(&http.Response{
+			StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"id":"resp_1","model":"gpt-6.2-astra","status":"completed","output":[],"usage":{"input_tokens":4,"output_tokens":1}}`)),
+		})
+		accounts := solToolsTestAccounts(true)
+		accounts[0].Credentials["model_mapping"] = map[string]any{"public-alias": "gpt-6.2-astra-max"}
+		h, _ := newSolToolsFailoverHandler(t, accounts, upstream)
+		c, rec := newAstraProFailoverContext(t, tc.input)
+		key, _ := c.Get(string(middleware.ContextKeyAPIKey))
+		key.(*service.APIKey).Group.ReasoningEffortMappings = []service.ReasoningEffortMapping{{From: "max", To: "high"}, {From: "high", To: "low"}}
+		h.Responses(c)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		_, _, bodies := upstream.snapshot()
+		require.Len(t, bodies, 1)
+		require.Equal(t, tc.want, gjson.GetBytes(bodies[0], "reasoning.effort").String())
+	}
 }

@@ -50,5 +50,5 @@ func (h *OpenAIGatewayHandler) abandonFixedAccountRetry(c *gin.Context, retry *o
 		zap.Int("switch_count", *switches),
 		zap.Int("max_switches", maxSwitches),
 	)
-	return !h.gatewayService.ShouldStopOpenAIOAuth429Failover(retry.account, retry.failure.StatusCode, *switches, oauth429State)
+	return !h.gatewayService.ShouldStopOpenAIOAuth429Failover(retry.account, retry.failure, *switches, oauth429State)
 }
