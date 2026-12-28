@@ -127,13 +127,22 @@ WITH raw_cfg AS (
 SELECT row_to_json(part) FROM generate_series(0,7) AS offs(ix) CROSS JOIN LATERAL (
  WITH users_to_check AS MATERIALIZED (
  SELECT * FROM cohort CROSS JOIN bounds WHERE usable ORDER BY seen DESC,uid LIMIT 1 OFFSET offs.ix),
- tally AS MATERIALIZED (SELECT x.uid,spend.*,grants.*,raw.*,
+ tally AS MATERIALIZED (SELECT x.uid,spend.*,grants.*,
+ floor(coalesce(raw.amount,0)/x.step)-floor(coalesce(raw.before_observed,0)/x.step) AS today_steps,
+ raw.future_rows,
  EXISTS (SELECT FROM activity_draw_requests WHERE user_id=x.uid AND created_at>=x.observed_from AND created_at<now())
  OR EXISTS (SELECT FROM activity_reward_records WHERE user_id=x.uid AND status='credited'
  AND activity_type IN ('invite_draw','spend_draw','recharge_draw') AND created_at>=x.observed_from AND created_at<now())
  OR EXISTS (SELECT FROM activity_draw_credits WHERE user_id=x.uid AND consumed_at>=x.observed_from AND consumed_at<now())
  AS draw_seen
  FROM users_to_check x CROSS JOIN LATERAL (
+ -- Reuse today's raw amount for the daily maximum and the observed crossings.
+ SELECT sum(greatest(actual_cost,0)) AS amount,
+ sum(actual_cost) FILTER (WHERE actual_cost>0 AND created_at<x.observed_from) AS before_observed,
+ count(*) FILTER (WHERE actual_cost>0 AND created_at>=now()) AS future_rows
+ FROM usage_logs WHERE user_id=x.uid AND created_at>=greatest(x.start_at,current_date::timestamptz)
+ AND created_at<x.end_at AND actual_cost<'Infinity'::numeric
+ ) raw CROSS JOIN LATERAL (
  SELECT coalesce(sum(floor(amount/x.step)),0) AS earned,
  coalesce(sum(floor(amount/x.step)) FILTER (WHERE activity_date<current_date),0) AS closed_earned,
  count(*) FILTER (WHERE save_floor) AS pending_floor_days FROM (
@@ -143,8 +152,11 @@ FROM (
   SELECT user_id, (created_at AT TIME ZONE 'Asia/Shanghai')::date AS activity_date,
          SUM(GREATEST(actual_cost, 0)) AS amount, FALSE AS durable
   FROM usage_logs
-  WHERE created_at >= x.start_at AND created_at < x.end_at AND actual_cost < 'Infinity'::numeric AND user_id=x.uid
+  WHERE created_at >= x.start_at AND created_at < current_date::timestamptz
+    AND actual_cost < 'Infinity'::numeric AND user_id=x.uid
   GROUP BY user_id, (created_at AT TIME ZONE 'Asia/Shanghai')::date
+  UNION ALL
+  SELECT x.uid, current_date, raw.amount, FALSE WHERE raw.amount IS NOT NULL
   UNION ALL
   SELECT user_id, bucket_date, GREATEST(user_spend, 0), TRUE
   FROM usage_dashboard_user_daily
@@ -188,11 +200,7 @@ GROUP BY user_id, activity_date
  count(*) FILTER (WHERE created_at>=x.observed_from AND created_at<now() AND source='threshold') AS new_grants,
  count(*) FILTER (WHERE created_at>=x.observed_from AND source IS DISTINCT FROM 'threshold' OR created_at>=now()) AS mixed,
  count(*)-count(DISTINCT credit_index) AS duplicates FROM activity_draw_credits
- WHERE user_id=x.uid AND activity_type='spend_draw') grants CROSS JOIN LATERAL (
- SELECT floor(coalesce(sum(actual_cost),0)/x.step)-floor(coalesce(sum(actual_cost) FILTER (WHERE created_at<x.observed_from),0)/x.step) AS today_steps,
- count(*) FILTER (WHERE created_at>=now()) AS future_rows
- FROM usage_logs WHERE user_id=x.uid AND created_at>=greatest(x.start_at,current_date::timestamptz)
- AND created_at<x.end_at AND actual_cost>0 AND actual_cost<'Infinity'::numeric) raw),
+ WHERE user_id=x.uid AND activity_type='spend_draw') grants),
  checked AS (SELECT *,mixed=0 AND future_rows=0 AND issued=earned AND pending_floor_days=0 AND duplicates=0 AS matched FROM tally)
  SELECT offs.ix AS batch,(SELECT usable FROM bounds) AS usable,(SELECT count(*)>8 FROM cohort) AS capped,
  count(*) AS sampled_users,

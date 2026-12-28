@@ -281,6 +281,9 @@ docker() {
 }
 '''.replace('STATUS', str(status))
                         script += function(entry, source) + '\n'
+                        if filename == 'production-space-clean.sh':
+                            script += function('read_image_tags', source) + '\n'
+                            script += 'printf "%s\\t8\\t%s,\\n" "$test_image" "$test_tag" > "$work_dir/planned-images"\n'
                         script += 'if ' + entry + '; then printf accepted; else printf blocked; fi\n'
                         script += 'printf "\\nmutations="; command cat "$work_dir/mutations"\n'
                         result = self.shell(script)
@@ -289,7 +292,10 @@ docker() {
                             self.assertIn('blocked', result.stdout)
                             self.assertNotIn('removed', result.stdout)
                         elif status == 0:
-                            self.assertIn('accepted', result.stdout)
+                            if filename == 'production-space-clean.sh' and entry == 'remove_image_candidates':
+                                self.assertIn('blocked', result.stdout)
+                            else:
+                                self.assertIn('accepted', result.stdout)
                             self.assertNotIn('removed', result.stdout)
                         else:
                             self.assertIn('accepted', result.stdout)

@@ -665,6 +665,18 @@ _RECOVERY_CONTROL_FILES = frozenset({
         "release/backfill-activity-reward-costs.sh", "release/backup-host-space-clean.sh",
         "logging/release_logging/events.py", "logging/release_logging/redact.py",
         "logging/release_logging/retention.py",
+        "full_dr.py", "full_dr/binding.py", "full_dr/budget.py",
+        "full_dr/independent-offsite.py", "full_dr/precapture.py", "full_dr/vm-meter-check.py",
+        "full_dr/driver/active-source.py", "full_dr/driver/capacity-policy.py",
+        "full_dr/driver/capture-current-source.py", "full_dr/driver/clock-proof.py",
+        "full_dr/driver/collect-drill-result.py", "full_dr/driver/guest-clone.py",
+        "full_dr/driver/hold-locks.py", "full_dr/driver/independent-review-offline.py",
+        "full_dr/driver/independent-review-post-v3.py", "full_dr/driver/launch-drill.py",
+        "full_dr/driver/make-drill-inputs.py", "full_dr/driver/monitor-guest.py",
+        "full_dr/driver/prepare-closure.py", "full_dr/driver/prepare-runtime.py",
+        "full_dr/driver/run.py", "full_dr/driver/sign-drill-result.py",
+        "full_dr/driver/source-transfer.py", "full_dr/driver/stage-drill.py",
+        "full_dr/driver/stage-helper.py",
     )
 })
 

@@ -22,7 +22,8 @@ _DOWNTIME = {
     "drain_and_stop": ("downtime_draining", "downtime_stopped"),
     "preflight_and_ingress": ("downtime_stopped", "migration_and_switch"),
     "migration_and_startup": ("migration_and_switch", "candidate_healthy"),
-    "expose": ("candidate_healthy", "nginx_reloaded"),
+    "checks_before_expose": ("candidate_healthy", "public_route_verification"),
+    "expose": ("public_route_verification", "nginx_reloaded"),
     "drain_to_reopen": ("downtime_draining", "nginx_reloaded"),
     "stopped_to_reopen": ("downtime_stopped", "nginx_reloaded"),
     "public_verification": ("nginx_reloaded", "split_route_verified"),
@@ -72,18 +73,16 @@ def _utc_stamp(value):
         return None
 
 
-def _downtime(stamps: dict, stopped: dict) -> tuple[dict, str]:
-    times = dict(stamps)
+def _downtime(stamps: dict, stopped: dict) -> tuple[dict, str, str]:
+    durations = {name: _duration(stamps.get(start), stamps.get(end)) for name, (start, end) in _DOWNTIME.items()}
+    source = "stage_estimate" if any(seconds is not None for seconds in durations.values()) else "unknown"
+    drain_and_stop_source = "stage_estimate" if durations["drain_and_stop"] is not None else "unknown"
     drain_at = _utc_stamp(stopped.get("drain_started_at"))
     stopped_at = _utc_stamp(stopped.get("stopped_at"))
-    if (drain_at is not None and stopped_at is not None and 0 <= drain_at <= stopped_at
-            and all(stamps.get(key) is None or stopped_at <= stamps[key] for key in ("migration_and_switch", "nginx_reloaded"))
-            and (stamps.get("backup") is None or stamps["backup"] <= drain_at)):
-        times.update(downtime_draining=drain_at, downtime_stopped=stopped_at)
-        source = "utc_receipt"
-    else:
-        source = "stage_estimate" if times.get("downtime_draining") is not None or times.get("downtime_stopped") is not None else "unknown"
-    return {name: _duration(times.get(start), times.get(end)) for name, (start, end) in _DOWNTIME.items()}, source
+    if drain_at is not None and stopped_at is not None and 0 <= drain_at <= stopped_at:
+        durations["drain_and_stop"] = _duration(drain_at, stopped_at)
+        drain_and_stop_source = "utc_receipt"
+    return durations, source, drain_and_stop_source
 
 
 def _events(root: Path) -> tuple[dict, str]:
@@ -154,11 +153,16 @@ def summary(root: Path, *, before_claim_status: str = "not_started") -> str:
         return f"阶段 {stage}，类别 {category}，退出码 {code if type(code) is int else '未知'}。{hint}"
     durations = _object(report.get("duration_seconds"))
     downtime = _object(report.get("downtime_seconds"))
+    downtime_source = report.get("downtime_timing_source")
+    drain_to_reopen_label = "排空至控制端确认入口开放"
+    if downtime_source == "utc_receipt":
+        drain_to_reopen_label = "排空至控制端确认入口开放（旧报告跨主机时钟估算）"
     fields = (("总计", durations.get("runner_total")), ("备份", durations.get("backup")),
-              ("排空至入口重开", downtime.get("drain_to_reopen")), ("重开至双路验真", downtime.get("public_verification")))
+              (drain_to_reopen_label, downtime.get("drain_to_reopen")),
+              ("控制端确认入口开放至双路验真", downtime.get("public_verification")))
     parts = [f"{label} {seconds} 秒" for label, seconds in fields if type(seconds) in (int, float) and seconds >= 0]
-    if report.get("downtime_timing_source") == "stage_estimate":
-        parts.append("停机时间为阶段估算")
+    if downtime_source == "stage_estimate":
+        parts.append("入口开放相关区间为控制端阶段估算")
     return "，".join([*parts, f"详见 {relative}"])
 
 
@@ -198,7 +202,9 @@ def build_report(root: Path, *, result=None, error=None, resumed=False, failed_s
         "production_total": ("stage_assets", "production_verified"),
     }
     timings.update({name: _duration(stamps.get(start), stamps.get(end)) for name, (start, end) in intervals.items()})
-    downtime, source = _downtime(stamps, evidence.get("downtime_stopped", {})) if mode == "downtime" else (None, None)
+    downtime, source, drain_and_stop_source = (None, None, None)
+    if mode == "downtime":
+        downtime, source, drain_and_stop_source = _downtime(stamps, evidence.get("downtime_stopped", {}))
     backup = evidence.get("backup_verified", {})
     blue_green = {}
     if mode == "blue-green" and "online_migration" in manifest:
@@ -270,6 +276,7 @@ def build_report(root: Path, *, result=None, error=None, resumed=False, failed_s
         "vm_gate_status": _allowed(vm.get("status"), ("verified", "failed", "running")),
         "recovery_mode": _allowed(recovery.get("mode"), ("fast", "specialized", "full")),
         "duration_seconds": timings, "downtime_seconds": downtime, "downtime_timing_source": source,
+        "drain_and_stop_timing_source": drain_and_stop_source,
         "images": {"previous": _match(signed.get("production_current_image_id"), IMAGE_ID),
                    "candidate": candidate, "running": running, "match": candidate == running if candidate and running else None},
         "migrations": {"profile_new": _filenames(manifest.get("new_migrations")),

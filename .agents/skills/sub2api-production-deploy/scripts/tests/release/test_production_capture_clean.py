@@ -45,6 +45,29 @@ def test_plan_input_is_sorted_and_unique(tmp_path):
         cleaner.read_rows(manifest(tmp_path, rows[0], rows[0]), "plan")
 
 
+def test_redacted_details_come_from_exact_verified_plan(tmp_path, monkeypatch, capsys):
+    explicit = evidence(ARCHIVE)
+    automatic = evidence(MIRROR)
+    missing = evidence(MIRROR.replace(CAPTURE, LEGACY_CAPTURE))
+    report = tmp_path / "details.jsonl"
+    monkeypatch.setattr(cleaner, "scan_capture_files", lambda: ({automatic["path"]: automatic}, {"count": 2, "bytes": 22}))
+    verified_rows = [explicit, automatic]
+    monkeypatch.setattr(cleaner, "execute", lambda rows, mode: [row for row in rows if row in verified_rows])
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "plan", str(manifest(tmp_path, explicit, missing)), "--details", str(report)])
+    cleaner.main()
+    plan = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    details = [json.loads(line) for line in report.read_text().splitlines()]
+    assert len(plan) == len(details) == 2
+    for row, detail in zip(plan, details):
+        assert detail == {
+            "source": "explicit" if row == explicit else "discovered",
+            "kind": "encrypted" if row == explicit else "app",
+            "path_sha256": hashlib.sha256(row["path"].encode()).hexdigest(),
+            "sha256": row["sha256"],
+            "bytes": row["bytes"],
+        }
+
+
 @pytest.mark.parametrize(
     "name",
     (

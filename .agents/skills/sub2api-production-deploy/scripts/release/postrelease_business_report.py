@@ -5,6 +5,7 @@ import re
 import sys
 
 
+MAX_REPORT_BYTES = 16 * 1024
 KINDS = {'balance', 'subscription'}
 BASES = {'group_pct', 'group_fixed', 'user_pct', 'frozen', 'base', 'unknown', 'no_sample'}
 SYNC_USERS = {
@@ -93,6 +94,8 @@ if __name__ == '__main__':
     try:
         payload = sys.stdin.read(16385)
         require(len(payload) <= 16384)
-        print('report=' + json.dumps(reduce_rows(payload), separators=(',', ':')))
+        report = json.dumps(reduce_rows(payload), separators=(',', ':'))
+        require(len(report.encode('utf-8')) <= MAX_REPORT_BYTES)
+        print('report=' + report)
     except Exception:
         sys.exit(1)

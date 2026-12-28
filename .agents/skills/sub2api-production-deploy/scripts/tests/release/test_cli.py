@@ -681,6 +681,20 @@ class DeployCommandTest(unittest.TestCase):
             cli.main()
         cleanup.assert_called_once_with(release_id, "apply", plan, capture_sessions=[])
 
+    def test_production_cleanup_forwards_requested_details(self) -> None:
+        release_id = "202-aaaaaaaaaaaa-1-deadbeef"
+        argv = ["release.py", "cleanup-production", release_id, "--details"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(cli, "pin_deployment_environment"),
+            mock.patch("release.production_cleanup.cleanup_production",
+                       return_value={"plan_details": "{}"}) as cleanup,
+            mock.patch("builtins.print") as output,
+        ):
+            cli.main()
+        cleanup.assert_called_once_with(release_id, "dry-run", None, capture_sessions=[], details=True)
+        output.assert_called_once_with("plan_details={}")
+
     def test_vm_gate_accepts_matching_supervisor_preallocation(self) -> None:
         identifier = "199-aaaaaaaaaaaa-1-deadbeef"
         commit = "a" * 40

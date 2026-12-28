@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import shlex
 import sys
@@ -19,8 +21,11 @@ from release.production_cleanup import (
     CleanupIdentity,
     cleanup_production,
     load_cleanup_identity,
+    validate_cleanup_details,
     validate_cleanup_evidence,
 )
+from release.cli import production_cleanup
+from release.ssh import SSHRunner
 
 
 class Result:
@@ -69,6 +74,40 @@ def cleanup_report(release_id: str = "199-aaaaaaaaaaaa-1-deadbeef") -> dict[str,
         "build_cache_policy": "all_lru_maxused_2gb_reserved_2gb",
         "build_cache_gc_attempted": "false",
     }
+
+
+def detailed_cleanup_report():
+    explicit = {
+        "path": "/opt/sub2api/releases/full-dr-capture.ABCDEF12/sub2api-20261228T010203Z.tar.age",
+        "sha256": "e" * 64,
+        "bytes": 42,
+    }
+    values = cleanup_report()
+    values.update(
+        capture_count_before="2", capture_bytes_before="102", capture_candidate_count="2",
+        capture_candidate_bytes="102", candidate_archive_candidate_count="1",
+        candidate_archive_candidate_count_after="1", candidate_archive_candidate_bytes="27",
+        image_candidates="1", image_candidates_after="1", build_cache_records_before="0",
+        build_cache_records_after="0",
+    )
+    details = {
+        "plan_sha256": values["plan_sha256"],
+        "captures": [
+            {"source": "explicit", "kind": "encrypted",
+             "path_sha256": hashlib.sha256(explicit["path"].encode()).hexdigest(),
+             "sha256": explicit["sha256"], "bytes": explicit["bytes"]},
+            {"source": "discovered", "kind": "app", "path_sha256": "f" * 64, "sha256": "1" * 64, "bytes": 60},
+        ],
+        "archives": [
+            {"release_id": "198-aaaaaaaaaaaa-1-cafebabe", "kind": "consumed",
+             "identity_sha256": "2" * 64, "bytes": 27, "consumed_at_epoch": 999},
+        ],
+        "images": ["sha256:" + "c" * 64],
+        "buildx": {"policy": values["build_cache_policy"], "records": 0,
+                   "inventory_sha256": hashlib.sha256(b"[]\n").hexdigest(), "prune_if_nonempty": False},
+    }
+    values["plan_details"] = json.dumps(details)
+    return explicit, values, details
 
 
 class FakeRunner:
@@ -331,6 +370,89 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         command = next(command for _, command, fields, _ in runner.calls if fields == PRODUCTION_CLEAN_FIELDS)
         self.assertTrue(shlex.split(command)[-2].endswith("/capture-input.jsonl"))
 
+    def test_details_are_allowlisted_and_validated_before_the_cli_prints_them(self) -> None:
+        explicit, values, details = detailed_cleanup_report()
+        identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
+        runner = SSHRunner.__new__(SSHRunner)
+        runner._emit = mock.Mock()
+        runner.create_temp_dir = mock.Mock(return_value="/tmp/production-clean.abcdefgh")
+        runner.upload_file = mock.Mock()
+        runner.upload = mock.Mock()
+        commands = []
+
+        def transport(host, command, data, timeout):
+            self.assertEqual(host, "racknerd")
+            commands.append(shlex.split(command)[-1])
+            if "cleaner_verified" in command:
+                return b"cleaner_verified=true\n", b"", 0
+            if command.startswith("bash -lc 'rm -rf"):
+                return b"cleanup=true\n", b"", 0
+            self.assertEqual(timeout, 1200)
+            return "".join(f"{key}={value}\n" for key, value in values.items()).encode(), b"", 0
+
+        runner._run_command = transport
+        args = argparse.Namespace(release_id=identity.release_id, mode="dry-run", plan_sha256=None,
+                                  capture_session=[Path("completed-drill")], details=True)
+        with (
+            mock.patch("release.production_cleanup.SSHRunner", return_value=runner),
+            mock.patch("release.production_cleanup.load_cleanup_identity", return_value=identity),
+            mock.patch("release.production_cleanup.load_capture_candidates", return_value=[explicit]),
+            mock.patch("release.production_cleanup.RunLock"),
+            mock.patch("builtins.print") as output,
+        ):
+            production_cleanup(args)
+            output.assert_called_once()
+            fields = dict(field.split("=", 1) for field in output.call_args.args[0].split())
+            self.assertEqual(json.loads(fields.pop("plan_details")), details)
+            self.assertEqual(fields, {key: values[key] for key in PRODUCTION_CLEAN_FIELDS})
+            self.assertNotIn(explicit["path"], output.call_args.args[0])
+            self.assertTrue(commands[1].endswith(" --details"))
+
+            output.reset_mock()
+            args.details = False
+            with self.assertRaisesRegex(RuntimeError, "undeclared field: plan_details"):
+                production_cleanup(args)
+            output.assert_not_called()
+            self.assertFalse(commands[4].endswith(" --details"))
+
+            values.pop("plan_details")
+            args.details = True
+            with self.assertRaisesRegex(RuntimeError, "omitted required fields.*plan_details"):
+                production_cleanup(args)
+            output.assert_not_called()
+
+    def test_plan_details_reject_unbound_capture_fields_and_protected_images(self) -> None:
+        for field, altered in (
+            ("sha256", "9" * 64), ("bytes", 43), ("kind", "redis"), ("source", "discovered"),
+            ("discovered_kind", "encrypted"), ("image", "current_image_id"), ("image", "pre_switch_image_id"),
+        ):
+            with self.subTest(field=field, altered=altered):
+                explicit, values, details = detailed_cleanup_report()
+                if field == "image":
+                    details["images"] = [values[altered]]
+                elif field == "discovered_kind":
+                    details["captures"][1]["kind"] = altered
+                else:
+                    details["captures"][0][field] = altered
+                    if field == "bytes":
+                        details["captures"][1]["bytes"] -= 1
+                values["plan_details"] = json.dumps(details)
+                with self.assertRaisesRegex(RuntimeError, "unsafe plan details"):
+                    validate_cleanup_details(values, [explicit], "-")
+
+    def test_plan_details_reject_duplicate_json_keys_at_every_level(self) -> None:
+        explicit, values, _ = detailed_cleanup_report()
+        original = values["plan_details"]
+        for field, duplicate in (
+            ('"captures":', '"captures": [], "captures":'),
+            ('"source":', '"source": "discovered", "source":'),
+            ('"records":', '"records": 0, "records":'),
+        ):
+            with self.subTest(field=field):
+                values["plan_details"] = original.replace(field, duplicate, 1)
+                with self.assertRaisesRegex(RuntimeError, "invalid plan details"):
+                    validate_cleanup_details(values, [explicit], "-")
+
     def test_capture_dry_run_rejects_report_of_deletion(self) -> None:
         values = cleanup_report()
         identity = CleanupIdentity(values["release_id"], values["current_image_id"], values["pre_switch_image_id"])
@@ -382,7 +504,7 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "candidate archive bytes"):
             validate_cleanup_evidence(values, identity, "apply", values["plan_sha256"])
 
-    def test_cleanup_evidence_requires_apply_to_remove_all_candidates(self) -> None:
+    def test_cleanup_evidence_requires_every_planned_image_and_accepts_new_candidates(self) -> None:
         identity = CleanupIdentity(
             "199-aaaaaaaaaaaa-1-deadbeef",
             "sha256:" + "a" * 64,
@@ -402,8 +524,12 @@ class ProductionSpaceCleanTest(unittest.TestCase):
                 "build_cache_gc_attempted": "true",
             }
         )
-        with self.assertRaisesRegex(RuntimeError, "empty image candidate set"):
+        with self.assertRaisesRegex(RuntimeError, "every planned image"):
             validate_cleanup_evidence(values, identity, "apply", values["plan_sha256"])
+        values["removed_images"] = "30"
+        validate_cleanup_evidence(values, identity, "apply", values["plan_sha256"])
+        values.update(build_cache_records_after="0", build_cache_gc_attempted="false")
+        validate_cleanup_evidence(values, identity, "apply", values["plan_sha256"])
 
     def test_apply_requires_exact_dry_run_plan(self) -> None:
         with self.assertRaisesRegex(ValueError, "exact dry-run plan"):
@@ -438,12 +564,12 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertIn("write_protected_images", script)
         self.assertIn("--filter dangling=true", script)
         self.assertIn("docker image ls --no-trunc --filter dangling=true", script)
-        self.assertIn('docker image rm "$image_id"', script)
+        self.assertIn('docker image rm --no-prune "$image_id"', script)
         self.assertIn("pre-image-id", script)
         self.assertIn('[[ ! -L $release_state ]]', script)
         self.assertIn('[[ -f $path && ! -L $path ]]', script)
         self.assertNotIn('-name pre-image-id -type f', script)
-        self.assertIn('docker image rm "${tags[@]}"', script)
+        self.assertIn('docker image rm --no-prune "${tags[@]}"', script)
         self.assertIn("migration_evidence_containers", script)
         self.assertIn("image_candidate_logical_bytes", script)
         self.assertIn("expected_plan_sha256", script)
@@ -474,7 +600,7 @@ class ProductionSpaceCleanTest(unittest.TestCase):
         self.assertIn('active_container=$(sed -n \'s/^container=//p\'', script)
         self.assertIn('"http://127.0.0.1:$active_port/health"', script)
         self.assertNotIn("docker inspect -f '{{.Image}}' sub2api", script)
-        self.assertIn("^sub2api:.+-[0-9a-f]{40}$", script)
+        self.assertIn("^sub2api:[A-Za-z0-9_.-]+-[0-9a-f]{40}$", script)
         self.assertNotIn("docker rm", script)
         self.assertNotIn("docker image prune", script)
         self.assertNotIn("docker system prune", script)

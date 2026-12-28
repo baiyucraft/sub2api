@@ -45,10 +45,10 @@ def run_dir(tmp_path):
     history = [dict(stage=stage, at=at) for stage, at in (
         ("stage_assets", 10), ("backup", 15), ("backup_verified", 28), ("downtime_waiting_for_requests", 30),
         ("downtime_requests_checked", 38), ("downtime_draining", 40), ("downtime_stopped", 46),
-        ("migration_and_switch", 52), ("candidate_healthy", 60), ("nginx_reloaded", 65),
-        ("split_route_verified", 70), ("production_verified", 80))]
+        ("migration_and_switch", 52), ("candidate_healthy", 60), ("public_route_verification", 63),
+        ("nginx_reloaded", 65), ("split_route_verified", 70), ("production_verified", 80))]
     history[2]["evidence"] = dict(backup_promotion="verified", artifact_sha256="f" * 64, release_artifact=PRIVATE)
-    history[-4]["evidence"] = dict(migration_verified="true")
+    history[8]["evidence"] = dict(migration_verified="true")
     history[-1]["evidence"] = dict(running_image_id=IMAGE, gate_consumed="true", dmit_route_health="pass",
                                     direct_streaming="not_checked", backup_units_restored="true", real_client_ip=PRIVATE)
     write(root, "gate/production-result.json", dict(release_id=IDENTIFIER, status="verified", history=history,
@@ -69,8 +69,9 @@ def test_report_uses_signed_pending_not_profile_delta_and_distinguishes_reopen(r
     assert report["duration_seconds"]["vm_validate"] == 3.1
     assert report["duration_seconds"]["backup"] == 13 and report["duration_seconds"]["runner_total"] == 88
     assert report["downtime_timing_source"] == "stage_estimate"
+    assert report["drain_and_stop_timing_source"] == "stage_estimate"
     assert report["downtime_seconds"] == dict(request_wait=8, drain_and_stop=6, preflight_and_ingress=6,
-        migration_and_startup=8, expose=5, drain_to_reopen=25, stopped_to_reopen=19, public_verification=5,
+        migration_and_startup=8, checks_before_expose=3, expose=2, drain_to_reopen=25, stopped_to_reopen=19, public_verification=5,
         drain_to_routes_verified=30, finalize=10)
     assert "direct_streaming" in report["outstanding"] and report["checks"]["dmit_route_health"] == "pass"
     assert PRIVATE not in json.dumps(report)
@@ -98,33 +99,42 @@ def test_transfer_stage_preserves_failure_without_proving_promotion(run_dir, sta
     assert failed in summary and PRIVATE not in summary and PRIVATE not in json.dumps(report)
 
 
-def test_downtime_prefers_utc_receipt_and_measures_v2_preflight(run_dir):
+def test_downtime_keeps_same_host_receipt_separate_from_controller_estimates(run_dir):
     history = [dict(stage=stage, at=at) for stage, at in (
         ("production_preflight_v2", 1797443926), ("production_preflight_v2_verified", 1797443933),
         ("freeze", 1797443940), ("backup", 1797443947), ("backup_verified", 1797444512),
         ("downtime_draining", 1797444512), ("downtime_stopped", 1797444544),
         ("migration_and_switch", 1797444575), ("nginx_reloaded", 1797444666), ("split_route_verified", 1797444678))]
     history[4]["evidence"] = dict(artifact_size="2011330152")
-    stopped = dict(drain_started_at="20261216T180859Z", stopped_at="20261216T180909Z")
+    stopped = dict(drain_started_at="20261216T181155Z", stopped_at="20261216T181205Z")
     history[6]["evidence"] = stopped
     production_result = dict(release_id=IDENTIFIER, history=history)
     write(run_dir, "gate/production-result.json", production_result)
     report = reports.build_report(run_dir)
     assert report["duration_seconds"]["preflight"] == 7
     assert report["backup"]["bytes"] == 2011330152
-    assert report["downtime_timing_source"] == "utc_receipt"
+    assert report["downtime_timing_source"] == "stage_estimate"
+    assert report["drain_and_stop_timing_source"] == "utc_receipt"
     downtime = report["downtime_seconds"]
-    assert downtime["drain_and_stop"] == 10 and downtime["preflight_and_ingress"] == 26
-    assert downtime["drain_to_reopen"] == 127 and downtime["stopped_to_reopen"] == 117
-    assert downtime["drain_to_routes_verified"] == 139 and downtime["public_verification"] == 12
-    for invalid in (None, "20261216T180829Z", "20261216T180909+0800", "20261316T180909Z", "20261216T181205Z"):
+    assert downtime["drain_and_stop"] == 10 and downtime["preflight_and_ingress"] == 31
+    assert downtime["drain_to_reopen"] == 154 and downtime["stopped_to_reopen"] == 122
+    assert downtime["drain_to_routes_verified"] == 166 and downtime["public_verification"] == 12
+    for invalid in (None, "20261216T181129Z", "20261216T181205+0800", "20261316T181205Z"):
         stopped["stopped_at"] = invalid
         write(run_dir, "gate/production-result.json", production_result)
         reports.publish_report(run_dir)
         report = json.loads((run_dir / reports.REPORT).read_bytes())
         assert report["downtime_timing_source"] == "stage_estimate"
+        assert report["drain_and_stop_timing_source"] == "stage_estimate"
+        assert report["downtime_seconds"]["drain_and_stop"] == 32
         assert report["downtime_seconds"]["drain_to_reopen"] == 154
-        assert "阶段估算" in reports.summary(run_dir)
+        assert "控制端阶段估算" in reports.summary(run_dir)
+
+
+def test_summary_marks_saved_legacy_report_as_cross_host_estimate(run_dir):
+    write(run_dir, reports.REPORT, dict(release_id=IDENTIFIER, before_claim_resumed=False,
+        downtime_timing_source="utc_receipt", downtime_seconds={"drain_to_reopen": 219}))
+    assert "旧报告跨主机时钟估算" in reports.summary(run_dir)
 
 
 def test_doctor_excludes_nested_work_and_postdoctor_requires_own_events(run_dir):
@@ -168,7 +178,7 @@ def test_summary_and_resume_do_not_rewrite_original(run_dir):
     assert resumed["duration_seconds"]["runner_total"] is None
     assert (run_dir / reports.REPORT).read_bytes() == original
     reports.publish_report(run_dir, verify=lambda identifier: VALID)
-    assert "排空至入口重开 25 秒" in reports.summary(run_dir)
+    assert "排空至控制端确认入口开放 25 秒" in reports.summary(run_dir)
 
 
 @pytest.mark.parametrize("status, code", [("verified", 0), ("blocked_reconciliation", 1), ("released_preserved_running", 1)])

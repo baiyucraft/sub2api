@@ -72,13 +72,19 @@ class BusinessCheckTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit.run(*invalid)
             factory.assert_not_called()
-            for failure in (TimeoutError('sensitive data'), KeyboardInterrupt(), None):
+            for failure, stage, category in (
+                (TimeoutError('sensitive data'), 'ssh', 'timeout'),
+                (KeyboardInterrupt(), 'local', 'interrupted'),
+                (None, 'local_report', 'invalid_report'),
+            ):
                 remote.side_effect = failure
                 remote.return_value.values = {'report': json.dumps(dict(reduce_sample(sample_rows()), secret='raw'))}
                 output = io.StringIO()
                 with redirect_stdout(output):
                     self.assertEqual(audit.main(ARGS), 1)
-                self.assertEqual(json.loads(output.getvalue()), {'status': 'insufficient', 'reason': 'probe_failed'})
+                self.assertEqual(json.loads(output.getvalue()), {
+                    'status': 'insufficient', 'reason': 'probe_failed', 'stage': stage, 'failure': category,
+                })
             self.assertEqual(remote.call_count, 3)
 
     def test_batch_contract_and_allowlist(self):
@@ -126,8 +132,6 @@ class BusinessPostgresTests(unittest.TestCase):
         configured = os.getenv('SUB2API_TEST_POSTGRES_BIN')
         if not configured:
             raise unittest.SkipTest('set SUB2API_TEST_POSTGRES_BIN for an isolated PostgreSQL 16+ test')
-        import psycopg
-
         binaries = Path(configured).resolve()
         scratch = SCRIPTS.parents[3] / '.tmp'
         scratch.mkdir(exist_ok=True)
@@ -145,46 +149,58 @@ class BusinessPostgresTests(unittest.TestCase):
 
         def pg(tool, *args):
             executable = binaries / (tool + ('.exe' if os.name == 'nt' else ''))
-            subprocess.run([str(executable), '-D', str(data), *args], cwd=root, check=True, timeout=75,
-                           stdout=subprocess.DEVNULL, stderr=None if tool == 'initdb' else subprocess.DEVNULL,
+            subprocess.run([str(executable), '-D', str(data), *args], cwd=root, check=True, timeout=180,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
         def stop():
-            if (data / 'postmaster.pid').exists():
-                pg('pg_ctl', 'stop', '-w', '-m', 'fast')
-            if root.resolve() == root and root.parent == scratch and not (data / 'postmaster.pid').exists():
+            pid_file = data / 'postmaster.pid'
+            if pid_file.exists() and not pid_file.read_text(encoding='utf-8').startswith('-'):
+                pg('pg_ctl', 'stop', '-w', '-t', '120', '-m', 'fast')
+            if root.resolve() == root and root.parent == scratch and not pid_file.exists():
                 shutil.rmtree(root)
 
         cls.addClassCleanup(stop)
         env = {name: value for name, value in os.environ.items() if not name.startswith('PG')}
         with mock.patch.dict(os.environ, env, clear=True):
-            pg('initdb', '--no-locale', '--encoding=UTF8', '-U', 'fixture', '--auth=scram-sha-256',
+            pg('initdb', '--no-sync', '--no-locale', '--encoding=UTF8', '-U', 'fixture', '--auth=scram-sha-256',
                '--pwfile=' + str(password_file))
             password_file.unlink()
             pg('pg_ctl', 'start', '-w', '-l', str(root / 'server.log'), '-o',
-               f'-h 127.0.0.1 -p {port} -c shared_buffers=16MB -c max_connections=8')
-            cls.db = psycopg.connect(host='127.0.0.1', port=port, user='fixture', dbname='postgres',
-                                     password=password, connect_timeout=5, autocommit=True)
-        cls.addClassCleanup(cls.db.close)
-        if Path(cls.db.execute('SHOW data_directory').fetchone()[0]).resolve() != data:
-            raise AssertionError('unexpected database directory')
-        cls.db.execute("""SET TIME ZONE 'Asia/Shanghai';
+               f'-h 127.0.0.1 -p {port} -c shared_buffers=16MB -c max_connections=8 -c fsync=off')
+        cls.data = data
+        cls.connection = dict(host='127.0.0.1', port=port, user='fixture', password=password,
+                              connect_timeout=5, autocommit=True)
+
+    def setUp(self):
+        import psycopg
+        from psycopg import sql
+
+        dbname = 'fixture_' + secrets.token_hex(12)
+        with psycopg.connect(dbname='postgres', **self.connection) as admin:
+            if Path(admin.execute('SHOW data_directory').fetchone()[0]).resolve() != self.data:
+                raise AssertionError('unexpected database directory')
+            admin.execute(sql.SQL('CREATE DATABASE {}').format(sql.Identifier(dbname)))
+        self.db = psycopg.connect(dbname=dbname, **self.connection)
+        self.addCleanup(self.db.close)
+        self.db.execute("""SET TIME ZONE 'Asia/Shanghai';
             CREATE TABLE schema_migrations(filename text primary key,checksum text);
             CREATE TABLE users(id bigint primary key,deleted_at timestamptz,default_group_rate_percent numeric);
             CREATE TABLE groups(id bigint primary key,deleted_at timestamptz,rate_multiplier numeric);
             CREATE TABLE user_group_rate_multipliers(user_id bigint,group_id bigint,rate_percent numeric,rate_multiplier numeric);
             CREATE TABLE usage_logs(id bigserial primary key,user_id bigint,created_at timestamptz,group_id bigint,
                 billing_type smallint, subscription_id bigint, total_cost numeric, actual_cost numeric, rate_multiplier numeric);
+            CREATE INDEX idx_usage_logs_created_at ON usage_logs(created_at);
+            CREATE INDEX idx_usage_logs_user_id ON usage_logs(user_id);
+            CREATE INDEX idx_usage_logs_user_created ON usage_logs(user_id,created_at);
             CREATE TABLE settings(key text primary key,value text,updated_at timestamptz);
-            CREATE TABLE usage_dashboard_user_backfill_state(id int primary key,status text,coverage_start timestamptz,coverage_end timestamptz);
-            CREATE TABLE usage_dashboard_user_daily(user_id bigint,bucket_date date,user_spend numeric);
-            CREATE TABLE usage_dashboard_user_hourly(user_id bigint,bucket_start timestamptz,user_spend numeric);
         """)
-        for filename in ('260_daily_activity_rewards.sql', '317_user_rate_discount_activity.sql', '318_activity_spend_floors.sql'):
+        for filename in ('209_user_usage_aggregation.sql', '260_daily_activity_rewards.sql',
+                         '317_user_rate_discount_activity.sql', '318_activity_spend_floors.sql'):
             migration = SCRIPTS.parents[3] / 'backend' / 'migrations' / filename
-            cls.db.execute(migration.read_text(encoding='utf-8'))
-            cls.db.execute('INSERT INTO schema_migrations VALUES (%s,%s)',
-                           (filename, hashlib.sha256(migration.read_bytes().strip()).hexdigest()))
+            self.db.execute(migration.read_text(encoding='utf-8'))
+            self.db.execute('INSERT INTO schema_migrations VALUES (%s,%s)',
+                            (filename, hashlib.sha256(migration.read_bytes().strip()).hexdigest()))
 
     def snapshot(self):
         query = audit.SQL.read_text(encoding='utf-8').replace(":'live_at'", "(now()-interval '20 minutes')")
@@ -202,6 +218,60 @@ class BusinessPostgresTests(unittest.TestCase):
         report['status'] = audit.classify(report)
         return report
 
+    def test_sync_with_indexed_history_and_day_boundaries(self):
+        self.db.execute("""
+            INSERT INTO users SELECT id,null,null FROM generate_series(1,10) id;
+            UPDATE settings SET value=extract(epoch FROM current_date::timestamptz-interval '5 days'
+                +interval '15 minutes')::text WHERE key='daily_activity_started_at';
+            INSERT INTO settings VALUES ('daily_activity_config',
+                '{"enabled":true,"consumption_draw_threshold":50}',now()-interval '6 days');
+            UPDATE user_rate_discount_settings SET published_on=current_date;
+
+            INSERT INTO usage_logs(user_id,created_at,actual_cost)
+            SELECT 1,current_date-interval '2 days'+(i%86400)*interval '1 second',0.0001
+            FROM generate_series(1,280000) i;
+            INSERT INTO usage_logs(user_id,created_at,actual_cost)
+            SELECT 100+i%512,current_date-interval '3 days'+(i%86400)*interval '1 second',1
+            FROM generate_series(1,320000) i;
+            INSERT INTO usage_logs(user_id,created_at,actual_cost)
+            SELECT 1,current_date::timestamptz,0 FROM generate_series(1,180000);
+            INSERT INTO usage_logs(user_id,created_at,actual_cost) VALUES
+                (1,current_date-interval '5 days'+interval '15 minutes'-interval '1 microsecond',900),
+                (1,current_date-interval '5 days'+interval '15 minutes',49),
+                (1,current_date-interval '1 hour',51),
+                (1,now(),-1000),(1,now(),'Infinity'),(1,now(),'NaN'),
+                (1,(current_date+1)::timestamptz,500),
+                (2,(current_date+1)::timestamptz-interval '1 microsecond',100);
+            INSERT INTO usage_logs(user_id,created_at,actual_cost)
+            SELECT id,now(),CASE WHEN id=1 THEN 100 ELSE 1 END FROM users;
+
+            UPDATE usage_dashboard_user_backfill_state
+            SET status='available',coverage_start=current_date-30,coverage_end=current_date WHERE id=1;
+            INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend) VALUES
+                (3,current_date-5,900), (4,current_date-1,35);
+            INSERT INTO usage_dashboard_user_hourly(user_id,bucket_start,user_spend) VALUES
+                (3,current_date-interval '5 days',900),
+                (3,current_date-interval '5 days'+interval '1 hour',49);
+            INSERT INTO user_rate_discount_late_usage VALUES (current_date-1,4,20);
+            INSERT INTO activity_spend_floors VALUES (1,current_date-1,current_date-1,100),
+                (1,current_date,current_date,100);
+            INSERT INTO activity_draw_credits(user_id,activity_type,credit_index,source,created_at) VALUES
+                (1,'spend_draw',0,'threshold',current_date-interval '1 hour'),
+                (1,'spend_draw',1,'threshold',current_date-interval '1 hour'),
+                (1,'spend_draw',2,'threshold',now()),(1,'spend_draw',3,'threshold',now()),
+                (3,'spend_draw',0,'threshold',current_date-interval '5 days'+interval '15 minutes');
+            ANALYZE;
+        """)
+        sync = self.snapshot()['sync']
+        expected = dict.fromkeys(audit.evidence.SYNC_COUNTS, 0)
+        expected.update(sampled_users=8, computed_gap_users=3, natural_grants_users=1,
+                        multi_step_matched=1, today_raw_multi_matched=1, unmatched_short=2,
+                        pending_floor=3, ambiguous_users=1, gap_credits=3,
+                        closed_day_gap_credits=1, gap_with_today_crossing=1)
+        self.assertEqual({key: sync[key] for key in expected}, expected)
+        self.assertTrue(sync['usable'])
+        self.assertTrue(sync['capped'])
+
     def test_cursor_and_eligibility(self):
         report = self.snapshot()
         self.assertEqual(report['migrations']['exact_migrations'], 2)
@@ -210,7 +280,8 @@ class BusinessPostgresTests(unittest.TestCase):
             UPDATE settings SET value=extract(epoch from current_date::timestamptz-interval '5 days'+interval '15 minutes')::text;
             INSERT INTO settings VALUES ('daily_activity_config','{"enabled":true,"consumption_draw_threshold":50}',now()-interval '6 days');
             UPDATE user_rate_discount_settings SET published_on=current_date;
-            INSERT INTO usage_dashboard_user_backfill_state VALUES (1,'available',current_date-30,current_date);
+            UPDATE usage_dashboard_user_backfill_state
+            SET status='available',coverage_start=current_date-30,coverage_end=current_date WHERE id=1;
         """)
         self.assertEqual(self.snapshot()['sync']['sync_status'], 'no_sample')
         self.db.execute("""
@@ -222,7 +293,8 @@ class BusinessPostgresTests(unittest.TestCase):
             INSERT INTO usage_logs(user_id,created_at,group_id,billing_type,subscription_id,total_cost,actual_cost,rate_multiplier) VALUES
                 (1,now(),1,0,null,1,0.99,0.99),(2,now(),1,1,1,1,0.8,0.8),
                 (3,now(),1,0,null,1,0,0),(4,now(),1,0,null,1,0.5,0.5);
-            INSERT INTO usage_dashboard_user_daily VALUES (1,current_date-1,49),(1,current_date-5,250);
+            INSERT INTO usage_dashboard_user_daily(user_id,bucket_date,user_spend)
+            VALUES (1,current_date-1,49),(1,current_date-5,250);
             INSERT INTO usage_logs(user_id,created_at,actual_cost) VALUES (1,current_date-interval '1 hour',51);
             INSERT INTO activity_spend_floors VALUES (1,current_date-1,current_date-1,100);
         """)

@@ -425,6 +425,7 @@ VM Gate 的磁盘恢复必须先保存当前失败演练的结构化证据到本
 
 ```text
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode dry-run
+python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode dry-run --details
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode apply --plan-sha256 <dry-run输出>
 ```
 
@@ -433,11 +434,12 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 1. 本地验证签名 Gate、terminal verified production result 和唯一 pre-switch image；生产重新验证同 release 的 `.consumed` marker、current image、`pre-image-id`、应用/PG/Redis/Nginx/backup timer 和内部 health。
 2. 与 release prepare 共用生产发布锁，并独占 backup global lock。存在 active claim、未消费/未恢复的 `.prepared`、活动备份、构建进程或状态查询失败时 fail-closed。
 3. 保护 current、pre-switch、所有容器状态引用的 image 和全部 recovery point `pre-image-id`。残留 `sub2api-migrate-*` 是 reconciliation 证据，只报告数量，不删除容器或对应 image。
-4. 候选只允许所有 tag 都匹配 Sub2API full-40-SHA 发布 tag 的零容器引用 image。dry-run 用稳定候选 ID 集生成 `plan_sha256`；apply 缺 checksum、checksum 漂移或删除后候选不为空均失败。
-5. apply 删除候选 image 后，允许执行一次 `docker buildx prune --all --max-used-space 2gb --reserved-space 2gb`。禁止 `docker image prune`、`docker system prune`、强制删 image、删除 volume 或扩大到 migration/container/recovery artifacts。
-6. 默认盘点发布目录中的全部 `candidate.tar.gz`，含待导入、`.consumed` 和 `.recovered`。`candidate_archive_count_before` 和 `candidate_archive_bytes_before` 是扫描总量，`candidate_archive_candidate_*` 是清理计划量。已消费归档保留最近 3 天的全部文件，并至少保留最近 3 份。超过 3 天的已收口恢复包在恢复标记、签名 Gate、原包和原清单一致时可列入计划。清理器保护当前发布、在途或保留 VM 所有权的发布、待导入包、未完成的恢复检查点、协调中记录和非单链接文件。执行前复核文件身份和清单，在恢复目录原子写入并持久化 `candidate-archive-retired.json` 后删除原包。凭据绑定发布 ID、Gate 与签名、原包 SHA-256、原校验清单和恢复标记。恢复终态验真允许用凭据核对已清理包，并继续校验原清单的其余条目。发布目录、原清单、Gate、标记和正式数据恢复点均保留。
+4. 镜像候选只允许零容器引用的无 tag 对象，以及所有 tag 都匹配 Sub2API full-40-SHA 发布 tag 的零容器引用对象。计划绑定候选 ID 和 tag，apply 在双锁内重算，逐件复查引用与 tag，再用 `docker image rm --no-prune` 按计划的 tag 或 ID 删除，保留无标签父镜像。执行后用完整镜像清单核对计划内 ID 全部消失。`image_candidates_after` 记录仍可纳入清理的新候选数，供下一次 dry-run 复审。checksum 缺失、apply 重算计划漂移或仍有计划内镜像均失败。
+5. 计划绑定 Buildx 缓存 ID 集合和策略，使用 Buildx 的 `du --format '{{json .}}'` 输出。apply 在删除任何对象前核对全集，镜像删除后再次盘点。删镜像后允许原 ID 消失，发现新 ID 时停止，集合变空时跳过 prune。复查后仍非空时执行一次 `docker buildx prune --all --force --max-used-space 2gb --reserved-space 2gb`。BuildKit 根据实时可回收状态和 LRU 选择实际回收条目，`build_cache_gc_attempted` 记录是否执行 prune。禁止 `docker image prune`、`docker system prune`、强制删 image、删除 volume 或扩大到 migration/container/recovery artifacts。
+6. 默认盘点发布目录中的全部 `candidate.tar.gz`，含待导入、`.consumed` 和 `.recovered`。`candidate_archive_count_before` 和 `candidate_archive_bytes_before` 是扫描总量，`candidate_archive_candidate_*` 是清理计划量。已消费归档用生产收口写入的 UTC 消费时间排序，保留最近 3 份及第三名并列。消费时间未知或无法核实时保留原包。消费时间或文件 mtime 任一落在最近 72 小时内或恰在截止点，也保留原包。配置化发布用签名 Gate 核对标记所属发布、镜像和时间下界。计划绑定消费标记摘要及归档身份，删除前复验。超过 3 天的已收口恢复包在恢复标记、签名 Gate、原包和原清单一致时可列入计划。清理器保护当前发布、在途或保留 VM 所有权的发布、待导入包、未完成的恢复检查点、协调中记录和非单链接文件。删除已收口恢复包前，在恢复目录原子写入并持久化 `candidate-archive-retired.json`。凭据绑定发布 ID、Gate 与签名、原包 SHA-256、原校验清单和恢复标记。恢复终态验真允许用凭据核对已清理包，并继续校验原清单的其余条目。发布目录、原清单、Gate、标记和正式数据恢复点均保留。
 7. image inspect size、candidate archive 文件大小和 BuildKit 逻辑大小只作分类观察，不能承诺物理释放量；最终以根文件系统及 containerd 所在文件系统的 `df -PB1` 前后差值验收。释放未达预期不授权自动第二轮或扩大范围。
 8. 默认扫描 `full-dr-capture.*` 与旧式 `fullcapture<编号>.*` 演练目录下的加密归档和已知镜像导出。镜像导出按文件用途、身份与占用情况纳入计划，演练结果不影响扫描。用 `capture_count_before`、`capture_bytes_before` 查看总量，用 `capture_candidate_count`、`capture_candidate_bytes` 查看计划量。加密归档可通过可重复的 `--capture-session <本地演练目录>` 提供保留副本证明。控制端复验签名、回执及副本 SHA-256，生产在双锁内复核清单、文件身份、内容和占用，再逐文件执行。apply 使用预演返回的哈希和同一组已提供的会话参数。演练目录、回执和正式恢复点继续保留。
+9. 可给 dry-run 加 `--details`，从同一次锁内计划取得单行 `plan_details` JSON。它包含计划哈希、归档发布和身份摘要、显式授权与自动发现的捕获文件类别和哈希、完整镜像 ID、Buildx 记录数及非空时的 prune 策略。捕获明细用路径 SHA-256 标识文件。显式条目与本地验证过的内容 SHA-256、字节数和类别一致，自动发现条目限于允许的镜像导出。默认输出继续使用汇总字段。
 
 ```text
 python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-production <verified_release_id> --mode dry-run --capture-session <session_dir>
@@ -445,6 +447,10 @@ python .agents/skills/sub2api-production-deploy/scripts/release.py cleanup-produ
 ```
 
 使用 `--capture-session` 时，演练目录须保留 `classification.json`、`full-recovery-evidence.json`、`signed-verification.json`、`locks-status.json` 和 `capture-completed.json`，以及 `source/` 下的捕获、下载、镜像导出、VM 上传回执和四份归档副本。预演后候选发生变化时原哈希失效。
+
+已消费归档按经复核的 `.consumed/marker` 内 `consumed_at` 排序。缺失、重复、超前或与发布身份不符的时间保守保留，且不占已知最近三份名额。并列第三均保留。消费时间或归档 mtime 任一达到三天保护线时均保留。现代 profile 还会核对签名 Gate 的归档所有者和镜像身份。
+
+`--details` 仅适用于 dry-run，输出同一 `plan_sha256` 对应的 `plan_details` JSON。逐件列出捕获件来源（`explicit` 或 `discovered`）、种类、路径指纹、内容 SHA-256 与字节数，归档发布 ID、类型、文件身份指纹与字节数，以及镜像完整 ID。Buildx 部分列出记录数、集合指纹和非空时是否执行限额策略。原始路径、容器配置和日志不进入明细。
 
 ### 独立完整灾备审阅证据入口
 

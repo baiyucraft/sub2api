@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ sys.path.insert(0, str(DEPLOY_ROOT))
 
 from release.recovery_gate import changed_paths_sha256, classify, require_full, validate_report
 from release import recovery_gate
+from release.recovery_bundle import REQUIRED, recovery_bundle_document, recovery_bundle_sha256
+from release.recovery_evidence import KEY_PATH, derive_expected_scope
 
 
 PROFILE263_BASE = "218772daab271bb32df2ac6f9969ace0c9ccbce0"
@@ -146,13 +149,58 @@ class RecoveryGateTest(unittest.TestCase):
     def test_control_registration_has_no_directory_or_self_policy_expansion(self) -> None:
         target = self.commit_change("README.md")
         for suffix in ("release/README.md", "logging/release_logging/query.py", "windows/run-bash.ps1",
-                       "release/unknown.py", "daily/unknown.py"):
+                       "release/unknown.py", "daily/unknown.py", "full_dr/README.md",
+                       "full_dr/driver/unregistered.py"):
             with self.subTest(path=suffix), mock.patch.object(recovery_gate, "_changed_paths", return_value=[SCRIPTS_PREFIX + suffix]):
                 self.assertEqual(classify(self.root, self.base, target)["mode"], "fast")
         with mock.patch.object(recovery_gate, "_changed_paths", return_value=[SCRIPTS_PREFIX + "release/recovery_gate.py"]):
             report = classify(self.root, self.base, target)
             self.assertEqual(report["mode"], "specialized")
             self.assertEqual(report["reason_codes"], ["release_state_machine_changed"])
+
+    def test_full_dr_controller_changes_are_bound_to_native_review_scope(self) -> None:
+        def asset_path(name):
+            if name == "restore-backup-units.sh":
+                return SCRIPTS_PREFIX + "maintenance/181/" + name
+            directory = "release/" if name.endswith(".py") else "maintenance/release/"
+            return SCRIPTS_PREFIX + directory + name
+
+        assets = [KEY_PATH, *sorted(asset_path(name) for name in REQUIRED)]
+        for path in assets:
+            self.write(path, "fixture\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "helper inventory")
+        base = self.git("rev-parse", "HEAD")
+        names = [
+            "full_dr.py", "full_dr/binding.py", "full_dr/budget.py",
+            "full_dr/independent-offsite.py", "full_dr/precapture.py", "full_dr/vm-meter-check.py",
+            *("full_dr/driver/" + path.name for path in sorted((DEPLOY_ROOT / "full_dr/driver").glob("*.py"))),
+        ]
+        self.assertEqual(len(names), 25)
+        paths = {SCRIPTS_PREFIX + name for name in names}
+        for path in paths:
+            self.write(path, "first\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "add Full DR controllers")
+        added = self.git("rev-parse", "HEAD")
+        report = classify(self.root, base, added)
+        self.assertEqual(report["mode"], "full")
+        self.assertEqual(report["reason_codes"], ["recovery_change_requires_review", "release_state_machine_changed"])
+        scope = derive_expected_scope(self.root, report)
+        self.assertEqual({row["path"] for row in scope["inventory"]}, paths)
+        for row in scope["inventory"]:
+            self.assertIsNone(row["before"])
+            self.assertEqual(row["after"]["raw_sha256"], hashlib.sha256(b"first\n").hexdigest())
+        helper = recovery_bundle_document(added, {path: hashlib.sha256(b"fixture\n").hexdigest() for path in assets})
+        self.assertEqual(scope["recovery_helper_bundle_sha256"], recovery_bundle_sha256(helper))
+        with self.assertRaisesRegex(RuntimeError, "recovery changes require review"):
+            recovery_gate.assert_release_allowed(report)
+        for path in sorted(paths):
+            with self.subTest(path=path), mock.patch.object(recovery_gate, "_changed_paths", return_value=[path]), \
+                    mock.patch.object(recovery_gate, "_reviewed_compatibility_paths", return_value={}):
+                individual = classify(self.root, base, added)
+                self.assertEqual(individual["mode"], "full")
+                self.assertIn("recovery_change_requires_review", individual["reason_codes"])
 
     def test_new_full_recovery_collectors_and_publishers_require_fresh_full_review(self) -> None:
         base = self.base

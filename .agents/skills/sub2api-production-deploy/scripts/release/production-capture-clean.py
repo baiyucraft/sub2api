@@ -274,18 +274,33 @@ def main():
     parser.add_argument("mode", choices=("plan", "apply"))
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--inventory", type=Path)
+    parser.add_argument("--details", type=Path)
     args = parser.parse_args()
-    if args.inventory is not None and args.mode != "plan":
-        parser.error("--inventory requires plan")
+    if args.mode != "plan" and (args.inventory is not None or args.details is not None):
+        parser.error("inventory and details require plan")
     try:
         rows = read_rows(args.manifest, args.mode)
         if args.mode == "plan":
+            explicit_paths = {row["path"] for row in rows}
             candidates, inventory = scan_capture_files()
             candidates.update((row["path"], row) for row in rows)
             rows = [candidates[name] for name in sorted(candidates)]
         verified = execute(rows, args.mode)
         if args.inventory is not None:
             args.inventory.write_text(json.dumps(inventory), encoding="ascii")
+        if args.details is not None:
+            with args.details.open("w", encoding="ascii") as stream:
+                for row in verified:
+                    path = row["path"]
+                    name = Path(path).name
+                    detail = {
+                        "source": "explicit" if path in explicit_paths else "discovered",
+                        "kind": "encrypted" if name.endswith(".age") else Path(name).stem,
+                        "path_sha256": hashlib.sha256(path.encode("utf-8")).hexdigest(),
+                        "sha256": row["sha256"],
+                        "bytes": row["bytes"],
+                    }
+                    print(json.dumps(detail, sort_keys=True, separators=(",", ":")), file=stream)
     except CaptureError as error:
         parser.exit(1, f"{error}\n")
     except (json.JSONDecodeError, UnicodeError):

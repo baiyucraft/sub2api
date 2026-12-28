@@ -148,6 +148,8 @@ WS per-send 专项从 `backend` 执行 `go test ./internal/service -run '^TestWS
 
 ## 全量门禁
 
+独立完整灾备控制器的改动应覆盖 `test_recovery_gate.py` 的控制角色与精确 Git 范围，以及 `test_full_dr_review*.py` 的授权和证据绑定。现场验证按当期场次的捕获、隔离恢复和独立审阅回执验收。[完整灾备操作手册](../../sub2api-production-deploy/references/full-dr-runbook.md) · [采集前门禁](../../sub2api-production-deploy/references/full-dr-precapture.md)
+
 按串行顺序执行：
 
 ```text
@@ -528,6 +530,8 @@ profile 280 为 parent 279、版本 `0.2.22-baiyu`，无新增 SQL migration，�
 ## 官方 0.2.33 与 Profile 302
 
 - Profile 合同执行 `test_profile300_release_contract.py`、`test_profile301_release_contract.py` 和 `test_profile302_release_contract.py`，核对当前及历史版本、380 项迁移目录、328 与 329 的顺序及 329 续办。`TestImageSize8KNativePostgres` 在独立 PostgreSQL 测试库验证 8K、视频例外、非法尺寸与既有 `NOT VALID` 行。
+- 发布清理用 `test_errexit_family_guards.py`、`test_production_space_clean.py`、`test_production_capture_clean.py` 和 `test_cli.py` 核对按消费时间保留最近三份、并列和未知时间的保护、mtime 保护线、无引用镜像范围、Buildx 集合漂移、`--details` 仅限预演及同一计划的脱敏明细。apply 复核身份与计划，现场释放量另按实际可用空间验收。
+- 发布后抽验用 `test_postrelease_business.py` 和 `test_postrelease_business_failures.py` 核对单次查询、首尾身份和维护状态、SQL 失败分类及脱敏、无部分结果和退出码。`test_release_report.py` 核对生产机停写回执的同机计时、控制端入口开放区间、不同时钟偏移、回执缺失或倒序时的回退及旧报告来源标记。离线夹具和隔离数据库各自记录覆盖范围。
 - 流式转发交叉验证先心跳后切换、开始输出后终止、断线用量和图片零计费，覆盖 Responses、Messages、Chat、HTTP bridge 逐轮重放和现有加密历史恢复。
 - 上游管理覆盖派生账号编辑白名单、Codex MIME 输入能力归一、OAuth 重授权、创建与编辑数值输入、批量负载因子清除和账号用量自动刷新。管理员限定 Key 覆盖 Claude 重置查询权限及账号范围。
 - 交叉回归覆盖 `TestGeminiNativeGroundingResponseModelBilling` 的低价、免费和未配置分支，`TestAntigravityStreamCumulativeUsage` 的累计计费与缓存原始证据，`TestCallProvider_BasePath` 的智谱版本边界，`TestOpenAIEncryptedHistoryTargetsAreConsistent` 与 `TestOpenAIEncryptedPendingAttributionFollowsTerminal` 的单项匹配和跨线程终态，`TestResponsesAccountMappedGPT62SuffixAppliesGroupPolicyOnce` 的后缀映射。

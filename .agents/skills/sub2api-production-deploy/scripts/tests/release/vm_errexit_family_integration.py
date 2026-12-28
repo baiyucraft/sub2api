@@ -63,13 +63,15 @@ def payload(*, full: bool = True, native_backup_boundaries: str | None = None) -
     scripts['old_tag'] = shell_function(validator, 'cleanup_old_image_tag')
     cleaner = (ROOT / 'release/production-space-clean.sh').read_text()
     scripts['cleaner'] = '\n'.join(shell_function(cleaner, name) for name in (
-        'verify_consumed_archive_owner', 'remove_candidate_archives', 'remove_image_candidates'))
+        'verify_consumed_archive_owner', 'file_sha256', 'consumed_archive_time',
+        'remove_candidate_archives', 'read_image_tags', 'remove_image_candidates', 'snapshot_build_cache'))
     scripts['cleaner_captures'] = re.findall(r'^\s*required_value=\$\(.*\)(?: \|\| return 1)?$', cleaner, re.M)
     scripts['protected_inventory'] = '\n'.join(shell_function(cleaner, name) for name in ('write_container_images','write_protected_images'))
     start = cleaner.index('if [[ $mode == apply ]]; then\n  [[ $plan_sha256 ==')
     end = cleaner.index('\nif [[ $mode == apply ]]; then\n  write_candidate_archive_records', start)
     scripts['cleaner_entry'] = cleaner[start:end]
-    scripts['cleaner_after'] = cleaner[cleaner.index('list_image_candidates > "$work_dir/image-candidate-ids-after"'):cleaner.index('build_cache_records_after=')]
+    scripts['cleaner_after'] = cleaner[cleaner.index('list_image_candidates > "$work_dir/image-candidate-ids-after"'):
+                                     cleaner.index('snapshot_build_cache > "$work_dir/build-cache-after.json"')]
     context = (ROOT / 'maintenance/release/context.sh').read_text()
     scripts['drain'] = '\n'.join(shell_function(context, name) for name in ('nginx_draining_worker_count', 'wait_for_application_drain'))
     scripts['log_count'] = shell_function(context, 'critical_startup_log_count')
@@ -250,31 +252,47 @@ try:
    release_root=home/'releases'
    release=release_root/'199-aaaaaaaaaaaa-1-deadbeef/.consumed';release.mkdir(parents=True)
    archive=release/'candidate.tar.gz';write(archive,'archive')
+   image='sha256:'+'d'*64
+   marker=release/'marker'
+   write(marker,'release_id=199-aaaaaaaaaaaa-1-deadbeef\ncandidate_image_id='+image+'\nconsumed_at=1970-01-01T00:00:02Z\n',0o400)
+   marker_sha=hashlib.sha256(marker.read_bytes()).hexdigest()
    relative=archive.relative_to(release_root)
    record=subprocess.check_output(
-    ['stat', '--printf', f'%Y\\t%s\\t%h\\t{relative}\\t%d:%i:%z\\t-\\n', '--', str(archive)],
+    ['stat', '--printf', f'%Y\\t%s\\t%h\\t{relative}\\t%d:%i:%z\\t-\\t2\\t{marker_sha}\\n', '--', str(archive)],
     env={**os.environ, 'TZ':'UTC0'},text=True)
    write(work/'archive-candidates',record if kind=='archive' else '')
-   image='sha256:'+'d'*64
-   c={'docker image inspect -f {{range .RepoTags}}{{println .}}{{end}} '+image:[0,'sub2api:273-'+'a'*40+'\n'],'docker image rm sub2api:273-'+'a'*40:[0,''],'docker image ls -a --no-trunc --format {{.ID}}':[0,'']}
-   if fault=='rm_error':c['rm_fail']=True;c['docker image rm sub2api:273-'+'a'*40]=[70,'']
+   tag='sub2api:273-'+'a'*40
+   write(work/'planned-images', image+'\t1\t'+tag+',\n' if kind=='image' else '')
+   write(work/'build-cache-plan.json','[]\n')
+   remove_command='docker image rm --no-prune '+tag
+   c={'docker image inspect -f {{range .RepoTags}}{{println .}}{{end}} '+image:[0,tag+'\n'],
+      remove_command:[0,''],'docker image ls -a --no-trunc --format {{.ID}}':[0,''],
+      'docker buildx du --format {{json .}}':[0,'']}
+   if fault=='rm_error':c['rm_fail']=True;c[remove_command]=[70,'']
    if fault=='inspect_error':c[next(k for k in c if k.startswith('docker image inspect'))]=[70,'']
    if fault=='list_error':c['docker image ls -a --no-trunc --format {{.ID}}']=[70,'']
    if fault=='retained':c['docker image ls -a --no-trunc --format {{.ID}}'][1]=image+'\n'
    guards='\n'.join('assert_release_'+name+'() { '+('return 70;' if fault==name else ':;')+' }' for name in ('idle','marker'))
    guards+='\nassert_services() { '+('return 70;' if fault=='services' else ':;')+' }\nassert_release_identity() { :; }\nwrite_protected_images() { :; }\n'
    setup=f'work_dir={shlex_quote(str(work))}\nrelease_root={shlex_quote(str(release_root))}\nrelease_id=199-aaaaaaaaaaaa-9-deadbeef\ncandidate_archive_candidates="$work_dir/archive-candidates"\nmode=apply\nplan_sha256=x\nexpected_plan_sha256=x\nbuild_cache_records_before=0\ncapture_candidate_count=0\n'
+   setup+=f'current_epoch=1000\nprotected_recovery_release=-\nimage_candidates={int(kind=="image")}\n'
    setup+=guards+'\nlist_image_candidates() { '+('printf "%s\\n" '+image+';' if kind=='image' else ':;')+' }\n'
    script='set -Eeuo pipefail\n'+setup+P['scripts']['cleaner']+'\n'+P['scripts']['cleaner_entry']+'\nprintf "fixture_success=true\\n"\n'
    applicable=kind=='image' or fault in ('none','idle','marker','services','rm_error')
    expected=(fault=='none' or not applicable)
    mutations=0 if fault in ('idle','marker','services') or (kind=='image' and fault=='inspect_error') else 1
    run(home,script,c,expected,mutations=mutations)
- # Explicit after-clean candidate invariant refuses a silently retained ID.
- for count in (0,1):
-  home=case('cleaner_after_'+str(count));(home/'work').mkdir()
-  script='set -Eeuo pipefail\nmode=apply\nwork_dir='+shlex_quote(str(home/'work'))+'\nlist_image_candidates() { '+('printf "id\\n";' if count else ':;')+' }\n'+P['scripts']['cleaner_after']+'\nprintf "fixture_success=true\\n"\n'
-  run(home,script,{},count==0,mutations=0)
+ # A retained planned ID fails even if the image is no longer a candidate.
+ for remaining in ('none','parent','planned'):
+  home=case('cleaner_after_'+remaining);(home/'work').mkdir()
+  planned='sha256:'+'d'*64
+  parent='sha256:'+'e'*64
+  write(home/'work'/'image-candidate-ids',planned+'\n')
+  after={'none':'','planned':planned+'\n','parent':parent+'\n'}[remaining]
+  c={'docker image ls -a --no-trunc --format {{.ID}}':[0,after]}
+  candidates='printf "%s\\n" '+parent+';' if remaining=='parent' else ':;'
+  script='set -Eeuo pipefail\nmode=apply\nwork_dir='+shlex_quote(str(home/'work'))+'\nlist_image_candidates() { '+candidates+' }\n'+P['scripts']['cleaner_after']+'\n[[ $image_candidates_after == '+str(int(remaining=='parent'))+' ]]\nprintf "fixture_success=true\\n"\n'
+  run(home,script,c,remaining!='planned',mutations=0)
  # Required metadata output must never replace the producer's exit status.
  for index,capture in enumerate(P['scripts']['cleaner_captures']):
   home=case('cleaner_producer_'+str(index))
@@ -378,7 +396,7 @@ def main():
     values = SSHRunner().run_with_input('local_vm', 'bash -s', {'errexit_family_integration','checks','failure_phase','cleanup'}, actual.encode(), timeout=300).values
     print(json.dumps(values,sort_keys=True))
     added = len(payload(full=False)['scripts']['cleaner_captures']) + 1
-    assert values == {'errexit_family_integration':'pass', 'checks':str((85 if args.guards_only else 642)+added), 'failure_phase':'none', 'cleanup':'pass'}, 'inert_fixture_unverified'
+    assert values == {'errexit_family_integration':'pass', 'checks':str((86 if args.guards_only else 643)+added), 'failure_phase':'none', 'cleanup':'pass'}, 'inert_fixture_unverified'
 
 
 if __name__ == '__main__':

@@ -8,12 +8,13 @@ import subprocess
 from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .manifest import profile_contract_digest, sha256_file, validate_image_id
 from .atomic import canonical_json, read_replaceable_text
 from .production_capture_evidence import load_capture_candidates
 from .profiles import get_profile
+from .recovery_evidence import strict_json
 from .paths import RELEASE_PACKAGE_ROOT, RUN_ROOT, TRUSTED_VM_PUBLIC_KEY, WORKSPACE
 from .ssh import SSHRunner
 from .state import RunLock
@@ -25,6 +26,8 @@ PRODUCTION_SPACE_CLEANER = RELEASE_PACKAGE_ROOT / "production-space-clean.sh"
 PRODUCTION_CAPTURE_CLEANER = RELEASE_PACKAGE_ROOT / "production-capture-clean.py"
 RELEASE_ID = re.compile(r"^([1-9][0-9]{0,8})-[0-9a-f]{12}-[0-9]+-[0-9a-f]{8}$")
 FINAL_STAGES = {"production_verified", "production_verified_after_reconciliation"}
+SHA256 = re.compile(r"[0-9a-f]{64}")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 PRODUCTION_CLEAN_FIELDS = {
     "cleanup_mode",
     "cleanup_status",
@@ -174,14 +177,79 @@ def validate_cleanup_evidence(
         != numbers["containerd_free_delta_bytes"]
     ):
         raise RuntimeError("production cleanup returned an inconsistent containerd filesystem delta")
-    expected_gc = numbers["build_cache_records_before"] > 0 and mode == "apply"
-    if values["build_cache_gc_attempted"] != str(expected_gc).lower():
+    planned_cache = numbers["build_cache_records_before"]
+    remaining_cache = numbers["build_cache_records_after"]
+    expected_gc = planned_cache > 0 and mode == "apply"
+    cache_emptied_by_image_removal = expected_gc and numbers["removed_images"] > 0 and remaining_cache == 0
+    valid_gc = {str(expected_gc).lower()}
+    if cache_emptied_by_image_removal:
+        valid_gc.add("false")
+    if values["build_cache_gc_attempted"] not in valid_gc or (mode == "dry-run" and planned_cache != remaining_cache):
         raise RuntimeError("production cleanup returned an inconsistent BuildKit GC result")
     if mode == "dry-run":
         if numbers["removed_images"] != 0 or numbers["image_candidates_after"] != numbers["image_candidates"]:
             raise RuntimeError("production cleanup dry-run changed or lost image candidates")
-    elif numbers["removed_images"] > numbers["image_candidates"] or numbers["image_candidates_after"] != 0:
-        raise RuntimeError("production cleanup did not converge to an empty image candidate set")
+    elif numbers["removed_images"] != numbers["image_candidates"]:
+        raise RuntimeError("production cleanup did not remove every planned image")
+
+
+def validate_cleanup_details(
+    values: dict[str, str], explicit_candidates: Sequence[dict], protected_recovery_release: str
+) -> str:
+    def require(condition: bool) -> None:
+        if not condition:
+            raise RuntimeError("production cleanup returned inconsistent or unsafe plan details")
+
+    def matches(pattern: re.Pattern[str], value: object) -> bool:
+        return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+    try:
+        details = strict_json(values["plan_details"].encode("utf-8"))
+    except (KeyError, RuntimeError, UnicodeError) as error:
+        raise RuntimeError("production cleanup returned invalid plan details") from error
+    require(details.keys() == {"plan_sha256", "captures", "archives", "images", "buildx"})
+    require(details["plan_sha256"] == values["plan_sha256"])
+    captures, archives, images, buildx = (details[key] for key in ("captures", "archives", "images", "buildx"))
+    require(isinstance(captures, list) and len(captures) == int(values["capture_candidate_count"]))
+    require(isinstance(archives, list) and len(archives) == int(values["candidate_archive_candidate_count"]))
+    require(isinstance(images, list) and len(images) == int(values["image_candidates"]))
+    require(all(matches(IMAGE_ID, image) for image in images))
+    require(len(images) == len(set(images)))
+    require(not {values["current_image_id"], values["pre_switch_image_id"]}.intersection(images))
+    explicit = {}
+    for candidate in explicit_candidates:
+        path = candidate["path"]
+        filename = PurePosixPath(path)
+        kind = "encrypted" if filename.suffix == ".age" else filename.stem
+        explicit[hashlib.sha256(path.encode("utf-8")).hexdigest()] = (candidate["sha256"], candidate["bytes"], kind)
+    for row in captures:
+        require(isinstance(row, dict) and row.keys() == {"source", "kind", "path_sha256", "sha256", "bytes"})
+        require(matches(SHA256, row["path_sha256"]) and matches(SHA256, row["sha256"]))
+        require(type(row["bytes"]) is int and row["bytes"] > 0)
+        expected = explicit.get(row["path_sha256"])
+        if expected is None:
+            require(row["source"] == "discovered" and row["kind"] in ("app", "postgres", "redis"))
+        else:
+            require(row["source"] == "explicit" and (row["sha256"], row["bytes"], row["kind"]) == expected)
+    require(len(captures) == len({row["path_sha256"] for row in captures}))
+    require(sum(row["bytes"] for row in captures) == int(values["capture_candidate_bytes"]))
+    cutoff = int(values["candidate_archive_cutoff_epoch"])
+    for row in archives:
+        require(isinstance(row, dict) and row.keys() == {"release_id", "kind", "identity_sha256", "bytes", "consumed_at_epoch"})
+        require(matches(RELEASE_ID, row["release_id"]) and matches(SHA256, row["identity_sha256"]))
+        require(row["release_id"] not in (values["release_id"], protected_recovery_release))
+        epoch = row["consumed_at_epoch"]
+        require((row["kind"] == "consumed" and type(epoch) is int and 0 < epoch < cutoff)
+                or (row["kind"] == "recovered" and epoch is None))
+        require(type(row["bytes"]) is int and row["bytes"] >= 0)
+    require(len(archives) == len({(row["release_id"], row["kind"]) for row in archives}))
+    require(sum(row["bytes"] for row in archives) == int(values["candidate_archive_candidate_bytes"]))
+    require(isinstance(buildx, dict) and buildx.keys() == {"policy", "records", "inventory_sha256", "prune_if_nonempty"})
+    records = int(values["build_cache_records_before"])
+    require(buildx["policy"] == values["build_cache_policy"] and matches(SHA256, buildx["inventory_sha256"]))
+    require(type(buildx["records"]) is int and buildx["records"] == records)
+    require(buildx["prune_if_nonempty"] is (records > 0))
+    return canonical_json(details).decode("ascii")
 
 
 def load_cleanup_identity(release_id: str, run_root: Path = RUN_ROOT) -> CleanupIdentity:
@@ -260,6 +328,7 @@ def cleanup_production(
     runner: SSHRunner | None = None,
     *,
     capture_sessions: Sequence[Path] = (),
+    details: bool = False,
 ) -> dict[str, str]:
     if mode not in {"dry-run", "apply"}:
         raise ValueError("cleanup mode is invalid")
@@ -267,6 +336,8 @@ def cleanup_production(
         raise ValueError("apply requires the exact dry-run plan SHA-256")
     if mode == "dry-run" and plan_sha256 is not None:
         raise ValueError("dry-run does not accept a plan SHA-256")
+    if details and mode != "dry-run":
+        raise ValueError("--details requires dry-run")
     identity = load_cleanup_identity(release_id)
     runner = runner or SSHRunner()
     with RunLock(RUN_ROOT / ".release.lock"), ExitStack() as locks:
@@ -314,10 +385,14 @@ def cleanup_production(
                     plan_sha256 or "-",
                     capture_input,
                     protected_recovery_release,
+                    *(("--details",) if details else ()),
                 )
             )
-            values = runner.run("racknerd", command, PRODUCTION_CLEAN_FIELDS, timeout=1200).values
+            fields = PRODUCTION_CLEAN_FIELDS | {"plan_details"} if details else PRODUCTION_CLEAN_FIELDS
+            values = runner.run("racknerd", command, fields, timeout=1200).values
             validate_cleanup_evidence(values, identity, mode, plan_sha256)
+            if details:
+                values["plan_details"] = validate_cleanup_details(values, candidates, protected_recovery_release)
             return values
         finally:
             runner.run(

@@ -25,6 +25,8 @@ Profile 297 起，申请自动发布时使用 `release.py deploy-auto`，明确�
 
 `auto` 要求本次提供 Full DR 证据时，优先让现有验真器检查同一目标已有的签名证据，按目标、helper 闭包、生产基线、分类和有效期核对后复用。仍需本轮 Full DR 时按现有门禁执行。证据准入规则见 [独立完整灾备审阅证据入口](references/release-doctor-and-recovery.md#独立完整灾备审阅证据入口)。历史结果、长构建和观察重连见 [已验证复用经验](references/known-pitfalls.md#profile-283-发布与下次复用)。尚未通用化的部分见 [配置复用与当前缺口](references/known-pitfalls.md#配置复用与当前缺口)。
 
+需要新建独立完整灾备演练时，使用 `scripts/full_dr.py`。准备当期用户原话、事项读回、绑定两份摘要及授权范围的 `owner-scope.json`，并由授权指定的独审核对原话后确认。[完整灾备操作手册](references/full-dr-runbook.md) · [采集前门禁](references/full-dr-precapture.md)
+
 ## 不可违反的边界
 
 - 读取 `.ssh.local` 只能作为连接输入；禁止输出、提交或记录密码、私钥、token、`.env`、完整环境变量、展开后的 Compose 和原始连接资料。
